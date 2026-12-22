@@ -599,6 +599,7 @@ The list is closed. A new name goes on it only by a change to this section. For 
 
 - It is not a handle. Its forms are not handle ops, no effect declares them, and no handler can intercept them. The rule *Every handle op is in a declaration* does not apply to them.
 - A form is a call form. It is not a value. A read of `async`, `channel`, `trace` or `ffi`, or of one of their forms, with no call is `UndefinedVariable` (E0506), as a read of a handle is (§3c.4). `let f = async.spawn` is an example (§4.13 *A call form only*). `default` follows its own rule (E0544, §4.7.1).
+- A form in the table keeps its built-in meaning in a file where an import binds a module qualifier of the same spelling (§10.5). Any other `name.x` in that file uses the qualifier. *A module named as one of these names*, below, shows both.
 
 ```blink
 fn work() -> Int { 21 * 2 }
@@ -611,6 +612,41 @@ fn main() {
     let t = trace.log                // ERROR E0506: `trace` is not a value
 }
 ```
+
+**A module named as one of these names.** The std module `std.channel` declares `Received` (§4.13, *Receiving with a time limit*), so its import binds the qualifier `channel`. `channel.new` is still the built-in form, and `std.channel` never declares a `new`. `channel.Received` is the type of the module. A variant behind the qualifier is E1007, as for every module (§3.5):
+
+```blink pending
+import std.channel.{Received}
+import std.time.{Duration}
+
+fn first(ch: Channel[Int]) -> channel.Received[Int] ! Async {    // OK: the type of the module
+    ch.recv_timeout(Duration.ms(50))
+}
+
+fn main() {
+    let ch = channel.new[Int](buffer: 1)                         // OK: the built-in form
+    ch.send(7)
+    assert_eq(first(ch), Received.Value(7))                      // OK
+    let v = channel.Received.Value(7)                            // error[E1007]: use `Received.Value(7)`
+}
+```
+
+A module of a program can have such a name too. Here `src/channel.bl` declares `pub fn drain(ch: Channel[Int]) -> Int` and `pub fn new() -> Str`. The built-in form hides the `new` of the module, so a caller reaches that function through an alias or a selective import:
+
+```blink fragment
+import channel as chan
+import channel.{new as new_label}
+
+fn main() {
+    let ch = channel.new[Int](buffer: 1)    // the built-in form
+    ch.close()
+    io.println("{chan.drain(ch)}")          // the module
+    io.println(chan.new())                  // the module
+    io.println(new_label())                 // the module
+}
+```
+
+With `import channel` and no alias, `channel.drain(ch)` calls the function of the module, and `channel.new[Int](buffer: 1)` is the built-in form. A local binding named `channel` hides both, as §8.15.7 says for `trace`.
 
 **A handle op has one call form.** A program calls a handle op through its handle: `handle.op(value, ...)`, as in `process.wait(child)` and `net.serve(server)`. A value that a handle op made is an argument. It is never the receiver. `v.op(...)` is a method call: it searches traits only (§3c.4 *Trait Method Lookup*) and never reaches a handler, also when `v` holds a value that a handle op made. So `child.wait()` is E0505 (UnresolvedMethod). This rule does not apply to `.await` (§4.13).
 
@@ -2485,45 +2521,63 @@ The session forms and `close_session` are derived operations, so the handler for
 **Driver handlers.** A **driver handler** is a handler of `DB` that a driver package builds under the rules below. Every driver handler is one, `blinklang/sqlite` too. A rule in this section that names a driver handler holds for all of them, whatever the number of connections:
 
 1. Its captures reach no shared cell (§3.6 *Shared cells*), so it is not homed (§2.8). It finds the state of a session through the slot of the `Session`, not through a map that the handler captures.
-2. `open_session(None)` waits for a connection only in a runtime wait: `recv` on a `Channel` that holds the free connections. It never waits inside an op of a homed handler. A driver with one connection, such as `blinklang/sqlite`, is a pool of size 1: its `Channel` has a buffer of 1 and holds the one connection while it is free (§4.7.2).
+2. `open_session(None)`, and each op with no session, waits for a connection only in a runtime wait: `recv_timeout` on a `Channel` that holds the free connections, with the pool limit (*No free connection*, below). It never waits inside an op of a homed handler. A driver with one connection, such as `blinklang/sqlite`, is a pool of size 1: its `Channel` has a buffer of 1 and holds the one connection while it is free (§4.7.2).
 3. An op on a session that has ended gives `Err(DBError.ExecError("transaction has ended"))`.
 4. The ops of one session run one at a time, in the order in which they reach the driver. Tasks of one transaction can perform ops at the same time, and the driver does not run two of them on one connection at once.
 5. `begin`, `commit` and `rollback` panic, with the text above. An op of these three inside a transaction block never reaches the driver, because the handler of the transaction answers it.
 6. `open_session(Some(p))` opens a savepoint only when `p` is the innermost open session of its connection. Otherwise it gives `Err(DBError.ExecError("another savepoint is open in this transaction"))` and opens nothing (*Savepoints form a stack*). Each savepoint has its own name, so `close_session` acts on the savepoint of its own session.
 
-A `Channel` is a synchronized object, not a shared cell (§3.6 *Synchronized objects*), so a handler that captures one is not homed. This driver for a database server is a pool of `size` connections. `pg_open_all`, `pg_begin`, `pg_savepoint`, `pg_end`, `pg_query`, `pg_query_auto` and `outside_block` are private functions of the package. The `pg_*` functions keep the connections and the state of each session in foreign memory, and they lock a connection for each call. `pg_savepoint` meets rule 6:
+A `Channel` is a synchronized object, not a shared cell (§3.6 *Synchronized objects*), so a handler that captures one is not homed. This driver for a database server is a pool of `size` connections. `pg_open_all`, `pg_is_closed`, `pg_begin`, `pg_savepoint`, `pg_end`, `pg_query`, `pg_query_auto` and `outside_block` are private functions of the package. The `pg_*` functions keep the connections and the state of each session in foreign memory, and they lock a connection for each call. `pg_savepoint` meets rule 6:
 
 ```blink pending
 // a driver package for a database server
 import std.db.{DBError, Row, Session}
+import std.time.{Duration}
 
 pub type Pool {
     conns: PgConns              // @ffi.opaque: the connections and their sessions, in foreign memory
     free: Channel[Int]          // the index of each free connection
+    size: Int
+    pool_timeout: Duration
 }
 
-pub fn connect(url: Str, *, size: Int = 10) -> Result[Pool, DBError] ! Net.Connect, Async {
+pub fn connect(url: Str, *, size: Int = 10, pool_timeout: Duration = Duration { nanos: 10000000000 }) -> Result[Pool, DBError] ! Net.Connect, Async {
+    if pool_timeout <= Duration.nanos(0) {
+        return Err(DBError.ConnectionError("pool_timeout must be more than zero, got {pool_timeout}; 0 does not mean \"no limit\""))
+    }
     let conns = pg_open_all(url, size)?
     let free = channel.new[Int](buffer: size)
     for i in 0..size {
         free.send(i)
     }
-    Ok(Pool { conns: conns, free: free })
+    Ok(Pool { conns: conns, free: free, size: size, pool_timeout: pool_timeout })
 }
 
-fn checkout(free: Channel[Int]) -> Result[Int, DBError] ! Async {
-    match free.recv() {         // a Blink wait: other tasks run while this one waits
-        Some(i) => Ok(i)
-        None => Err(DBError.ConnectionError("pool is closed"))
+fn checkout(pool: Pool) -> Result[Int, DBError] ! Async {
+    match pool.free.recv_timeout(pool.pool_timeout) {    // a Blink wait: other tasks run while this one waits
+        Value(i) => {
+            if pg_is_closed(pool.conns) {
+                pool.free.send(i)                        // the next task that waits finds the same
+                Err(DBError.ConnectionError("pool is closed"))
+            } else {
+                Ok(i)
+            }
+        }
+        Closed => Err(DBError.ConnectionError("pool is closed"))    // the driver never closes `free`
+        TimedOut => {
+            Err(DBError.PoolTimeout("no free connection after {pool.pool_timeout} (pool size {pool.size})"))
+        }
     }
 }
 
-fn pool_handler(conns: PgConns, free: Channel[Int]) -> Handler[DB ! (Net.Connect, Async)] {
+fn pool_handler(pool: Pool) -> Handler[DB ! (Net.Connect, Async)] {
+    let conns = pool.conns
+    let free = pool.free
     handler DB {
         fn open_session(parent: Session?) -> Result[Session, DBError] {
             match parent {
                 None => {
-                    let i = checkout(free)?
+                    let i = checkout(pool)?
                     match pg_begin(conns, i) {        // BEGIN; the slot holds i and a new generation
                         Ok(slot) => Ok(Session.new(slot: slot))
                         Err(e) => {
@@ -2547,7 +2601,7 @@ fn pool_handler(conns: PgConns, free: Channel[Int]) -> Handler[DB ! (Net.Connect
             pg_query(conns, s.slot(), sql)    // Err(ExecError("transaction has ended")) for an ended slot
         }
         fn query(sql: Template[DB]) -> Result[List[Row], DBError] {
-            let i = checkout(free)?
+            let i = checkout(pool)?
             let r = pg_query_auto(conns, i, sql)                // autocommit
             free.send(i)
             r
@@ -2560,11 +2614,78 @@ fn pool_handler(conns: PgConns, free: Channel[Int]) -> Handler[DB ! (Net.Connect
 }
 ```
 
-`connect(url, size: 1)` gives the one-connection case: the `Channel` holds one index, and a second `open_session(None)` waits until the first session closes. The `Pool` type implements `Scoped`, as the `Connection` of §4.7.2 does: `enter()` returns `pool_handler(self.conns, self.free)`, and `exit()` closes the connections.
+`connect(url, size: 1)` gives the one-connection case: the `Channel` holds one index, and a second `open_session(None)` waits until the first session closes. The `Pool` type implements `Scoped`, as the `Connection` of §4.7.2 does: `enter()` returns `pool_handler(self)`, and `exit()` closes the connections. It does not close `free` (*A pool that closes while a task waits*, below).
 
-**No free connection.** When every connection is in use, `open_session(None)` waits in a Blink wait (§4.13, *A task that waits does not stop other tasks*), and other tasks run. The spec sets no time limit on this wait now, because `recv()` is the only blocking receive and it has no time limit (§4.13, *Channel operations*). A finite limit becomes a rule once a receive with a time limit exists. Known gap: a task that holds the only connection of a pool and then waits for the pool, such as a `bump()` that calls `bump()` from a task it spawns outside its block, waits for ever. The deadlock panic of §4.13 does not fire in a server, because a task in a foreign wait such as `accept` prevents it.
+**No free connection.** When every connection is in use, `open_session(None)` waits in a Blink wait (§4.13, *A task that waits does not stop other tasks*), and other tasks run. An op with no session, such as a `db.exec` outside a block, waits in the same way. The wait has a limit, the **pool limit**. When it ends, the call gives `Err(DBError.PoolTimeout(..))`. Every driver takes the limit as the keyword parameter `pool_timeout` of its `connect`, with a default of 10 seconds. That is less than the default `drain` of a server (20 s, §4.4.2), so a request that starts to wait when a drain starts can still answer:
 
-`DBError` has a variant for the end of a driver's own wait limit (§4.4.13, *The errors of a read*). A driver that sets a limit on its wait for a connection gives `Err(DBError.PoolTimeout(msg))` when the limit ends. A server can map it to a status:
+```blink fragment
+fn open(url: Str) -> Result[(), DBError] ! Net.Connect, Async {
+    let a = pg.connect(url)?                                          // 10 s
+    let b = pg.connect(url, pool_timeout: Duration.seconds(2))?       // 2 s
+    let c = pg.connect(url, pool_timeout: Duration.ms(1))?            // fails almost at once when the pool is full
+    let d = pg.connect(url, pool_timeout: Duration.seconds(0))?       // Err(DBError.ConnectionError(..)): the text names pool_timeout
+    Ok(())
+}
+```
+
+- **Zero or less is an error at `connect`.** The driver gives `Err(DBError.ConnectionError(msg))`, and `msg` names `pool_timeout`. Many tools read a zero setting as "no limit". Here that mistake shows at startup, and not later when the pool is full. No value turns the limit off. This differs from `recv_timeout`, where zero means "check once" (§4.13): there the value is often the time that is left, and here it is a setting.
+- **What the limit covers.** It covers one wait for a connection. It does not limit a query, a transaction or the time to open a connection. The wait of an op for its turn on a connection (rule 4) has no limit. A request that waits for a connection three times can wait for three limits.
+- **The message.** The text of `PoolTimeout` holds the limit and the size of the pool, which are the two settings that a program can change. It never holds the URL, which can hold a password. The other words are free, so a program does not parse them. The driver above gives `no free connection after 10s (pool size 10)`.
+
+A task that holds the only connection of a pool and then waits for the pool gets the error too. The task below runs outside the block that holds the connection (*Tasks in a transaction*, above), so its own `db.transaction()` needs a second connection:
+
+```blink pending
+import std.db
+import std.db.{DBError}
+import std.time.{Duration}
+import blinklang.sqlite
+
+fn log_row() -> Result[(), DBError] ! DB {
+    with db.transaction()? {
+        db.exec(t"INSERT INTO log VALUES (1)")?
+        Ok(())
+    }
+}
+
+// holds the only connection, and waits for a task that needs one
+fn hold(go: Channel[()], h: Handle[Result[(), DBError]]) -> Result[(), DBError] ! DB, Async, IO.Print {
+    with db.transaction()? {
+        go.send(())
+        match h.await {
+            Ok(_) => io.println("logged")
+            Err(e) => io.println("{e}")    // prints: pool_timeout: no free connection after 50ms (pool size 1)
+        }
+        Ok(())
+    }
+}
+
+fn run() -> Result[(), DBError] ! FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand, Async, IO.Print {
+    with sqlite.connect(":memory:", pool_timeout: Duration.ms(50))? {
+        db.exec(t"CREATE TABLE log (n INTEGER)")?
+        let go = channel.new[()](buffer: 1)
+        async.scope {
+            let h = async.spawn(fn() {
+                let _ = go.recv()          // waits until `hold` has the connection
+                log_row()
+            })
+            let r = hold(go, h)
+            go.close()                     // wakes the task also when `hold` could not open its block
+            r
+        }
+    }
+}
+```
+
+The fix is to do the work in the open transaction, or to await the task after the block. A larger pool only hides the mistake until more requests run at the same time.
+
+**A pool that closes while a task waits.** The `exit()` of a driver does not close `free` (§4.7.2, *The exit sweep*), because a task that gives its connection back would then panic in `send`. A task that waits when the pool closes ends in one of two ways:
+
+- If a connection comes back before the limit, the task takes it, finds that the pool is closed, puts the connection back and gives `Err(DBError.ConnectionError("pool is closed"))`. The next task that waits does the same. A driver that does not put it back makes the next task wait for its full limit.
+- If no connection comes back, the task gives `Err(DBError.PoolTimeout(..))` at its limit.
+
+No op runs on a closed pool. `checkout` above shows both cases.
+
+`PoolTimeout` is a variant of its own (§4.4.13, *The errors of a read*), so a server can map it to a status:
 
 ```blink pending
 import std.db
@@ -2584,7 +2705,7 @@ fn handle(req: Request) -> Response ! DB {
 
 **Known gap: a failed commit.** `exit(true)` runs the commit, and `exit()` has no error channel (§4.7.2, *`exit()` constraints*). So a commit that the database refuses, such as a Postgres `SERIALIZABLE` commit that fails with `40001`, does not reach the code after the block. The block gives the value of its body.
 
-(Panel vote: 6-0 that a transaction block runs on its own session and that tasks spawned inside it join it, 6-0 for `with db.transaction()? { }`, 6-0 for the session interface, 6-0 for `ExecError` after the block, 6-0 for the rules of a driver handler, 6-0 for a wait with no time limit now, 5-1 for `PoolTimeout` (Minimalism dissented), 6-0 in round 2 for the panic outside a block, 6-0 that `prepare` stays outside that rule, 6-0 for savepoints, 6-0 for the cost model. See [DB Tasks and Transactions rationale](../decisions/db-tasks-and-transactions.md). This replaces the manual-API part of [db-module-design.md](../decisions/db-module-design.md) Q6.)
+(Panel vote: 6-0 that a transaction block runs on its own session and that tasks spawned inside it join it, 6-0 for `with db.transaction()? { }`, 6-0 for the session interface, 6-0 for `ExecError` after the block, 6-0 for the rules of a driver handler, 5-1 for `PoolTimeout` (Minimalism dissented), 6-0 in round 2 for the panic outside a block, 6-0 that `prepare` stays outside that rule, 6-0 for savepoints, 6-0 for the cost model. See [DB Tasks and Transactions rationale](../decisions/db-tasks-and-transactions.md). This replaces the manual-API part of [db-module-design.md](../decisions/db-module-design.md) Q6. Panel vote: 6-0 for the pool limit, its default, the name `pool_timeout`, the error for zero or less, the message of `PoolTimeout`, and a pool that closes while a task waits. See [Channel receive with a time limit rationale](../decisions/channel-recv-timeout.md).)
 
 **History:** Originally specified as special syntax (3-1 vote, see [transaction-block-syntax.md](../decisions/transaction-block-syntax.md)). Superseded by the general `Scoped` mechanism (5-0 vote, see [scoped-block-mechanism.md](../decisions/scoped-block-mechanism.md)), which gives the same block semantics through a trait.
 
@@ -2944,7 +3065,7 @@ error[TypeError]: mismatched types
    = help: `accept_timeout` gives `None` when the time runs out; match on it
 ```
 
-**`Ok(None)` and `Timeout`.** A wait that one call takes as an argument ends in `Ok(None)`, or in `Ok([])` for `wait_any` (see *Wait on several handles*). The caller asked for "a client or nothing", so "nothing" is an answer, as `None` from `read_line` is an answer. A time limit that `set_timeout` puts on a socket stays on the socket and changes every later call. An `EAGAIN` or `EWOULDBLOCK` after that limit is `Err(NetError.Timeout)` (§4.4.1), as that section says. A Unix-domain socket has no `set_timeout`, so no method in this section gives `Timeout`.
+**`Ok(None)` and `Timeout`.** A wait that one call takes as an argument ends in `Ok(None)`, or in `Ok([])` for `wait_any` (see *Wait on several handles*). The caller asked for "a client or nothing", so "nothing" is an answer, as `None` from `read_line` is an answer. `ch.recv_timeout` has two such answers, "closed" and "timed out", so it returns a type with a name for each (§4.13, *Receiving with a time limit*). A time limit that `set_timeout` puts on a socket stays on the socket and changes every later call. An `EAGAIN` or `EWOULDBLOCK` after that limit is `Err(NetError.Timeout)` (§4.4.1), as that section says. A Unix-domain socket has no `set_timeout`, so no method in this section gives `Timeout`.
 
 **The peer user id.** `peer_uid` returns the user id that the OS reports for the process at the other end of the connection. The id is not negative.
 
@@ -7038,10 +7159,12 @@ A `Scoped` type whose `Context` is `Handler[E]` is a **scoped effect handler**. 
 
 A database driver is a scoped effect handler for `DB`. `std.db` holds the `DB` interface and no driver; a driver comes from a package. The SQLite driver is the package `blinklang/sqlite`. The example below is part of that package. `sqlite_open`, `sqlite_handler` and `sqlite_close` are private functions of the package. The `@ffi` bindings under them declare their rows (§9.1, *Foreign Rows Inside a Built-in Effect's Handler*). `sqlite_open` returns `Result[Sqlite3, DBError]`, with `Err(ConnectionError(..))` when the open fails.
 
-The handler is a driver handler (§4.4.4, *Driver handlers*), so its captures reach no shared cell. It has one connection, and it keeps the state of that connection in two `Channel`s with a buffer of 1. `free` holds a `()` while no session holds the connection. `state` holds a `ConnState` while no op runs on the connection: an op takes the state out with `recv`, uses it, and puts it back with `send`. A `Channel` is a synchronized object, so the handler is not homed, and each op of a task that waits for the connection waits in `recv`, a Blink wait (§4.13):
+The handler is a driver handler (§4.4.4, *Driver handlers*), so its captures reach no shared cell. It has one connection, and it keeps the state of that connection in two `Channel`s with a buffer of 1. `free` holds a `()` while no session holds the connection. `state` holds a `ConnState` while no op runs on the connection: an op takes the state out with `recv`, uses it, and puts it back with `send`. A `Channel` is a synchronized object, so the handler is not homed, and each op of a task that waits for the connection waits in a Blink wait (§4.13). The wait in `free` has the pool limit (§4.4.4, *No free connection*). The wait in `state` has no limit, because an op holds the state only while it runs:
 
 ```blink pending
 // the package blinklang/sqlite
+import std.time.{Duration}
+
 type Entry {
     Open(raw: RawStmt, owner: Int)    // owner: the slot of the session that made it, or 0
     Finalized
@@ -7058,13 +7181,14 @@ pub type Connection {
     handle: Sqlite3
     free: Channel[()]
     state: Channel[ConnState]
+    pool_timeout: Duration
 }
 
 impl Scoped for Connection {
     type Context = Handler[DB ! (FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand, State, Async)]
 
     fn enter(self) -> Handler[DB ! (FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand, State, Async)] {
-        sqlite_handler(self.handle, self.free, self.state)
+        sqlite_handler(self.handle, self.free, self.state, self.pool_timeout)
     }
 
     fn exit(self, ok: Bool) ! FS.Read, FS.Write, FS.Delete, Async {
@@ -7086,22 +7210,34 @@ impl Scoped for Connection {
     }
 }
 
-pub fn connect(path: Str) -> Result[Connection, DBError] ! FS.Read, FS.Write, FS.Delete, Async {
+pub fn connect(path: Str, *, pool_timeout: Duration = Duration { nanos: 10000000000 }) -> Result[Connection, DBError] ! FS.Read, FS.Write, FS.Delete, Async {
+    if pool_timeout <= Duration.nanos(0) {
+        return Err(DBError.ConnectionError("pool_timeout must be more than zero, got {pool_timeout}; 0 does not mean \"no limit\""))
+    }
     let handle = sqlite_open(path)?
     let free = channel.new[()](buffer: 1)
     free.send(())
     let state = channel.new[ConnState](buffer: 1)
     state.send(ConnState { stmts: Map.new(), open: [], next: 1, closed: false })
-    Ok(Connection { handle: handle, free: free, state: state })
+    Ok(Connection { handle: handle, free: free, state: state, pool_timeout: pool_timeout })
 }
 
 // the driver never closes `state`, so `recv` always gives a value
 fn lock(state: Channel[ConnState]) -> ConnState ! Async {
     state.recv().unwrap()
 }
+
+// takes the connection; on Err the caller does not hold it and gives nothing back
+fn checkout(free: Channel[()], limit: Duration) -> Result[(), DBError] ! Async {
+    match free.recv_timeout(limit) {
+        Value(_) => Ok(())
+        Closed => Err(DBError.ConnectionError("connection is closed"))    // the driver never closes `free`
+        TimedOut => Err(DBError.PoolTimeout("no free connection after {limit} (pool size 1)"))
+    }
+}
 ```
 
-The clause row ends in `State` and `Async`. `State` is there because the `prepare` clauses of the handler call `Stmt.new()` (§4.4.10), and `Async` because the clauses wait in `recv`.
+The clause row ends in `State` and `Async`. `State` is there because the `prepare` clauses of the handler call `Stmt.new()` (§4.4.10), and `Async` because the clauses wait on the two channels.
 
 A program adds the package to blink.toml and imports it. The package `org/name` is imported as `import org.name` (§8.9.7). The `with` discharges `DB`. The enclosing fn declares the clause row that the package declares. `setup` is private, so its effective row gets `State` with no change to its signature (§4.16.1). A `pub fn` that holds the `with` writes `State` in its row too (E0552):
 
@@ -7119,9 +7255,9 @@ fn setup() -> Result[(), DBError]
 }
 ```
 
-A driver package exports `connect`, and `connect` returns `Result[Connection, DBError]`, where `Connection` implements `Scoped` with a `Context` of `Handler[DB ! R]`. This is a convention for driver packages, not a rule the compiler checks. (Panel vote: 6-0. See [Database Driver Package rationale](../decisions/db-driver-package.md).)
+A driver package exports `connect`, and `connect` returns `Result[Connection, DBError]`, where `Connection` implements `Scoped` with a `Context` of `Handler[DB ! R]`. `connect` takes the keyword parameter `pool_timeout: Duration`, with a default of 10 seconds, and gives an error for zero or less (§4.4.4, *No free connection*). This is a convention for driver packages, not a rule the compiler checks. (Panel vote: 6-0. See [Database Driver Package rationale](../decisions/db-driver-package.md).)
 
-The handler of a driver's connection owns the `Stmt` values that it makes (§4.4.10). It keeps them in the map of `ConnState`. `connect` makes the map, and the `state` channel holds it. `prepare` makes a token with `Stmt.new()` and adds it to the map, with the slot of the session that made it. `finalize` keeps the token in the map and marks it as finalized. Each op first checks that the connection is open, and an op on a session checks that the session is still open. An op with no session, such as `exec` or the `step` of a `Stmt` from an autocommit `prepare`, first waits in `free`, so that it never runs in the transaction of another task. `close_session` takes the session out of `open` before it runs the SQL, so the session has ended even if `COMMIT` fails. A savepoint has the name `blink_sp_<slot>`, so `close_session` releases or rolls back the savepoint of its own session. Savepoints of one connection form a stack, so `open_session` opens a savepoint only under the innermost open session. Two tasks of one transaction that each open a nested block at the same time get `Err(ExecError("another savepoint is open in this transaction"))` for the second one. When a connection has closed, `check` gives `ConnectionError` before it looks at the session. This part of `sqlite_handler` shows `open_session`, `close_session`, `exec_on`, `exec`, `step` and `begin`. `sqlite_exec`, `sqlite_savepoint` and `sqlite_step` are private functions of the package. `sqlite_savepoint(handle, verb, slot)` runs `<verb> blink_sp_<slot>`:
+The handler of a driver's connection owns the `Stmt` values that it makes (§4.4.10). It keeps them in the map of `ConnState`. `connect` makes the map, and the `state` channel holds it. `prepare` makes a token with `Stmt.new()` and adds it to the map, with the slot of the session that made it. `finalize` keeps the token in the map and marks it as finalized. Each op first checks that the connection is open, and an op on a session checks that the session is still open. An op with no session, such as `exec` or the `step` of a `Stmt` from an autocommit `prepare`, first waits in `free`, so that it never runs in the transaction of another task. So a write transaction that runs for longer than `pool_timeout` makes the ops of other tasks give `Err(DBError.PoolTimeout(..))`. A program with long transactions passes a larger limit. `close_session` takes the session out of `open` before it runs the SQL, so the session has ended even if `COMMIT` fails. A savepoint has the name `blink_sp_<slot>`, so `close_session` releases or rolls back the savepoint of its own session. Savepoints of one connection form a stack, so `open_session` opens a savepoint only under the innermost open session. Two tasks of one transaction that each open a nested block at the same time get `Err(ExecError("another savepoint is open in this transaction"))` for the second one. When a connection has closed, `check` gives `ConnectionError` before it looks at the session. This part of `sqlite_handler` shows `open_session`, `close_session`, `exec_on`, `exec`, `step` and `begin`. `sqlite_exec`, `sqlite_savepoint` and `sqlite_step` are private functions of the package. `sqlite_savepoint(handle, verb, slot)` runs `<verb> blink_sp_<slot>`:
 
 ```blink pending
 // Err for a closed connection, or for a session that has ended
@@ -7161,12 +7297,12 @@ fn outside_block(op: Str) -> Result[(), DBError] {
     panic("db.{op} outside a transaction block\n  = help: use `with db.transaction()? \{ }`; inside it, db.begin() opens a savepoint")
 }
 
-fn sqlite_handler(handle: Sqlite3, free: Channel[()], state: Channel[ConnState])
+fn sqlite_handler(handle: Sqlite3, free: Channel[()], state: Channel[ConnState], limit: Duration)
     -> Handler[DB ! (FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand, State, Async)] {
     handler DB {
         fn open_session(parent: Session?) -> Result[Session, DBError] {
             if parent == None {
-                let _ = free.recv()           // waits while another session holds the connection
+                checkout(free, limit)?        // waits while another session holds the connection
             }
             let mut st = lock(state)
             let slot = st.next
@@ -7236,7 +7372,7 @@ fn sqlite_handler(handle: Sqlite3, free: Channel[()], state: Channel[ConnState])
             r
         }
         fn exec(sql: Template[DB]) -> Result[(), DBError] {
-            let _ = free.recv()               // autocommit: waits while a session holds the connection
+            checkout(free, limit)?            // autocommit: waits while a session holds the connection
             let st = lock(state)
             let r = match check(st, None) {
                 Ok(_) => sqlite_exec(handle, sql)
@@ -7249,7 +7385,7 @@ fn sqlite_handler(handle: Sqlite3, free: Channel[()], state: Channel[ConnState])
         fn step(s: Stmt) -> Result[Int, DBError] {
             let auto = owner(state, s) == 0
             if auto {
-                let _ = free.recv()           // as for exec
+                checkout(free, limit)?        // as for exec
             }
             let st = lock(state)
             let r = match check(st, None) {
@@ -8186,9 +8322,10 @@ fn producer_consumer() ! Async {
 |--------|----------|
 | `ch.send(value: T)` | Blocks while the buffer is full, then adds `value`. **Panics if `ch` is closed.** Copies each shared cell `value` reaches (see *Shared cells cross a channel as copies* below). |
 | `ch.recv() -> Option[T]` | Blocks until a value is ready or `ch` is closed. Returns `Some(value)` for the next value. Returns `None` only when `ch` is closed **and** every buffered value is received. |
+| `ch.recv_timeout(wait: Duration) -> Received[T]` | Blocks until a value is ready, `ch` is closed, or `wait` ends. Returns `Value(value)`, `Closed` or `TimedOut` (*Receiving with a time limit* below). `Closed` has the same condition as the `None` of `recv()`. |
 | `ch.close()` | Marks `ch` closed. Values already in the buffer stay receivable. A second `close()` does nothing. |
 
-`recv()` is the only blocking receive. There is no `try_recv` and no `is_closed()`: a check before a receive races with other consumers, and `recv()` already gives the answer in one step.
+`recv()` and `recv_timeout(wait)` are the only receives. There is no `try_recv` and no `is_closed()`: a check before a receive races with other consumers, and a receive already gives the answer in one step. `send`, `h.await` and the exit of an `async.scope` have no form with a time limit.
 
 **Shared cells cross a channel as copies.** `ch.send(value)` copies each shared cell (§3.6 *Shared cells*) that `value` reaches, at any depth. The receiver gets its own cells. A later change on either side does not show on the other, so a buffer can be sent and then reused:
 
@@ -8245,6 +8382,157 @@ sem.recv().unwrap()   // wait for a permit; a closed semaphore is a bug
 
 **Panel vote: 6-0** on every question. See [decisions/channel-recv-closed-empty.md](../decisions/channel-recv-closed-empty.md).
 
+**Receiving with a time limit.** `ch.recv_timeout(wait)` waits for a value for at most `wait`. It needs `! Async` and no other effect. It returns a `Received[T]`, an ordinary enum of the module `std.channel`:
+
+```blink
+// std.channel
+@derive(Eq, Clone, Debug)
+pub type Received[T] {
+    Value(T)
+    Closed
+    TimedOut
+}
+```
+
+The two receives end in these ways:
+
+| What happens | `ch.recv()` | `ch.recv_timeout(wait)` |
+|---|---|---|
+| A value is ready, or arrives during the wait | `Some(value)` | `Value(value)` |
+| `ch` is closed and every buffered value is received | `None` | `Closed` |
+| Neither happens before `wait` ends | goes on waiting | `TimedOut` |
+
+A `match` on the result needs no import of `Received`, because a bare variant is legal in a pattern (§3.4):
+
+```blink pending
+import std.time.{Duration}
+
+fn next_job(jobs: Channel[Str]) -> Str ! Async {
+    match jobs.recv_timeout(Duration.ms(50)) {
+        Value(job) => "run {job}"
+        Closed => "no more jobs"
+        TimedOut => "nothing for 50 ms"
+    }
+}
+```
+
+A `match` that leaves out `Closed` or `TimedOut` is E0004 (NonExhaustiveMatch). `Received` is not an `Option` or a `Result`, and it has no methods of its own, so the short forms that would treat "closed" and "timed out" as one do not compile:
+
+```blink pending
+import std.time.{Duration}
+
+fn take(ch: Channel[Int]) -> Int? ! Async {
+    let limit = Duration.ms(50)
+    let a = ch.recv_timeout(limit) ?? 0          // error[E0513]: `??` needs an Option
+    let b = ch.recv_timeout(limit).unwrap()      // error[E0505]: no method `unwrap`
+    let c = ch.recv_timeout(limit)?              // error[E0502]: `?` needs a Result or an Option
+    let d = ch.recv_timeout(50)                  // error[E0300]: a Duration, not an Int
+    match ch.recv_timeout(limit) {               // error[E0004]: `Closed` has no arm
+        Value(n) => Some(n)
+        TimedOut => None
+    }
+}
+```
+
+A `_` arm compiles and still puts the two endings together, so write all three arms. `let _ = ch.recv_timeout(limit)` compiles too, and the code after it runs also when nothing arrived. When the value is a permit, such as a free connection, that code then runs without the permit (§4.4.4, *Driver handlers*, shows a checkout that handles each ending).
+
+A program imports the type to write its name: in a signature, or to build a value. Without the import the name is E0507 (UnknownType), and the help gives the import line. A type named `Received` in a program is an ordinary type, and it does not change what `recv_timeout` returns:
+
+```blink pending
+import std.time.{Duration}
+
+fn poll(ch: Channel[Int]) -> Received[Int] ! Async {    // error[E0507]: help: import std.channel.{Received}
+    ch.recv_timeout(Duration.ms(50))
+}
+```
+
+The rules of the wait:
+
+- **A value comes first, then `Closed`, then `TimedOut`.** A value that is ready is returned also when `wait` is zero or the channel is closed. A call that returns `TimedOut` took no value: a later value stays in the channel for the next receive. The call never returns `TimedOut` before `wait` has passed.
+- **A `wait` of zero or less checks once and does not wait.** So `limit.sub(used)` is a correct argument, also when it is negative. The check and the receive are one step, so no other consumer can come between them.
+- **`close()` ends the wait.** When `ch` is empty, `ch.close()` wakes each task that waits in `recv_timeout`, and each gets `Closed` at once.
+- **The limit covers one call.** A loop of three calls can wait for three limits.
+- **The clock is the real monotonic clock.** No `Time` handler answers this wait, so the row has no `Time`. Under `mock_clock` (§8.10.3) the call still waits in real time, and `mc.advance(d)` does not end it.
+
+```blink pending
+import std.channel.{Received}
+import std.time.{Duration}
+
+test "the order of the answers" {
+    let ch = channel.new[Int](buffer: 2)
+    assert_eq(ch.recv_timeout(Duration.seconds(0)), Received.TimedOut)    // one check, no wait
+    ch.send(1)
+    ch.send(2)
+    ch.close()
+    assert_eq(ch.recv_timeout(Duration.seconds(0)), Received.Value(1))    // a value comes before the limit
+    assert_eq(ch.recv_timeout(Duration.ms(-5)), Received.Value(2))        // and before `Closed`
+    assert_eq(ch.recv_timeout(Duration.seconds(10)), Received.Closed)     // at once
+    // passed
+}
+
+test "None is a value" {
+    let ch = channel.new[Int?](buffer: 1)
+    ch.send(None)
+    assert_eq(ch.recv_timeout(Duration.ms(50)), Received.Value(None))
+    // passed
+}
+
+test "a call that times out takes nothing" {
+    let ch = channel.new[Int](buffer: 1)
+    assert_eq(ch.recv_timeout(Duration.ms(5)), Received.TimedOut)
+    ch.send(7)
+    assert_eq(ch.recv(), Some(7))
+    // passed
+}
+
+test "close wakes each task that waits" {
+    let ch = channel.new[Int](buffer: 1)
+    async.scope {
+        let a = async.spawn(fn() { ch.recv_timeout(Duration.seconds(10)) })
+        let b = async.spawn(fn() { ch.recv_timeout(Duration.seconds(10)) })
+        ch.close()
+        assert_eq(a.await, Received.Closed)    // does not wait 10 s
+        assert_eq(b.await, Received.Closed)
+    }
+    // passed
+}
+```
+
+**Testing code that uses a limit.** `mock_clock` does not shorten the wait, so code under test takes the limit as a parameter, and a test passes a short one:
+
+```blink pending
+import std.testing.{mock_clock}
+import std.time.{Duration, Instant}
+
+fn next_or(ch: Channel[Str], fallback: Str, *, wait: Duration) -> Str ! Async {
+    match ch.recv_timeout(wait) {
+        Value(s) => s
+        Closed => "closed"
+        TimedOut => fallback
+    }
+}
+
+test "a quiet channel gives the fallback" {
+    let ch = channel.new[Str](buffer: 1)
+    assert_eq(next_or(ch, "none", wait: Duration.ms(5)), "none")
+    // passed after about 5 ms
+}
+
+test "mock_clock does not end the wait" {
+    let mc = mock_clock(Instant.from_epoch_secs(0))
+    let ch = channel.new[Str](buffer: 1)
+    with mc.as_handler() {
+        assert_eq(next_or(ch, "none", wait: Duration.ms(5)), "none")
+    }
+    assert_eq(mc.elapsed().len(), 0)    // the wait is real, and mock_clock has no record of it
+    // passed
+}
+```
+
+Use `recv()` when only a value or a `close()` can end the wait. A loop that calls `recv_timeout` again after each `TimedOut` is a `recv()` that hides a deadlock (*Deadlock*, below).
+
+**Panel vote: 6-0** for `recv_timeout` and its rules, **6-0** for `Received[T]`, **6-0** for the row `! Async`, **6-0** in round 2 that `Received` is a type of `std.channel`. See [decisions/channel-recv-timeout.md](../decisions/channel-recv-timeout.md).
+
 **Effects on `main` — implicit `Async`:**
 
 `main` has implicit effects (see section 4.6), which includes `Async`. This means `main` can use `async.scope` directly without declaring `! Async`:
@@ -8264,7 +8552,7 @@ The runtime schedules tasks implicitly. Every other function that suspends must 
 
 **A task that waits does not stop other tasks.** A task waits in two ways:
 
-- A **Blink wait** waits for another task: `handle.await`, the exit of an `async.scope` while its tasks run, `ch.send` on a full buffer, and `ch.recv` on an empty channel.
+- A **Blink wait** waits for another task: `handle.await`, the exit of an `async.scope` while its tasks run, `ch.send` on a full buffer, and `ch.recv` or `ch.recv_timeout` on an empty channel.
 - A **foreign wait** is a call into foreign code that can wait for the world: each call of an `@ffi` fn whose row is not `! ()` (§9.1 *The Effect Row — Declared by the Author*). The built-in operations that reach the world, such as `time.sleep` and `process.run`, are foreign waits too. A call of an `@ffi` fn with the row `! ()` is not a wait. It runs as Blink code runs (§9.1 *What `! ()` Claims on an `@ffi` Decl*).
 
 The rule: while a task waits, the other tasks that can run go on running. A task in a Blink wait holds no place that another task needs. So the number of tasks in Blink waits has no limit other than memory, and that number can change how long a program takes, but not whether it ends. Each task in this program waits in `h.await` for a task that it spawned:
@@ -8351,6 +8639,40 @@ panic: deadlock: 2 tasks wait and no task can wake them
 
 The check covers the whole program only. If one task is in a foreign wait, such as `accept` with no client, the runtime does not panic, because that call can end and wake a task. Two tasks that wait for each other while a third task runs are not reported.
 
+A task that waits in `ch.recv_timeout` can wake without another task, because its limit ends. So the runtime does not panic while a task is in that wait, also when every other task waits. When the call has returned, the check applies again. This is the program above with a limit in the task. It has no deadlock:
+
+```blink pending
+import std.time.{Duration}
+
+fn main() {
+    let ch = channel.new[Int](buffer: 1)
+    async.scope {
+        let h = async.spawn(fn() { ch.recv_timeout(Duration.ms(50)) })
+        match h.await {
+            Value(n) => io.println("{n}")
+            Closed => io.println("closed")
+            TimedOut => io.println("timed out")    // prints: timed out
+        }
+    }
+}
+```
+
+A loop that calls `recv_timeout` for ever on such a channel never ends and is never reported. In this function, `recv()` in place of the loop gives the panic when no task can send:
+
+```blink pending
+import std.time.{Duration}
+
+fn wait_for(ch: Channel[Int]) -> Int? ! Async {
+    loop {
+        match ch.recv_timeout(Duration.seconds(1)) {
+            Value(n) => return Some(n)
+            Closed => return None
+            TimedOut => {}    // waits again, and hides the deadlock
+        }
+    }
+}
+```
+
 **Panel vote: 6-0** that a task that waits does not stop other tasks, **5-1** that an `@ffi` call with the row `! ()` is not a wait (Web/Scripting dissented: every `@ffi` call), **6-0** for the floor of 64, the queue with one line on stderr, and `BLINK_MAX_FOREIGN_WAITS`, **5-1** that every program checks the value (Systems dissented: only a program that uses tasks), **6-0** for the deadlock panic. See [decisions/waiting-tasks-progress.md](../decisions/waiting-tasks-progress.md).
 
 **A panic in a task.** What a panic does depends on the catch frames that catch a panic (§4.7.2): the test boundary, `assert_panics`, the case frame of `for_each`, and the request frame of the HTTP server. The runtime looks for one in the task that panicked, then around the `async.scope` that holds the task, then around the scope that holds that one, and so on. In a program that is not a test and has no HTTP server, there is none.
@@ -8432,7 +8754,7 @@ A failed assertion or a `skip()` that leaves a scope stops the tasks in the same
 
 **Where a stopped task stops.** A task that its scope stops goes on until its next *stop point*. There it unwinds, and no other code of its body runs. A task that already waits in one of the calls of the first item below, such as a `recv` on an empty channel, wakes and unwinds there. The stop points are:
 
-- A call of `h.await`, `ch.send`, `ch.recv` or `async.spawn`, and the exit of an `async.scope`. The task stops at the call, also when the call would not have to wait. A `recv` takes no value: the value stays in the channel. `async.spawn` is on this list although it is not a wait, so a stopped body can have spawned only the first part of a group of tasks.
+- A call of `h.await`, `ch.send`, `ch.recv`, `ch.recv_timeout` or `async.spawn`, and the exit of an `async.scope`. The task stops at the call, also when the call would not have to wait. A `recv` or a `recv_timeout` takes no value: the value stays in the channel. A stopped `recv_timeout` does not return `TimedOut` or any other result. `async.spawn` is on this list although it is not a wait, so a stopped body can have spawned only the first part of a group of tasks.
 - The start of a foreign wait. `io.println` is a foreign wait, so a debug print after the stop does not show. If a user handler answers the operation, such as `capture_print`, there is no foreign wait and no stop point there.
 
 A foreign wait that has started runs to its end, except on this closed list: `time.sleep`, `accept` and a read from a socket end early, but only while nothing has arrived. The task then unwinds at that call. If a connection or bytes have arrived, the call returns them, and the task stops at its next stop point. So a stop never loses a connection or bytes. `process.run`, file I/O, `connect` and each `@ffi` call are not on the list and run to their end.
@@ -8472,6 +8794,29 @@ test "a stopped task takes no value" {
     }
     assert_eq(ch.recv(), Some(7))
     // passed
+}
+```
+
+A task that waits in `recv_timeout` stops in that wait, and not at its limit:
+
+```blink pending
+import std.time.{Duration}
+
+test "a stop ends a wait with a limit" {
+    let ch = channel.new[Int](buffer: 1)
+    assert_panics(matching: "bad row") {
+        async.scope {
+            async.spawn(fn() {
+                let _ = ch.recv_timeout(Duration.seconds(10))    // the task stops here
+                ch.send(1)                                       // never runs
+            })
+            time.sleep(Duration.ms(20))
+            async.spawn(fn() { panic("bad row") })
+        }
+    }
+    ch.close()
+    assert_eq(ch.recv(), None)
+    // passed, after about 20 ms
 }
 ```
 

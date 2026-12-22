@@ -210,7 +210,7 @@ fn transfer(from: Int, to: Int, amount: Int) -> Result[(), DBError] ! DB {
 - `std.db` states the driver interface: a `Session` token on the `Stmt` pattern, `open_session(parent)`, `close_session(s, commit)` and the session forms `query_on`, `query_one_on`, `prepare_on`, `exec_on`, `execute_on` (C3).
 - An op through the transaction handler after its block has ended gives `Err(DBError.ExecError("transaction has ended"))` (C4).
 - A driver handler keeps no shared cell, so it is not homed: a `Session` carries the driver's payload, and `open_session` waits only in `recv` on a `Channel`. SQLite is a pool of size 1 (C5).
-- No time limit on the wait for a free connection now; a pool of size 1 whose holder waits on a task that needs a connection hangs, a known gap (C6).
+- No time limit on the wait for a free connection now; a pool of size 1 whose holder waits on a task that needs a connection hangs, a known gap (C6). [Receive with a Time Limit](channel-recv-timeout.md) later closed this gap: every driver has a `pool_timeout`.
 - New `DBError.PoolTimeout(msg: Str)` for a driver's own limit on that wait; an HTTP handler can map it to 503 (C7).
 - `db.begin()`, `db.commit()` or `db.rollback()` outside a transaction block on a driver handler panic, from every task on every run, with the G5 text. A mock or a user handler keeps its own meaning. This replaces the manual-API part of [DB Module Design](db-module-design.md) Q6 (C8a).
 - `db.prepare()` outside a block is ordinary §4.4.10 use (C8b).

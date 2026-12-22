@@ -5292,6 +5292,8 @@ fn main() ! IO, Env {
 }
 ```
 
+A qualifier can also have the spelling of `async`, `channel`, `trace`, `ffi` or `default`. The call forms of those names, such as `channel.new`, keep their built-in meaning, and any other `q.y` uses the qualifier. The rule and its example are in §4.4 (*A module named as one of these names*).
+
 ```
 error[E1005]: `Error` is imported twice in module `main`
  --> src/main.bl:2:12
