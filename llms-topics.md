@@ -1490,6 +1490,8 @@ build/blink check src/main.bl --format json
 
 # blink test --json: one JSON object per line (§8.10.5). "record" is "test" (one per test, as
 # it ends), "file" (one per file) or "run" (last). Ignore a record value you do not know.
+# A test record can hold other_panics: [{message}], the panics of tasks that came after the first
+# outcome (human output: "also panicked:" lines). It does not change status or exit code.
 # Test status: passed | failed | panicked | skipped. A summary has total, passed, failed,
 # panicked, skipped, duration_ms. File outcome: ran | build_failed (with diagnostics, all-zero
 # summary) | aborted (one of signal, exit_code, limit + its limit_* key, or diagnostics: one diagnostic for a runner fault, E0856 or I0016; running when known).
@@ -1907,6 +1909,7 @@ See §5.2.1 "Expression-form semantics" point 3 for the spec cross-reference.
 - `json.parse` (and `json.decode`) accepts nesting depth 512 or less; deeper input is `Err(JsonError)` with `path: ""` and the line and column of the first `[` or `{` past 512, never a crash. `json.stringify`, `json.pretty`, `"{v}"`, `v.debug()` and `==` on `JsonValue` return at any depth; your own recursive walk of a deep value can still overflow the stack
 - Keyword parameters follow `*,`: `fn f(a: Int, *, b: Str = "x")`. Defaults are constants
 - A default must fit every instance of a parameter type that names a type parameter: `x: T = 3` is `E0300`, `x: Option[T] = None` and `xs: List[T] = []` fit. A default never fixes `T`. `[]` is a const only as a keyword or field default
+- Scope stop (§4.13): a task panic stops the other tasks of the scope at a stop point (`await`, `send`, `recv`, `recv_timeout`, `spawn`, `time.sleep`, scope exit); a cleanup is not stopped. A wait that no task can end is a deadlock panic, also in a cleanup (after `?` or `return` it fails the test; during an unwind it is an E0824 warning).
 - `Map.remove` returns `Option[V]`. `m[k] = v` is an error; use `m.insert(k, v)`. `channel.new[T](buffer: n)`; `ch.recv()` returns `Option[T]`
 - `Float` has a total order (`NaN == NaN`, `-0.0 == 0.0`); use `x.ieee_eq(y)` for IEEE equality. `x == -0.0` is also true for `0.0` and warns (W0706); test the sign with `x.is_sign_negative()`; test for NaN with `x.is_nan()` and for a finite value with `x.is_finite()` (`x.is_infinite()` for `Float.INF` or `-Float.INF`)
 - A float literal at an `F32` site, or beside an `F32` operand (`x * 2.0`, `x < 1.0`), is an `F32` rounded once from its digits; `x * 2` is E0300 (write `2.0`), a name never converts (`let y: F32 = 2.0`), and a literal past `F32` range is E1138. `Float` to `F32`: `f.to_f32_checked()` or `F32.try_from(f)`, `Err` only for a finite value too large; `F32` to `Float`: `x.to_float()` or `Float.from(x)`, exact

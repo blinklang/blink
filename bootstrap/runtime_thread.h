@@ -218,6 +218,7 @@ typedef struct blink_scope {
     int framed;
     int unwind_at_open;
     const char* cause;
+    blink_list* others;
     pthread_mutex_t mu;
     size_t mark;
     int saved_armed;
@@ -1013,11 +1014,16 @@ BLINK_RT_FN void blink_handle_set_stopped(blink_handle* h, const char* cause) {
    mutex of its object before it sleeps, so no wake is lost. */
 static void blink_scope_stop(blink_scope* s, const char* msg) {
     pthread_mutex_lock(&s->mu);
-    if (msg && !s->cause) {
+    if (msg) {
         size_t n = strlen(msg) + 1;
         char* copy = (char*)blink_alloc_atomic((int64_t)n);
         memcpy(copy, msg, n);
-        s->cause = copy;
+        if (!s->cause) {
+            s->cause = copy;
+        } else {
+            if (!s->others) s->others = blink_list_new();
+            blink_list_push(s->others, copy);
+        }
     }
     __atomic_store_n(&s->stop, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&s->mu);
@@ -1047,6 +1053,17 @@ static void blink_scope_stop(blink_scope* s, const char* msg) {
         pthread_cond_broadcast(cs[k]);
         pthread_mutex_unlock(ms[k]);
     }
+}
+
+/* A panic that is not the first outcome of the scope: kept for the thread that raises the first. */
+static void blink_scope_add_other(blink_scope* s, const char* msg) {
+    size_t n = strlen(msg) + 1;
+    char* copy = (char*)blink_alloc_atomic((int64_t)n);
+    memcpy(copy, msg, n);
+    pthread_mutex_lock(&s->mu);
+    if (!s->others) s->others = blink_list_new();
+    blink_list_push(s->others, copy);
+    pthread_mutex_unlock(&s->mu);
 }
 
 /* Runs a queued task under a catch frame when it has one, as a pool thread does. The frame
@@ -1087,6 +1104,7 @@ BLINK_RT_FN void blink_task_body(blink_task* task) {
     __blink_task_stop = &stop;
     __blink_task_stop_mark = __blink_panic_cleanup_top;
     char panic_text[BLINK_PANIC_MSG_SIZE];
+    __blink_other_panic_count = 0;
     if (setjmp(__blink_panic_jmp) == 0) {
         if (setjmp(stop) == 0) {
             task->fn(task->arg);
@@ -1103,6 +1121,11 @@ BLINK_RT_FN void blink_task_body(blink_task* task) {
     __blink_scope_own = outer_own;
     __blink_task_stop = outer_stop;
     __blink_task_stop_mark = outer_stop_mark;
+    if (scope && __blink_other_panic_count > 0) {
+        int shown = __blink_other_panic_count < BLINK_OTHER_PANIC_MAX ? __blink_other_panic_count : BLINK_OTHER_PANIC_MAX;
+        for (int i = 0; i < shown; i++) blink_scope_add_other(scope, __blink_other_panics[i]);
+    }
+    __blink_other_panic_count = 0;
     if (how == 1) {
         if (scope) blink_scope_stop(scope, panic_text);
         if (task->handle) blink_handle_set_panic(task->handle, panic_text);
@@ -1336,6 +1359,14 @@ BLINK_RT_FN void* blink_async_scope_frame(blink_list* l) {
     return &s->stop_jmp;
 }
 
+/* The panics that came after the first one go to the thread that raises the first. */
+static void blink_scope_hand_over_others(blink_scope* s) {
+    if (!s->others) return;
+    int64_t n = blink_list_len(s->others);
+    for (int64_t i = 0; i < n; i++) __blink_other_panic_push((const char*)blink_list_get(s->others, i));
+    s->others = NULL;
+}
+
 static void blink_scope_join_all(blink_list* l) {
     int64_t n = blink_list_len(l);
     __blink_cleanup_inert++;
@@ -1368,8 +1399,11 @@ BLINK_RT_FN void blink_async_scope_stop_landing(blink_list* l) {
         const char* cause = s->cause;
         int64_t n = blink_list_len(l);
         for (int64_t i = 1; i < n; i++) ((blink_handle*)blink_list_get(l, i))->observed = 1;
+        blink_scope_hand_over_others(s);
         __blink_panic_dispatch(cause);
     }
+    if (s->cause) __blink_other_panic_push(s->cause);
+    blink_scope_hand_over_others(s);
     blink_stop_unwind();
     __blink_panic_dispatch(s->cause ? s->cause : "a scope was stopped with no frame to take the stop");
 }
@@ -1392,9 +1426,16 @@ BLINK_RT_FN void blink_async_scope_exit_framed(blink_list* l) {
     const char* cause = s->cause;
     int stopped_above = blink_scope_chain_stopped(s->parent) && !__blink_cleanup_inert;
     blink_list_free(l);
-    if (unwinding) return;
+    if (unwinding) {
+        if (cause) __blink_other_panic_push(cause);
+        blink_scope_hand_over_others(s);
+        return;
+    }
     if (stopped_above) blink_stop_unwind();
-    if (cause) __blink_panic_dispatch(cause);
+    if (cause) {
+        blink_scope_hand_over_others(s);
+        __blink_panic_dispatch(cause);
+    }
 }
 #endif
 

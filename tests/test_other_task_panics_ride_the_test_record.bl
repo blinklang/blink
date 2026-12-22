@@ -1,0 +1,166 @@
+// §8.10 Other panics: when more than one task of a scope panics, the first outcome is the result
+// of the test and each later panic is an entry of `other_panics` in the record, and an
+// `also panicked:` line under the result line in the human output. Each row runs a fixture
+// under `build/blink test --json` and under human output, with stderr merged into stdout.
+//
+// A fixture makes both tasks panic for certain. The first task panics inside a resource whose
+// close waits for a token from the second task. A cleanup is not stopped, and the scope stops only
+// when the first task ends, so the second task starts and sends before any stop. The second task
+// sends as its last wait and then panics, so no stop can end it. Which of the two panics the
+// runtime records first is a race that no program order can fix: each row accepts either order
+// and checks that one record holds both messages.
+//
+// Fixture basenames must be unique per worker: `build/blink test` writes the compiled child
+// binary to `build/<basename>`.
+
+import compile_test_helpers
+import std.process.{ChildEnd}
+
+type TestRun { json: Str, json_end: ChildEnd, human: Str, human_end: ChildEnd }
+
+fn run_fixture(tag: Str, lines: List[Str]) -> TestRun ! Process.Spawn, FS.Write, Env.Read {
+    let name = "op_status_{tag}_{env.pid()}"
+    let scratch = "{compile_test_helpers.scratch_root()}/_test_other_panics_{env.pid()}_{tag}"
+    process.run("sh", ["-c", "rm -rf {scratch}"]).unwrap()
+    process.run("sh", ["-c", "mkdir -p {scratch}"]).unwrap()
+    let fixture = "{scratch}/{name}.bl"
+    fs.write(fixture, lines.join("\n")).unwrap()
+    let j = process.run("build/blink", ["test", "--json", fixture]).unwrap()
+    let h = process.run("sh", ["-c", "build/blink test --verbose {fixture} 2>&1"]).unwrap()
+    process.run("sh", ["-c", "rm -rf {scratch}"]).unwrap()
+    TestRun { json: j.out.concat(j.err_out), json_end: j.end, human: h.out, human_end: h.end }
+}
+
+fn diag(r: TestRun) -> Str {
+    "json {r.json_end}:\n{r.json}\nhuman {r.human_end}:\n{r.human}"
+}
+
+// The type whose close waits on a channel: it holds a task in its panic until the channel has a value or closes.
+fn gate_type() -> List[Str] {
+    [
+        #"type Gate { ch: Channel[Int] }"#,
+        #"impl Closeable for Gate {"#,
+        #"    fn close(self) ! Async {"#,
+        #"        self.ch.recv()"#,
+        #"    }"#,
+        #"}"#,
+        #""#,
+    ]
+}
+
+// Each task sends a ready token and then panics inside a Gate whose close waits for the release.
+// The scope body closes the release only after both tokens came, so both tasks have started and
+// both are in their panic before either records: a task that has not started when the scope stops
+// never starts, and a recv after a stop would stop a task before its panic.
+fn two_panics() -> List[Str] {
+    [
+        #"    let ready = channel.new[Int](buffer: 2)"#,
+        #"    let release = channel.new[Int](buffer: 2)"#,
+        #"    async.scope {"#,
+        #"        async.spawn(fn() {"#,
+        #"            ready.send(1)"#,
+        #"            with Gate { ch: release } as _g { panic("no id") }"#,
+        #"        })"#,
+        #"        async.spawn(fn() {"#,
+        #"            ready.send(1)"#,
+        #"            with Gate { ch: release } as _g { panic("bad row") }"#,
+        #"        })"#,
+        #"        ready.recv()"#,
+        #"        ready.recv()"#,
+        #"        release.close()"#,
+        #"    }"#,
+    ]
+}
+
+// Both messages are in the text, one as the result and one as an other panic.
+fn holds_both(text: Str) -> Bool {
+    text.contains("no id") && text.contains("bad row")
+}
+
+fn with_gate(lines: List[Str]) -> List[Str] {
+    let mut out = gate_type()
+    for l in lines { out.push(l) }
+    out
+}
+
+test "a panicked record holds the later panic of a task in other_panics" {
+    let mut lines = [#"test "two bad rows" {"#]
+    for l in two_panics() { lines.push(l) }
+    lines.push("}")
+    lines.push("")
+    let r = run_fixture("panicked", with_gate(lines))
+    let d = diag(r)
+    assert(r.json.contains(#""name":"two bad rows","status":"panicked""#), "the record is not panicked; {d}")
+    assert(r.json.contains(#""other_panics":[{"message":""#), "the record has no other_panics; {d}")
+    assert(holds_both(r.json), "the record lacks a message; {d}")
+    assert(r.json.contains(#""other_panics":[{"message":"panic: "#), "the other panic has no message; {d}")
+    assert(r.human.contains("  also panicked: "), "no also panicked line; {d}")
+    assert(holds_both(r.human), "the output lacks a message; {d}")
+}
+
+test "a passed record holds a panic of a task that assert_panics did not take" {
+    let mut lines = [#"test "caught" {"#]
+    lines.push(#"    assert_panics {"#)
+    for l in two_panics() { lines.push(l) }
+    lines.push(#"    }"#)
+    lines.push("}")
+    lines.push("")
+    let r = run_fixture("passed", with_gate(lines))
+    let d = diag(r)
+    assert(r.json.contains(#""name":"caught","status":"passed""#), "the record is not passed; {d}")
+    assert(r.json.contains(#""other_panics":[{"message":""#), "the passed record has no other_panics; {d}")
+    assert(r.human.contains("  also panicked: "), "no also panicked line; {d}")
+}
+
+test "a record of one panic has no other_panics" {
+    let lines = [
+        #"test "one bad row" {"#,
+        #"    async.scope {"#,
+        #"        async.spawn(fn() { panic("bad row") })"#,
+        #"    }"#,
+        #"}"#,
+        #""#,
+    ]
+    let r = run_fixture("single", lines)
+    let d = diag(r)
+    assert(r.json.contains(#""status":"panicked""#), "the record is not panicked; {d}")
+    assert(!r.json.contains(#""other_panics":"#), "the record has other_panics; {d}")
+    assert(!r.human.contains("also panicked"), "the human output has an also panicked line; {d}")
+}
+
+// 18 tasks panic in one scope: one panic is the result and 17 are later ones. The buffer holds 16
+// messages, so the record has 16 entries and a marker entry that counts the 1 that no entry holds.
+// Each task sends a token when it starts, then panics inside a resource whose close waits for a
+// release. The body of the scope closes the release channel only after all 18 tokens came, so all 18
+// tasks have started before the scope stops. One close wakes every waiting close; 18 sends would meet
+// the stop check of send once the first panic stopped the scope.
+test "the 17th later panic is counted in a marker entry" {
+    let lines = [
+        #"test "many bad rows" {"#,
+        #"    let started = channel.new[Int](buffer: 18)"#,
+        #"    let release = channel.new[Int](buffer: 18)"#,
+        #"    async.scope {"#,
+        #"        for i in 0..18 {"#,
+        #"            async.spawn(fn() {"#,
+        #"                started.send(1)"#,
+        #"                with Gate { ch: release } as _g { panic("p{i}") }"#,
+        #"            })"#,
+        #"        }"#,
+        #"        for _i in 0..18 { started.recv() }"#,
+        #"        release.close()"#,
+        #"    }"#,
+        #"}"#,
+        #""#,
+    ]
+    let r = run_fixture("many", with_gate(lines))
+    let d = diag(r)
+    assert(r.json.contains(#""status":"panicked""#), "the record is not panicked; {d}")
+    let tail = r.json.split(#""other_panics":["#)
+    assert_eq(tail.len(), 2, "the record has no other_panics; {d}")
+    let entries = tail.get(1).unwrap().split(#"{"message":""#)
+    // The text before the first entry, then 16 messages and the marker.
+    assert_eq(entries.len(), 18, "other_panics does not hold 17 entries; {d}")
+    assert(r.json.contains("... 1 more panic(s) dropped (buffer cap 16)"), "no marker entry; {d}")
+    assert_eq(r.human.split("  also panicked: ").len(), 18, "the human output does not hold 17 lines; {d}")
+    assert(r.human.contains("also panicked: ... 1 more panic(s) dropped (buffer cap 16)"), "no marker line; {d}")
+}

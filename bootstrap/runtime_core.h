@@ -153,6 +153,10 @@ static uint64_t blink_map_seed = 0;
  * drop-past-cap is silent, mirroring the cleanup-stack convention. */
 #define BLINK_CLEANUP_WARN_MAX 16
 #define BLINK_CLEANUP_WARN_MSG_SIZE 1024
+/* Panics of spawned tasks that came after the first outcome of a scope. The scope hands them over
+ * when it raises that first outcome; the test runner drains them into `other_panics`. */
+#define BLINK_OTHER_PANIC_MAX 16
+#define BLINK_OTHER_PANIC_MSG_SIZE 1024
 
 typedef struct {
     void* state;                    /* points at the per-type bh/cl state struct */
@@ -174,6 +178,8 @@ typedef struct {
     __thread jmp_buf __blink_cleanup_thunk_jmp;
     __thread char __blink_cleanup_warnings[BLINK_CLEANUP_WARN_MAX][BLINK_CLEANUP_WARN_MSG_SIZE];
     __thread int __blink_cleanup_warning_count = 0;
+    __thread char __blink_other_panics[BLINK_OTHER_PANIC_MAX][BLINK_OTHER_PANIC_MSG_SIZE];
+    __thread int __blink_other_panic_count = 0;
     __thread void (*__blink_panic_test_hook)(const char* msg) = NULL;
     __thread const char* __blink_io_read_site_file = NULL;
     __thread int64_t __blink_io_read_site_line = 0;
@@ -190,6 +196,8 @@ typedef struct {
     extern __thread jmp_buf __blink_cleanup_thunk_jmp;
     extern __thread char __blink_cleanup_warnings[BLINK_CLEANUP_WARN_MAX][BLINK_CLEANUP_WARN_MSG_SIZE];
     extern __thread int __blink_cleanup_warning_count;
+    extern __thread char __blink_other_panics[BLINK_OTHER_PANIC_MAX][BLINK_OTHER_PANIC_MSG_SIZE];
+    extern __thread int __blink_other_panic_count;
     extern __thread void (*__blink_panic_test_hook)(const char* msg);
     extern __thread const char* __blink_io_read_site_file;
     extern __thread int64_t __blink_io_read_site_line;
@@ -210,6 +218,8 @@ static __thread int __blink_unwinding = 0;
 static __thread jmp_buf __blink_cleanup_thunk_jmp;
 static __thread char __blink_cleanup_warnings[BLINK_CLEANUP_WARN_MAX][BLINK_CLEANUP_WARN_MSG_SIZE];
 static __thread int __blink_cleanup_warning_count = 0;
+static __thread char __blink_other_panics[BLINK_OTHER_PANIC_MAX][BLINK_OTHER_PANIC_MSG_SIZE];
+static __thread int __blink_other_panic_count = 0;
 static __thread void (*__blink_panic_test_hook)(const char* msg) = NULL;
 BLINK_UNUSED static __thread const char* __blink_io_read_site_file = NULL;
 BLINK_UNUSED static __thread int64_t __blink_io_read_site_line = 0;
@@ -351,6 +361,19 @@ BLINK_RT_FN void __blink_cleanup_warn_push(const char* msg) {
                  BLINK_CLEANUP_WARN_MSG_SIZE, "%s", msg ? msg : "");
     }
     __blink_cleanup_warning_count++;
+}
+#endif
+
+/* Append a panic that came after the first outcome of a scope. Drops past the cap; the count
+ * keeps the true total. */
+BLINK_RT_FN void __blink_other_panic_push(const char* msg);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN void __blink_other_panic_push(const char* msg) {
+    if (__blink_other_panic_count < BLINK_OTHER_PANIC_MAX) {
+        snprintf(__blink_other_panics[__blink_other_panic_count],
+                 BLINK_OTHER_PANIC_MSG_SIZE, "%s", msg ? msg : "");
+    }
+    __blink_other_panic_count++;
 }
 #endif
 

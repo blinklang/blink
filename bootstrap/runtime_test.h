@@ -786,6 +786,38 @@ BLINK_UNUSED static void __blink_test_print_cleanup_warnings_json(void) {
     __blink_test_rec_printf("]");
 }
 
+/* The panics of spawned tasks that came after the first outcome. Absent when there are none. */
+BLINK_UNUSED static void __blink_test_print_other_panics_json(void) {
+    if (__blink_other_panic_count <= 0) { return; }
+    int n = __blink_other_panic_count;
+    int shown = n < BLINK_OTHER_PANIC_MAX ? n : BLINK_OTHER_PANIC_MAX;
+    __blink_test_rec_printf(",\"other_panics\":[");
+    for (int w = 0; w < shown; w++) {
+        if (w > 0) __blink_test_rec_printf(",");
+        __blink_test_rec_printf("{\"message\":");
+        __blink_test_print_json_str(__blink_other_panics[w]);
+        __blink_test_rec_printf("}");
+    }
+    if (n > BLINK_OTHER_PANIC_MAX) {
+        __blink_test_rec_printf(",{\"message\":\"... %d more panic(s) dropped (buffer cap %d)\"}",
+               n - BLINK_OTHER_PANIC_MAX, BLINK_OTHER_PANIC_MAX);
+    }
+    __blink_test_rec_printf("]");
+}
+
+BLINK_UNUSED static void __blink_test_print_other_panics_human(void) {
+    if (__blink_other_panic_count <= 0) { return; }
+    int n = __blink_other_panic_count;
+    int shown = n < BLINK_OTHER_PANIC_MAX ? n : BLINK_OTHER_PANIC_MAX;
+    for (int w = 0; w < shown; w++) {
+        fprintf(stderr, "  also panicked: %s\n", __blink_other_panics[w]);
+    }
+    if (n > BLINK_OTHER_PANIC_MAX) {
+        fprintf(stderr, "  also panicked: ... %d more panic(s) dropped (buffer cap %d)\n",
+                n - BLINK_OTHER_PANIC_MAX, BLINK_OTHER_PANIC_MAX);
+    }
+}
+
 /* Human-readable counterpart: one `warning: E0824 ...` line per captured
  * cleanup panic, printed under the test's result line. */
 BLINK_UNUSED static void __blink_test_print_cleanup_warnings_human(void) {
@@ -928,6 +960,7 @@ BLINK_RT_FN void blink_test_run(const blink_test_entry* tests, int count, int ar
         __blink_cleanup_inert = 0;
         __blink_unwinding = 0;
         __blink_cleanup_warning_count = 0;
+        __blink_other_panic_count = 0;
         struct timespec __t0, __t1;
         clock_gettime(CLOCK_MONOTONIC, &__t0);
         __blink_test_rec_reset();
@@ -982,6 +1015,7 @@ BLINK_RT_FN void blink_test_run(const blink_test_entry* tests, int count, int ar
                 __blink_test_rec_duration(dur_ms);
                 __blink_test_print_tags_json(&tests[i]);
                 __blink_test_print_cleanup_warnings_json();
+                __blink_test_print_other_panics_json();
                 __blink_test_print_case_records_json();
                 __blink_test_print_xfail_json(&tests[i]);
                 __blink_test_rec_printf("}");
@@ -994,6 +1028,7 @@ BLINK_RT_FN void blink_test_run(const blink_test_entry* tests, int count, int ar
                     printf("test %s ... \033[33mskipped\033[0m\n", tests[i].name);
                 }
                 __blink_test_print_cleanup_warnings_human();
+                __blink_test_print_other_panics_human();
             }
             continue;
         }
@@ -1010,6 +1045,7 @@ BLINK_RT_FN void blink_test_run(const blink_test_entry* tests, int count, int ar
                 __blink_test_rec_duration(dur_ms);
                 __blink_test_print_tags_json(&tests[i]);
                 __blink_test_print_cleanup_warnings_json();
+                __blink_test_print_other_panics_json();
                 __blink_test_print_case_records_json();
                 __blink_test_rec_printf("}");
                 __blink_test_emit_record(json_output, total);
@@ -1022,6 +1058,7 @@ BLINK_RT_FN void blink_test_run(const blink_test_entry* tests, int count, int ar
                 }
                 fprintf(stderr, "  %s\n", __blink_test_fail_msg);
                 __blink_test_print_cleanup_warnings_human();
+                __blink_test_print_other_panics_human();
             }
         } else if (__blink_test_failed) {
             fail++;
@@ -1064,6 +1101,7 @@ BLINK_RT_FN void blink_test_run(const blink_test_entry* tests, int count, int ar
                 __blink_test_rec_duration(dur_ms);
                 __blink_test_print_tags_json(&tests[i]);
                 __blink_test_print_cleanup_warnings_json();
+                __blink_test_print_other_panics_json();
                 __blink_test_print_case_records_json();
                 __blink_test_print_xfail_json(&tests[i]);
                 __blink_test_rec_printf("}");
@@ -1102,6 +1140,7 @@ BLINK_RT_FN void blink_test_run(const blink_test_entry* tests, int count, int ar
                     }
                 }
                 __blink_test_print_cleanup_warnings_human();
+                __blink_test_print_other_panics_human();
             }
         } else {
             pass++;
@@ -1112,6 +1151,7 @@ BLINK_RT_FN void blink_test_run(const blink_test_entry* tests, int count, int ar
                 __blink_test_rec_duration(dur_ms);
                 __blink_test_print_tags_json(&tests[i]);
                 __blink_test_print_cleanup_warnings_json();
+                __blink_test_print_other_panics_json();
                 __blink_test_print_case_records_json();
                 __blink_test_print_xfail_json(&tests[i]);
                 if (xfail_observed) {
@@ -1126,6 +1166,7 @@ BLINK_RT_FN void blink_test_run(const blink_test_entry* tests, int count, int ar
             if (human) {
                 printf("test %s ... \033[32mok\033[0m\n", tests[i].name);
                 __blink_test_print_cleanup_warnings_human();
+                __blink_test_print_other_panics_human();
             }
         }
     }
