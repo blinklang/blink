@@ -21,7 +21,7 @@ fail=0
 R="$WORK/root"
 mkdir -p "$R/scripts" "$R/tests" "$R/lib/std" "$R/fake"
 mkdir -p "$R/tests/fmt"
-cp scripts/capped.sh scripts/cc_unit.sh scripts/run_fmt_semantic.sh scripts/run_fmt_idempotent.sh scripts/run_fmt_golden.sh "$R/scripts/"
+cp scripts/capped.sh scripts/run_fmt_semantic.sh scripts/run_fmt_idempotent.sh scripts/run_fmt_golden.sh "$R/scripts/"
 
 # The fake formatter turns SELFTEST_FMT_BREAKS_RUN into SELFTEST_FAILS and adds
 # a line, so line numbers in the formatted copy differ from the original. It
@@ -40,7 +40,7 @@ if [ "$3" = "--emit" ]; then
         sed 's/SELFTEST_FMT_OUTPUT_ABORTS/SELFTEST_FMT_ABORTS/' "$1" > "$2"
         exit 0
     fi
-    { echo "// formatted"; sed 's/SELFTEST_FMT_BREAKS_RUN/SELFTEST_FAILS/' "$1"; } > "$2"
+    { echo "// formatted"; sed -e 's/SELFTEST_FMT_BREAKS_RUN/SELFTEST_FAILS/' -e 's/SELFTEST_FMT_BREAKS_COMPILE/SELFTEST_FRONT_FAILS/' "$1"; } > "$2"
     exit 0
 fi
 test_build=0
@@ -72,6 +72,10 @@ src="$1"; out="$2"
             *) echo '    printf("test probe ... FAIL\n\n0 passed, 1 failed (of 1)\n"); return 1;' ;;
         esac
     fi
+    # A native object that only `blink build` links in; a bare cc link of this C cannot resolve it.
+    if grep -q SELFTEST_NEEDS_NATIVE "$src"; then
+        echo '    extern int selftest_native_value(void); if (selftest_native_value() != 7) return 3;'
+    fi
     if grep -q SELFTEST_RUN_HANGS "$src"; then
         echo '    sleep(30);'
     fi
@@ -87,6 +91,36 @@ src="$1"; out="$2"
 EOF
 chmod +x "$R/fake/blinkc"
 
+# The fake blink CLI beside the fake blinkc: `blink build <src> -o <bin>` and
+# `blink __test-build <src> -o <bin>` compile and link in one step, as the real
+# one does. It links a native object that a bare cc link of the generated C lacks.
+cat > "$R/fake/blink" <<'EOF'
+#!/bin/bash
+mode="$1"; src="$2"
+[ "$3" = "-o" ] || { echo "fake blink: want -o" >&2; exit 64; }
+out="$4"
+case "$mode" in
+    build) flag= ;;
+    __test-build) flag=--test-build ;;
+    *) echo "fake blink: unknown mode $mode" >&2; exit 64 ;;
+esac
+if grep -q SELFTEST_FRONT_FAILS "$src"; then
+    echo "error[E0001]: the compiler rejects this program" >&2
+    exit 1
+fi
+if grep -q SELFTEST_LINK_FAILS "$src"; then
+    echo "error[LinkFailed]: linking failed: undefined reference to \`selftest_missing'" >&2
+    exit 1
+fi
+here=$(dirname "$0")
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+"$here/blinkc" $flag "$src" "$tmp/out.c" || exit 1
+printf 'int selftest_native_value(void) { return 7; }\n' > "$tmp/native.c"
+cc -o "$out" "$tmp/out.c" "$tmp/native.c" || exit 1
+EOF
+chmod +x "$R/fake/blink"
+
 fixture() { printf 'test "probe" {\n    // %s\n}\n' "$2" > "$R/tests/$1.bl"; }
 fixture test_plain_pass "nothing"
 fixture test_fails_on_its_own SELFTEST_FAILS
@@ -98,6 +132,10 @@ fixture test_fmt_output_aborts SELFTEST_FMT_OUTPUT_ABORTS
 fixture test_names_its_file SELFTEST_NAMES_ITS_FILE
 fixture test_fmt_hangs SELFTEST_FMT_HANGS
 fixture test_run_hangs SELFTEST_RUN_HANGS
+fixture test_needs_native_object SELFTEST_NEEDS_NATIVE
+fixture test_front_end_fails_in_both SELFTEST_FRONT_FAILS
+fixture test_link_fails_in_both SELFTEST_LINK_FAILS
+fixture test_fmt_breaks_compile SELFTEST_FMT_BREAKS_COMPILE
 fixture input_hangs SELFTEST_FMT_HANGS
 mv "$R/tests/input_hangs.bl" "$R/tests/fmt/input_hangs.bl"
 fixture expected_hangs nothing
@@ -124,8 +162,21 @@ expect test_names_its_file PASS
 expect test_fmt_breaks_run FAIL
 expect test_main_and_tests FAIL
 expect test_fmt_aborts FAIL
+expect test_needs_native_object PASS
+expect test_front_end_fails_in_both SKIP
+expect test_link_fails_in_both FAIL
+expect test_fmt_breaks_compile FAIL
 expect_run run_fmt_idempotent.sh test_fmt_aborts FAIL
 expect_run run_fmt_idempotent.sh test_fmt_output_aborts FAIL
+
+# No blink beside the blinkc: fail loudly, never fall back to a bare cc link.
+mkdir -p "$R/bare"
+cp "$R/fake/blinkc" "$R/bare/blinkc"
+got=$(cd "$R" && ./scripts/run_fmt_semantic.sh tests/test_plain_pass.bl "$R/bare/blinkc" /dev/null 2>&1; echo "rc=$?")
+case "$got" in
+    *"no blink beside"*"rc=2") ;;
+    *) echo "test_fmt_semantic: missing blink: want a message and exit 2, got: $got"; fail=1 ;;
+esac
 
 # expect_limit <runner> <fixture path>: the file fails, names the time limit,
 # and ends long before the 30s the fake sleeps.

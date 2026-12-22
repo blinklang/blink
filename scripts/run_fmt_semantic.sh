@@ -11,9 +11,7 @@ src_dir=$(dirname "$f")
 # The formatted copy ends in the original file name, so a test that matches its
 # own file name in a panic location or diagnostic still matches.
 fmt_src=$(mktemp --suffix="_$name.bl" "$src_dir/fmt-sem-XXXXXX")
-fmt_c=$(mktemp "${TMPDIR:-/tmp}/fmt-sem-XXXXXX.c")
 fmt_bin=$(mktemp "${TMPDIR:-/tmp}/fmt-sem-XXXXXX")
-orig_c=$(mktemp "${TMPDIR:-/tmp}/fmt-sem-XXXXXX.c")
 orig_bin=$(mktemp "${TMPDIR:-/tmp}/fmt-sem-XXXXXX")
 # child <command...>: run the command as a capped child (scripts/capped.sh
 # --child). When a cap ends it, $limit_file holds the line that names the cap,
@@ -21,7 +19,7 @@ orig_bin=$(mktemp "${TMPDIR:-/tmp}/fmt-sem-XXXXXX")
 capped="$(dirname "$0")/capped.sh"
 limit_file=$(mktemp "${TMPDIR:-/tmp}/fmt-limit-XXXXXX")
 child() { "$capped" --child --report "$limit_file" "$@"; }
-cleanup() { rm -f "$fmt_src" "$fmt_c" "$fmt_bin" "$orig_c" "$orig_bin" "$limit_file"; }
+cleanup() { rm -f "$fmt_src" "$fmt_bin" "$orig_bin" "$limit_file" "${fmt_log:-}" "${orig_log:-}"; }
 # check_limit: fail the file when a cap ended the last child. A step that a
 # cap killed says nothing about the formatter, so no later verdict may stand
 # in for it.
@@ -42,64 +40,57 @@ if ! child "$blinkc" "$f" "$fmt_src" --emit blink 2>/dev/null; then
   exit 1
 fi
 
-# Re-linking the 10MB monolith for every fixture dominates this script's cost,
-# so prefer archive mode when the artifacts exist; fall back to monolith so the
-# script stays self-contained.
-archive_a="build/libblink_std.a"
-archive_h="build/libblink_std.h"
-use_archive=0
-[ -f "$archive_a" ] && [ -f "$archive_h" ] && use_archive=1
+# Both copies build through the blink CLI beside blinkc, as `blink test` and the
+# corpus do. Only that path compiles and links the native C a program needs
+# (vendored argon2, TLS flags, ...); a bare cc link of blinkc's C cannot.
+blink="$(dirname "$blinkc")/blink"
+if [ ! -x "$blink" ]; then
+  cleanup
+  echo "run_fmt_semantic: no blink beside $blinkc (want $blink)" >&2
+  exit 2
+fi
 
 # Only a test build keeps test blocks, and it runs them, never main. A file with a main and
 # no test block gets a plain build, as in the corpus.
-# One word or none, left unquoted below: this is sh, which has no arrays.
-test_build=--test-build
+build_mode=__test-build
 if grep -q 'fn main(' "$f" && ! grep -qE '^test "|^test\.failing\(' "$f"; then
-  test_build=
+  build_mode=build
 fi
 
-# blinkc_ok <source> <c output>
-if [ "$use_archive" = 1 ]; then
-  blinkc_ok() { child "$blinkc" $test_build --link-archive "$archive_h" "$1" "$2" >/dev/null 2>&1; }
-else
-  blinkc_ok() { child "$blinkc" $test_build "$1" "$2" >/dev/null 2>&1; }
-fi
-# A formatted file that no longer compiles is a formatter bug only when the
-# original compiles; otherwise the compiler cannot build this program yet.
-if ! blinkc_ok "$fmt_src" "$fmt_c"; then
-  check_limit
-  if blinkc_ok "$f" "$orig_c"; then
+# build_ok <source> <binary> <log>: compile and link in one step. The log keeps
+# what the build printed, so a failure can be told apart by its kind.
+build_ok() { child "$blink" "$build_mode" "$1" -o "$2" >"$3" 2>&1; }
+# backend_failed <log>: the build got past the compiler front end and then failed
+# in C compile, link or native dependency steps. A program that fails there is a
+# problem with the build setup, not one that the compiler rejects, so it must
+# fail the file and never read as a skip.
+backend_failed() {
+  grep -qE 'error\[(LinkFailed|NativeDependencyBuildFailed|ForeignHeaderNotFound|ForeignHeaderDidNotCompile)\]|GeneratedCDidNotCompile|I0017' "$1"
+}
+fmt_log=$(mktemp "${TMPDIR:-/tmp}/fmt-sem-XXXXXX.log")
+orig_log=$(mktemp "${TMPDIR:-/tmp}/fmt-sem-XXXXXX.log")
+
+# A formatted file that no longer builds is a formatter bug only when the
+# original builds; when neither builds, the compiler cannot build this program
+# yet, unless the failure is a backend one (see backend_failed).
+build_ok "$fmt_src" "$fmt_bin" "$fmt_log"; fmt_rc=$?
+check_limit
+build_ok "$f" "$orig_bin" "$orig_log"; orig_rc=$?
+check_limit
+if [ "$fmt_rc" != 0 ] || [ "$orig_rc" != 0 ]; then
+  if [ "$fmt_rc" != 0 ] && [ "$orig_rc" = 0 ]; then
+    verdict="FAIL (fmt breaks compile) ${name}"
+  elif [ "$fmt_rc" = 0 ]; then
+    verdict="FAIL (fmt makes a failing compile pass) ${name}"
+  elif backend_failed "$fmt_log" || backend_failed "$orig_log"; then
+    verdict="FAIL (cc) ${name}"
+  else
     cleanup
-    echo "FAIL (fmt breaks compile) ${name}"
-    exit 1
+    echo "SKIP sem_${name}"
+    exit 0
   fi
-  check_limit
   cleanup
-  echo "SKIP sem_${name}"
-  exit 0
-fi
-if ! blinkc_ok "$f" "$orig_c"; then
-  check_limit
-  cleanup
-  echo "FAIL (fmt makes a failing compile pass) ${name}"
-  exit 1
-fi
-
-# cc_ok <c file> <binary>
-# cc_unit.sh gives the C the -D flags that blink build gives it; a bare cc keeps each guarded
-# foreign prototype, which then conflicts with the header's own declaration.
-cc_unit="$(dirname "$0")/cc_unit.sh"
-if [ "$use_archive" = 1 ]; then
-  cc_ok() { child "$cc_unit" "$blinkc" cc -Ibuild -- "$1" -- -o "$2" "$archive_a" -lm -lgc -pthread -Wl,--gc-sections; }
-else
-  cc_ok() {
-    child "$cc_unit" "$blinkc" cc -I bootstrap -- "$1" -- -o "$2" -lm -lgc
-  }
-fi
-if ! cc_ok "$fmt_c" "$fmt_bin" || ! cc_ok "$orig_c" "$orig_bin"; then
-  check_limit
-  cleanup
-  echo "FAIL (cc) ${name}"
+  echo "$verdict"
   exit 1
 fi
 
