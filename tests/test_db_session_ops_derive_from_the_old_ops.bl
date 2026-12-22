@@ -1,0 +1,137 @@
+// The session ops of DB are derived operations (sections/04_effects.md §4.4.4, "The driver
+// interface"): a handler that defines only the older ops still serves them.
+
+import std.db
+import std.db_error.{DBError}
+import std.db_row.{Row}
+import std.db.{Session, Stmt}
+
+fn old_ops_db(mut log: List[Str]) -> Handler[DB] {
+    handler DB {
+        fn query(_sql: Template[DB]) -> Result[List[Row], DBError] {
+            log.push("query")
+            Ok([])
+        }
+        fn query_one(_sql: Template[DB]) -> Result[Option[Row], DBError] {
+            log.push("query_one")
+            Ok(None)
+        }
+        fn prepare(_sql: Template[DB]) -> Result[Stmt, DBError] { Err(DBError.NotFound) }
+        fn bind(_s: Stmt, _idx: Int, _val: TemplateValue) -> Result[(), DBError] { Ok(()) }
+        fn column(_s: Stmt, _idx: Int) -> TemplateValue { TemplateValue.Null }
+        fn reset(_s: Stmt) -> Result[(), DBError] { Ok(()) }
+        fn finalize(_s: Stmt) -> Result[(), DBError] { Ok(()) }
+        fn exec(_sql: Template[DB]) -> Result[(), DBError] {
+            log.push("exec")
+            Ok(())
+        }
+        fn execute(_sql: Template[DB]) -> Result[Int, DBError] {
+            log.push("execute")
+            Ok(3)
+        }
+        fn begin() -> Result[(), DBError] {
+            log.push("begin")
+            Ok(())
+        }
+        fn commit() -> Result[(), DBError] {
+            log.push("commit")
+            Ok(())
+        }
+        fn rollback() -> Result[(), DBError] {
+            log.push("rollback")
+            Ok(())
+        }
+        fn step(_s: Stmt) -> Result[Int, DBError] { Ok(101) }
+    }
+}
+
+test "a session token holds the slot it was made with" {
+    assert_eq(Session.new(slot: 4).slot(), 4)
+}
+
+test "two sessions are equal when their slots are equal" {
+    assert(Session.new(slot: 2) == Session.new(slot: 2))
+    assert(Session.new(slot: 2) != Session.new(slot: 3))
+    assert_eq(Session.new(slot: 2).hash(), Session.new(slot: 2).hash())
+}
+
+test "the text of a session shows no slot" {
+    assert_eq(Session.new(slot: 9).debug(), "Session(..)")
+}
+
+test "open_session with no parent runs begin and a top close runs commit or rollback" {
+    let mut log: List[Str] = []
+    with old_ops_db(log) {
+        let s = db.open_session(None).unwrap()
+        assert_eq(s.slot(), 0)
+        db.close_session(s, true).unwrap()
+        let t = db.open_session(None).unwrap()
+        db.close_session(t, false).unwrap()
+    }
+    assert_eq(log, ["begin", "commit", "begin", "rollback"])
+}
+
+test "open_session with a parent opens a savepoint one slot deeper" {
+    let mut log: List[Str] = []
+    with old_ops_db(log) {
+        let top = db.open_session(None).unwrap()
+        let inner = db.open_session(Some(top)).unwrap()
+        assert_eq(inner.slot(), 1)
+        db.close_session(inner, false).unwrap()
+        db.close_session(inner, true).unwrap()
+        db.close_session(top, true).unwrap()
+    }
+    assert_eq(log, ["begin", "exec", "exec", "exec", "exec", "commit"])
+}
+
+test "the session forms of the ops run over the plain ops" {
+    let mut log: List[Str] = []
+    with old_ops_db(log) {
+        let s = db.open_session(None).unwrap()
+        let _ = db.query_on(s, "SELECT 1").unwrap()
+        let _ = db.query_one_on(s, "SELECT 1").unwrap()
+        db.exec_on(s, "DELETE FROM t").unwrap()
+        assert_eq(db.execute_on(s, "DELETE FROM t").unwrap(), 3)
+    }
+    assert_eq(log, ["begin", "query", "query_one", "exec", "execute"])
+}
+
+test "prepare_on runs over prepare" {
+    let mut log: List[Str] = []
+    with old_ops_db(log) {
+        let s = db.open_session(None).unwrap()
+        assert(db.prepare_on(s, "SELECT 1").is_err())
+    }
+}
+
+test "a handler that defines a session op answers it itself" {
+    let mut log: List[Str] = []
+    let h: Handler[DB] = handler DB {
+        fn query(_sql: Template[DB]) -> Result[List[Row], DBError] { Ok([]) }
+        fn query_one(_sql: Template[DB]) -> Result[Option[Row], DBError] { Ok(None) }
+        fn prepare(_sql: Template[DB]) -> Result[Stmt, DBError] { Err(DBError.NotFound) }
+        fn bind(_s: Stmt, _idx: Int, _val: TemplateValue) -> Result[(), DBError] { Ok(()) }
+        fn column(_s: Stmt, _idx: Int) -> TemplateValue { TemplateValue.Null }
+        fn reset(_s: Stmt) -> Result[(), DBError] { Ok(()) }
+        fn finalize(_s: Stmt) -> Result[(), DBError] { Ok(()) }
+        fn exec(_sql: Template[DB]) -> Result[(), DBError] { Ok(()) }
+        fn execute(_sql: Template[DB]) -> Result[Int, DBError] { Ok(0) }
+        fn begin() -> Result[(), DBError] { Ok(()) }
+        fn commit() -> Result[(), DBError] { Ok(()) }
+        fn rollback() -> Result[(), DBError] { Ok(()) }
+        fn step(_s: Stmt) -> Result[Int, DBError] { Ok(101) }
+        fn open_session(_parent: Session?) -> Result[Session, DBError] {
+            log.push("mine")
+            Ok(Session.new(slot: 77))
+        }
+    }
+    with h {
+        assert_eq(db.open_session(None).unwrap().slot(), 77)
+    }
+    assert_eq(log, ["mine"])
+}
+
+test "PoolTimeout reads as a pool timeout" {
+    let e = DBError.PoolTimeout("no free connection")
+    assert_eq("{e}", "pool_timeout: no free connection")
+}

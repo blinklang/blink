@@ -2458,8 +2458,15 @@ The new ops are derived operations (§4.7.1, *Derived operations*). A handler th
 `Session` is a type in `std.db`:
 
 ```blink pending
-pub fn Session.new(slot: Int) -> Session
-pub fn Session.slot(self) -> Int
+pub fn Session.new(*, slot: Int) -> Session
+
+pub trait SessionOps {
+    fn slot(self) -> Int
+}
+
+impl SessionOps for Session {
+    fn slot(self) -> Int { self.slot_of }
+}
 ```
 
 A `Session` has no field that code can read. Its *slot* is an `Int` that the driver picks and reads back. The slot is the driver's payload: with it, the driver finds the connection and the state of the session in its own native record, and it needs no map of sessions. Two sessions are `==` when their slots are equal, and `Hash` follows the slot. A driver puts in the slot what it needs to tell a live session from an ended one or from one that it did not open, such as an index and a generation count. `Session.new` has no `State` in its row, unlike `Stmt.new` (§4.4.10), because the slot, not a hidden serial, tells two sessions apart.
