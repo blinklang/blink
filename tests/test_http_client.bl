@@ -1,6 +1,5 @@
-import std.http_client.{parse_response}
-import std.net_error.{net_error_display}
-import std.http_types.{Request, response_ok, response_not_found}
+import std.http_client.{parse_response, format_request}
+import std.http_types.{Request, Response, HeadersOps}
 
 test "request construction" {
     let req = Request.new("GET", "http://example.com/test")
@@ -9,41 +8,56 @@ test "request construction" {
     assert_eq(req.timeout_ms, 30000)
 
     let req2 = req.with_body("hello")
-    assert_eq(req2.body, "hello")
+    assert_eq(req2.body, Bytes.from_str("hello"))
 
     let req3 = req.with_header("Accept", "application/json")
     assert_eq(req3.method, "GET")
 }
 
 test "response helpers" {
-    let r = response_ok("hi")
+    let r = Response.ok("hi")
     assert_eq(r.status, 200)
-    assert_eq(r.body, "hi")
+    assert_eq(r.body, Bytes.from_str("hi"))
     assert(r.is_ok())
 
-    let r2 = response_not_found("nope")
+    let r2 = Response.not_found("nope")
     assert_eq(r2.status, 404)
 }
 
 test "chunked response body keeps 2-, 3- and 4-byte characters whole" {
     // chunk sizes count bytes: "aé" is 3, "€b" is 4, "😀" is 4
-    let raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\naé\r\n4\r\n€b\r\n4\r\n😀\r\n0\r\n\r\n"
+    let raw = Bytes.from_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\naé\r\n4\r\n€b\r\n4\r\n😀\r\n0\r\n\r\n")
     let resp = parse_response(raw).unwrap()
     assert_eq(resp.status, 200)
-    assert_eq(resp.body, "aé€b😀")
+    assert_eq(resp.body, Bytes.from_str("aé€b😀"))
 }
 
 test "chunked response body stops at a chunk that runs past the end" {
-    let raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\né\r\nA\r\n€"
+    let raw = Bytes.from_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\né\r\nA\r\n€")
     let resp = parse_response(raw).unwrap()
-    assert_eq(resp.body, "é€")
+    assert_eq(resp.body, Bytes.from_str("é€"))
 }
 
-test "a chunked body that is not text says why the bytes were refused" {
+test "a chunked body that is not text is an Ok response with the bytes" {
     // a size of 1 cuts the two-byte "é" after its first byte
-    let raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\né\r\n0\r\n\r\n"
-    match parse_response(raw) {
-        Ok(resp) => assert_eq(resp.body, "a refusal")
-        Err(e) => assert_eq(net_error_display(e), "protocol_error: chunked body is not text: invalid UTF-8: truncated sequence")
-    }
+    let raw = Bytes.from_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\né\r\n0\r\n\r\n")
+    let resp = parse_response(raw).unwrap()
+    assert_eq(resp.body.len(), 1)
+    assert(resp.body.to_str().is_err())
+}
+
+test "a response keeps each header line in order with the name as received" {
+    let raw = Bytes.from_str("HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nX-A: 1\r\nset-cookie: b=2\r\n\r\n")
+    let resp = parse_response(raw).unwrap()
+    assert_eq(resp.headers.entries(), [("Set-Cookie", "a=1"), ("X-A", "1"), ("set-cookie", "b=2")])
+    assert_eq(resp.header("SET-COOKIE"), Some("a=1"))
+    assert_eq(resp.headers.get_all("set-cookie"), ["a=1", "b=2"])
+}
+
+test "a request goes out with each header line it holds" {
+    let req = Request.new("POST", "http://h/p").with_added_header("X-A", "1").with_added_header("x-a", "2").with_body("hi")
+    let text = format_request(req, "h", "/p").to_str().unwrap()
+    assert(text.contains("\r\nX-A: 1\r\nx-a: 2\r\n"))
+    assert(text.contains("Content-Length: 2\r\n"))
+    assert(text.ends_with("\r\n\r\nhi"))
 }

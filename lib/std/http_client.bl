@@ -1,4 +1,5 @@
-import std.http_types.{UrlParts, Request, Response}
+import std.http_types.{UrlParts, Request, Response, HeadersOps, ResponseOps}
+import std.http_wire.{header_lines_problem, method_problem, url_problem}
 import std.net_error.{NetError, TlsFailure}
 import std.net_tcp.{TcpStream, TcpStreamOps, tcp_connect}
 import std.net_tls.{TlsOptions, TlsStream, TlsStreamOps, tls_connect}
@@ -55,7 +56,7 @@ pub fn parse_url(url: Str) -> Result[UrlParts, NetError] {
     Ok(UrlParts { scheme: scheme, host: host, port: port, path: path })
 }
 
-pub fn format_request(req: Request, host: Str, path: Str) -> Str {
+pub fn format_request(req: Request, host: Str, path: Str) -> Bytes {
     let mut sb = StringBuilder.new()
     sb.write(req.method)
     sb.write(" ")
@@ -63,61 +64,52 @@ pub fn format_request(req: Request, host: Str, path: Str) -> Str {
     sb.write(" HTTP/1.1\r\nHost: ")
     sb.write(host)
     sb.write("\r\n")
-    let mut has_content_length = false
     let mut has_connection = false
-    let keys = req.headers.keys()
-    let mut i = 0
-    while i < keys.len() {
-        let k = keys.get(i).unwrap()
-        let v = req.headers.get(k).unwrap()
+    for (k, v) in req.headers.entries() {
+        let kl = k.to_lower()
+        // The sender frames the body itself, so the lines of the user for it are dropped.
+        if kl == "content-length" || kl == "transfer-encoding" {
+            continue
+        }
         sb.write(k)
         sb.write(": ")
         sb.write(v)
         sb.write("\r\n")
-        let kl = k.to_lower()
-        if kl == "content-length" {
-            has_content_length = true
-        }
         if kl == "connection" {
             has_connection = true
         }
-        i = i + 1
     }
-    if req.body.len() > 0 && !has_content_length {
+    if req.body.len() > 0 {
         sb.write("Content-Length: ")
-        sb_write_int(sb, req.body.byte_len())
+        sb_write_int(sb, req.body.len())
         sb.write("\r\n")
     }
     if !has_connection {
         sb.write("Connection: close\r\n")
     }
     sb.write("\r\n")
-    if req.body.len() > 0 {
-        sb.write(req.body)
-    }
-    sb.to_str()
+    Bytes.from_str(sb.to_str()).concat(req.body)
 }
 
-// Chunk sizes count bytes and a chunk may end inside a character, so the body is
-// rebuilt byte by byte and checked as UTF-8 only once it is whole.
-fn decode_chunked(raw: Str) -> Result[Str, NetError] {
+// Chunk sizes count bytes, so the body is rebuilt byte by byte.
+fn decode_chunked(raw: Bytes) -> Result[Bytes, NetError] {
     let mut out = Bytes.new()
-    let rlen = raw.byte_len()
+    let rlen = raw.len()
     let mut cursor = 0
     while cursor < rlen {
         let mut crlf = cursor
-        while crlf + 1 < rlen && !(raw.byte_at(crlf) == 13 && raw.byte_at(crlf + 1) == 10) {
+        while crlf + 1 < rlen && !(raw.get(crlf).unwrap() == 13 && raw.get(crlf + 1).unwrap() == 10) {
             crlf = crlf + 1
         }
         if crlf + 1 >= rlen { break }
         let mut h = cursor
-        while h < crlf && (raw.byte_at(h) == 32 || raw.byte_at(h) == 9) {
+        while h < crlf && (raw.get(h).unwrap() == 32 || raw.get(h).unwrap() == 9) {
             h = h + 1
         }
         let mut chunk_size = 0
         let mut digits = 0
-        while h < crlf && hex_char_val(raw.byte_at(h).to_int()) >= 0 {
-            chunk_size = chunk_size * 16 + hex_char_val(raw.byte_at(h).to_int())
+        while h < crlf && hex_char_val(raw.get(h).unwrap()) >= 0 {
+            chunk_size = chunk_size * 16 + hex_char_val(raw.get(h).unwrap())
             digits = digits + 1
             if digits > MAX_CHUNK_SIZE_DIGITS {
                 return Err(NetError.ProtocolError("chunk size is too large"))
@@ -127,30 +119,25 @@ fn decode_chunked(raw: Str) -> Result[Str, NetError] {
         if chunk_size <= 0 { break }
         let data_start = crlf + 2
         let data_end = if data_start + chunk_size > rlen { rlen } else { data_start + chunk_size }
-        let mut i = data_start
-        while i < data_end {
-            out.push(raw.byte_at(i).to_int())
-            i = i + 1
-        }
+        out = out.concat(raw.slice(data_start, data_end))
         cursor = data_end
-        if cursor + 2 <= rlen && raw.byte_at(cursor) == 13 && raw.byte_at(cursor + 1) == 10 {
+        if cursor + 2 <= rlen && raw.get(cursor).unwrap() == 13 && raw.get(cursor + 1).unwrap() == 10 {
             cursor = cursor + 2
         }
     }
-    match out.to_str() {
-        Ok(body) => Ok(body)
-        Err(why) => Err(NetError.ProtocolError("chunked body is not text: {why}"))
-    }
+    Ok(out)
 }
 
-pub fn parse_response(raw: Str) -> Result[Response, NetError] {
-    let hdr_end_idx = match raw.byte_index_of("\r\n\r\n", 0) {
-        Some(i) => i
-        None => { return Err(NetError.ProtocolError("malformed HTTP response")) }
+pub fn parse_response(raw: Bytes) -> Result[Response, NetError] {
+    let hdr_end_idx = find_head_end(raw)
+    if hdr_end_idx < 0 {
+        return Err(NetError.ProtocolError("malformed HTTP response"))
     }
-    let header_section = raw.byte_slice(0, hdr_end_idx)
-    let body_start = hdr_end_idx + 4
-    let body_raw = raw.byte_slice(body_start, raw.byte_len())
+    let header_section = match raw.slice(0, hdr_end_idx).to_str() {
+        Ok(t) => t
+        Err(_) => { return Err(NetError.ProtocolError("malformed HTTP response")) }
+    }
+    let body_raw = raw.slice(hdr_end_idx + 4, raw.len())
 
     let first_crlf = header_section.byte_index_of("\r\n", 0)
     let status_line = header_section.byte_slice(0, first_crlf ?? header_section.byte_len())
@@ -173,40 +160,33 @@ pub fn parse_response(raw: Str) -> Result[Response, NetError] {
         }
     }
 
-    let mut hdrs: Map[Str, Str] = Map()
+    let mut lines: List[(Str, Str)] = []
     match first_crlf {
         Some(crlf) => {
             let hdr_lines_str = header_section.byte_slice(crlf + 2, header_section.byte_len())
-            let hdr_lines = hdr_lines_str.split("\r\n")
-            let mut i = 0
-            while i < hdr_lines.len() {
-                let line = hdr_lines.get(i).unwrap()
+            for line in hdr_lines_str.split("\r\n") {
                 match line.byte_index_of(":", 0) {
                     Some(colon_idx) => {
                         if colon_idx > 0 {
-                            let key = line.byte_slice(0, colon_idx).to_lower()
-                            let mut val = line.byte_slice(colon_idx + 1, line.byte_len())
-                            if val.byte_len() > 0 && val.byte_at(0) == 32 {
-                                val = val.byte_slice(1, val.byte_len())
-                            }
-                            hdrs.insert(key, val)
+                            lines.push((line.byte_slice(0, colon_idx), line.byte_slice(colon_idx + 1, line.byte_len()).trim()))
                         }
                     }
                     None => {}
                 }
-                i = i + 1
             }
         }
         None => {}
     }
+    let mut parsed = Response { status: status_code, body: Bytes.new() }
+    for (name, value) in lines {
+        parsed = parsed.with_added_header(name, value)
+    }
+    let hdrs = parsed.headers
 
     let mut body = body_raw
     let te = hdrs.get("transfer-encoding") ?? ""
-    if te != "" && te.contains("chunked") {
-        body = match decode_chunked(body_raw) {
-            Ok(b) => b
-            Err(e) => { return Err(e) }
-        }
+    if te != "" && te.to_lower().contains("chunked") {
+        body = decode_chunked(body_raw)?
     }
 
     Ok(Response { status: status_code, body: body, headers: hdrs })
@@ -234,13 +214,10 @@ fn conn_set_timeout(c: Conn, ms: Int) ! Net.Connect {
     }
 }
 
-fn conn_write(c: Conn, data: Str) -> Result[(), NetError] ! Net.Connect {
+fn conn_write(c: Conn, data: Bytes) -> Result[(), NetError] ! Net.Connect {
     match c {
-        Conn.Plain(s) => {
-            s.write(data)
-            Ok(())
-        }
-        Conn.Tls(s) => s.write_bytes(Bytes.from_str(data))
+        Conn.Plain(s) => s.write_bytes(data)
+        Conn.Tls(s) => s.write_bytes(data)
     }
 }
 
@@ -251,7 +228,7 @@ fn conn_close(c: Conn) ! Net.Connect {
     }
 }
 
-fn conn_read_all(c: Conn, method: Str) -> Result[Str, NetError] ! Net.Connect {
+fn conn_read_all(c: Conn, method: Str) -> Result[Bytes, NetError] ! Net.Connect {
     match c {
         Conn.Plain(s) => plain_read_all(s)
         Conn.Tls(s) => tls_read_all(s, method)
@@ -384,16 +361,9 @@ fn join_chunks(chunks: List[Bytes]) -> Bytes {
     level.get(0).unwrap()
 }
 
-fn response_text(chunks: List[Bytes]) -> Result[Str, NetError] {
-    match join_chunks(chunks).to_str() {
-        Ok(text) => Ok(text)
-        Err(why) => Err(NetError.ProtocolError("response is not text: {why}"))
-    }
-}
-
 // TlsStream has no read_all: a server may end the stream with no close message, and that is
 // normal only after a whole response.
-fn tls_read_all(s: TlsStream, method: Str) -> Result[Str, NetError] ! Net.Connect {
+fn tls_read_all(s: TlsStream, method: Str) -> Result[Bytes, NetError] ! Net.Connect {
     let mut chunks: List[Bytes] = []
     while true {
         match s.read_bytes(65536) {
@@ -408,12 +378,11 @@ fn tls_read_all(s: TlsStream, method: Str) -> Result[Str, NetError] ! Net.Connec
             Err(e) => { return Err(e) }
         }
     }
-    response_text(chunks)
+    Ok(join_chunks(chunks))
 }
 
-// TcpStream.read_all gives a Str with no UTF-8 check, so the plain path reads Bytes and decodes
-// them as the https path does.
-fn plain_read_all(s: TcpStream) -> Result[Str, NetError] ! Net.Connect {
+// TcpStream.read_all gives a Str, so the plain path reads Bytes as the https path does.
+fn plain_read_all(s: TcpStream) -> Result[Bytes, NetError] ! Net.Connect {
     let mut chunks: List[Bytes] = []
     while true {
         match s.read_bytes(65536) {
@@ -424,10 +393,22 @@ fn plain_read_all(s: TcpStream) -> Result[Str, NetError] ! Net.Connect {
             Err(e) => { return Err(e) }
         }
     }
-    response_text(chunks)
+    Ok(join_chunks(chunks))
 }
 
 pub fn http_do_request(req: Request) -> Result[Response, NetError] ! Net.Connect {
+    match url_problem(req.url) {
+        Some(why) => { return Err(NetError.InvalidUrl(why)) }
+        None => {}
+    }
+    match method_problem(req.method) {
+        Some(why) => { return Err(NetError.InvalidRequest(why)) }
+        None => {}
+    }
+    match header_lines_problem(req.headers.entries()) {
+        Some(why) => { return Err(NetError.InvalidRequest(why)) }
+        None => {}
+    }
     let url_result = parse_url(req.url)
     if url_result.is_err() {
         return Err(url_result.unwrap_err())
@@ -452,7 +433,7 @@ pub fn http_do_request(req: Request) -> Result[Response, NetError] ! Net.Connect
     conn_close(conn)
     let raw = read?
 
-    if raw.is_empty() {
+    if raw.len() == 0 {
         return Err(NetError.ProtocolError("empty response"))
     }
 

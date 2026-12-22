@@ -1,4 +1,5 @@
-import std.json.{JsonError, JsonValue, parse}
+import std.http_wire.{percent_decode, url_path, url_query_text}
+import std.json.{JsonError, JsonValue, Serialize, encode, parse}
 
 @derive(Clone, Debug)
 pub type UrlParts {
@@ -8,108 +9,419 @@ pub type UrlParts {
     path: Str
 }
 
+// The body is private to this module, so no other module can build a value by a struct
+// literal or read `lines` (the `opaque` keyword of sections/02_syntax.md 2.12.2 is not in the
+// compiler yet).
+@derive(Clone, Debug)
+type HeadersBody {
+    lines: List[(Str, Str)] = []
+}
+
+/// The header lines of a message, in order, with each name as it was written or received.
+@derive(Clone, Debug)
+pub type Headers {
+    body: HeadersBody = HeadersBody {}
+}
+
 @derive(Clone, Debug)
 pub type Request {
     method: Str
+    /// As sent: scheme, host, path and query.
     url: Str
-    body: Str = ""
-    headers: Map[Str, Str]
-    param_names: List[Str] = []
-    param_values: List[Str] = []
+    headers: Headers = Headers {}
+    body: Bytes
+    /// The route parameters, which the router fills.
+    params: List[(Str, Str)] = []
     timeout_ms: Int = 30000
 }
 
 @derive(Clone, Debug)
 pub type Response {
     status: Int
-    body: Str
-    headers: Map[Str, Str]
+    headers: Headers = Headers {}
+    body: Bytes
 }
 
-/// Create an HTTP request with method and URL
+/// A Headers value with no lines
+pub fn Headers.new() -> Headers {
+    Headers {}
+}
+
+/// Create an HTTP request with method and URL: no header lines and an empty body
 pub fn Request.new(method: Str, url: Str) -> Request {
-    Request { method: method, url: url, body: "", headers: Map(), param_names: [], param_values: [], timeout_ms: 30000 }
+    Request { method: method, url: url, body: Bytes.new() }
+}
+
+// Header names compare without ASCII case. Only A-Z fold, so a non-ASCII byte never matches
+// another byte.
+fn fold_byte(b: Int) -> Int {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn names_equal(a: Str, b: Str) -> Bool {
+    let n = a.byte_len()
+    if n != b.byte_len() {
+        return false
+    }
+    let mut i = 0
+    while i < n {
+        if fold_byte(a.byte_at(i).to_int()) != fold_byte(b.byte_at(i).to_int()) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn lines_of(h: Headers) -> List[(Str, Str)] {
+    h.body.lines
+}
+
+fn first_line(h: Headers, name: Str) -> Option[Str] {
+    for (n, v) in h.body.lines {
+        if names_equal(n, name) {
+            return Some(v)
+        }
+    }
+    None
+}
+
+fn with_line_added(h: Headers, name: Str, value: Str) -> Headers {
+    let mut lines = [..h.body.lines]
+    lines.push((name, value))
+    Headers { body: HeadersBody { lines: lines } }
+}
+
+fn with_line_set(h: Headers, name: Str, value: Str) -> Headers {
+    let mut lines: List[(Str, Str)] = []
+    for (n, v) in h.body.lines {
+        if !names_equal(n, name) {
+            lines.push((n, v))
+        }
+    }
+    lines.push((name, value))
+    Headers { body: HeadersBody { lines: lines } }
+}
+
+pub trait HeadersOps {
+    /// The value of the first line of this name, or None. Names compare without ASCII case.
+    fn get(self, name: Str) -> Option[Str]
+    /// The value of each line of this name, in order
+    fn get_all(self, name: Str) -> List[Str]
+    /// Each line, in order, with the name as it was written or received
+    fn entries(self) -> List[(Str, Str)]
+}
+
+impl HeadersOps for Headers {
+    fn get(self, name: Str) -> Option[Str] {
+        first_line(self, name)
+    }
+
+    fn get_all(self, name: Str) -> List[Str] {
+        let mut out: List[Str] = []
+        for (n, v) in self.body.lines {
+            if names_equal(n, name) {
+                out.push(v)
+            }
+        }
+        out
+    }
+
+    fn entries(self) -> List[(Str, Str)] {
+        [..self.body.lines]
+    }
+}
+
+// ── Percent coding ──────────────────────────────────────────────────
+
+fn hex_char(d: Int) -> Int {
+    if d < 10 { 48 + d } else { 55 + d }
+}
+
+/// Encode `text` for a query name or value: every byte but A-Z a-z 0-9 `-` `.` `_` `~` becomes `%XX`
+fn percent_encode(text: Str) -> Str {
+    let n = text.byte_len()
+    let mut out = Bytes.new()
+    let mut i = 0
+    while i < n {
+        let c = text.byte_at(i).to_int()
+        let plain = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95 || c == 126
+        if plain {
+            out.push(c)
+        } else {
+            out.push(37)
+            out.push(hex_char(c / 16))
+            out.push(hex_char(c % 16))
+        }
+        i = i + 1
+    }
+    out.to_str().unwrap()
+}
+
+// ── The path and the query of a url ─────────────────────────────────
+
+fn query_pairs(url: Str) -> List[(Str, Str)] {
+    let text = url_query_text(url)
+    let mut out: List[(Str, Str)] = []
+    if text.is_empty() {
+        return out
+    }
+    for piece in text.split("&") {
+        if piece.is_empty() {
+            continue
+        }
+        let (raw_name, raw_value) = match piece.byte_index_of("=", 0) {
+            Some(i) => (piece.byte_slice(0, i), piece.byte_slice(i + 1, piece.byte_len()))
+            None => (piece, "")
+        }
+        match percent_decode(raw_name, plus_is_space: true) {
+            Ok(name) => {
+                match percent_decode(raw_value, plus_is_space: true) {
+                    Ok(value) => out.push((name, value))
+                    Err(_) => {}
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    out
+}
+
+fn cookie_in(value: Str, name: Str) -> Option[Str] {
+    for piece in value.split(";") {
+        let part = piece.trim()
+        match part.byte_index_of("=", 0) {
+            Some(i) => {
+                if part.byte_slice(0, i) == name {
+                    return Some(part.byte_slice(i + 1, part.byte_len()))
+                }
+            }
+            None => {}
+        }
+    }
+    None
+}
+
+fn body_json(body: Bytes) -> Result[JsonValue, JsonError] {
+    match body.to_str() {
+        Ok(text) => parse(text)
+        Err(why) => Err(JsonError { message: "the body is not UTF-8 text: {why}", path: "$" })
+    }
 }
 
 pub trait RequestOps {
-    /// A copy of the request with a new body
+    /// The path of `url` as sent: no scheme, host, query or fragment, and not decoded. An empty path is "/".
+    fn path(self) -> Str
+    /// A route parameter, decoded, or None. Only the router sets route parameters.
+    fn param(self, name: Str) -> Option[Str]
+    /// The first value of a query name, decoded (`+` is a space), or None. A pair with a bad escape is skipped.
+    fn query(self, name: Str) -> Option[Str]
+    /// Each value of a query name, in order
+    fn query_all(self, name: Str) -> List[Str]
+    /// The first header line of this name, or None. Same as `headers.get(name)`.
+    fn header(self, name: Str) -> Option[Str]
+    /// The value of the first cookie of exactly this name in the `Cookie` lines, not decoded
+    fn cookie(self, name: Str) -> Option[Str]
+    /// The body parsed as JSON; Err when the body is not UTF-8 or not JSON
+    fn json(self) -> Result[JsonValue, JsonError]
+    /// A copy of the request with a text body
     fn with_body(self, body: Str) -> Request
-    /// A copy of the request with an added header
+    /// A copy of the request with a body of any bytes
+    fn with_body_bytes(self, body: Bytes) -> Request
+    /// A copy of the request where each line of this name is replaced by one line
     fn with_header(self, name: Str, value: Str) -> Request
+    /// A copy of the request with one more header line
+    fn with_added_header(self, name: Str, value: Str) -> Request
+    /// A copy of the request with the pair encoded and added to the query of `url`
+    fn with_query(self, name: Str, value: Str) -> Request
+    /// A copy of the request with a route parameter set. It does not change `url`: use `with_query` for the query.
+    fn with_param(self, name: Str, value: Str) -> Request
     /// A copy of the request with a new timeout in milliseconds
     fn with_timeout(self, ms: Int) -> Request
 }
 
 impl RequestOps for Request {
+    fn path(self) -> Str {
+        url_path(self.url)
+    }
+
+    fn param(self, name: Str) -> Option[Str] {
+        for (n, v) in self.params {
+            if n == name {
+                return Some(v)
+            }
+        }
+        None
+    }
+
+    fn query(self, name: Str) -> Option[Str] {
+        for (n, v) in query_pairs(self.url) {
+            if n == name {
+                return Some(v)
+            }
+        }
+        None
+    }
+
+    fn query_all(self, name: Str) -> List[Str] {
+        let mut out: List[Str] = []
+        for (n, v) in query_pairs(self.url) {
+            if n == name {
+                out.push(v)
+            }
+        }
+        out
+    }
+
+    fn header(self, name: Str) -> Option[Str] {
+        first_line(self.headers, name)
+    }
+
+    fn cookie(self, name: Str) -> Option[Str] {
+        for (n, v) in self.headers.body.lines {
+            if names_equal(n, "Cookie") {
+                match cookie_in(v, name) {
+                    Some(found) => { return Some(found) }
+                    None => {}
+                }
+            }
+        }
+        None
+    }
+
+    fn json(self) -> Result[JsonValue, JsonError] {
+        body_json(self.body)
+    }
+
     fn with_body(self, body: Str) -> Request {
-        Request { method: self.method, url: self.url, body: body, headers: self.headers, param_names: self.param_names, param_values: self.param_values, timeout_ms: self.timeout_ms }
+        Request { body: Bytes.from_str(body), ..self }
+    }
+
+    fn with_body_bytes(self, body: Bytes) -> Request {
+        Request { body: body, ..self }
     }
 
     fn with_header(self, name: Str, value: Str) -> Request {
-        let mut hdrs: Map[Str, Str] = Map()
-        for (k, v) in self.headers { hdrs.insert(k, v) }
-        hdrs.insert(name, value)
-        Request { method: self.method, url: self.url, body: self.body, headers: hdrs, param_names: self.param_names, param_values: self.param_values, timeout_ms: self.timeout_ms }
+        Request { headers: with_line_set(self.headers, name, value), ..self }
+    }
+
+    fn with_added_header(self, name: Str, value: Str) -> Request {
+        Request { headers: with_line_added(self.headers, name, value), ..self }
+    }
+
+    fn with_query(self, name: Str, value: Str) -> Request {
+        let pair = "{percent_encode(name)}={percent_encode(value)}"
+        // The pair goes before a fragment, since a fragment ends the query.
+        let (head, frag) = match self.url.byte_index_of("#", 0) {
+            Some(i) => (self.url.byte_slice(0, i), self.url.byte_slice(i, self.url.byte_len()))
+            None => (self.url, "")
+        }
+        let sep = if head.ends_with("?") || head.ends_with("&") {
+            ""
+        } else if head.contains("?") {
+            "&"
+        } else {
+            "?"
+        }
+        Request { url: "{head}{sep}{pair}{frag}", ..self }
+    }
+
+    fn with_param(self, name: Str, value: Str) -> Request {
+        let mut params: List[(Str, Str)] = []
+        let mut set = false
+        for (n, v) in self.params {
+            if n == name {
+                if !set {
+                    params.push((name, value))
+                    set = true
+                }
+            } else {
+                params.push((n, v))
+            }
+        }
+        if !set {
+            params.push((name, value))
+        }
+        Request { params: params, ..self }
     }
 
     fn with_timeout(self, ms: Int) -> Request {
-        Request { method: self.method, url: self.url, body: self.body, headers: self.headers, param_names: self.param_names, param_values: self.param_values, timeout_ms: ms }
+        Request { timeout_ms: ms, ..self }
     }
 }
 
 pub trait ResponseOps {
-    /// The body parsed as JSON
-    fn json(self) -> Result[JsonValue, JsonError]
-    /// The value of a header, or None
+    /// The first header line of this name, or None. Same as `headers.get(name)`.
     fn header(self, name: Str) -> Option[Str]
+    /// The body parsed as JSON; Err when the body is not UTF-8 or not JSON
+    fn json(self) -> Result[JsonValue, JsonError]
     /// True when the status is 2xx
     fn is_ok(self) -> Bool
+    /// A copy of the response where each line of this name is replaced by one line
+    fn with_header(self, name: Str, value: Str) -> Response
+    /// A copy of the response with one more header line
+    fn with_added_header(self, name: Str, value: Str) -> Response
 }
 
 impl ResponseOps for Response {
-    fn json(self) -> Result[JsonValue, JsonError] {
-        parse(self.body)
+    fn header(self, name: Str) -> Option[Str] {
+        first_line(self.headers, name)
     }
 
-    fn header(self, name: Str) -> Option[Str] {
-        self.headers.get(name)
+    fn json(self) -> Result[JsonValue, JsonError] {
+        body_json(self.body)
     }
 
     fn is_ok(self) -> Bool {
         self.status >= 200 && self.status < 300
     }
+
+    fn with_header(self, name: Str, value: Str) -> Response {
+        Response { headers: with_line_set(self.headers, name, value), ..self }
+    }
+
+    fn with_added_header(self, name: Str, value: Str) -> Response {
+        Response { headers: with_line_added(self.headers, name, value), ..self }
+    }
 }
 
-/// Create an HTTP response with status code and body
-pub fn response_new(status: Int, body: Str) -> Response {
-    Response { status: status, body: body, headers: Map() }
+/// Create an HTTP response with a status code and a text body. It sets no header.
+pub fn Response.new(status: Int, body: Str) -> Response {
+    Response { status: status, body: Bytes.from_str(body) }
 }
 
-/// Create a 200 OK response
-pub fn response_ok(body: Str) -> Response {
-    Response { status: 200, body: body, headers: Map() }
+fn text_response(status: Int, body: Str) -> Response {
+    Response.new(status, body).with_header("Content-Type", "text/plain; charset=utf-8")
 }
 
-/// Create a 404 Not Found response
-pub fn response_not_found(msg: Str) -> Response {
-    Response { status: 404, body: msg, headers: Map() }
+/// Create a 200 OK response with Content-Type: text/plain; charset=utf-8
+pub fn Response.ok(body: Str) -> Response {
+    text_response(200, body)
 }
 
-/// Create a 400 Bad Request response
-pub fn response_bad_request(msg: Str) -> Response {
-    Response { status: 400, body: msg, headers: Map() }
+/// Create a 400 Bad Request response with Content-Type: text/plain; charset=utf-8
+pub fn Response.bad_request(msg: Str) -> Response {
+    text_response(400, msg)
 }
 
-/// Create a 500 Internal Server Error response
-pub fn response_internal_error(msg: Str) -> Response {
-    Response { status: 500, body: msg, headers: Map() }
+/// Create a 401 Unauthorized response with Content-Type: text/plain; charset=utf-8
+pub fn Response.unauthorized(msg: Str) -> Response {
+    text_response(401, msg)
 }
 
-/// Create a 200 OK response with Content-Type: application/json
-pub fn response_json(body: Str) -> Response {
-    let mut hdrs: Map[Str, Str] = Map()
-    hdrs.insert("Content-Type", "application/json")
-    Response { status: 200, body: body, headers: hdrs }
+/// Create a 404 Not Found response with Content-Type: text/plain; charset=utf-8
+pub fn Response.not_found(msg: Str) -> Response {
+    text_response(404, msg)
+}
+
+/// Create a 500 Internal Server Error response with Content-Type: text/plain; charset=utf-8
+pub fn Response.internal_error(msg: Str) -> Response {
+    text_response(500, msg)
+}
+
+/// Create a 200 OK response with the value encoded as JSON and Content-Type: application/json
+pub fn Response.json[T: Serialize](value: T) -> Response {
+    Response.new(200, encode(value)).with_header("Content-Type", "application/json")
 }
 
 /// Convert method to string

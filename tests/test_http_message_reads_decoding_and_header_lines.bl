@@ -1,0 +1,143 @@
+// What a Request and a Response hold and what a read gives (sections/04_effects.md 4.4.1).
+import std.http.{Request, Response, Headers, HeadersOps}
+
+test "reads give Option, and absent is None" {
+    let r = Request.new("GET", "https://x.dev/users/7?q=&flag&tag=a+b&tag=c%2Bd")
+        .with_param("id", "7")
+        .with_header("X-Trace", "t1")
+    assert_eq(r.param("id"), Some("7"))
+    assert_eq(r.param("q"), None)
+    assert_eq(r.query("id"), None)
+    assert_eq(r.query("q"), Some(""))
+    assert_eq(r.query("flag"), Some(""))
+    assert_eq(r.query("tag"), Some("a b"))
+    assert_eq(r.query_all("tag"), ["a b", "c+d"])
+    assert_eq(r.query_all("page"), [])
+    assert_eq(r.header("x-trace"), Some("t1"))
+    assert_eq(r.header("X-Other"), None)
+}
+
+test "path() is raw and has no query" {
+    assert_eq(Request.new("GET", "https://x.dev").path(), "/")
+    assert_eq(Request.new("GET", "https://x.dev/a/b?x=1#top").path(), "/a/b")
+    assert_eq(Request.new("GET", "/users/a%2Fb").path(), "/users/a%2Fb")
+    assert_eq(Request.new("GET", "/a?x=/b").path(), "/a")
+}
+
+test "a query pair with a bad escape is skipped" {
+    let r = Request.new("GET", "/x?q=%zz&n=1&p=a%FF&z=100%&nul=%00")
+    assert_eq(r.query("q"), None)
+    assert_eq(r.query("p"), None)
+    assert_eq(r.query("z"), None)
+    assert_eq(r.query("nul"), None)
+    assert_eq(r.query("n"), Some("1"))
+}
+
+test "a percent escape decodes once" {
+    let r = Request.new("GET", "/x?a=%2541&b=%41%c3%a9")
+    assert_eq(r.query("a"), Some("%41"))
+    assert_eq(r.query("b"), Some("A\u{e9}"))
+}
+
+test "with_param sets a route parameter" {
+    let r = Request.new("GET", "/users/7").with_param("id", "7")
+    assert_eq(r.param("id"), Some("7"))
+    assert_eq(r.with_param("id", "8").param("id"), Some("8"))
+    assert_eq(r.query("id"), None)
+    assert_eq(r.url, "/users/7")
+    assert_eq(Request.new("GET", "/users/7").param("id"), None)
+    assert_eq(Request { params: [("id", "9")], ..r }.param("id"), Some("9"))
+}
+
+test "with_query encodes and appends" {
+    let r = Request.new("GET", "https://x.dev/s").with_query("q", "a&b c")
+    assert_eq(r.url, "https://x.dev/s?q=a%26b%20c")
+    assert_eq(r.with_query("n", "1").url, "https://x.dev/s?q=a%26b%20c&n=1")
+    assert_eq(r.query("q"), Some("a&b c"))
+}
+
+test "with_query encodes the name and a plus sign" {
+    let r = Request.new("GET", "/s").with_query("a b", "1+1")
+    assert_eq(r.url, "/s?a%20b=1%2B1")
+    assert_eq(r.query("a b"), Some("1+1"))
+}
+
+test "header lines" {
+    let resp = Response.new(200, "ok")
+        .with_added_header("Set-Cookie", "a=1")
+        .with_added_header("set-cookie", "b=2")
+    assert_eq(resp.header("SET-COOKIE"), Some("a=1"))
+    assert_eq(resp.headers.get_all("Set-Cookie"), ["a=1", "b=2"])
+    assert_eq(resp.headers.entries(), [("Set-Cookie", "a=1"), ("set-cookie", "b=2")])
+
+    let one = resp.with_header("Set-Cookie", "c=3")
+    assert_eq(one.headers.get_all("set-cookie"), ["c=3"])
+}
+
+test "a header name compares without ASCII case only" {
+    let r = Request.new("GET", "/").with_header("X-\u{c9}", "1")
+    assert_eq(r.header("x-\u{e9}"), None)
+    assert_eq(r.header("X-\u{c9}"), Some("1"))
+}
+
+test "with_header on a request replaces every line of the name" {
+    let r = Request.new("GET", "/").with_added_header("A", "1").with_added_header("a", "2").with_header("A", "3")
+    assert_eq(r.headers.entries(), [("A", "3")])
+}
+
+test "cookie" {
+    let r = Request.new("GET", "/").with_header("Cookie", "xsid=9; sid=abc")
+    assert_eq(r.cookie("sid"), Some("abc"))
+    assert_eq(r.cookie("SID"), None)
+    assert_eq(r.cookie("x"), None)
+    let two = r.with_added_header("Cookie", "sid=def; t=%41")
+    assert_eq(two.cookie("sid"), Some("abc"))
+    assert_eq(two.cookie("t"), Some("%41"))
+}
+
+fn not_text() -> Bytes {
+    let mut b = Bytes.new()
+    b.push(255)
+    b.push(0)
+    b
+}
+
+test "a body that is not UTF-8" {
+    let r = Request.new("POST", "/upload").with_body_bytes(not_text())
+    assert_eq(r.body.len(), 2)
+    assert(r.body.to_str().is_err())
+    assert(r.json().is_err())
+    assert_eq(Request.new("POST", "/").with_body("\{\"a\":1\}").body.to_str().is_ok(), true)
+}
+
+test "json reads a body of JSON text" {
+    let r = Request.new("POST", "/").with_body("\{\"a\":1\}")
+    assert(r.json().is_ok())
+    assert(Request.new("POST", "/").with_body("not json").json().is_err())
+}
+
+test "the constructors" {
+    assert_eq(Response.new(200, "hi").headers.entries(), [])
+    assert_eq(Response.ok("hi").header("content-type"), Some("text/plain; charset=utf-8"))
+    assert_eq(Response.not_found("no user").status, 404)
+    let j = Response.json([1, 2])
+    assert_eq(j.header("Content-Type"), Some("application/json"))
+    assert_eq(j.body, Bytes.from_str("[1,2]"))
+}
+
+test "an empty Headers value has no line" {
+    assert_eq(Headers.new().entries(), [])
+    assert_eq(Headers {}.get("a"), None)
+}
+
+test "a Response literal leaves out the headers" {
+    let r = Response { status: 200, body: Bytes.from_str("x") }.with_header("Content-Type", "image/png")
+    assert_eq(r.header("content-type"), Some("image/png"))
+}
+
+test "path() cuts at the query and the fragment before it looks for a slash" {
+    assert_eq(Request.new("GET", "http://h?next=/a/b").path(), "/")
+    assert_eq(Request.new("GET", "https://h:8080?x=a/b#f").path(), "/")
+    assert_eq(Request.new("GET", "h.com?x=/y").path(), "/")
+    assert_eq(Request.new("GET", "http://h#frag/x").path(), "/")
+}

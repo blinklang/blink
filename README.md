@@ -176,9 +176,9 @@ Square brackets. No angle-bracket ambiguity. `T?` is shorthand for `Option[T]`.
 ### Effects and Handlers
 
 ```blink
-fn fetch_data(url: Str) -> Result[Str, NetError] ! Net.Connect, IO.Log {
+fn fetch_data(url: Str) -> Result[Response, NetError] ! Net.Connect, IO.Log {
     io.log("Fetching {url}")
-    net.get(url)?.body
+    net.get(url)
 }
 
 // Mock the network for testing
@@ -186,7 +186,7 @@ fn mock_net(responses: Map[Str, Str]) -> Handler[Net.Connect] {
     handler Net.Connect {
         fn request(req: Request) -> Result[Response, NetError] {
             match responses.get(req.url) {
-                Some(body) => Ok(Response { status: 200, body: body, headers: Map.new() })
+                Some(body) => Ok(Response.ok(body))
                 None => Err(NetError.ConnectionRefused("no mock for {req.url}"))
             }
         }
@@ -196,7 +196,7 @@ fn mock_net(responses: Map[Str, Str]) -> Handler[Net.Connect] {
 test "fetch with mock" {
     with mock_net(Map.of([("https://example.com", "ok")])) {
         let result = fetch_data("https://example.com")
-        assert_eq(result.unwrap(), "ok")
+        assert_eq(result.unwrap().body, Bytes.from_str("ok"))
     }
 }
 ```

@@ -1,0 +1,166 @@
+// The text rules of an HTTP url, shared by the std HTTP modules. The std.http facade does not
+// re-export this module, so none of it is public std API.
+
+fn hex_digit(c: Int) -> Int {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    -1
+}
+
+// Decode each `%XX` escape of `text` once. With `plus_is_space`, a `+` is a space. The Err holds
+// the bad text: a `%` that two hex digits do not follow, or an escape whose bytes are not a valid Str.
+pub fn percent_decode(text: Str, *, plus_is_space: Bool) -> Result[Str, Str] {
+    let n = text.byte_len()
+    let mut out = Bytes.new()
+    let mut i = 0
+    while i < n {
+        let c = text.byte_at(i).to_int()
+        if c == 37 {
+            let hi = if i + 1 < n { hex_digit(text.byte_at(i + 1).to_int()) } else { -1 }
+            let lo = if i + 2 < n { hex_digit(text.byte_at(i + 2).to_int()) } else { -1 }
+            if hi < 0 || lo < 0 {
+                let stop = if i + 3 < n { i + 3 } else { n }
+                return Err(text.byte_slice(i, stop))
+            }
+            out.push(hi * 16 + lo)
+            i = i + 3
+        } else if c == 43 && plus_is_space {
+            out.push(32)
+            i = i + 1
+        } else {
+            out.push(c)
+            i = i + 1
+        }
+    }
+    match out.to_str() {
+        Ok(s) => Ok(s)
+        Err(_) => Err(text)
+    }
+}
+
+fn cut_at(text: Str, mark: Str) -> Str {
+    match text.byte_index_of(mark, 0) {
+        Some(i) => text.byte_slice(0, i)
+        None => text
+    }
+}
+
+fn without_fragment(url: Str) -> Str {
+    cut_at(url, "#")
+}
+
+// The url from the path on: the scheme and the host are dropped.
+fn from_path(url: Str) -> Str {
+    if url.starts_with("/") {
+        return url
+    }
+    let rest = match url.byte_index_of("://", 0) {
+        Some(i) => url.byte_slice(i + 3, url.byte_len())
+        None => url
+    }
+    // The host ends at the first `/`, `?` or `#`: a `/` inside a query is not the path.
+    let n = rest.byte_len()
+    let mut i = 0
+    while i < n {
+        let c = rest.byte_at(i).to_int()
+        if c == 47 {
+            return rest.byte_slice(i, n)
+        }
+        if c == 63 || c == 35 {
+            return ""
+        }
+        i = i + 1
+    }
+    ""
+}
+
+// The path of a url as sent: no scheme, host, query or fragment, and not decoded. An empty path is "/".
+pub fn url_path(url: Str) -> Str {
+    let p = cut_at(cut_at(from_path(without_fragment(url)), "?"), "#")
+    if p.is_empty() { "/" } else { p }
+}
+
+// The text of the query of a url as sent (after the `?`, before any `#`), not decoded.
+pub fn url_query_text(url: Str) -> Str {
+    let tail = without_fragment(url)
+    match tail.byte_index_of("?", 0) {
+        Some(i) => tail.byte_slice(i + 1, tail.byte_len())
+        None => ""
+    }
+}
+
+fn is_token_byte(c: Int) -> Bool {
+    if c >= 48 && c <= 57 { return true }
+    if c >= 65 && c <= 90 { return true }
+    if c >= 97 && c <= 122 { return true }
+    // ! # $ % & ' * + - . ^ _ ` | ~
+    c == 33 || c == 35 || c == 36 || c == 37 || c == 38 || c == 39 || c == 42 || c == 43 || c == 45 || c == 46 || c == 94 || c == 95 || c == 96 || c == 124 || c == 126
+}
+
+fn control_name(c: Int) -> Str {
+    if c == 13 { return "CR" }
+    if c == 10 { return "LF" }
+    if c == 0 { return "NUL" }
+    let digits = "0123456789abcdef"
+    "0x{digits.byte_slice(c / 16, c / 16 + 1)}{digits.byte_slice(c % 16, c % 16 + 1)}"
+}
+
+fn is_token(text: Str) -> Bool {
+    let n = text.byte_len()
+    if n == 0 { return false }
+    let mut i = 0
+    while i < n {
+        if !is_token_byte(text.byte_at(i).to_int()) { return false }
+        i = i + 1
+    }
+    true
+}
+
+// The first control character of a value that is not a tab, or -1.
+fn first_control(text: Str) -> Int {
+    let n = text.byte_len()
+    let mut i = 0
+    while i < n {
+        let c = text.byte_at(i).to_int()
+        if (c < 32 && c != 9) || c == 127 { return c }
+        i = i + 1
+    }
+    -1
+}
+
+/// The send check of a header list (section 4.4.1): the first line that fails, as the text of its
+/// message, or None. The text names the header and never shows its value.
+pub fn header_lines_problem(lines: List[(Str, Str)]) -> Option[Str] {
+    for (name, value) in lines {
+        if name.is_empty() {
+            return Some("header `{name}`: the name is empty")
+        }
+        if !is_token(name) {
+            return Some("header `{name}`: the name holds a character that is not an HTTP token character")
+        }
+        let c = first_control(value)
+        if c >= 0 {
+            return Some("header `{name}`: the value holds a control character ({control_name(c)})")
+        }
+    }
+    None
+}
+
+pub fn method_problem(method: Str) -> Option[Str] {
+    if is_token(method) { None } else { Some("method `{method}`: the method is not an HTTP token") }
+}
+
+/// A url that holds a space or a control character.
+pub fn url_problem(url: Str) -> Option[Str] {
+    let n = url.byte_len()
+    let mut i = 0
+    while i < n {
+        let c = url.byte_at(i).to_int()
+        if c <= 32 || c == 127 {
+            return Some("the url holds a space or a control character")
+        }
+        i = i + 1
+    }
+    None
+}

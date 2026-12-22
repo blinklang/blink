@@ -1,5 +1,5 @@
-import std.http_types.{Request, Response, response_ok}
-import std.http_server.{server_new, server_get, server_post, req_path_param, match_route, parse_pattern, parse_request, format_response}
+import std.http_types.{Request, Response, RequestOps, HeadersOps}
+import std.http_server.{server_new, server_get, server_post, match_route, parse_pattern, parse_request, format_response}
 
 test "server construction" {
     let srv = server_new("127.0.0.1", 8080)
@@ -12,10 +12,10 @@ test "server construction" {
 test "route registration" {
     let mut srv = server_new("127.0.0.1", 8080)
     srv = server_get(srv, "/hello", fn(_req: Request) -> Response {
-        response_ok("hello world")
+        Response.ok("hello world")
     })
     srv = server_post(srv, "/echo", fn(req: Request) -> Response {
-        response_ok(req.body)
+        Response.ok(req.body.to_str().unwrap())
     })
     assert_eq(srv.routes.len(), 2)
 
@@ -31,23 +31,23 @@ test "route registration" {
 test "handler dispatch" {
     let mut srv = server_new("127.0.0.1", 8080)
     srv = server_get(srv, "/hello", fn(_req: Request) -> Response {
-        response_ok("hello from handler")
+        Response.ok("hello from handler")
     })
 
     let route = srv.routes.get(0).unwrap()
     let req = Request.new("GET", "/hello")
     let resp = (route.callback)(req)
     assert_eq(resp.status, 200)
-    assert_eq(resp.body, "hello from handler")
+    assert_eq(resp.body.to_str().unwrap(), "hello from handler")
 }
 
 test "route matching" {
     let mut srv = server_new("127.0.0.1", 8080)
-    srv = server_get(srv, "/hello", fn(_req: Request) -> Response { response_ok("hello") })
-    srv = server_post(srv, "/data", fn(_req: Request) -> Response { response_ok("data") })
+    srv = server_get(srv, "/hello", fn(_req: Request) -> Response { Response.ok("hello") })
+    srv = server_post(srv, "/data", fn(_req: Request) -> Response { Response.ok("data") })
     srv = server_get(srv, "/users/:id", fn(req: Request) -> Response {
-        let id = req_path_param(req, "id")
-        response_ok("user: {id}")
+        let id = req.param("id") ?? ""
+        Response.ok("user: {id}")
     })
 
     let r1 = match_route(srv, "GET", "/hello")
@@ -59,9 +59,7 @@ test "route matching" {
     let r3 = match_route(srv, "GET", "/users/42")
     assert(r3.index >= 0)
     if r3.index >= 0 {
-        assert_eq(r3.param_names.len(), 1)
-        assert_eq(r3.param_names.get(0).unwrap(), "id")
-        assert_eq(r3.param_values.get(0).unwrap(), "42")
+        assert_eq(r3.params, [("id", "42")])
     }
 
     let r4 = match_route(srv, "DELETE", "/hello")
@@ -71,23 +69,20 @@ test "route matching" {
 test "match result params populated on request" {
     let mut srv = server_new("127.0.0.1", 8080)
     srv = server_get(srv, "/users/:id/posts/:post_id", fn(req: Request) -> Response {
-        let uid = req_path_param(req, "id")
-        let pid = req_path_param(req, "post_id")
-        response_ok("{uid}:{pid}")
+        let uid = (req.param("id") ?? "")
+        let pid = (req.param("post_id") ?? "")
+        Response.ok("{uid}:{pid}")
     })
 
     let result = match_route(srv, "GET", "/users/7/posts/99")
     assert(result.index >= 0)
-    assert_eq(result.param_names.get(0).unwrap(), "id")
-    assert_eq(result.param_values.get(0).unwrap(), "7")
-    assert_eq(result.param_names.get(1).unwrap(), "post_id")
-    assert_eq(result.param_values.get(1).unwrap(), "99")
+    assert_eq(result.params, [("id", "7"), ("post_id", "99")])
 
     let base = Request.new("GET", "/users/7/posts/99")
-    let req = Request { method: base.method, url: base.url, body: base.body, headers: base.headers, param_names: result.param_names, param_values: result.param_values, timeout_ms: base.timeout_ms }
+    let req = Request { params: result.params, ..base }
     let route = srv.routes.get(result.index).unwrap()
     let resp = (route.callback)(req)
-    assert_eq(resp.body, "7:99")
+    assert_eq(resp.body.to_str().unwrap(), "7:99")
 }
 
 test "parse_pattern splits segments correctly" {
@@ -104,16 +99,16 @@ test "parse_pattern splits segments correctly" {
 test "route stores pre-split segments" {
     let mut srv = server_new("127.0.0.1", 8080)
     srv = server_get(srv, "/users/:id", fn(_req: Request) -> Response {
-        response_ok("ok")
+        Response.ok("ok")
     })
     let route = srv.routes.get(0).unwrap()
     assert_eq(route.segments.len(), 2)
     assert_eq(route.pattern, "/users/:id")
 }
 
-test "req_path_param returns empty for missing param" {
+test "param gives None for a missing param" {
     let req = Request.new("GET", "/test")
-    assert_eq(req_path_param(req, "nope"), "")
+    assert_eq(req.param("nope"), None)
 }
 
 // A server holds its handlers' rows in a row slot (sections/04_effects.md §4.15.5), so a
@@ -121,7 +116,7 @@ test "req_path_param returns empty for missing param" {
 test "a route handler with effects is added to the server" {
     let srv = server_get(server_new("127.0.0.1", 8080), "/log", fn(_req: Request) -> Response {
         io.println("got request")
-        response_ok("ok")
+        Response.ok("ok")
     })
     assert_eq(match_route(srv, "GET", "/log").index, 0)
 }
@@ -130,8 +125,8 @@ test "a route handler with effects is added to the server" {
 // does not see that route.
 test "a server made before a route is added does not see the route" {
     let s0 = server_new("127.0.0.1", 8080)
-    let s1 = server_get(s0, "/a", fn(_req: Request) -> Response { response_ok("a") })
-    let s2 = server_post(s1, "/b", fn(_req: Request) -> Response { response_ok("b") })
+    let s1 = server_get(s0, "/a", fn(_req: Request) -> Response { Response.ok("a") })
+    let s2 = server_post(s1, "/b", fn(_req: Request) -> Response { Response.ok("b") })
     assert_eq(s0.routes.len(), 0)
     assert_eq(s1.routes.len(), 1)
     assert_eq(s2.routes.len(), 2)
@@ -140,15 +135,108 @@ test "a server made before a route is added does not see the route" {
 }
 
 test "http parsing" {
-    let raw = "GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    let raw = Bytes.from_str("GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n")
     let req = parse_request(raw)
     assert_eq(req.method, "GET")
     assert_eq(req.url, "/hello")
+    assert_eq(req.body.len(), 0)
+}
+
+test "a parsed request keeps every header line in order and with its spelling" {
+    let raw = Bytes.from_str("POST /x HTTP/1.1\r\nHost: h\r\nX-Id: 1\r\ncookie: a=1\r\nx-id:  2\r\n\r\nbody")
+    let req = parse_request(raw)
+    assert_eq(req.headers.entries(), [("Host", "h"), ("X-Id", "1"), ("cookie", "a=1"), ("x-id", "2")])
+    assert_eq(req.header("X-ID"), Some("1"))
+    assert_eq(req.headers.get_all("x-id"), ["1", "2"])
+    assert_eq(req.cookie("a"), Some("1"))
+    assert_eq(req.body.to_str().unwrap(), "body")
+}
+
+test "a parsed request body keeps bytes that are not UTF-8" {
+    let mut raw = Bytes.from_str("POST /x HTTP/1.1\r\nContent-Length: 2\r\n\r\n")
+    raw.push(255)
+    raw.push(0)
+    let req = parse_request(raw)
+    assert_eq(req.body.len(), 2)
+    assert_eq(req.body.get(0), Some(255))
+}
+
+fn text_of(b: Bytes) -> Str {
+    b.to_str().unwrap()
 }
 
 test "response formatting" {
-    let resp = response_ok("hello")
-    let text = format_response(resp)
+    let resp = Response.ok("hello")
+    let text = text_of(format_response(resp))
     assert(text.contains("200"))
     assert(text.contains("hello"))
+}
+
+test "response formatting sends every header line and the real body length" {
+    let resp = Response.new(200, "h\u{e9}llo")
+        .with_added_header("Set-Cookie", "a=1")
+        .with_added_header("Set-Cookie", "b=2")
+        .with_header("X-Custom", "v")
+    let text = text_of(format_response(resp))
+    assert(text.starts_with("HTTP/1.1 200 OK\r\n"))
+    assert(text.contains("\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nX-Custom: v\r\n"))
+    assert(text.contains("\r\nContent-Length: 6\r\n"))
+    assert(text.ends_with("\r\n\r\nh\u{e9}llo"))
+}
+
+test "a response body that is not UTF-8 goes out as it is" {
+    let mut b = Bytes.new()
+    b.push(255)
+    let out = format_response(Response { status: 200, body: b })
+    assert_eq(out.get(out.len() - 1), Some(255))
+}
+
+fn ok_cb(_req: Request) -> Response {
+    Response.ok("x")
+}
+
+test "the router matches the path and never the query" {
+    let srv = server_get(server_new("127.0.0.1", 8080), "/users/:id", ok_cb)
+    let m = match_route(srv, "GET", "/users/7")
+    assert_eq(m.params, [("id", "7")])
+}
+
+test "the router splits at slash and then decodes each segment" {
+    let srv = server_get(server_new("127.0.0.1", 8080), "/users/:id", ok_cb)
+    assert_eq(match_route(srv, "GET", "/users/a%2Fb").params, [("id", "a/b")])
+    assert_eq(match_route(srv, "GET", "/users/a+b").params, [("id", "a+b")])
+    assert_eq(match_route(srv, "GET", "/users/a%20b").params, [("id", "a b")])
+    assert_eq(match_route(srv, "GET", "/users/%2541").params, [("id", "%41")])
+}
+
+test "a literal segment compares with the decoded segment" {
+    let srv = server_get(server_new("127.0.0.1", 8080), "/health", ok_cb)
+    assert_eq(match_route(srv, "GET", "/he%61lth").index, 0)
+    assert_eq(match_route(srv, "GET", "/health%2Fx").index, -1)
+}
+
+test "a trailing star takes the decoded rest of the path" {
+    let srv = server_get(server_new("127.0.0.1", 8080), "/static/*", ok_cb)
+    assert_eq(match_route(srv, "GET", "/static/css/a%20b.css").params, [("*", "css/a b.css")])
+    assert_eq(match_route(srv, "GET", "/static/a").params, [("*", "a")])
+    assert_eq(match_route(srv, "GET", "/other/a").index, -1)
+}
+
+test "a segment with a bad escape matches no route" {
+    let srv = server_get(server_new("127.0.0.1", 8080), "/users/:id", ok_cb)
+    assert_eq(match_route(srv, "GET", "/users/%zz").index, -1)
+    assert_eq(match_route(srv, "GET", "/users/%FF").index, -1)
+}
+
+test "a request that carries a query reaches the route of its path" {
+    let srv = server_get(server_new("127.0.0.1", 8080), "/users/:id", ok_cb)
+    let req = Request.new("GET", "/users/7?q=1")
+    assert_eq(match_route(srv, "GET", req.path()).params, [("id", "7")])
+    assert_eq(req.query("q"), Some("1"))
+}
+
+test "a pattern with a parameter name twice panics when the route is registered" {
+    assert_panics(matching: "route \"/a/:id/b/:id\" has two parameters named \"id\"") {
+        let _ = server_get(server_new("127.0.0.1", 8080), "/a/:id/b/:id", ok_cb)
+    }
 }

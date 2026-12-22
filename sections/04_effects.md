@@ -908,7 +908,7 @@ effect Net {
 
 **Handler implementors implement `request()` only.** The verb methods are derived operations (§4.7.1): each one builds a `Request` and calls `net.request`. When a handler omits a verb, the verb's body runs and its `net.request` call reaches that same handler. A handler can also implement a verb directly (e.g., for caching GET responses) and omit `request`; the omitted `request` then goes to the enclosing handler.
 
-```blink pending
+```blink
 import std.http.{NetError, Request, Response}
 
 // Minimal mock — one method covers all HTTP verbs
@@ -994,7 +994,7 @@ fn png(data: Bytes) -> Response {
 
 Simple cases stay simple. Complex cases use the builder:
 
-```blink pending
+```blink
 import std.http.{NetError, Request, Response}
 
 fn list_users() -> Result[Response, NetError] ! Net.Connect {
@@ -1016,7 +1016,7 @@ fn add_user(user_json: Str) -> Result[Response, NetError] ! Net.Connect {
 
 **Reads give an `Option`.** `param`, `query` and `header` give `Some(value)` when the message has the item and `None` when it does not. No read panics. A name with no value (`?q`) and a name with an empty value (`?q=`) both give `Some("")`. `param` reads route parameters only, and `query` reads the query string only:
 
-```blink pending
+```blink
 import std.http.{Request}
 
 test "reads give Option, and absent is None" {
@@ -1040,7 +1040,7 @@ In a handler that the server runs, `r.query("x") == None` means only that the qu
 
 **`path()` and `url`.** `url` holds the text as it was sent. `path()` is a method that reads the path from `url` at each call. It gives no scheme, host, query or fragment, and it does not decode. An empty path gives `"/"`:
 
-```blink pending
+```blink
 import std.http.{Request}
 
 test "path() is raw and has no query" {
@@ -1052,7 +1052,7 @@ test "path() is raw and has no query" {
 
 **Decoding.** `param`, `query` and `query_all` give decoded text: each `%XX` escape decodes once, and in a query `+` is a space. A bad escape is a `%` that two hex digits do not follow (`%zz`, `100%`), or an escape whose bytes are not a valid `Str` (`%FF`, `%00`). On a request that a program builds, a query pair with a bad escape is skipped, so the read gives `None`. The server answers 400 to such a request before a handler runs (§4.4.2):
 
-```blink pending
+```blink
 import std.http.{Request}
 
 test "a query pair with a bad escape is skipped" {
@@ -1065,7 +1065,7 @@ test "a query pair with a bad escape is skipped" {
 
 **Route parameters.** The router fills `params` (§4.4.2). A request that no router matched has no parameters, so `param` gives `None`. `with_param(name, value)` sets a route parameter, for a test of a route handler: it replaces a parameter of that name, or adds one. It does not change `url`. To add a value to the query string, use `with_query`:
 
-```blink pending
+```blink
 import std.http.{Request}
 
 test "with_param sets a route parameter" {
@@ -1080,7 +1080,7 @@ test "with_param sets a route parameter" {
 
 **Query values.** `with_query(name, value)` encodes the name and the value, and appends the pair to `url` after a `?` or an `&`. It encodes a space as `%20`:
 
-```blink pending
+```blink
 import std.http.{Request}
 
 test "with_query encodes and appends" {
@@ -1093,7 +1093,7 @@ test "with_query encodes and appends" {
 
 **Header lines.** `headers` keeps each line in order, with the name as it was written or received. Header names compare without ASCII case. `header(name)` and `headers.get(name)` give the first line of that name; lines are never joined. `headers.get_all(name)` gives each value of the name, in order, and `headers.entries()` gives each line. `with_header` replaces all lines of the name, and `with_added_header` adds a line. `Headers` has no method that changes it. This spec writes `r.header(name)` for one value:
 
-```blink pending
+```blink
 import std.http.{Response}
 
 test "header lines" {
@@ -1111,7 +1111,7 @@ test "header lines" {
 
 **Cookies.** `cookie(name)` reads the `Cookie` lines of a request. It gives the value of the first cookie with exactly that name, from all `Cookie` lines in order. Cookie names compare with case, and the value is not decoded. There is no other cookie method: a response sets a cookie with `with_added_header("Set-Cookie", ...)`:
 
-```blink pending
+```blink
 import std.http.{Request}
 
 test "cookie" {
@@ -1141,7 +1141,7 @@ test "a body that is not UTF-8" {
 
 Pattern matching on a response is natural. The type of the matched value decides what `Response` names in the pattern (§3.5 *Brace patterns*), so this file needs no import:
 
-```blink pending
+```blink
 fn page(url: Str) -> Result[Str, Str] ! Net.Connect {
     match net.get(url) {
         Ok(Response { status: 200, body, .. }) => match body.to_str() {
@@ -1167,7 +1167,7 @@ pub fn Response.internal_error(msg: Str) -> Response                  // 500
 pub fn Response.json[T: Serialize](value: T) -> Response              // 200
 ```
 
-```blink pending
+```blink
 import std.http.{Response}
 
 test "the constructors" {
@@ -1184,7 +1184,7 @@ test "the constructors" {
 
 **The send check.** `with_header` and `with_added_header` take any `Str` and cannot fail. The check runs when a message is sent, before its first byte. A header line fails when its name is empty or is not an HTTP token, or when its value holds a control character other than tab (CR, LF and NUL are such characters). The check does not remove or change a line. Its message names the header and never shows the value. On the client, a bad header line or a method that is not an HTTP token gives `Err(NetError.InvalidRequest(msg))`, and a `url` with a space or a control character gives `Err(NetError.InvalidUrl(msg))`. No byte goes out in either case:
 
-```blink pending
+```blink
 import std.http.{NetError, Request}
 
 fn me(token: Str) -> Str ! Net.Connect {
@@ -1279,7 +1279,7 @@ fn no_trust() -> Handler[Net.Connect] {
 
 The three traits are not sealed (compare §3.2 *Trait Summary*). A program can implement them for its own type. An impl of `RequestOps` gives every method of the trait:
 
-```blink pending
+```blink
 import std.http.{Request, RequestOps}
 import std.json.{JsonError, JsonValue}
 
@@ -1347,7 +1347,7 @@ fn build(url: Str) -> Str {
 }
 ```
 
-```blink pending
+```blink
 import std.http.{Request}
 
 fn answer(r: Request) -> Response {             // error[ImportNotSelected]: help: add `Response` to the import list of `std.http`
@@ -1357,7 +1357,7 @@ fn answer(r: Request) -> Response {             // error[ImportNotSelected]: hel
 
 **One type for client and server.** A route handler (§4.4.2) gets the same `Request` that a client sends, and returns the same `Response` that a client receives. So a test can send client calls to a route handler with no server and no conversion:
 
-```blink pending
+```blink
 import std.http.{NetError, Request, Response}
 
 fn in_process(h: fn(Request) -> Response) -> Handler[Net.Connect] {
@@ -1425,7 +1425,7 @@ type TlsFailure {
 
 **HTTPS.** `net.get` and the other request operations take an `https://` URL with no other change. The request checks the server certificate with the default settings of §4.4.6 *TLS stream sockets*: the system trust store, the name in the URL, TLS 1.2 or later. A failure is `Err(NetError.TlsError(kind, msg))`. A request has no TLS settings of its own in v1; a program that needs its own trust roots, a client certificate or a different check makes the connection with `tls_connect`.
 
-```blink pending
+```blink
 import std.net.{NetError, TlsFailure}
 
 fn fetch(url: Str) -> Result[Bytes, Str] ! Net.Connect {
@@ -1570,7 +1570,7 @@ server.get("/a/:id/b/:id", handle_pair)    // panic: route "/a/:id/b/:id" has tw
 
 The server runs the send check of §4.4.1 on each response before its first byte. When a line of the handler's `Response` fails, the error handler runs with `ServerError.Internal(msg)`, and the server sends its response. If that response fails the check too, the server sends the plain-text 500 of the default error handler. `msg` names the header and never shows its value. A received value can pass the received-header rule and still fail the send check, for example a value with the control character `0x01`. A handler that copies such a value into its response gets this error:
 
-```blink pending
+```blink
 import std.http.{Request, Response}
 
 fn trace(req: Request) -> Response {
@@ -1591,7 +1591,7 @@ fn trace(req: Request) -> Response {
 
 **Framing lines.** The sender writes `Content-Length` and `Transfer-Encoding` from the real body, for a request and for a response, and ignores the lines of those two names in `headers`. This is the one exception to the rule that the send check does not remove a line. A response that has no body by rule, which is a response to a `HEAD` request or a 304, is the exception to the exception: the server sends the handler's `Content-Length` line. If the handler gives none, the server sends no `Content-Length` line, and does not write `0`. A 204 has no `Content-Length` line:
 
-```blink pending
+```blink
 import std.http.{Request, Response}
 
 fn report(req: Request) -> Response {
@@ -6778,7 +6778,7 @@ The compiler desugars the above as if `write` and `admin` were defined with `def
 
 **Derived operations.** A call to an operation goes to the innermost handler of its effect. If that handler implements the operation, its body answers. If the handler omits a derived operation, the body from the effect declaration runs at the call site, with the same handlers in force. The calls that this body makes through the effect's handle therefore reach the same innermost handler. The body does not run as an operation of that handler, so the rule that a handler does not handle its own operations (below) does not apply to it. Only an omitted primitive operation forwards to the enclosing handler.
 
-```blink pending
+```blink
 import std.http.{NetError, Request, Response}
 
 fn mock_net(responses: Map[Str, Str]) -> Handler[Net.Connect] {
