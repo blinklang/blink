@@ -6427,13 +6427,6 @@ fn cmd_test(_p: ArgParser, a: Args) ! Lex.Tokenize, Parse, Parse.Build, Diag.Rep
         fi = fi + 1
     }
 
-    let sem = channel.new[Int](buffer: num_workers)
-    let mut ti = 0
-    while ti < num_workers {
-        sem.send(1)
-        ti = ti + 1
-    }
-
     let dot_ch = channel.new[Int](buffer: 1)
     dot_ch.send(0)
 
@@ -6471,99 +6464,121 @@ fn cmd_test(_p: ArgParser, a: Args) ! Lex.Tokenize, Parse, Parse.Build, Diag.Rep
     }
     let mut finished = 0
 
+    // A worker takes the next file from `queue`, so a run holds num_workers tasks and not one
+    // that waits for a place for each file. A negative index ends a worker.
+    let queue = channel.new[Int](buffer: file_count + num_workers)
+    let mut qi = 0
+    while qi < file_count {
+        if prepass.get(qi).unwrap().len() == 0 {
+            queue.send(qi)
+        }
+        qi = qi + 1
+    }
+    let mut qw = 0
+    while qw < num_workers {
+        queue.send(-1)
+        qw = qw + 1
+    }
+    let prepass_all = prepass
+    let build_args_all = build_args
+    let run_args_all = run_args
+    let output_bins_all = output_bins
+    let test_files_all = test_files
+
     async.scope {
         let mut si = 0
         while si < file_count {
-            if prepass.get(si).unwrap().len() > 0 {
+            if prepass_all.get(si).unwrap().len() > 0 {
                 // A file the front end rejects did not build, so it gets the mark of one.
                 if dots {
                     test_progress_mark(dot_ch, "{esc}[31mE{esc}[0m")
                 }
-                si = si + 1
-                continue
             }
-            let idx = si
-            let bcmd = build_args.get(si).unwrap()
-            let rcmd = run_args.get(si).unwrap()
-            let bin_path = output_bins.get(si).unwrap()
-            let done_mark = "{run_dir}/{si}.done"
-            let forced = if test_files.get(si).unwrap() == fault_file { fault_mode } else { "" }
+            si = si + 1
+        }
+        let mut wi = 0
+        while wi < num_workers {
             async.spawn(fn() {
-                sem.recv()
-                let built = match process.spawn("/usr/bin/env", bcmd) {
-                    Ok(child) => process.wait(child)
-                    Err(e) => Err(e)
-                }
-                let mut build_diags: List[Str] = []
-                match built {
-                    Ok(r) => {
-                        if !r.success() || !build_fs.path_exists(bin_path) {
-                            build_diags = test_build_diagnostics(json, r.out, r.err_out)
-                        } else {
-                            // The pre-pass printed the warnings of a built file, so of the
-                            // worker's stderr only the trace lines that the run asked for go on.
-                            for line in r.err_out.split("\n") {
-                                if line.starts_with("[trace:blink.") {
-                                    io.eprintln(line)
+                while true {
+                    let idx = queue.recv() ?? -1
+                    if idx < 0 { break }
+                    let bcmd = build_args_all.get(idx).unwrap()
+                    let rcmd = run_args_all.get(idx).unwrap()
+                    let bin_path = output_bins_all.get(idx).unwrap()
+                    let done_mark = "{run_dir}/{idx}.done"
+                    let forced = if test_files_all.get(idx).unwrap() == fault_file { fault_mode } else { "" }
+                    let built = match process.spawn("/usr/bin/env", bcmd) {
+                        Ok(child) => process.wait(child)
+                        Err(e) => Err(e)
+                    }
+                    let mut build_diags: List[Str] = []
+                    match built {
+                        Ok(r) => {
+                            if !r.success() || !build_fs.path_exists(bin_path) {
+                                build_diags = test_build_diagnostics(json, r.out, r.err_out)
+                            } else {
+                                // The pre-pass printed the warnings of a built file, so of the
+                                // worker's stderr only the trace lines that the run asked for go on.
+                                for line in r.err_out.split("\n") {
+                                    if line.starts_with("[trace:blink.") {
+                                        io.eprintln(line)
+                                    }
                                 }
                             }
                         }
+                        Err(e) => {
+                            build_diags = test_build_diagnostics(json, "", "could not start the test build: {e}")
+                        }
                     }
-                    Err(e) => {
-                        build_diags = test_build_diagnostics(json, "", "could not start the test build: {e}")
+                    if build_diags.len() > 0 {
+                        results.send(TestFileResult { idx: idx, diagnostics: build_diags, end: None, fault: None, duration_ms: 0, out: "", err_out: "" })
+                        if dots {
+                            test_progress_mark(dot_ch, "{esc}[31mE{esc}[0m")
+                        }
+                        write_test_mark(done_mark, forced == "mark")
+                        continue
                     }
-                }
-                if build_diags.len() > 0 {
-                    results.send(TestFileResult { idx: idx, diagnostics: build_diags, end: None, fault: None, duration_ms: 0, out: "", err_out: "" })
-                    if dots {
-                        test_progress_mark(dot_ch, "{esc}[31mE{esc}[0m")
+                    // A test reads the null device, never the terminal that started the runner
+                    // (spec: blink test). The shell sets that up itself because a runner linked
+                    // against an older runtime hands its children its own input.
+                    let scratch = test_scratch_dir(idx)
+                    remove_test_scratch(scratch)
+                    let mut targv = ["-c", "BLINK_TEST_SCRATCH_DIR=\"$1\"; export BLINK_TEST_SCRATCH_DIR; shift; exec \"$0\" \"$@\" < /dev/null", bin_path, scratch]
+                    for arg in rcmd { targv.push(arg) }
+                    let t0 = time.read().to_unix_ms()
+                    let mut result = TestFileResult { idx: idx, diagnostics: [], end: None, fault: None, duration_ms: 0, out: "", err_out: "" }
+                    let program = if forced == "start" { "{run_dir}/{idx}.no-such-program" } else { "/bin/sh" }
+                    match process.spawn(program, targv, limits: limits) {
+                        Ok(child) => {
+                            let waited = match process.wait(child) {
+                                Ok(rr) => if forced == "wait" { Err(ProcessError { op: ProcessOp.Wait, cmd: program, code: Errno.Errno(10) }) } else { Ok(rr) }
+                                Err(e) => Err(e)
+                            }
+                            match waited {
+                                Ok(rr) => {
+                                    result = TestFileResult { end: Some(rr.end), duration_ms: time.read().to_unix_ms() - t0, out: rr.out, err_out: rr.err_out, ..result }
+                                }
+                                Err(e) => {
+                                    result = TestFileResult { fault: Some(test_binary_did_not_run(json, "wait for", "{e}")), duration_ms: time.read().to_unix_ms() - t0, ..result }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            result = TestFileResult { fault: Some(test_binary_did_not_run(json, "start", "{e}")), duration_ms: time.read().to_unix_ms() - t0, ..result }
+                        }
                     }
-                    sem.send(1)
+                    remove_test_scratch(scratch)
+                    if forced == "lost" {
+                        write_test_mark("{run_dir}/{idx}.lost", false)
+                        continue
+                    }
+                    results.send(result)
+                    // The last act of the task: once the mark is there, the result is in the channel.
                     write_test_mark(done_mark, forced == "mark")
-                    return 0
                 }
-                // A test reads the null device, never the terminal that started the runner
-                // (spec: blink test). The shell sets that up itself because a runner linked
-                // against an older runtime hands its children its own input.
-                let scratch = test_scratch_dir(idx)
-                remove_test_scratch(scratch)
-                let mut targv = ["-c", "BLINK_TEST_SCRATCH_DIR=\"$1\"; export BLINK_TEST_SCRATCH_DIR; shift; exec \"$0\" \"$@\" < /dev/null", bin_path, scratch]
-                for arg in rcmd { targv.push(arg) }
-                let t0 = time.read().to_unix_ms()
-                let mut result = TestFileResult { idx: idx, diagnostics: [], end: None, fault: None, duration_ms: 0, out: "", err_out: "" }
-                let program = if forced == "start" { "{run_dir}/{idx}.no-such-program" } else { "/bin/sh" }
-                match process.spawn(program, targv, limits: limits) {
-                    Ok(child) => {
-                        let waited = match process.wait(child) {
-                            Ok(rr) => if forced == "wait" { Err(ProcessError { op: ProcessOp.Wait, cmd: program, code: Errno.Errno(10) }) } else { Ok(rr) }
-                            Err(e) => Err(e)
-                        }
-                        match waited {
-                            Ok(rr) => {
-                                result = TestFileResult { end: Some(rr.end), duration_ms: time.read().to_unix_ms() - t0, out: rr.out, err_out: rr.err_out, ..result }
-                            }
-                            Err(e) => {
-                                result = TestFileResult { fault: Some(test_binary_did_not_run(json, "wait for", "{e}")), duration_ms: time.read().to_unix_ms() - t0, ..result }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        result = TestFileResult { fault: Some(test_binary_did_not_run(json, "start", "{e}")), duration_ms: time.read().to_unix_ms() - t0, ..result }
-                    }
-                }
-                remove_test_scratch(scratch)
-                if forced == "lost" {
-                    sem.send(1)
-                    write_test_mark("{run_dir}/{idx}.lost", false)
-                    return 0
-                }
-                results.send(result)
-                sem.send(1)
-                // The last act of the task: once the mark is there, the result is in the channel.
-                write_test_mark(done_mark, forced == "mark")
                 0
             })
-            si = si + 1
+            wi = wi + 1
         }
 
         // Only this task writes stdout, so no two lines can tear. It tails each report as the

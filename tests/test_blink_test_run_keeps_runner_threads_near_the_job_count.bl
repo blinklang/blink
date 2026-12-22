@@ -1,0 +1,33 @@
+// `blink test --parallel N` over many files must not hold a thread for each file that waits for
+// a job place: the runner starts N worker tasks that take the next file in turn. The peak thread
+// count of the runner process is read from /proc while it runs.
+// The runner under the gate is built by the pinned gen0 and has its runtime, so this test bites
+// only with a regen'd runner (ci-release) or after the next re-pin. BLINK_RUNNER_UNDER_TEST names
+// a runner binary other than the one that builds the test files.
+// Fixture basenames must be unique per worker: `blink test` writes each binary to build/<basename>.
+
+import compile_test_helpers
+
+fn peak_threads(scratch: Str) -> Str ! Process.Spawn {
+    let script = "B=build/blink; [ -x build/gen1/bin/blink ] && B=build/gen1/bin/blink; R=$\{BLINK_RUNNER_UNDER_TEST:-$B}; BLINK_BIN=$B $R test --quiet --parallel 4 {scratch} > {scratch}.out 2>&1 &\npid=$!\npeak=0\nwhile kill -0 $pid 2>/dev/null; do\n  n=$(ls /proc/$pid/task 2>/dev/null | wc -l)\n  [ \"$n\" -gt \"$peak\" ] && peak=$n\n  sleep 0.02\ndone\nwait $pid\necho \"exit=$? peak=$peak\"\ntail -n 1 {scratch}.out"
+    let r = process.run("sh", ["-c", script]).unwrap()
+    r.out
+}
+
+test "blink test over many files keeps its thread count near the job count" {
+    let scratch = "{compile_test_helpers.scratch_root()}/_test_runner_threads_{env.pid()}"
+    process.run("sh", ["-c", "rm -rf {scratch}; mkdir -p {scratch}"])?
+    let mut gi = 0
+    while gi < 120 {
+        fs.write("{scratch}/runner_threads_file_{gi}_{env.pid()}.bl", "test \"t{gi}\" \{\n    time.sleep(Duration.ms(50))\n    assert({gi} + {env.pid()} > 0)\n}\n").unwrap()
+        gi = gi + 1
+    }
+    let out = peak_threads(scratch)
+    process.run("sh", ["-c", "rm -rf {scratch} {scratch}.out"])?
+    assert(out.contains("exit=0"), "expected the run to pass; {out}")
+    assert(out.contains("120 passed, 0 failed (of 120)"), "expected every file to run; {out}")
+    let at = out.byte_index_of("peak=", 0) ?? -1
+    let rest = out.byte_slice(at + 5, out.byte_len())
+    let peak = rest.split("\n").get(0).unwrap().trim().parse_int().unwrap()
+    assert(peak < 100, "the runner held {peak} threads for 120 files with --parallel 4; {out}")
+}
