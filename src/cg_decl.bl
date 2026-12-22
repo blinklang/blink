@@ -1580,9 +1580,9 @@ pub fn cg_decl_emit_epilogue(header_guard: Str) ! State {
 // The vtable each slot points at is written first, because the vector names it by value and
 // C must have read the typedef by then. A vector that dropped a field would put every later
 // field at a different offset, which the archive reads as the field it expected.
-pub fn cg_decl_emit_ev(ev_storage: Str) ! State, Diag.Report {
+pub fn cg_decl_emit_ev(ev_storage: Str, std_archive: Bool) ! State, Diag.Report {
     let defines_default = ev_storage != "extern "
-    let slots = emit_ev_vtables(defines_default)
+    let slots = emit_ev_vtables(defines_default, std_archive)
     if !slots.ok { return }
     print_ev(td_guard_name(c_ev_type_name()), slots.vtables, slots.fields, ev_storage)
     if defines_default {
@@ -1599,7 +1599,7 @@ pub fn cg_decl_emit_ev(ev_storage: Str) ! State, Diag.Report {
 // The archive's std.fs_ops and std.process functions are its own private copies, so the
 // default FS and Process bodies declare them that way.
 pub fn cg_decl_emit_ev_owned_by_archive() ! State, Diag.Report {
-    let slots = emit_ev_vtables(true)
+    let slots = emit_ev_vtables(true, false)
     if !slots.ok { return }
     print_ev_with_external_default(td_guard_name(c_ev_type_name()), slots.vtables, slots.fields)
     for root in builtin_op_roots() { emit_builtin_default_bodies(root, true) }
@@ -1625,7 +1625,7 @@ fn builtin_ev_slots() -> EvSlots {
     EvSlots { vtables: vtables, fields: fields, ok: true }
 }
 
-fn emit_ev_vtables(defines_default: Bool) -> EvSlots ! Diag.Report {
+fn emit_ev_vtables(defines_default: Bool, std_archive: Bool) -> EvSlots ! Diag.Report {
     let mut builtins = builtin_ev_slots()
     let mut vtables = builtins.vtables
     let mut fields = builtins.fields
@@ -1637,7 +1637,7 @@ fn emit_ev_vtables(defines_default: Bool) -> EvSlots ! Diag.Report {
         let vtable = c_vtable_type_name(slot_tid)
         let field = c_ev_field_name(slot_tid)
         if !ev_slot_nameable(e, vtable, field) { return EvSlots { vtables: vtables, fields: fields, ok: false } }
-        if emit_effect_vtable(e, slot_tid, vtable) == 0 { return EvSlots { vtables: vtables, fields: fields, ok: false } }
+        if emit_effect_vtable(e, slot_tid, vtable, std_archive) == 0 { return EvSlots { vtables: vtables, fields: fields, ok: false } }
         vtables.push(vtable)
         fields.push(field)
     }
@@ -1860,7 +1860,7 @@ fn std_forwarding_body(decl: Int, ret: Str) -> Int ! Diag.Report {
 //
 // Answers 0 when it wrote nothing, so the caller leaves the effect out of the vector rather
 // than pointing a field at an instance that is not there.
-fn emit_effect_vtable(effect_decl: Int, slot_tid: Int, vtable: Str) -> Int ! Diag.Report {
+fn emit_effect_vtable(effect_decl: Int, slot_tid: Int, vtable: Str, std_archive: Bool) -> Int ! Diag.Report {
     // A gap this vtable already reported is not reported again: the type graph may have
     // reached the same effect from a handler field, and one gap is one report.
     if mark_of(vtable_state, vtable) == 1 { return 0 }
@@ -1877,21 +1877,30 @@ fn emit_effect_vtable(effect_decl: Int, slot_tid: Int, vtable: Str) -> Int ! Dia
     let track = ir_sources_pause()
     let ops = cg_reg_effect_ops(effect_decl)
     let mut i = 0
+    let mut defaults: List[Str] = []
     while i < ops.len() {
         let op = ops.get(i).unwrap()
         // A derived operation's default is its declared body. That body may call anything
         // the program declares, so only its prototype goes here, ahead of the instance, and
         // the definition half writes it from cg_decl_derived_slots.
-        if node_body(op) != -1 {
+        if node_body(op) != -1 && std_archive {
+            // The archive has no vector for the body to name, so each unit that links it
+            // writes the body itself. A slot that still came here stops with a message.
+            defaults.push(sig.defaults.get(i).unwrap())
+            print_vtable_slot_fn(sig.rets.get(i).unwrap(), sig.defaults.get(i).unwrap(), sig.params.get(i).unwrap(),
+                archive_trap_body(op, sig.rets.get(i).unwrap(), tc_effect_ident(effect_decl)))
+        } else if node_body(op) != -1 {
+            defaults.push(sig.defaults.get(i).unwrap())
             print_vtable_slot_fn_decl(sig.rets.get(i).unwrap(), sig.defaults.get(i).unwrap(), sig.params.get(i).unwrap())
         } else {
+            defaults.push(sig.defaults.get(i).unwrap())
             print_vtable_slot_fn(sig.rets.get(i).unwrap(), sig.defaults.get(i).unwrap(), sig.params.get(i).unwrap(),
                 default_op_body(op, sig.rets.get(i).unwrap()))
         }
         i = i + 1
     }
     ir_sources_resume(track)
-    print_effect_default_vtable(vtable, sig.defaults)
+    print_effect_default_vtable(vtable, defaults)
     vtable_state.own.insert(vtable, 3)
     1
 }
@@ -2028,6 +2037,16 @@ fn op_ret_spelling(op: Int) -> Str ! Diag.Report {
     let tid = fn_ret_tid(op)
     flush_member_typedefs(tid)
     cg_decl_require_spelling(tid, Position.VtableSlot)
+}
+
+// The body that stands in a std archive for a derived default, which only a unit with the
+// evidence vector can write. It never returns.
+fn archive_trap_body(op: Int, ret: Str, eff: Str) -> Int ! Diag.Report {
+    let tid = fn_ret_tid(op)
+    let msg = "internal error: the stdlib archive holds no default body for {eff}.{node_name(op)}"
+    let k = tc_tid_kind(tc_resolve(tid))
+    let c = if k == TyKind.Void || k == TyKind.Never { "__blink_panic_dispatch(\"{msg}\")" } else { "(__blink_panic_dispatch(\"{msg}\"), ({ret})\{0})" }
+    ir_block(op, [ir_return(op, ir_const(tid, op, ret, c))])
 }
 
 // What an operation gives back when the program installs no handler for its effect.
