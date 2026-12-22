@@ -169,6 +169,8 @@ typedef struct {
     __thread size_t __blink_panic_cleanup_top = 0;
     __thread size_t __blink_panic_cleanup_mark = 0;
     __thread int __blink_in_cleanup_drain = 0;
+    __thread int __blink_cleanup_inert = 0;
+    __thread int __blink_unwinding = 0;
     __thread jmp_buf __blink_cleanup_thunk_jmp;
     __thread char __blink_cleanup_warnings[BLINK_CLEANUP_WARN_MAX][BLINK_CLEANUP_WARN_MSG_SIZE];
     __thread int __blink_cleanup_warning_count = 0;
@@ -183,6 +185,8 @@ typedef struct {
     extern __thread size_t __blink_panic_cleanup_top;
     extern __thread size_t __blink_panic_cleanup_mark;
     extern __thread int __blink_in_cleanup_drain;
+    extern __thread int __blink_cleanup_inert;
+    extern __thread int __blink_unwinding;
     extern __thread jmp_buf __blink_cleanup_thunk_jmp;
     extern __thread char __blink_cleanup_warnings[BLINK_CLEANUP_WARN_MAX][BLINK_CLEANUP_WARN_MSG_SIZE];
     extern __thread int __blink_cleanup_warning_count;
@@ -198,6 +202,11 @@ static __thread __blink_panic_cleanup_entry __blink_panic_cleanup_stack[BLINK_PA
 static __thread size_t __blink_panic_cleanup_top = 0;
 static __thread size_t __blink_panic_cleanup_mark = 0;
 static __thread int __blink_in_cleanup_drain = 0;
+/* Above zero while a cleanup runs: a stop point inside a cleanup does not stop (spec 4.13). */
+static __thread int __blink_cleanup_inert = 0;
+/* The number of cleanup drains that run on this thread now, so a scope tells an exit by an
+   unwind from a normal one. */
+static __thread int __blink_unwinding = 0;
 static __thread jmp_buf __blink_cleanup_thunk_jmp;
 static __thread char __blink_cleanup_warnings[BLINK_CLEANUP_WARN_MAX][BLINK_CLEANUP_WARN_MSG_SIZE];
 static __thread int __blink_cleanup_warning_count = 0;
@@ -221,6 +230,7 @@ typedef struct {
     jmp_buf prev_jmp;
     size_t prev_mark;
     int prev_drain;
+    int prev_inert;
     char prev_msg[BLINK_PANIC_MSG_SIZE];
 } __blink_panic_frame;
 
@@ -233,6 +243,7 @@ BLINK_RT_FN void __blink_panic_frame_enter(__blink_panic_frame* f) {
     memcpy(f->prev_jmp, __blink_panic_jmp, sizeof(jmp_buf));
     f->prev_mark = __blink_panic_cleanup_mark;
     f->prev_drain = __blink_in_cleanup_drain;
+    f->prev_inert = __blink_cleanup_inert;
     memcpy(f->prev_msg, __blink_panic_msg, BLINK_PANIC_MSG_SIZE);
     __blink_panic_cleanup_mark = __blink_panic_cleanup_top;
     __blink_in_cleanup_drain = 0;
@@ -249,6 +260,7 @@ BLINK_RT_FN void __blink_panic_frame_leave(__blink_panic_frame* f) {
     memcpy(__blink_panic_jmp, f->prev_jmp, sizeof(jmp_buf));
     __blink_panic_cleanup_mark = f->prev_mark;
     __blink_in_cleanup_drain = f->prev_drain;
+    __blink_cleanup_inert = f->prev_inert;
     memcpy(__blink_panic_msg, f->prev_msg, BLINK_PANIC_MSG_SIZE);
 }
 #endif
@@ -296,6 +308,8 @@ BLINK_RT_FN void __blink_cleanup_run_to(size_t mark) {
     jmp_buf __prev_thunk_jmp;
     memcpy(__prev_thunk_jmp, __blink_cleanup_thunk_jmp, sizeof(jmp_buf));
     __blink_in_cleanup_drain = 1;
+    int __prev_inert = __blink_cleanup_inert;
+    __blink_unwinding++;
     while (__blink_panic_cleanup_top > mark) {
         __blink_panic_cleanup_top--;
         __blink_panic_cleanup_entry* e = &__blink_panic_cleanup_stack[__blink_panic_cleanup_top];
@@ -315,9 +329,12 @@ BLINK_RT_FN void __blink_cleanup_run_to(size_t mark) {
         if (e->run) {
             if (setjmp(__blink_cleanup_thunk_jmp) == 0) {
                 e->run(e->state, 0);
+            } else {
+                __blink_cleanup_inert = __prev_inert;
             }
         }
     }
+    __blink_unwinding--;
     __blink_in_cleanup_drain = __prev_in_drain;
     memcpy(__blink_cleanup_thunk_jmp, __prev_thunk_jmp, sizeof(jmp_buf));
 }
@@ -5460,9 +5477,13 @@ BLINK_RT_FN blink_Instant blink_time_default_read(void* __self) {
 #endif
 
 BLINK_RT_FN void blink_time_default_sleep(void* __self, blink_Duration d);
+/* Sleeps inside an async.scope, where a stop of the scope ends the sleep early (runtime_thread.h).
+   Answers 0, having done nothing, for a thread with no scope. */
+BLINK_RT_FN int blink_sleep_scoped(int64_t ns);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN void blink_time_default_sleep(void* __self, blink_Duration d) {
     int64_t ns = d.nanos;
+    if (blink_sleep_scoped(ns)) return;
     struct timespec ts;
     ts.tv_sec  = (time_t)(ns / 1000000000LL);
     ts.tv_nsec = (long)(ns % 1000000000LL);

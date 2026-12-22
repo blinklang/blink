@@ -19,6 +19,8 @@ typedef struct blink_task {
        test run, or the frame of a task that has one). A panic in such a task unwinds the
        task and goes to its handle; with no frame it ends the process where it was raised. */
     int framed;
+    /* The async.scope that spawned the task, or NULL: a stop of that scope stops the task. */
+    struct blink_scope* scope;
 } blink_task;
 BLINK_RT_FN void blink_task_body(struct blink_task* task);
 
@@ -44,6 +46,10 @@ typedef struct blink_wait_rec {
     int timed;
     struct blink_deadlock* report;
     struct blink_wait_rec* inline_below;
+    /* The scope the waiting thread runs in, so a stop of it can wake the wait. */
+    struct blink_scope* scope;
+    /* The blink_waitq the wait counts in; a stop of the scope moves it from waiting to pending. */
+    void* queue;
 } blink_wait_rec;
 
 /* What the deadlock check found: the report text and the place of the first wait it lists,
@@ -113,6 +119,8 @@ typedef struct {
 #define BLINK_HANDLE_RUNNING  0
 #define BLINK_HANDLE_DONE     1
 #define BLINK_HANDLE_PANICKED 2
+/* The task never ran to its end: its scope stopped it. `panic` holds the cause of the stop. */
+#define BLINK_HANDLE_STOPPED  3
 
 typedef struct blink_handle {
     pthread_t thread;
@@ -193,6 +201,100 @@ static __thread int __blink_task_framed = 0;
   #endif
 #else
 static __thread struct blink_wait_rec* __blink_inline_waits = NULL;
+#endif
+
+/* ── Scope stop (sections/04_effects.md §4.13) ──────────────────────── */
+
+/* An async.scope opened by the framed entry point. A task panic, or an unwind of the scope's
+   own body, stops the scope: every task and nested scope under it ends at its next stop point. */
+typedef struct blink_scope {
+    struct blink_scope* parent;
+    struct blink_scope* own_prev;
+    const char* file;
+    int64_t line;
+    int64_t col;
+    int stop;
+    int drained;
+    int framed;
+    int unwind_at_open;
+    const char* cause;
+    pthread_mutex_t mu;
+    size_t mark;
+    int saved_armed;
+    size_t saved_mark;
+    int saved_drain;
+    int saved_inert;
+    jmp_buf saved_jmp;
+    jmp_buf stop_jmp;
+} blink_scope;
+
+#ifdef BLINK_USE_EXTERN_RUNTIME_STORAGE
+  #ifdef BLINK_RUNTIME_STORAGE_DEFINE
+    __thread struct blink_scope* __blink_scope_cur = NULL;
+    __thread struct blink_scope* __blink_scope_own = NULL;
+    __thread jmp_buf* __blink_task_stop = NULL;
+    __thread size_t __blink_task_stop_mark = 0;
+  #else
+    extern __thread struct blink_scope* __blink_scope_cur;
+    extern __thread struct blink_scope* __blink_scope_own;
+    extern __thread jmp_buf* __blink_task_stop;
+    extern __thread size_t __blink_task_stop_mark;
+  #endif
+#else
+/* The innermost scope this thread runs in, and the innermost one this thread opened. */
+static __thread struct blink_scope* __blink_scope_cur = NULL;
+static __thread struct blink_scope* __blink_scope_own = NULL;
+/* The stop frame of the task this thread runs, when it has one. */
+static __thread jmp_buf* __blink_task_stop = NULL;
+static __thread size_t __blink_task_stop_mark = 0;
+#endif
+
+static inline int blink_scope_chain_stopped(struct blink_scope* s) {
+    for (; s; s = s->parent) {
+        if (__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) return 1;
+    }
+    return 0;
+}
+
+/* 1 when `target` is `s` or one of its parents. */
+static inline int blink_scope_chain_has(struct blink_scope* s, struct blink_scope* target) {
+    for (; s; s = s->parent) {
+        if (s == target) return 1;
+    }
+    return 0;
+}
+
+/* The text of the first stop cause on the chain, or NULL. */
+static inline const char* blink_scope_chain_cause(struct blink_scope* s) {
+    for (; s; s = s->parent) {
+        if (__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE) && s->cause) return s->cause;
+    }
+    return NULL;
+}
+
+/* 1 when a stop point reached now must end this task: a scope on the chain stopped and this
+   thread runs no cleanup. */
+static inline int blink_stop_now(void) {
+    if (__blink_cleanup_inert) return 0;
+    return blink_scope_chain_stopped(__blink_scope_cur);
+}
+
+/* Leaves the code that reached a stop point: to the innermost scope this thread opened, which
+   joins its tasks and goes on, or to the frame of the task. The cleanups in between run first,
+   at ok=false. Returns only where nothing could be stopped. */
+BLINK_RT_FN void blink_stop_unwind(void);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN void blink_stop_unwind(void) {
+    struct blink_scope* s = __blink_scope_own;
+    if (s) {
+        __blink_cleanup_run_to(s->mark);
+        longjmp(s->stop_jmp, 1);
+    }
+    if (__blink_task_stop) {
+        __blink_cleanup_run_to(__blink_task_stop_mark);
+        longjmp(*__blink_task_stop, 1);
+    }
+}
 #endif
 
 /* 1 while this thread is inside a foreign wait, so a runtime call made under a wrapped @ffi
@@ -410,12 +512,15 @@ BLINK_RT_FN blink_threadpool* blink_threadpool_init(int thread_count) {
 BLINK_RT_FN void blink_threadpool_submit_task(blink_threadpool* pool, void (*fn)(void*), void* arg, blink_handle* handle);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN void blink_threadpool_submit_task(blink_threadpool* pool, void (*fn)(void*), void* arg, blink_handle* handle) {
+    if (blink_stop_now()) blink_stop_unwind();
     blink_task* task = (blink_task*)blink_alloc_shared(sizeof(blink_task));
     task->fn = fn;
     task->arg = arg;
     task->next = NULL;
     task->handle = handle;
-    task->framed = __blink_panic_armed > 0 || __blink_panic_test_hook != NULL || __blink_task_framed;
+    task->scope = __blink_scope_cur;
+    task->framed = __blink_scope_cur ? __blink_scope_cur->framed
+                                     : (__blink_panic_armed > 0 || __blink_panic_test_hook != NULL || __blink_task_framed);
     pthread_mutex_lock(&pool->mutex);
     task->id = ++pool->spawned;
     if (pool->queue_tail) {
@@ -657,6 +762,8 @@ static int blink_wait_enter_kind(pthread_mutex_t* held, pthread_cond_t* cond, bl
     rec->doomed = 0;
     rec->timed = timed;
     rec->report = NULL;
+    rec->scope = __blink_scope_cur;
+    rec->queue = q;
     pthread_mutex_lock(&pool->mutex);
     blink_slot_give_locked(pool);
     pool->blink_waiting++;
@@ -872,25 +979,118 @@ BLINK_RT_FN void blink_handle_set_panic(blink_handle* h, const char* msg) {
     pthread_mutex_unlock(&h->mutex);
 }
 
+/* A task the scope stopped ends here with no value; `cause` is the text of the stop. */
+BLINK_RT_FN void blink_handle_set_stopped(blink_handle* h, const char* cause);
+BLINK_RT_FN void blink_handle_set_stopped(blink_handle* h, const char* cause) {
+    pthread_mutex_lock(&h->mutex);
+    h->panic = cause;
+    h->status = BLINK_HANDLE_STOPPED;
+    blink_waitq_wake_all(&h->waiters);
+    pthread_cond_broadcast(&h->cond);
+    pthread_mutex_unlock(&h->mutex);
+}
+
+/* Stops the scope: the first cause given is the one the opener raises. Every wait that holds a
+   thread under the scope ends. The flag is set before the wake and each waiter tests it under the
+   mutex of its object before it sleeps, so no wake is lost. */
+static void blink_scope_stop(blink_scope* s, const char* msg) {
+    pthread_mutex_lock(&s->mu);
+    if (msg && !s->cause) {
+        size_t n = strlen(msg) + 1;
+        char* copy = (char*)blink_alloc_atomic((int64_t)n);
+        memcpy(copy, msg, n);
+        s->cause = copy;
+    }
+    __atomic_store_n(&s->stop, 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&s->mu);
+    blink_threadpool* pool = __blink_pool;
+    if (!pool) return;
+    pthread_mutex_lock(&pool->mutex);
+    int64_t n = 0;
+    for (blink_wait_rec* r = pool->waits; r; r = r->next) {
+        if (r->mutex && r->cond && blink_scope_chain_has(r->scope, s)) n++;
+    }
+    pthread_mutex_t** ms = (pthread_mutex_t**)blink_alloc_shared(sizeof(void*) * (size_t)(n + 1));
+    pthread_cond_t** cs = (pthread_cond_t**)blink_alloc_shared(sizeof(void*) * (size_t)(n + 1));
+    blink_waitq** qs = (blink_waitq**)blink_alloc_shared(sizeof(void*) * (size_t)(n + 1));
+    int64_t i = 0;
+    for (blink_wait_rec* r = pool->waits; r && i < n; r = r->next) {
+        if (r->mutex && r->cond && blink_scope_chain_has(r->scope, s)) {
+            ms[i] = r->mutex;
+            cs[i] = r->cond;
+            qs[i] = (blink_waitq*)r->queue;
+            i++;
+        }
+    }
+    pthread_mutex_unlock(&pool->mutex);
+    for (int64_t k = 0; k < i; k++) {
+        pthread_mutex_lock(ms[k]);
+        if (qs[k]) blink_waitq_wake_all(qs[k]);
+        pthread_cond_broadcast(cs[k]);
+        pthread_mutex_unlock(ms[k]);
+    }
+}
+
 /* Runs a queued task under a catch frame when it has one, as a pool thread does. The frame
-   is this thread's own: the task's cleanups run at ok=false before the panic lands here. */
+   is this thread's own: the task's cleanups run at ok=false before the panic lands here. A
+   task of a scope has a stop frame too, and never starts once its scope has stopped. */
 BLINK_RT_FN void blink_task_body(blink_task* task);
 BLINK_RT_FN void blink_task_body(blink_task* task) {
+    blink_scope* scope = task->scope;
+    if (!task->framed && !scope) {
+        task->fn(task->arg);
+        return;
+    }
+    if (scope && blink_scope_chain_stopped(scope)) {
+        if (task->handle) blink_handle_set_stopped(task->handle, blink_scope_chain_cause(scope));
+        return;
+    }
+    blink_scope* outer_cur = __blink_scope_cur;
+    blink_scope* outer_own = __blink_scope_own;
+    jmp_buf* outer_stop = __blink_task_stop;
+    size_t outer_stop_mark = __blink_task_stop_mark;
+    __blink_scope_cur = scope;
+    __blink_scope_own = NULL;
+    __blink_task_stop = NULL;
     if (!task->framed) {
         task->fn(task->arg);
+        __blink_scope_cur = outer_cur;
+        __blink_scope_own = outer_own;
+        __blink_task_stop = outer_stop;
+        __blink_task_stop_mark = outer_stop_mark;
         return;
     }
     int outer_framed = __blink_task_framed;
     __blink_task_framed = 1;
     __blink_panic_frame frame;
     __blink_panic_frame_enter(&frame);
+    jmp_buf stop;
+    volatile int how = 0;
+    __blink_task_stop = &stop;
+    __blink_task_stop_mark = __blink_panic_cleanup_top;
+    char panic_text[BLINK_PANIC_MSG_SIZE];
     if (setjmp(__blink_panic_jmp) == 0) {
-        task->fn(task->arg);
-    } else if (task->handle) {
-        blink_handle_set_panic(task->handle, __blink_panic_msg);
+        if (setjmp(stop) == 0) {
+            task->fn(task->arg);
+        } else {
+            how = 2;
+        }
+    } else {
+        how = 1;
+        memcpy(panic_text, __blink_panic_msg, BLINK_PANIC_MSG_SIZE);
     }
     __blink_panic_frame_leave(&frame);
     __blink_task_framed = outer_framed;
+    __blink_scope_cur = outer_cur;
+    __blink_scope_own = outer_own;
+    __blink_task_stop = outer_stop;
+    __blink_task_stop_mark = outer_stop_mark;
+    if (how == 1) {
+        if (scope) blink_scope_stop(scope, panic_text);
+        if (task->handle) blink_handle_set_panic(task->handle, panic_text);
+    } else if (how == 2 && task->handle) {
+        blink_handle_set_stopped(task->handle, blink_scope_chain_cause(scope));
+    }
 }
 #endif
 
@@ -918,6 +1118,8 @@ BLINK_RT_FN void* blink_handle_join_op(blink_handle* h, const char* op, const ch
             outer.is_main = 0;
             outer.doomed = 0;
             outer.report = NULL;
+            outer.scope = NULL;
+            outer.queue = NULL;
             outer.inline_below = __blink_inline_waits;
             __blink_inline_waits = &outer;
             outer.prev = NULL;
@@ -952,9 +1154,10 @@ BLINK_RT_FN void* blink_handle_join_op(blink_handle* h, const char* op, const ch
     pthread_mutex_lock(&h->mutex);
     int entered = 0;
     blink_wait_rec rec;
-    while (h->status == BLINK_HANDLE_RUNNING) {
+    while (h->status == BLINK_HANDLE_RUNNING && !blink_stop_now()) {
         if (!entered) entered = blink_wait_enter(&h->mutex, &h->cond, &h->waiters, &rec, op, file, line, col);
         else blink_wait_requeue(&h->mutex, &h->waiters, &rec);
+        if (blink_stop_now()) break;
         pthread_cond_wait(&h->cond, &h->mutex);
     }
     void* result = h->result;
@@ -963,16 +1166,33 @@ BLINK_RT_FN void* blink_handle_join_op(blink_handle* h, const char* op, const ch
     blink_wait_exit(entered);
     return result;
 }
+
+/* An await of a task its scope stopped: the task has no value and its scope ended by a panic. */
+static void blink_await_stopped_panic(blink_handle* h) {
+    const char* cause = h->panic ? h->panic : "a panic";
+    const char* prefix = "await on a stopped task; its scope ended by a panic: ";
+    size_t n = strlen(prefix) + strlen(cause) + 1;
+    char* text = (char*)blink_alloc_atomic((int64_t)n);
+    snprintf(text, n, "%s%s", prefix, cause);
+    __blink_panic_dispatch(text);
+}
 #endif
+
 
 /* The wait of an await: the task's value, or its panic raised here. */
 BLINK_RT_FN void* blink_handle_await_op(blink_handle* h, const char* op, const char* file, int64_t line, int64_t col);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN void* blink_handle_await_op(blink_handle* h, const char* op, const char* file, int64_t line, int64_t col) {
+    if (blink_stop_now()) blink_stop_unwind();
     void* result = blink_handle_join_op(h, op, file, line, col);
+    if (blink_stop_now()) blink_stop_unwind();
     if (h->status == BLINK_HANDLE_PANICKED) {
         h->observed = 1;
         __blink_panic_dispatch(h->panic);
+    }
+    if (h->status == BLINK_HANDLE_STOPPED) {
+        h->observed = 1;
+        blink_await_stopped_panic(h);
     }
     return result;
 }
@@ -1060,6 +1280,106 @@ BLINK_RT_FN void blink_async_scope_drain_sited(blink_list* handles) {
 }
 #endif
 
+/* The scope entry points of a compiler that lowers a scope with a stop frame. Element 0 of the
+   list is the scope; the handles follow. */
+BLINK_RT_FN blink_list* blink_async_scope_open_framed(const char* file, int64_t line, int64_t col);
+BLINK_RT_FN void* blink_async_scope_frame(blink_list* l);
+BLINK_RT_FN void blink_async_scope_stop_landing(blink_list* l);
+BLINK_RT_FN void blink_async_scope_exit_framed(blink_list* l);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN blink_list* blink_async_scope_open_framed(const char* file, int64_t line, int64_t col) {
+    blink_scope* s = (blink_scope*)blink_alloc_shared(sizeof(blink_scope));
+    memset(s, 0, sizeof(blink_scope));
+    s->parent = __blink_scope_cur;
+    s->own_prev = __blink_scope_own;
+    s->file = file;
+    s->line = line;
+    s->col = col;
+    s->framed = __blink_panic_armed > 0 || __blink_panic_test_hook != NULL || __blink_task_framed;
+    s->unwind_at_open = __blink_unwinding;
+    pthread_mutex_init(&s->mu, NULL);
+    __blink_scope_cur = s;
+    __blink_scope_own = s;
+    blink_list* l = blink_list_new();
+    blink_list_push(l, s);
+    return l;
+}
+
+/* Called once the scope's guard is on the cleanup stack: records the catch state the body began
+   with and the cleanup mark a stop unwinds to. The result is the jump buffer of the stop. */
+BLINK_RT_FN void* blink_async_scope_frame(blink_list* l) {
+    blink_scope* s = (blink_scope*)blink_list_get(l, 0);
+    s->mark = __blink_panic_cleanup_top;
+    s->saved_armed = __blink_panic_armed;
+    s->saved_mark = __blink_panic_cleanup_mark;
+    s->saved_drain = __blink_in_cleanup_drain;
+    s->saved_inert = __blink_cleanup_inert;
+    memcpy(s->saved_jmp, __blink_panic_jmp, sizeof(jmp_buf));
+    return &s->stop_jmp;
+}
+
+static void blink_scope_join_all(blink_list* l) {
+    int64_t n = blink_list_len(l);
+    __blink_cleanup_inert++;
+    for (int64_t i = 1; i < n; i++) {
+        blink_handle* h = (blink_handle*)blink_list_get(l, i);
+        if (h->status == BLINK_HANDLE_RUNNING) {
+            blink_scope* s = (blink_scope*)blink_list_get(l, 0);
+            blink_handle_join_op(h, "scope exit", s->file, s->line, s->col);
+        }
+    }
+    __blink_cleanup_inert--;
+}
+
+/* A stop reached the body of the scope: the cleanups of the body have run. The catch state of
+   the opener comes back, the scope joins its tasks, and then the scope raises its own cause or
+   hands the stop to the scope around it. The body never resumes. */
+BLINK_RT_FN void blink_async_scope_stop_landing(blink_list* l) {
+    blink_scope* s = (blink_scope*)blink_list_get(l, 0);
+    __blink_panic_armed = s->saved_armed;
+    __blink_panic_cleanup_mark = s->saved_mark;
+    __blink_in_cleanup_drain = s->saved_drain;
+    __blink_cleanup_inert = s->saved_inert;
+    memcpy(__blink_panic_jmp, s->saved_jmp, sizeof(jmp_buf));
+    __blink_scope_cur = s;
+    blink_scope_join_all(l);
+    s->drained = 1;
+    __blink_scope_cur = s->parent;
+    __blink_scope_own = s->own_prev;
+    if (!blink_stop_now() && s->cause) {
+        const char* cause = s->cause;
+        int64_t n = blink_list_len(l);
+        for (int64_t i = 1; i < n; i++) ((blink_handle*)blink_list_get(l, i))->observed = 1;
+        __blink_panic_dispatch(cause);
+    }
+    blink_stop_unwind();
+    __blink_panic_dispatch(s->cause ? s->cause : "a scope was stopped with no frame to take the stop");
+}
+
+/* The exit of a scope. After a normal body it joins every task, then raises the first panic of
+   a task here, or goes on with the stop of a scope around it. An exit that an unwind runs stops
+   the tasks first, and raises nothing: the unwind carries its own cause. */
+BLINK_RT_FN void blink_async_scope_exit_framed(blink_list* l) {
+    blink_scope* s = (blink_scope*)blink_list_get(l, 0);
+    if (s->drained) {
+        blink_list_free(l);
+        return;
+    }
+    int unwinding = __blink_unwinding > s->unwind_at_open;
+    if (unwinding) blink_scope_stop(s, NULL);
+    blink_scope_join_all(l);
+    s->drained = 1;
+    __blink_scope_cur = s->parent;
+    __blink_scope_own = s->own_prev;
+    const char* cause = s->cause;
+    int stopped_above = blink_scope_chain_stopped(s->parent) && !__blink_cleanup_inert;
+    blink_list_free(l);
+    if (unwinding) return;
+    if (stopped_above) blink_stop_unwind();
+    if (cause) __blink_panic_dispatch(cause);
+}
+#endif
+
 /* ── Channel operations ─────────────────────────────────────────────── */
 
 /* The clock of a receive with a time limit: the real monotonic clock, in nanoseconds. */
@@ -1108,15 +1428,22 @@ BLINK_RT_FN blink_channel* blink_channel_new(int64_t capacity) {
 BLINK_RT_FN int blink_channel_send(blink_channel* ch, void* value);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN int blink_channel_send(blink_channel* ch, void* value) {
+    if (blink_stop_now()) blink_stop_unwind();
     pthread_mutex_lock(&ch->mutex);
     int entered = 0;
     blink_wait_rec rec;
-    while (ch->count >= ch->capacity && !ch->closed) {
+    while (ch->count >= ch->capacity && !ch->closed && !blink_stop_now()) {
         if (!entered) entered = blink_wait_enter(&ch->mutex, &ch->send_cond, &ch->send_waiters, &rec, "send", NULL, 0, 0);
         else blink_wait_requeue(&ch->mutex, &ch->send_waiters, &rec);
+        if (blink_stop_now()) break;
         pthread_cond_wait(&ch->send_cond, &ch->mutex);
     }
     if (entered) blink_wait_leave(&ch->send_waiters, &rec);
+    if (blink_stop_now()) {
+        pthread_mutex_unlock(&ch->mutex);
+        blink_wait_exit(entered);
+        blink_stop_unwind();
+    }
     if (ch->closed) {
         pthread_mutex_unlock(&ch->mutex);
         blink_wait_exit(entered);
@@ -1136,15 +1463,22 @@ BLINK_RT_FN int blink_channel_send(blink_channel* ch, void* value) {
 BLINK_RT_FN void* blink_channel_recv(blink_channel* ch);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN void* blink_channel_recv(blink_channel* ch) {
+    if (blink_stop_now()) blink_stop_unwind();
     pthread_mutex_lock(&ch->mutex);
     int entered = 0;
     blink_wait_rec rec;
-    while (ch->count == 0 && !ch->closed) {
+    while (ch->count == 0 && !ch->closed && !blink_stop_now()) {
         if (!entered) entered = blink_wait_enter(&ch->mutex, &ch->recv_cond, &ch->recv_waiters, &rec, "recv", NULL, 0, 0);
         else blink_wait_requeue(&ch->mutex, &ch->recv_waiters, &rec);
+        if (blink_stop_now()) break;
         pthread_cond_wait(&ch->recv_cond, &ch->mutex);
     }
     if (entered) blink_wait_leave(&ch->recv_waiters, &rec);
+    if (blink_stop_now()) {
+        pthread_mutex_unlock(&ch->mutex);
+        blink_wait_exit(entered);
+        blink_stop_unwind();
+    }
     if (ch->count == 0 && ch->closed) {
         pthread_mutex_unlock(&ch->mutex);
         blink_wait_exit(entered);
@@ -1180,15 +1514,22 @@ BLINK_RT_FN blink_channel* blink_channel_new_sized(int64_t capacity, int64_t ele
 BLINK_RT_FN int blink_channel_send_open_op(blink_channel* ch, const void* value, const char* file, int64_t line, int64_t col);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN int blink_channel_send_open_op(blink_channel* ch, const void* value, const char* file, int64_t line, int64_t col) {
+    if (blink_stop_now()) blink_stop_unwind();
     pthread_mutex_lock(&ch->mutex);
     int entered = 0;
     blink_wait_rec rec;
-    while (ch->count >= ch->capacity && !ch->closed) {
+    while (ch->count >= ch->capacity && !ch->closed && !blink_stop_now()) {
         if (!entered) entered = blink_wait_enter(&ch->mutex, &ch->send_cond, &ch->send_waiters, &rec, "send", file, line, col);
         else blink_wait_requeue(&ch->mutex, &ch->send_waiters, &rec);
+        if (blink_stop_now()) break;
         pthread_cond_wait(&ch->send_cond, &ch->mutex);
     }
     if (entered) blink_wait_leave(&ch->send_waiters, &rec);
+    if (blink_stop_now()) {
+        pthread_mutex_unlock(&ch->mutex);
+        blink_wait_exit(entered);
+        blink_stop_unwind();
+    }
     if (ch->closed) {
         pthread_mutex_unlock(&ch->mutex);
         blink_wait_exit(entered);
@@ -1257,15 +1598,22 @@ BLINK_RT_FN void blink_channel_send_value_at(blink_channel* ch, const void* valu
 BLINK_RT_FN int blink_channel_recv_value_op(blink_channel* ch, void* out, const char* file, int64_t line, int64_t col);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN int blink_channel_recv_value_op(blink_channel* ch, void* out, const char* file, int64_t line, int64_t col) {
+    if (blink_stop_now()) blink_stop_unwind();
     pthread_mutex_lock(&ch->mutex);
     int entered = 0;
     blink_wait_rec rec;
-    while (ch->count == 0 && !ch->closed) {
+    while (ch->count == 0 && !ch->closed && !blink_stop_now()) {
         if (!entered) entered = blink_wait_enter(&ch->mutex, &ch->recv_cond, &ch->recv_waiters, &rec, "recv", file, line, col);
         else blink_wait_requeue(&ch->mutex, &ch->recv_waiters, &rec);
+        if (blink_stop_now()) break;
         pthread_cond_wait(&ch->recv_cond, &ch->mutex);
     }
     if (entered) blink_wait_leave(&ch->recv_waiters, &rec);
+    if (blink_stop_now()) {
+        pthread_mutex_unlock(&ch->mutex);
+        blink_wait_exit(entered);
+        blink_stop_unwind();
+    }
     if (ch->count == 0) {
         pthread_mutex_unlock(&ch->mutex);
         blink_wait_exit(entered);
@@ -1303,17 +1651,19 @@ BLINK_RT_FN int blink_channel_recv_timeout_value_op(blink_channel* ch, void* out
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN int blink_channel_recv_timeout_value_op(blink_channel* ch, void* out, blink_Duration wait,
                                                     const char* file, int64_t line, int64_t col) {
+    if (blink_stop_now()) blink_stop_unwind();
     pthread_mutex_lock(&ch->mutex);
     int entered = 0;
     blink_wait_rec rec;
     if (ch->count == 0 && !ch->closed && wait.nanos > 0) {
         int64_t start = blink_chan_now_ns();
         int64_t end = wait.nanos > INT64_MAX - start ? INT64_MAX : start + wait.nanos;
-        while (ch->count == 0 && !ch->closed) {
+        while (ch->count == 0 && !ch->closed && !blink_stop_now()) {
             int64_t left = end - blink_chan_now_ns();
             if (left <= 0) break;
             if (!entered) entered = blink_wait_enter_timed(&ch->mutex, &ch->recv_cond, &ch->recv_waiters, &rec, "recv_timeout", file, line, col);
             else blink_wait_requeue(&ch->mutex, &ch->recv_waiters, &rec);
+            if (blink_stop_now()) break;
             /* One slice is at most a day, so the deadline always fits a time_t. */
             if (left > 86400LL * 1000000000LL) left = 86400LL * 1000000000LL;
             struct timespec deadline;
@@ -1328,6 +1678,11 @@ BLINK_RT_FN int blink_channel_recv_timeout_value_op(blink_channel* ch, void* out
         }
         if (entered) blink_wait_leave(&ch->recv_waiters, &rec);
     }
+    if (blink_stop_now()) {
+        pthread_mutex_unlock(&ch->mutex);
+        blink_wait_exit(entered);
+        blink_stop_unwind();
+    }
     if (ch->count == 0) {
         int closed = ch->closed;
         pthread_mutex_unlock(&ch->mutex);
@@ -1341,6 +1696,50 @@ BLINK_RT_FN int blink_channel_recv_timeout_value_op(blink_channel* ch, void* out
     pthread_cond_broadcast(&ch->send_cond);
     pthread_mutex_unlock(&ch->mutex);
     blink_wait_exit(entered);
+    return 1;
+}
+#endif
+
+/* A sleep under an async.scope is a timed wait on a private condition, so the stop of the scope
+   wakes it. A thread under no scope sleeps as before. */
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN int blink_sleep_scoped(int64_t ns) {
+    if (!__blink_scope_cur) return 0;
+    if (blink_stop_now()) blink_stop_unwind();
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    pthread_mutex_init(&mu, NULL);
+    blink_cond_init_monotonic(&cv);
+    blink_waitq q;
+    memset(&q, 0, sizeof(q));
+    blink_wait_rec rec;
+    int entered = 0;
+    int64_t start = blink_chan_now_ns();
+    int64_t end = ns > INT64_MAX - start ? INT64_MAX : start + ns;
+    pthread_mutex_lock(&mu);
+    while (!blink_stop_now()) {
+        int64_t left = end - blink_chan_now_ns();
+        if (left <= 0) break;
+        if (!entered) entered = blink_wait_enter_timed(&mu, &cv, &q, &rec, "sleep", NULL, 0, 0);
+        else blink_wait_requeue(&mu, &q, &rec);
+        if (blink_stop_now()) break;
+        if (left > 86400LL * 1000000000LL) left = 86400LL * 1000000000LL;
+        struct timespec deadline;
+        clock_gettime(BLINK_COND_CLOCK, &deadline);
+        deadline.tv_sec += (time_t)(left / 1000000000LL);
+        deadline.tv_nsec += (long)(left % 1000000000LL);
+        if (deadline.tv_nsec >= 1000000000L) {
+            deadline.tv_sec++;
+            deadline.tv_nsec -= 1000000000L;
+        }
+        pthread_cond_timedwait(&cv, &mu, &deadline);
+    }
+    if (entered) blink_wait_leave(&q, &rec);
+    pthread_mutex_unlock(&mu);
+    blink_wait_exit(entered);
+    pthread_cond_destroy(&cv);
+    pthread_mutex_destroy(&mu);
+    if (blink_stop_now()) blink_stop_unwind();
     return 1;
 }
 #endif

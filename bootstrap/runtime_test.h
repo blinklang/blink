@@ -925,6 +925,8 @@ BLINK_RT_FN void blink_test_run(const blink_test_entry* tests, int count, int ar
         /* Reset the E0824 cleanup-panic capture per test: secondary
          * warnings ride a single record and must not leak into the next. */
         __blink_in_cleanup_drain = 0;
+        __blink_cleanup_inert = 0;
+        __blink_unwinding = 0;
         __blink_cleanup_warning_count = 0;
         struct timespec __t0, __t1;
         clock_gettime(CLOCK_MONOTONIC, &__t0);

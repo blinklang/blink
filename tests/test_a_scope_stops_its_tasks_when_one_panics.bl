@@ -1,0 +1,162 @@
+// §4.13: a panic in a task, or in the body of the scope, stops the other tasks of the scope
+// at their next stop point. The scope joins them and raises the first panic in the opener.
+
+import std.time.{Duration}
+
+type Lease { id: Int, seen: Channel[Int] }
+
+impl Closeable for Lease {
+    fn close(self) ! Async, Time.Sleep {
+        time.sleep(Duration.ms(5))
+        self.seen.send(self.id)
+    }
+}
+
+fn work() -> Int {
+    1
+}
+
+fn load() -> Result[Int, Str] {
+    Err("no file")
+}
+
+fn run_job() -> Result[Int, Str] ! Async, Time.Sleep {
+    async.scope {
+        async.spawn(fn() {
+            time.sleep(Duration.ms(20))
+            panic("bad row")
+        })
+        let n = load()?
+        Ok(n)
+    }
+}
+
+test "a loop of spawns ends" {
+    assert_panics(matching: "bad row") {
+        async.scope {
+            async.spawn(fn() { panic("bad row") })
+            loop {
+                async.spawn(work)
+            }
+        }
+    }
+}
+
+test "a stopped task takes no value" {
+    let ch = channel.new[Int](buffer: 1)
+    ch.send(7)
+    assert_panics(matching: "bad row") {
+        async.scope {
+            let reader = async.spawn(fn() {
+                time.sleep(Duration.seconds(10))
+                ch.recv()
+            })
+            time.sleep(Duration.ms(20))
+            async.spawn(fn() { panic("bad row") })
+            reader.await
+        }
+    }
+    assert_eq(ch.recv(), Some(7))
+}
+
+test "a stop ends a wait with a limit" {
+    let ch = channel.new[Int](buffer: 1)
+    assert_panics(matching: "bad row") {
+        async.scope {
+            async.spawn(fn() {
+                let _ = ch.recv_timeout(Duration.seconds(10))
+                ch.send(1)
+            })
+            time.sleep(Duration.ms(20))
+            async.spawn(fn() { panic("bad row") })
+        }
+    }
+    ch.close()
+    assert_eq(ch.recv(), None)
+}
+
+test "a stopped recv ends and the cleanup of its task runs with its own wait" {
+    let seen = channel.new[Int](buffer: 2)
+    let empty = channel.new[Int](buffer: 1)
+    assert_panics(matching: "bad row") {
+        async.scope {
+            async.spawn(fn() {
+                with Lease { id: 1, seen: seen } as _l {
+                    empty.recv()
+                }
+            })
+            time.sleep(Duration.ms(20))
+            async.spawn(fn() { panic("bad row") })
+        }
+    }
+    assert_eq(seen.recv(), Some(1))
+}
+
+test "a cleanup can wait" {
+    let seen = channel.new[Int](buffer: 2)
+    assert_panics(matching: "bad row") {
+        async.scope {
+            async.spawn(fn() {
+                with Lease { id: 1, seen: seen } as _l {
+                    time.sleep(Duration.seconds(10))
+                }
+            })
+            time.sleep(Duration.ms(20))
+            async.spawn(fn() { panic("bad row") })
+        }
+    }
+    assert_eq(seen.recv(), Some(1))
+}
+
+test "a panic in the body of the scope stops its tasks" {
+    let seen = channel.new[Int](buffer: 2)
+    assert_panics(matching: "body row") {
+        async.scope {
+            async.spawn(fn() {
+                with Lease { id: 2, seen: seen } as _l {
+                    time.sleep(Duration.seconds(10))
+                }
+            })
+            time.sleep(Duration.ms(20))
+            panic("body row")
+        }
+    }
+    assert_eq(seen.recv(), Some(2))
+}
+
+test "a panic wins over an Err" {
+    assert_panics(matching: "bad row") {
+        let _ = run_job()
+    }
+}
+
+test "a handle after a caught panic" {
+    let mut handles: List[Handle[Int]] = []
+    assert_panics(matching: "bad row") {
+        async.scope {
+            handles.push(async.spawn(fn() { 42 }))
+            handles.push(async.spawn(fn() {
+                time.sleep(Duration.seconds(10))
+                43
+            }))
+            time.sleep(Duration.ms(20))
+            async.spawn(fn() { panic("bad row") })
+        }
+    }
+    assert_eq(handles.get(0).unwrap().await, 42)
+    assert_panics(matching: "await on a stopped task") {
+        handles.get(1).unwrap().await
+    }
+}
+
+test "the block is around the scope" {
+    assert_panics(matching: "bad row") {
+        async.scope {
+            async.spawn(fn() {
+                time.sleep(Duration.seconds(10))
+            })
+            time.sleep(Duration.ms(20))
+            async.spawn(fn() { panic("bad row") })
+        }
+    }
+}
