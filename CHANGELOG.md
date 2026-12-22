@@ -2,6 +2,10 @@
 
 Single source of truth for release history. `blink llms` and `blink llms --full` do not print it. `blink llms --topic breaking` and `blink llms --topic new` print it, `blink llms --list` names each section, and every release version is indexed as a topic (e.g. `blink llms --topic v0.36`). **Edit only here**: `llms.md`, `llms-full.md` and `llms-topics.md` hold no release history.
 
+## Breaking Changes (unreleased)
+
+- **A panic in a spawned task goes to the catch frame around its scope (section 4.13).** A test, an `assert_panics` block or an enclosing task that holds a frame at the spawn now catches the panic of a task spawned in it: the task unwinds, its cleanups run with `ok=false`, the scope joins its other tasks, and the opener raises the panic, where the process ended at the panic before. `h.await` raises the panic of a task that panicked, once. With no frame the process still ends at the panic point, with exit code 101.
+
 ## Breaking Changes (v0.66.0)
 
 - **`trace.log(channel, msg)` keeps its built-in meaning in a file that imports a module named `trace` (sections 4.4, 8.15.7, 10.5).** Before, the call went to the `log` of that module. Any other `trace.x` still uses the module. To call the `log` of the module, import it with an alias, such as `import trace as t`, and write `t.log(..)`.

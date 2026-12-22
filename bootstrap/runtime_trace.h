@@ -1040,7 +1040,7 @@ BLINK_RT_FN void blink_trace_fn_close(int* unused) {
    (its depth is 0 on its own thread). The waiter's state comes back when the task ends.
    Only where the pool header is in: a unit that takes this header alone has no await. */
 #ifdef BLINK_RUNTIME_THREAD_H
-BLINK_RT_FN void blink_task_run_inline(void (*fn)(void*), void* arg);
+BLINK_RT_FN void blink_task_run_inline(blink_task* task);
 BLINK_RT_FN void blink_task_inline_unwind(void);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 /* The state of the waiter, kept for the outermost inline run on this thread. */
@@ -1056,7 +1056,7 @@ typedef struct {
 } blink_inline_saved;
 static __thread blink_inline_saved* blink_inline_outer = NULL;
 
-BLINK_RT_FN void blink_task_run_inline(void (*fn)(void*), void* arg) {
+BLINK_RT_FN void blink_task_run_inline(blink_task* task) {
     blink_inline_saved saved = {
         __blink_panic_armed, __blink_in_cleanup_drain, __blink_panic_test_hook,
         __blink_current_arena, __blink_trace_frames, __blink_trace_frame_cap,
@@ -1072,7 +1072,7 @@ BLINK_RT_FN void blink_task_run_inline(void (*fn)(void*), void* arg) {
     __blink_trace_frame_cap = 0;
     __blink_trace_frame_top = 0;
     __blink_trace_mute_count = 0;
-    fn(arg);
+    blink_task_body(task);
     free(__blink_trace_frames);
     __blink_trace_frames = saved.frames;
     __blink_trace_frame_cap = saved.frame_cap;

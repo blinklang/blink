@@ -15,7 +15,12 @@ typedef struct blink_task {
     struct blink_handle* handle;
     /* The spawn number the deadlock report names the task by; main is 0. */
     int64_t id;
+    /* Set when the task was spawned with a catch frame around it (the spawner's own frame, a
+       test run, or the frame of a task that has one). A panic in such a task unwinds the
+       task and goes to its handle; with no frame it ends the process where it was raised. */
+    int framed;
 } blink_task;
+BLINK_RT_FN void blink_task_body(struct blink_task* task);
 
 /* Where a task waits, for the deadlock report. A wait entered through an entry point a
    compiler built before sites existed has no file. */
@@ -107,12 +112,17 @@ typedef struct {
 
 #define BLINK_HANDLE_RUNNING  0
 #define BLINK_HANDLE_DONE     1
+#define BLINK_HANDLE_PANICKED 2
 
 typedef struct blink_handle {
     pthread_t thread;
     blink_task* task;
     void* result;
     int status;
+    /* The panic of a task that was caught: its text, kept by the handle so it outlives the
+       task's thread. `observed` is set once an await raised it. */
+    const char* panic;
+    int observed;
     blink_waitq waiters;
     pthread_mutex_t mutex;
     pthread_cond_t cond;
@@ -160,6 +170,17 @@ static __thread int __blink_holds_slot = 0;
   #endif
 #else
 static __thread int64_t __blink_task_id = 0;
+#endif
+
+/* Set while this thread runs a task that has a catch frame around it, so a task it spawns has one too. */
+#ifdef BLINK_USE_EXTERN_RUNTIME_STORAGE
+  #ifdef BLINK_RUNTIME_STORAGE_DEFINE
+    __thread int __blink_task_framed = 0;
+  #else
+    extern __thread int __blink_task_framed;
+  #endif
+#else
+static __thread int __blink_task_framed = 0;
 #endif
 
 /* The innermost wait rec this thread holds for a task it runs inline (see blink_handle_await_op);
@@ -307,7 +328,7 @@ BLINK_RT_FN void* blink_threadpool_worker(void* arg) {
         pthread_mutex_unlock(&pool->mutex);
         if (!grown) blink_threadpool_grow_failed(n);
         __blink_task_id = task->id;
-        task->fn(task->arg);
+        blink_task_body(task);
         GC_FREE(task);
         pthread_mutex_lock(&pool->mutex);
         if (__blink_holds_slot) {
@@ -394,6 +415,7 @@ BLINK_RT_FN void blink_threadpool_submit_task(blink_threadpool* pool, void (*fn)
     task->arg = arg;
     task->next = NULL;
     task->handle = handle;
+    task->framed = __blink_panic_armed > 0 || __blink_panic_test_hook != NULL || __blink_task_framed;
     pthread_mutex_lock(&pool->mutex);
     task->id = ++pool->spawned;
     if (pool->queue_tail) {
@@ -802,7 +824,7 @@ BLINK_RT_FN void blink_foreign_wait_exit(int entered) {
 
 /* Runs a queued task on the calling thread as a pool thread would. Defined in
    runtime_trace.h, after the thread-local state it has to set aside. */
-BLINK_RT_FN void blink_task_run_inline(void (*fn)(void*), void* arg);
+BLINK_RT_FN void blink_task_run_inline(blink_task* task);
 
 /* ── Handle operations ──────────────────────────────────────────────── */
 
@@ -814,6 +836,8 @@ BLINK_RT_FN blink_handle* blink_handle_new(void) {
     h->task = NULL;
     h->result = NULL;
     h->status = BLINK_HANDLE_RUNNING;
+    h->panic = NULL;
+    h->observed = 0;
     pthread_mutex_init(&h->mutex, NULL);
     pthread_cond_init(&h->cond, NULL);
     return h;
@@ -832,9 +856,47 @@ BLINK_RT_FN void blink_handle_set_result(blink_handle* h, void* result) {
 }
 #endif
 
-BLINK_RT_FN void* blink_handle_await_op(blink_handle* h, const char* op, const char* file, int64_t line, int64_t col);
+/* A task that panicked under a catch frame ends here: the handle keeps the text, and every
+   waiter wakes. The text is copied, so it outlives the thread's message buffer. */
+BLINK_RT_FN void blink_handle_set_panic(blink_handle* h, const char* msg);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN void* blink_handle_await_op(blink_handle* h, const char* op, const char* file, int64_t line, int64_t col) {
+BLINK_RT_FN void blink_handle_set_panic(blink_handle* h, const char* msg) {
+    size_t n = strlen(msg ? msg : "") + 1;
+    char* copy = (char*)blink_alloc_atomic((int64_t)n);
+    memcpy(copy, msg ? msg : "", n);
+    pthread_mutex_lock(&h->mutex);
+    h->panic = copy;
+    h->status = BLINK_HANDLE_PANICKED;
+    blink_waitq_wake_all(&h->waiters);
+    pthread_cond_broadcast(&h->cond);
+    pthread_mutex_unlock(&h->mutex);
+}
+
+/* Runs a queued task under a catch frame when it has one, as a pool thread does. The frame
+   is this thread's own: the task's cleanups run at ok=false before the panic lands here. */
+BLINK_RT_FN void blink_task_body(blink_task* task);
+BLINK_RT_FN void blink_task_body(blink_task* task) {
+    if (!task->framed) {
+        task->fn(task->arg);
+        return;
+    }
+    int outer_framed = __blink_task_framed;
+    __blink_task_framed = 1;
+    __blink_panic_frame frame;
+    __blink_panic_frame_enter(&frame);
+    if (setjmp(__blink_panic_jmp) == 0) {
+        task->fn(task->arg);
+    } else if (task->handle) {
+        blink_handle_set_panic(task->handle, __blink_panic_msg);
+    }
+    __blink_panic_frame_leave(&frame);
+    __blink_task_framed = outer_framed;
+}
+#endif
+
+BLINK_RT_FN void* blink_handle_join_op(blink_handle* h, const char* op, const char* file, int64_t line, int64_t col);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN void* blink_handle_join_op(blink_handle* h, const char* op, const char* file, int64_t line, int64_t col) {
     /* A task nobody has started is the one task this waiter needs, so it runs here on the
        waiter's own slot. No other queued task runs inline: one run inside a wait can need the
        waiter to go on. */
@@ -877,7 +939,7 @@ BLINK_RT_FN void* blink_handle_await_op(blink_handle* h, const char* op, const c
         if (task) {
             int64_t outer_task = __blink_task_id;
             __blink_task_id = task->id;
-            blink_task_run_inline(task->fn, task->arg);
+            blink_task_run_inline(task);
             __blink_task_id = outer_task;
             __blink_inline_waits = outer.inline_below;
             pthread_mutex_lock(&pool->mutex);
@@ -903,6 +965,19 @@ BLINK_RT_FN void* blink_handle_await_op(blink_handle* h, const char* op, const c
 }
 #endif
 
+/* The wait of an await: the task's value, or its panic raised here. */
+BLINK_RT_FN void* blink_handle_await_op(blink_handle* h, const char* op, const char* file, int64_t line, int64_t col);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN void* blink_handle_await_op(blink_handle* h, const char* op, const char* file, int64_t line, int64_t col) {
+    void* result = blink_handle_join_op(h, op, file, line, col);
+    if (h->status == BLINK_HANDLE_PANICKED) {
+        h->observed = 1;
+        __blink_panic_dispatch(h->panic);
+    }
+    return result;
+}
+#endif
+
 /* The entry a compiler built before wait sites emits: the report names no place for it. */
 BLINK_RT_FN void* blink_handle_await(blink_handle* h);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
@@ -923,6 +998,22 @@ BLINK_RT_FN void* blink_handle_await_sited(blink_handle* h, const char* file, in
 /* An async.scope's own handle list, awaited and freed at scope exit: every handle still
  * BLINK_HANDLE_RUNNING is joined, so no spawned task outlives its scope. Handles already
  * done are read straight through by their own .await; awaiting them again is harmless. */
+/* The first panic of a joined scope that no await has raised yet, in spawn order. */
+BLINK_RT_FN const char* blink_scope_first_panic(blink_list* handles, int64_t from);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN const char* blink_scope_first_panic(blink_list* handles, int64_t from) {
+    int64_t n = blink_list_len(handles);
+    for (int64_t i = from; i < n; i++) {
+        blink_handle* h = (blink_handle*)blink_list_get(handles, i);
+        if (h->status == BLINK_HANDLE_PANICKED && !h->observed) {
+            h->observed = 1;
+            return h->panic;
+        }
+    }
+    return NULL;
+}
+#endif
+
 BLINK_RT_FN void blink_async_scope_drain(blink_list* handles);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN void blink_async_scope_drain(blink_list* handles) {
@@ -930,10 +1021,12 @@ BLINK_RT_FN void blink_async_scope_drain(blink_list* handles) {
     for (int64_t i = 0; i < n; i++) {
         blink_handle* h = (blink_handle*)blink_list_get(handles, i);
         if (h->status == BLINK_HANDLE_RUNNING) {
-            blink_handle_await_op(h, "scope exit", NULL, 0, 0);
+            blink_handle_join_op(h, "scope exit", NULL, 0, 0);
         }
     }
+    const char* raised = blink_scope_first_panic(handles, 0);
     blink_list_free(handles);
+    if (raised) __blink_panic_dispatch(raised);
 }
 #endif
 
@@ -958,10 +1051,12 @@ BLINK_RT_FN void blink_async_scope_drain_sited(blink_list* handles) {
     for (int64_t i = 1; i < n; i++) {
         blink_handle* h = (blink_handle*)blink_list_get(handles, i);
         if (h->status == BLINK_HANDLE_RUNNING) {
-            blink_handle_await_op(h, "scope exit", site->file, site->line, site->col);
+            blink_handle_join_op(h, "scope exit", site->file, site->line, site->col);
         }
     }
+    const char* raised = blink_scope_first_panic(handles, 1);
     blink_list_free(handles);
+    if (raised) __blink_panic_dispatch(raised);
 }
 #endif
 

@@ -1,0 +1,99 @@
+// §4.13: a panic in a task goes to the catch frame around the enclosing scope.
+// The task unwinds with its cleanups at ok=false, the scope joins its tasks, and the
+// opener raises the panic. With no frame the process ends at the panic point.
+
+import compile_test_helpers.{compile_and_run, count_of}
+
+type Lease { name: Int, seen: Channel[Int] }
+
+impl Closeable for Lease {
+    fn close(self) ! Async {
+        self.seen.send(self.name)
+    }
+}
+
+fn boom() -> Int {
+    panic("bad row")
+}
+
+test "a panic in a task is caught by assert_panics around the scope" {
+    assert_panics(matching: "bad row") {
+        async.scope {
+            async.spawn(fn() { boom() })
+        }
+    }
+}
+
+test "a panic in an awaited task is caught by assert_panics around the await" {
+    async.scope {
+        let h = async.spawn(fn() { boom() })
+        assert_panics(matching: "bad row") { h.await }
+    }
+}
+
+test "a task that was awaited and caught is not raised again at scope exit" {
+    let mut caught = false
+    async.scope {
+        let h = async.spawn(fn() { boom() })
+        assert_panics(matching: "bad row") { h.await }
+        caught = true
+    }
+    assert(caught)
+}
+
+test "the cleanup of the panicking task runs" {
+    let seen = channel.new[Int](buffer: 4)
+    assert_panics(matching: "bad row") {
+        async.scope {
+            async.spawn(fn() {
+                with Lease { name: 1, seen: seen } as _l {
+                    boom()
+                }
+            })
+        }
+    }
+    seen.close()
+    assert_eq(seen.recv(), Some(1))
+}
+
+test "a panic in a task inside a task reaches the frame" {
+    assert_panics(matching: "bad row") {
+        async.scope {
+            async.spawn(fn() {
+                async.scope {
+                    async.spawn(fn() { boom() })
+                }
+            })
+        }
+    }
+}
+
+test "a task that does not panic still gives its value" {
+    async.scope {
+        let h = async.spawn(fn() { 40 + 2 })
+        assert_eq(h.await, 42)
+    }
+}
+
+test "the scope joins its other tasks before it raises" {
+    let seen = channel.new[Int](buffer: 4)
+    assert_panics(matching: "bad row") {
+        async.scope {
+            async.spawn(fn() { boom() })
+            async.spawn(fn() {
+                with Lease { name: 2, seen: seen } as _l {}
+            })
+        }
+    }
+    seen.close()
+    assert_eq(seen.recv(), Some(2))
+}
+
+test "a panic with no frame ends the process once and runs no cleanup" {
+    let src = "type Lease \{ id: Int }\nimpl Closeable for Lease \{\n    fn close(self) ! IO.Print \{ io.println(\"released\") }\n}\nfn main() \{\n    with Lease \{ id: 1 } as _l \{\n        async.scope \{\n            async.spawn(fn() \{ panic(\"bad row\") })\n        }\n    }\n    io.println(\"done\")\n}\n"
+    let r = compile_and_run(src, "_task_panic_no_frame")
+    assert_eq(r.exit_code, 101)
+    assert(!r.out.contains("released"))
+    assert(!r.out.contains("done"))
+    assert_eq(count_of(r.err_out, "bad row"), 1)
+}
