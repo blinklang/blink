@@ -12200,35 +12200,6 @@ fn str_to_tuple_index(name: Str) -> Int {
     acc
 }
 
-// sections/03b_contracts.md:424. A `Template[C]` parameter accepts an
-// interpolated string LITERAL at the call site and nothing else. The compiler decomposes the
-// literal into parts and values instead of concatenating it — codegen does exactly that at
-// codegen_methods.bl:3148, keyed on this same node kind — while a pre-built `Str` VARIABLE is
-// opaque and must be rejected (:465), because accepting it is how tainted data would be
-// laundered past parameterization. Every string literal parses as InterpString whether or not
-// it interpolates (parser.bl:3413), so this is one kind, not two.
-//
-// This is the same shape as is_int_literal_node below and it lives in the same place for the
-// same reason: it is a coercion at an ARGUMENT POSITION granted to a literal, not a statement
-// that `Str` and `Template[C]` are compatible types. types_compatible must keep answering 0
-// for them, which is what makes the variable case an error.
-fn tc_template_arg_ok(ptid: Int, arg_node: Int) -> Int {
-    if type_kind(resolve_alias_tid(ptid)) != TyKind.Template { return 0 }
-    if node_kind(arg_node) == NodeKind.InterpString { return 1 }
-    0
-}
-
-// True when the template parameter `ptid` still names a callee's type parameter as its
-// context: no earlier argument fixed it, and it is not a parameter of the body being checked.
-fn tc_template_open_context(ptid: Int) -> Bool {
-    let p = tc_resolve(resolve_alias_tid(ptid))
-    if type_kind(p) != TyKind.Template { return false }
-    let ctx = tc_resolve(ty_pool.get(p).unwrap().inner1)
-    if ctx < 0 || ctx >= ty_pool.len() { return false }
-    if type_kind(ctx) != TyKind.Typevar { return false }
-    tc_tid_binder(ctx) != NO_BINDER_NODE && tc_typevar_is_rigid(ctx) == 0
-}
-
 // The laundering case, and the reason it is its own predicate rather than folded into the
 // mismatch: `Str` -> `Template[C]` is the one rejection the spec writes out in full
 // (sections/03b_contracts.md:470, E0310, with the hint naming the literal and Raw()), because
@@ -12933,7 +12904,7 @@ fn new_hole_parts() -> HoleParts {
 let mut tc_holes: HoleParts = new_hole_parts()
 
 // Interpolation parts whose value is a `Raw[T]`. §3b.5 gives a Raw exactly one consumer —
-// the `Template[C]` coercion at an argument position — and that coercion is decided after
+// a `t` literal — and that is decided after
 // the literal it sits in has been inferred. So a part is recorded here when it is seen and
 // judged once its caller is known: the bypass warning where a template takes it, E0530 where
 // nothing does. Keyed on the part node, so the several passes that infer one literal record
@@ -13162,7 +13133,7 @@ fn tc_audit_lapse(item: Int) -> Option[AuditVerdict] {
     Some(audit_verdict_for(tc_holes.audit_verdicts, item))
 }
 
-// The literal `interp` is being coerced to a `Template[C]`, so every Raw in it is folded into
+// The literal `interp` is a `t` literal, so every Raw in it is folded into
 // the query text rather than parameterized. That is the bypass, and this is the only place it
 // happens. `@trusted(audit: K)` is its one suppression channel (§9.1).
 fn tc_raw_consume_template(interp: Int) ! Diag.Report {
@@ -13248,7 +13219,7 @@ pub fn tc_raw_part_folded(part: Int) -> Bool ! State {
 
 fn tc_raw_report_stranded(node: Int, help: Str) ! Diag.Report {
     diag_error_at("RawOutsideTemplate", RAW_OUTSIDE_TEMPLATE,
-        "a `Raw[T]` reached a position that does not consume it — only a `Template[C]` coercion does",
+        "a `Raw[T]` reached a position that does not consume it — only a `t` literal does",
         node, help)
 }
 
@@ -14379,28 +14350,7 @@ fn check_one_arg_shape_at(fn_name: Str, idx: Int, arg_node: Int, ptid: Int, proj
             tc_literal_takes(arg_node, ptid)
             lit_to_int = 1
         }
-        // The template-literal coercion, on the same footing as the
-        // int-literal one above. See tc_template_arg_ok.
-        if tc_template_arg_ok(ptid, arg_node) != 0 {
-            tc_raw_consume_template(arg_node)
-            tc_f32_consume_template(arg_node)
-            // Codegen builds a template value only where the literal's own stamp says
-            // Template, so the coercion is recorded on the node, not only accepted.
-            let open_ctx = tc_template_open_context(ptid)
-            if open_ctx {
-                // A literal does not name its context (§3b.5): against the callee's own
-                // `Template[C]` it is `Template[α]`, which another argument or the expected
-                // type may solve, and which is E0301 when nothing does.
-                let ctx = make_metavar()
-                tc_calls.tpl_ctx.push(ctx)
-                tc_calls.tpl_lit.push(arg_node)
-                let lit_t = make_template_type(ctx)
-                tc_publish_node_tid(arg_node, lit_t)
-                return lit_t
-            }
-            tc_publish_node_tid(arg_node, resolve_alias_tid(ptid))
-            lit_to_int = 1
-        } else if tc_template_launders_str(ptid, arg_t) != 0 {
+        if tc_template_launders_str(ptid, arg_t) != 0 {
             // The laundering case gets the spec's OWN diagnostic
             // (sections/03b_contracts.md:470) rather than the generic mismatch
             // below: E0310 with the hint that names the two ways out. This is the
@@ -17708,24 +17658,26 @@ fn tc_stream_maker(name: Str) -> Str {
 // or removes the `t`; a Str variable has no holes to build from, so it gets a note and no fix.
 fn tc_template_literal_mismatch(val: Int, want: Int, got: Int) -> Bool ! TypeCheck.Report, Diag.Report {
     if val < 0 { return false }
+    let mut lit = val
+    if node_kind(val) == NodeKind.NamedArg && node_value(val) >= 0 { lit = node_value(val) }
     let w = resolve_alias_tid(tc_resolve(want))
     let g = resolve_alias_tid(tc_resolve(got))
-    if type_kind(w) == TyKind.Str && type_kind(g) == TyKind.Template && node_is_template_lit(val) {
+    if type_kind(w) == TyKind.Str && type_kind(g) == TyKind.Template && node_is_template_lit(lit) {
         let msg = "expected Str, found a `t` literal, which makes a Template"
         tc_errors.push(msg)
-        diag_error_at("TemplateMismatch", TEMPLATE_MISMATCH, msg, val, "remove the `t` before the quote: a `t` literal is a Template, and this site takes a Str")
-        diag_set_last_fix_at("remove the `t` prefix", "", node_line(val), node_col(val), node_line(val), node_col(val) + 1)
+        diag_error_at("TemplateMismatch", TEMPLATE_MISMATCH, msg, lit, "remove the `t` before the quote: a `t` literal is a Template, and this site takes a Str")
+        diag_set_last_fix_at("remove the `t` prefix", "", node_line(lit), node_col(lit), node_line(lit), node_col(lit) + 1)
         return true
     }
     if type_kind(w) != TyKind.Template || type_kind(g) != TyKind.Str { return false }
     let msg = "expected {type_to_str(w)}, found {type_to_str(g)}"
     tc_errors.push(msg)
-    if node_kind(val) == NodeKind.InterpString && !node_is_template_lit(val) {
-        diag_error_at("TemplateMismatch", TEMPLATE_MISMATCH, msg, val, "add `t` before the quote to make this literal a Template")
-        diag_set_last_fix_at("add the `t` prefix", "t", node_line(val), node_col(val), node_line(val), node_col(val))
+    if node_kind(lit) == NodeKind.InterpString && !node_is_template_lit(lit) {
+        diag_error_at("TemplateMismatch", TEMPLATE_MISMATCH, msg, lit, "add `t` before the quote to make this literal a Template")
+        diag_set_last_fix_at("add the `t` prefix", "t", node_line(lit), node_col(lit), node_line(lit), node_col(lit))
         return true
     }
-    diag_error_at_notes("TemplateMismatch", TEMPLATE_MISMATCH, msg, val, "write a `t\"...\"` literal at this site", ["a Str has no holes, so it cannot become a Template"])
+    diag_error_at_notes("TemplateMismatch", TEMPLATE_MISMATCH, msg, lit, "write a `t\"...\"` literal at this site", ["a Str has no holes, so it cannot become a Template"])
     true
 }
 
@@ -29232,8 +29184,8 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
     tc_report_written_void()
     tc_report_inferred_void()
 
-    // A `Raw[T]` whose literal no `Template[C]` took. Last, because the coercion that
-    // consumes one is a caller, and a caller may be checked after the literal it calls with.
+    // A `Raw[T]` in a plain literal. Last, because a `t` literal that consumes one
+    // may be judged after the literal it sits in.
     tc_raw_report_unconsumed()
     tc_f32_report_unconsumed()
     tc_report_hole_types()
