@@ -1,0 +1,254 @@
+// A `t"..."` or `t#"..."#` literal is a Template[C]; its context C comes from the use that
+// solves it (sections/03b_contracts.md §3b.5). The checks run `blink check` on a small file.
+
+import std.process.{ProcessResult}
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/t_prefixed_template_literals"
+
+pub effect Sql {
+    effect Run {
+        fn run(t: Template[Sql]) -> Int
+    }
+}
+pub effect Html {
+    effect Run {
+        fn run(t: Template[Html]) -> Int
+    }
+}
+
+type Box[C] { t: Template[C] }
+fn sink(t: Template[Sql]) -> Int { t.parts().len() }
+fn ident[C](t: Template[C]) -> Template[C] { t }
+fn kw(*, t: Template[Sql]) -> Int { t.parts().len() }
+fn box_sink(b: Box[Sql]) -> Int { b.t.parts().len() }
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+let HEAD = #"pub effect Sql {
+    effect Run {
+        fn run(t: Template[Sql]) -> Int
+    }
+}
+pub effect Html {
+    effect Run {
+        fn run(t: Template[Html]) -> Int
+    }
+}
+type Box[C] { t: Template[C] }
+fn sink(t: Template[Sql]) -> Int { t.parts().len() }
+fn shell(t: Template[Html]) -> Int { t.parts().len() }
+fn takes_str(s: Str) -> Int { s.len() }
+fn main() {}
+"#
+
+fn check_json(body: Str) -> ProcessResult ! FS.Write, Process.Spawn {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    fs.write("{DIR}/case.bl", "{HEAD}{body}").unwrap()
+    let r = sh("B=$(pwd)/build/blink; cd {DIR} && $B check --json case.bl 2>&1")
+    let _ = sh("rm -rf {DIR}")
+    r
+}
+
+fn rejects(body: Str, name: Str, code: Str, wants: List[Str]) ! FS.Write, Process.Spawn, IO.Eprint {
+    let r = check_json(body)
+    let mut ok = !r.success() && r.out.contains("\"name\":\"{name}\"") && r.out.contains("\"code\":\"{code}\"")
+    ok = ok && !r.out.contains("internal compiler error")
+    for w in wants {
+        if !r.out.contains(w) { ok = false }
+    }
+    if !ok { io.eprintln("want {name} {code} {wants.len()}\n{r.out}") }
+    assert(ok)
+}
+
+fn accepts(body: Str) ! FS.Write, Process.Spawn, IO.Eprint {
+    let r = check_json(body)
+    let ok = r.success() && !r.out.contains("\"severity\":\"error\"") && !r.out.contains("internal compiler error")
+    if !ok { io.eprintln(r.out) }
+    assert(ok)
+}
+
+test "a t literal at a Template parameter builds a Template at run time" {
+    let id = 5
+    assert_eq(sink(t"a {id} b"), 2)
+}
+
+test "a t literal bound with let takes its context from the later use" {
+    let id = 5
+    let q = t"a {id} b"
+    assert_eq(sink(q), 2)
+}
+
+test "a t literal at an annotated let takes the annotation's context" {
+    let id = 5
+    let q: Template[Sql] = t"a {id} b"
+    assert_eq(sink(q), 2)
+}
+
+test "a t literal passes through a generic function" {
+    let id = 5
+    assert_eq(sink(ident(t"a {id}")), 2)
+}
+
+test "a t literal fills a keyword argument" {
+    let n = 3
+    assert_eq(kw(t: t"x={n}"), 2)
+}
+
+test "a t literal fills a field of a generic struct" {
+    let x = 1
+    assert_eq(box_sink(Box { t: t"a {x}" }), 2)
+}
+
+test "a t literal in each branch of an if joins to one context" {
+    let flag = true
+    let id = 1
+    let q: Template[Sql] = if flag { t"a {id}" } else { t"b {id}" }
+    assert_eq(sink(q), 2)
+}
+
+test "a t literal in each branch of an if with no annotation is solved by the use" {
+    let flag = false
+    let id = 1
+    let q = if flag { t"a {id}" } else { t"b {id}" }
+    assert_eq(sink(q), 2)
+}
+
+test "t#\"...\"# is a Template and its hashes keep a quote as text" {
+    let n = 4
+    assert_eq(sink(t#"say "hi" #{n}"#), 2)
+    assert_eq(sink(t##"a "# ##{n}"##), 2)
+}
+
+test "a name that ends in t before a string stays a name" {
+    let t = 1
+    assert_eq(t + 1, 2)
+    let fmt = "x"
+    assert_eq(fmt.len(), 1)
+}
+
+test "a t literal with no use leaves its context unsolved, E0301 at the literal" {
+    rejects(#"fn f() -> Int {
+    let id = 1
+    let q = t"a {id}"
+    0
+}
+"#, "CannotInferType", "E0301", ["\"line\":18,\"col\":13"])
+}
+
+test "a t literal whose context two uses set differently names the first use" {
+    rejects(#"fn f() -> Int {
+    let id = 1
+    let q = t"a {id}"
+    sink(q) + shell(q)
+}
+"#, "TypeError", "E0300", ["set to `Sql`"])
+}
+
+test "a t literal at a Str parameter is E0310 with a fix that removes the t" {
+    rejects(#"fn f() -> Int {
+    let id = 1
+    takes_str(t"a {id}")
+}
+"#, "TemplateMismatch", "E0310", ["remove the `t`", "\"text\":\"\""])
+}
+
+test "a t literal returned as Str is E0310 with a fix that removes the t" {
+    rejects(#"fn f() -> Str { t"a {1}" }
+"#, "TemplateMismatch", "E0310", ["remove the `t`"])
+}
+
+test "a plain literal at a Template let is E0310 with a fix that adds the t" {
+    rejects(#"fn f() -> Int {
+    let q: Template[Sql] = "abc {1}"
+    sink(q)
+}
+"#, "TemplateMismatch", "E0310", ["add `t`", "\"text\":\"t\""])
+}
+
+test "a Str variable at a Template parameter is E0310 with a note and no fix" {
+    let r = check_json(#"fn f() -> Int {
+    let s = "x"
+    sink(s)
+}
+"#)
+    assert(!r.success())
+    assert(r.out.contains("\"code\":\"E0310\""))
+    assert(r.out.contains("a Str has no holes"))
+    assert(!r.out.contains("\"fix\""))
+    assert(!r.out.contains("Raw()"))
+}
+
+test "Raw in a t literal is accepted with the bypass warning" {
+    let r = check_json(#"fn f() -> Int {
+    let r = Raw("tbl")
+    sink(t"select {r}")
+}
+"#)
+    assert(r.success())
+    assert(r.out.contains("RawBypassesParam"))
+}
+
+test "Raw bound by let and used in a plain string is E0530" {
+    rejects(#"fn f() -> Int {
+    let r = Raw("x")
+    let q = "a {r}"
+    q.len()
+}
+"#, "RawOutsideTemplate", "E0530", [])
+}
+
+test "Raw passed through a generic function into a plain string is E0530" {
+    rejects(#"fn wrap[T](x: T) -> T { x }
+fn f() -> Int {
+    let q = "a {wrap(Raw("z"))}"
+    q.len()
+}
+"#, "RawOutsideTemplate", "E0530", [])
+}
+
+test "a t literal is accepted by check at every depth" {
+    accepts(##"fn f() -> Int {
+    let id = 1
+    sink(t"a {id}") + sink(t#"a "q" #{id}"#)
+}
+"##)
+}
+
+test "a t literal in a pattern is a parse error" {
+    rejects(#"fn f(s: Str) -> Int {
+    match s {
+        t"a" => 1
+        _ => 2
+    }
+}
+"#, "UnexpectedToken", "E1100", ["a pattern takes plain text"])
+}
+
+test "a field named t before a string does not take the prefix" {
+    accepts(#"type P { t: Str }
+fn f(p: P) -> Str { p.t"x" }
+"#)
+}
+
+test "a t then a space then a string does not take the prefix" {
+    let r = check_json(#"fn g(s: Str) -> Str { s }
+fn f() -> Str {
+    let t = "a"
+    g(t "x")
+}
+"#)
+    assert(!r.success())
+    assert(r.out.contains("\"name\":\"UnexpectedToken\""))
+    assert(!r.out.contains("TemplateMismatch"))
+}
+
+test "blink fmt keeps the t prefix on a template literal" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    fs.write("{DIR}/fmt.bl", "fn f() -> Int \{\n    let id = 1\n    let q = t\"a   \{id}\"\n    sink(q)\n}\n").unwrap()
+    let r = sh("B=$(pwd)/build/blink; cd {DIR} && $B fmt fmt.bl >/dev/null 2>&1; cat fmt.bl")
+    let _ = sh("rm -rf {DIR}")
+    assert(r.out.contains("let q = t\"a   \{id}\""))
+}

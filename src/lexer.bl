@@ -819,6 +819,25 @@ fn push_tok(kind: TokenKind, value: Str, line: Int, col: Int, end_col: Int) {
     tokens.end_cols.push(end_col)
 }
 
+// A `t` that is a whole identifier token right before the quote (or the `#` run) is the
+// template prefix (sections/02_syntax.md 2.4.3). The token is dropped; the string start
+// then carries the prefix and begins at its column.
+fn take_template_prefix(line: Int, col: Int) -> Bool ! State {
+    let n = tokens.kinds.len()
+    if n == 0 { return false }
+    if tokens.kinds.get(n - 1).unwrap() != TokenKind.Ident { return false }
+    if tokens.values.get(n - 1).unwrap() != "t" { return false }
+    if tokens.lines.get(n - 1).unwrap() != line || tokens.end_cols.get(n - 1).unwrap() != col { return false }
+    // A field or method named `t` is a name, not a prefix.
+    if n >= 2 && tokens.kinds.get(n - 2).unwrap() == TokenKind.Dot { return false }
+    tokens.kinds.pop()
+    tokens.values.pop()
+    tokens.lines.pop()
+    tokens.cols.pop()
+    tokens.end_cols.pop()
+    true
+}
+
 pub fn token_count() -> Int ! State {
     tokens.kinds.len()
 }
@@ -967,16 +986,21 @@ pub fn lex(source: Str) ! State, Lex.Tokenize, Diag.Report, IO.Eprint {
                 col = col + 1
                 // `t"` lexes as the identifier `t` right before the quote; the span of an
                 // unclosed template starts at the `t`.
-                let n_tok = tokens.kinds.len()
-                let templ = n_tok > 0 && tokens.kinds.get(n_tok - 1).unwrap() == TokenKind.Ident && tokens.values.get(n_tok - 1).unwrap() == "t" && tokens.lines.get(n_tok - 1).unwrap() == t_line && tokens.end_cols.get(n_tok - 1).unwrap() == t_col
-                push_tok(TokenKind.StringStart, "\"", t_line, t_col, col)
+                let templ = take_template_prefix(t_line, t_col)
+                if templ {
+                    push_tok(TokenKind.StringStart, "t\"", t_line, t_col - 1, col)
+                } else {
+                    push_tok(TokenKind.StringStart, "\"", t_line, t_col, col)
+                }
                 _last_kind = TokenKind.StringStart
                 mode_stack.push(MODE_STRING)
                 brace_depth_stack.push(0)
                 string_depth_stack.push(0)
                 string_open_lines.push(t_line)
-                string_open_cols.push(if templ { t_col - 1 } else { t_col })
-                string_open_widths.push(if templ || escaped_open { 2 } else { 1 })
+                let open_col = if templ { t_col - 1 } else { t_col }
+                let open_width = if templ || escaped_open { 2 } else { 1 }
+                string_open_cols.push(open_col)
+                string_open_widths.push(open_width)
                 string_buf.clear()
                 continue
             }
@@ -1466,14 +1490,21 @@ pub fn lex(source: Str) ! State, Lex.Tokenize, Diag.Report, IO.Eprint {
                     // Extended string: consume all # chars + the "
                     scan_pos = scan_pos + hash_count + 1
                     col = col + hash_count + 1
-                    push_tok(TokenKind.StringStart, "\"", t_line, t_col, col)
+                    let templ = take_template_prefix(t_line, t_col)
+                    if templ {
+                        push_tok(TokenKind.StringStart, "t\"", t_line, t_col - 1, col)
+                    } else {
+                        push_tok(TokenKind.StringStart, "\"", t_line, t_col, col)
+                    }
                     _last_kind = TokenKind.StringStart
                     mode_stack.push(MODE_STRING)
                     brace_depth_stack.push(0)
                     string_depth_stack.push(hash_count)
                     string_open_lines.push(t_line)
-                    string_open_cols.push(t_col)
-                    string_open_widths.push(hash_count + 1)
+                    let open_col = if templ { t_col - 1 } else { t_col }
+                    let open_width = if templ { hash_count + 2 } else { hash_count + 1 }
+                    string_open_cols.push(open_col)
+                    string_open_widths.push(open_width)
                     string_buf.clear()
                     continue
                 }
@@ -1757,7 +1788,7 @@ pub fn lex(source: Str) ! State, Lex.Tokenize, Diag.Report, IO.Eprint {
         let o_col = string_open_cols.get(0).unwrap()
         let o_width = string_open_widths.get(0).unwrap()
         let hashes = string_depth_stack.get(0).unwrap()
-        let kind = if hashes > 0 { "raw string" } else if o_width == 2 { "template" } else { "string" }
+        let kind = if hashes > 0 && o_width == hashes + 2 { "template" } else if hashes > 0 { "raw string" } else if o_width == 2 { "template" } else { "string" }
         let mut closer = StringBuilder.new()
         closer.write("\"")
         let mut h = 0

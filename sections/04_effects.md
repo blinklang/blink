@@ -2198,7 +2198,7 @@ The mock lists all eight operations at one level. A handler for an effect with c
 
 `db.transaction()` opens a transaction and returns it as a `Transaction`. `Transaction` implements the `Scoped` trait (see §4.7.2), so `with` gives automatic `BEGIN`/`COMMIT`/`ROLLBACK` semantics. It requires the `DB.Write` effect. The call returns `Result[Transaction, DBError]`, and the `with` item takes a `?`:
 
-```blink pending
+```blink
 import std.db.{DBError}
 
 fn transfer(from_id: Int, to_id: Int, amount: Int) -> Result[(), DBError] ! DB.Read, DB.Write {
@@ -2298,7 +2298,7 @@ fn late_write() -> Result[(), DBError] ! DB, Async, IO.Print {
 
 **Nested blocks and savepoints.** A `db.transaction()` inside a transaction block opens a savepoint on the connection of the outer session, not a second connection. On normal completion of the inner block, `exit(true)` releases the savepoint (`RELEASE SAVEPOINT`). On error, `exit(false)` rolls back to it, so only the work of the inner block is undone, and the outer block goes on. Each nested block gets its own savepoint. A failure to open the savepoint gives an `Err` at the inner `with` line, through its `?`. An inner block that gives an `Err` through `?` also leaves the enclosing function, so a loop that must go on after a failed row puts the inner block in a function of its own:
 
-```blink pending
+```blink
 import std.db
 import std.db.{DBError}
 
@@ -2330,7 +2330,7 @@ fn import_all(names: List[Str]) -> Result[Int, DBError] ! DB {
 
 **Savepoints form a stack.** The savepoints of one connection form a stack, so a driver handler opens a savepoint only under the innermost open session (*Driver handlers*, rule 6). When two tasks of one transaction each open a nested block, the second `db.transaction()` gives `Err(DBError.ExecError("another savepoint is open in this transaction"))` while the first nested block is still open. To run the work of both tasks, open the nested block in one task at a time, or give each task its own transaction outside the block:
 
-```blink pending
+```blink
 import std.db
 import std.db.{DBError}
 
@@ -2368,7 +2368,7 @@ fn two_nested() -> Result[(), DBError] ! DB, Async, IO.Print {
 
 Inside a transaction block, `db.begin()` opens a savepoint on the same connection. `db.commit()` releases it, and `db.rollback()` rolls back to it. They return `Result`, and a failure, such as a `db.commit()` with no open savepoint, gives an `Err` from the database. These savepoints have one name and no session token, so they are for one task: when two tasks of one block call `db.begin()` at the same time, the savepoints nest in the database, and each `db.commit()` or `db.rollback()` acts on the innermost one, whichever task opened it. A task that needs its own savepoint uses a nested `with db.transaction()? { }`:
 
-```blink pending
+```blink
 import std.db
 import std.db.{DBError}
 
@@ -2385,7 +2385,7 @@ fn keep_ada() -> Result[(), DBError] ! DB {
 
 **`begin`, `commit` and `rollback` outside a block.** On a driver handler, `db.begin()`, `db.commit()` and `db.rollback()` outside a transaction block panic. The rule holds on every run, in every task, `main` too. Its trigger is that the op has no session. It does not look at which task performs the op. Long work that called `db.begin()` and `db.commit()` by hand goes in a transaction block:
 
-```blink pending
+```blink
 import std.db
 import std.db.{DBError}
 
@@ -2544,7 +2544,7 @@ fn peek() -> Result[Transaction, DBError] ! DB.Read {
 
 **`tx_handler` omits `transaction`.** A nested `db.transaction()` then runs the body from the effect declaration, which calls the `open_session` clause of `tx_handler` and opens a savepoint. A clause `fn transaction() -> Result[Transaction, DBError] { default.transaction() }` there would be wrong. Its body would run against the handler outside the block and ask the driver for a second connection. On a pool of size 1, this program would wait and get `PoolTimeout`:
 
-```blink pending
+```blink
 import std.db.{DBError}
 
 fn nested() -> Result[(), DBError] ! DB {
@@ -2560,7 +2560,7 @@ fn nested() -> Result[(), DBError] ! DB {
 
 **A handler can implement `transaction`,** as it can implement each derived operation. A test uses this to make the start of a transaction fail:
 
-```blink pending
+```blink
 import std.db.{DBError, Transaction}
 
 fn db_down() -> Handler[DB.Write ! DB.Write] {
@@ -5520,7 +5520,7 @@ fn finalize_twice() -> Result[(), DBError] ! DB {
 
 **Mock handlers.** A mock `DB` handler makes its tokens with `Stmt.new()` in the fn that builds the handler, before the `handler` expression. Its `prepare` clause returns one of them, and its other clauses see every `Stmt` operation. The builder fn has `State` in its row, and the clause row of the handler stays empty:
 
-```blink pending
+```blink
 import std.db.{DBError, Row, Stmt}
 
 fn scripted_db() -> Handler[DB] ! State {
@@ -5581,7 +5581,7 @@ To keep the clause row empty, make the tokens before the `handler` expression, a
 
 The enclosing handler did not make the `Stmt`. It answers with the first Err above. A mock that omits `step`, run under the connection of a driver, gives this:
 
-```blink pending
+```blink
 import std.db.{DBError, Row, Stmt}
 
 fn no_step_db() -> Handler[DB ! DB] ! State {
@@ -5742,7 +5742,7 @@ test "a tag verifies under its own key" {
 
 `db.query` gives a `List[Row]`, and `db.query_one` gives a `Row?`. A cell of a row is a `TemplateValue` (§3b.5), the type that a template hole becomes. So a value goes into a query and comes out of a row as the same kind: a number stays a number, a BLOB stays bytes, and NULL is `TemplateValue.Null`.
 
-```blink pending
+```blink
 import std.db.{DBError, Row}
 
 type User {
@@ -5806,7 +5806,7 @@ fn age(row: Row) -> Result[Int, DBError] {
 
 **A shared name.** `SELECT u.id, o.id` gives two columns with the name `id`. A read of `id` by name is an `Err`, because the row cannot tell which one the code means. The other columns of the row still read. `AS` in the SQL gives each column its own name. It also names an expression such as `count(*)`:
 
-```blink pending
+```blink
 import std.db.{DBError, Row}
 
 fn totals() -> Result[Int, DBError] ! DB.Read {
