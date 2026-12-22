@@ -2405,7 +2405,7 @@ panic: db.begin outside a transaction block
 
 The panic for `db.commit()` and `db.rollback()` names that op. A handler that is not a driver handler, such as a mock or a user handler, gives these ops the meaning its own clauses give them. `db.prepare()` outside a block is not under this rule. A `prepare` and then a `step` in autocommit stay the ordinary use of §4.4.10. A `Stmt` belongs to the session or the connection that made it, and a driver gives the error of §4.4.10 for a `Stmt` that it did not make: `Err(ExecError("statement belongs to another connection"))`.
 
-**The driver interface.** `std.db` declares the session forms of the ops that run SQL, and two ops that open and close a session. A `Session` is a token that the driver makes, on the pattern of `Stmt` (§4.4.10):
+**The driver interface.** `std.db` declares the session forms of the ops that run SQL, two ops that open and close a session, and `transaction`. A `Session` is a token that the driver makes, on the pattern of `Stmt` (§4.4.10):
 
 ```blink pending
 effect DB {
@@ -2442,6 +2442,10 @@ effect DB {
                 }
             }
         }
+        fn transaction() -> Result[Transaction, DBError] {
+            let s = db.open_session(None)?
+            Ok(Transaction { session: s })
+        }
     }
 }
 ```
@@ -2452,6 +2456,7 @@ effect DB {
 | `open_session(Some(p))` | Opens a savepoint on the connection of `p` and returns it as a new session |
 | `close_session(s, commit)` | Commits or rolls back `s` (for a savepoint: releases it, or rolls back to it). After the close, `s` has ended. For a top session, the connection goes back to the driver |
 | `query_on`, `query_one_on`, `exec_on`, `execute_on`, `prepare_on` | Runs the op on the connection of `s`, in the session. A `Stmt` from `prepare_on` belongs to `s` |
+| `transaction()` | Nothing: a driver omits it, and the body above calls its `open_session(None)` |
 
 The new ops are derived operations (§4.7.1, *Derived operations*). A handler that omits them gets the bodies above, which run over its own `query`, `exec`, `begin`, `commit` and `rollback`. So a mock that has no session clauses, such as `scripted_db` (§4.4.10), still serves `with mock_db(fixtures), db.transaction()? { }`: its `begin`, `commit` and `rollback` clauses run, with the meaning that the mock gives them. The `Stmt` ops have no session form, because a `Stmt` names the session or connection that made it.
 
@@ -2471,11 +2476,11 @@ impl SessionOps for Session {
 
 A `Session` has no field that code can read. Its *slot* is an `Int` that the driver picks and reads back. The slot is the driver's payload: with it, the driver finds the connection and the state of the session in its own native record, and it needs no map of sessions. Two sessions are `==` when their slots are equal, and `Hash` follows the slot. A driver puts in the slot what it needs to tell a live session from an ended one or from one that it did not open, such as an index and a generation count. `Session.new` has no `State` in its row, unlike `Stmt.new` (§4.4.10), because the slot, not a hidden serial, tells two sessions apart.
 
-`db.transaction()` and `Transaction` are part of `std.db`:
+`Transaction` is an opaque type of `std.db` (§2.12.2), and `tx_handler` is a private fn there:
 
 ```blink pending
 // part of std.db
-pub type Transaction {
+pub opaque type Transaction {
     session: Session
 }
 
@@ -2489,11 +2494,6 @@ impl Scoped for Transaction {
     fn exit(self, ok: Bool) ! DB.Write {
         let _ = db.close_session(self.session, ok)    // the outer handler; an Err here is lost (below)
     }
-}
-
-pub fn transaction() -> Result[Transaction, DBError] ! DB.Write {
-    let s = db.open_session(None)?
-    Ok(Transaction { session: s })
 }
 
 fn tx_handler(s: Session) -> Handler[DB ! DB] {
@@ -2519,11 +2519,110 @@ fn tx_handler(s: Session) -> Handler[DB ! DB] {
             default.exec_on(s, t"RELEASE SAVEPOINT blink_manual")
         }
         // the Stmt ops are omitted: they are primitive, so they forward
+        // transaction is omitted: its body runs, and calls the open_session clause above
     }
 }
 ```
 
 The session forms and `close_session` are derived operations, so the handler forwards each one in a clause of its own. If it omitted one, the body from the effect declaration would run over the `begin`, `commit` and `rollback` clauses of this handler (§4.7.1, *Derived operations*). The handler of a transaction captures only `s`, which is not a shared cell, so it is not homed (§2.8). `exit()` runs after the uninstall (§4.7.2, *Order*), so its `db.close_session` reaches the handler that was in force outside the block.
+
+**`transaction` is an operation of `DB.Write`.** In a fn that holds `DB.Write`, `db.transaction()` is a call of the `db` handle, as `db.exec()` is. `std.db` has no fn `transaction`, so there is nothing to import, and a selective import of the name is an error:
+
+```blink
+import std.db.{transaction}      // error[E1023]: std.db has no `transaction`
+```
+
+A fn without `DB.Write` gets E0500, and the fix adds `DB.Write`:
+
+```blink pending
+import std.db.{DBError, Transaction}
+
+fn peek() -> Result[Transaction, DBError] ! DB.Read {
+    db.transaction()             // error[E0500]: needs DB.Write
+}
+```
+
+**`tx_handler` omits `transaction`.** A nested `db.transaction()` then runs the body from the effect declaration, which calls the `open_session` clause of `tx_handler` and opens a savepoint. A clause `fn transaction() -> Result[Transaction, DBError] { default.transaction() }` there would be wrong. Its body would run against the handler outside the block and ask the driver for a second connection. On a pool of size 1, this program would wait and get `PoolTimeout`:
+
+```blink pending
+import std.db.{DBError}
+
+fn nested() -> Result[(), DBError] ! DB {
+    with db.transaction()? {                                            // BEGIN
+        db.exec(t"INSERT INTO log (msg) VALUES ('a')")?
+        with db.transaction()? {                                        // a savepoint on the same connection
+            db.exec(t"INSERT INTO log (msg) VALUES ('b')")?
+        }
+    }
+    Ok(())
+}
+```
+
+**A handler can implement `transaction`,** as it can implement each derived operation. A test uses this to make the start of a transaction fail:
+
+```blink pending
+import std.db.{DBError, Transaction}
+
+fn db_down() -> Handler[DB.Write ! DB.Write] {
+    handler DB.Write {
+        fn transaction() -> Result[Transaction, DBError] {
+            Err(DBError.ConnectionError("down"))
+        }
+    }
+}
+
+fn add(name: Str) -> Result[(), DBError] ! DB {
+    with db.transaction()? {
+        db.exec(t"INSERT INTO users (name) VALUES ({name})")?
+    }
+    Ok(())
+}
+
+fn demo() -> Result[(), DBError] ! DB {
+    with db_down() {
+        add("ada")               // Err(ConnectionError("down")); no INSERT runs
+    }
+}
+```
+
+**`Transaction` is opaque.** Its `exit` closes its session, so a second `Transaction` on the same session would close it twice. Code outside `std.db` gets a `Transaction` only from `db.transaction()`. It cannot build one or read the session:
+
+```blink pending
+import std.db.{Session, Transaction}
+
+fn forge(s: Session) -> Transaction {
+    Transaction { session: s }   // error[E1003]
+}
+```
+
+A mock that needs its own session implements `open_session`, not `transaction`.
+
+**A handler that wraps a driver handler.** To see each transaction, a wrapper implements `open_session`, not `transaction`. A `transaction` clause of the wrapper sees only the outermost call. A nested call runs the body of `transaction` with `tx_handler` in force, and `tx_handler` calls the wrapper's `open_session` clause. And `default.transaction()` runs against the outer handler, so it skips the wrapper's own `open_session` clause. The wrapper forwards the other session ops, each in a clause of its own, for the same reason as `tx_handler`:
+
+```blink
+import std.db.{DBError, Row, Session, Stmt}
+
+fn log_sessions() -> Handler[DB ! (DB, IO.Log)] {
+    handler DB {
+        fn open_session(parent: Session?) -> Result[Session, DBError] {
+            io.log("open")
+            default.open_session(parent)
+        }
+        fn close_session(s: Session, commit: Bool) -> Result[(), DBError] {
+            io.log("close, commit: {commit}")
+            default.close_session(s, commit)
+        }
+        fn query_on(s: Session, sql: Template[DB]) -> Result[List[Row], DBError] { default.query_on(s, sql) }
+        fn query_one_on(s: Session, sql: Template[DB]) -> Result[Row?, DBError] { default.query_one_on(s, sql) }
+        fn prepare_on(s: Session, sql: Template[DB]) -> Result[Stmt, DBError] { default.prepare_on(s, sql) }
+        fn exec_on(s: Session, sql: Template[DB]) -> Result[(), DBError] { default.exec_on(s, sql) }
+        fn execute_on(s: Session, sql: Template[DB]) -> Result[Int, DBError] { default.execute_on(s, sql) }
+        // transaction and the primitive ops are omitted
+    }
+}
+```
+
+Around `nested()` above, it logs `open`, `open`, `close, commit: true`, `close, commit: true`. If it omitted `exec_on`, the body of `exec_on` from the effect declaration would run and call `db.exec`. That call reaches the driver with no session, so the `INSERT` would run outside the transaction.
 
 **Driver handlers.** A **driver handler** is a handler of `DB` that a driver package builds under the rules below. Every driver handler is one, `blinklang/sqlite` too. A rule in this section that names a driver handler holds for all of them, whatever the number of connections:
 
@@ -2712,7 +2811,7 @@ fn handle(req: Request) -> Response ! DB {
 
 **Known gap: a failed commit.** `exit(true)` runs the commit, and `exit()` has no error channel (§4.7.2, *`exit()` constraints*). So a commit that the database refuses, such as a Postgres `SERIALIZABLE` commit that fails with `40001`, does not reach the code after the block. The block gives the value of its body.
 
-(Panel vote: 6-0 that a transaction block runs on its own session and that tasks spawned inside it join it, 6-0 for `with db.transaction()? { }`, 6-0 for the session interface, 6-0 for `ExecError` after the block, 6-0 for the rules of a driver handler, 5-1 for `PoolTimeout` (Minimalism dissented), 6-0 in round 2 for the panic outside a block, 6-0 that `prepare` stays outside that rule, 6-0 for savepoints, 6-0 for the cost model. See [DB Tasks and Transactions rationale](../decisions/db-tasks-and-transactions.md). This replaces the manual-API part of [db-module-design.md](../decisions/db-module-design.md) Q6. Panel vote: 6-0 for the pool limit, its default, the name `pool_timeout`, the error for zero or less, the message of `PoolTimeout`, and a pool that closes while a task waits. See [Channel receive with a time limit rationale](../decisions/channel-recv-timeout.md).)
+(Panel vote: 6-0 that a transaction block runs on its own session and that tasks spawned inside it join it, 6-0 for `with db.transaction()? { }`, 6-0 for the session interface, 6-0 for `ExecError` after the block, 6-0 for the rules of a driver handler, 5-1 for `PoolTimeout` (Minimalism dissented), 6-0 in round 2 for the panic outside a block, 6-0 that `prepare` stays outside that rule, 6-0 for savepoints, 6-0 for the cost model. See [DB Tasks and Transactions rationale](../decisions/db-tasks-and-transactions.md). This replaces the manual-API part of [db-module-design.md](../decisions/db-module-design.md) Q6. Panel vote: 6-0 for the pool limit, its default, the name `pool_timeout`, the error for zero or less, the message of `PoolTimeout`, and a pool that closes while a task waits. See [Channel receive with a time limit rationale](../decisions/channel-recv-timeout.md). Panel vote: 6-0 that `transaction` is a derived operation of `DB.Write`, 6-0 that `Transaction` is opaque. See [`db.transaction()` as an operation rationale](../decisions/db-transaction-operation.md).)
 
 **History:** Originally specified as special syntax (3-1 vote, see [transaction-block-syntax.md](../decisions/transaction-block-syntax.md)). Superseded by the general `Scoped` mechanism (5-0 vote, see [scoped-block-mechanism.md](../decisions/scoped-block-mechanism.md)), which gives the same block semantics through a trait.
 
