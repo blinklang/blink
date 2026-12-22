@@ -278,7 +278,7 @@ Rows of the type table that the core leaves out.
 | Instant | `time.read()` | Point in time |
 | Ptr[T] | `Ptr[Int]` | Raw pointer (FFI) |
 | Duration | `Duration.ms(100)` | Time span |
-| Template[C] | `"SELECT * FROM t WHERE id = {id}"` | Parameterized template string (context `C` = `DB`, etc.). Interpolated values auto-extracted as parameters. `Raw(expr)` escapes parameterization. |
+| Template[C] | `t"SELECT * FROM t WHERE id = {id}"` | Template literal (context `C` = `DB`, etc.). Holes are kept apart from the text and reach the handler as values. A plain `"..."` is always a `Str`: a `Template[C]` parameter rejects it (E0310, fix: add the `t`). `Raw(expr)` escapes parameterization. |
 | Errno | `Errno { code: rc }` | Newtype over `Int`: a one-field struct (`pub type Errno { code: Int }`, `import std.errno`). The error arm of the libc `*_bytes` wrappers. Read the code with `e.code`. See **Newtypes** below. |
 **Newtypes.** A newtype is a struct with exactly one field (`pub type Errno { code: Int }`). It is a new type, distinct from its field type, so `Result[Int, Errno]` cannot confuse the count with the errno. Build it with `Errno { code: 5 }`, read it with `e.code`. There is no implicit conversion in either direction. `type X = Int` is an alias, not a newtype. An alias whose expansion reaches itself (`type A = A`, `type L = List[L]`, `type F = fn(Int) -> F`) is error E0327 CyclicTypeAlias. To make a recursive type, declare a struct: `type L { items: List[L] }`. `@derive`, `@where`, `@invariant`, `@ffi.struct`, `@ffi.opaque` on a type alias are E1110. `@src`, `@deprecated`, `@allow` are legal on an alias and describe the name. `blink fix` deletes the `@derive` line on an alias; to derive, put `@derive` on the struct or enum the alias names, or declare a newtype. Blink has no tuple structs and no `newtype` keyword. Name the field for what it holds; use `value` when nothing better fits. JSON follows struct rules (`{"code":2}`). A variant with the name of its own enum (`type Token { Token(Str), End }`) is error E0518.
 
@@ -519,11 +519,11 @@ with sqlite.connect(path)? {    // returns Result[sqlite.Connection, DBError]; `
 // pub fn setup(p: Str) -> Result[(), DBError] ! FS, Time, Rand, State
 
 // Queries use Template[DB] for injection safety
-// String interpolation auto-parameterizes:
+// `t"..."` makes the Template; the param type bars a Str:
 let name = "Alice"
-db.query("SELECT * FROM users WHERE name = {name}")?
+db.query(t"SELECT * FROM users WHERE name = {name}")?
 // Compiles to: SELECT * FROM users WHERE name = ?  [params: "Alice"]
-// Use Raw() to opt out: db.query("SELECT * FROM {Raw(table_name)}")?
+// Use Raw() to opt out: db.query(t"SELECT * FROM {Raw(table_name)}")?
 
 // Queries (effect: DB.Read) — return Result[T, DBError]
 db.query(tpl)                   // -> Result[List[Row], DBError] (all rows)
@@ -581,7 +581,7 @@ Stmt.new()                      // -> Stmt ! State: a new token, == only to its 
 
 // Transactions (effect: DB.Write) — via BlockHandler
 with db.transaction() {         // scoped: auto-commit on success, auto-rollback on error
-    db.exec("INSERT ...")?
+    db.exec(t"INSERT ...")?
 }
 db.begin()                      // -> Result[(), DBError] (manual)
 db.commit()                     // -> Result[(), DBError]

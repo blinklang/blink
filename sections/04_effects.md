@@ -5499,9 +5499,11 @@ impl Closeable for Stmt {
 `with db.prepare(sql)? as s { }` finalizes `s` at the end of the block on every exit path. The `with` is charged `DB.Read`, the row of `close` (§5.5). The call of `prepare` needs that row already. The binding `s` follows E0601 and E0602 like any other `Closeable` binding. The `with ... as` close and an explicit `finalize` can both run. The second one does nothing. These functions run under the `DB` handler that their caller installs:
 
 ```blink
+import std.db.{DBError}
+
 fn add_all(xs: List[Int]) -> Result[(), DBError] ! DB {
     for x in xs {
-        with db.prepare("INSERT INTO t VALUES ({x})")? as s {
+        with db.prepare(t"INSERT INTO t VALUES ({x})")? as s {
             s.step()?
         }    // s is finalized here, before the next pass
     }
@@ -5509,7 +5511,7 @@ fn add_all(xs: List[Int]) -> Result[(), DBError] ! DB {
 }
 
 fn finalize_twice() -> Result[(), DBError] ! DB {
-    with db.prepare("INSERT INTO t VALUES (1)")? as s {
+    with db.prepare(t"INSERT INTO t VALUES (1)")? as s {
         s.step()?
         s.finalize()?
         s.finalize()?    // does nothing: Ok(())
@@ -7538,7 +7540,7 @@ fn late(a: Str, b: Str) -> Result[(), DBError]
     ! FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand, Async, IO {
     let mut kept: Option[Stmt] = None
     with sqlite.connect(a)? {
-        kept = Some(db.prepare("SELECT 1")?)
+        kept = Some(db.prepare(t"SELECT 1")?)
     }    // the driver finalizes the Stmt here
     with sqlite.connect(b)? {
         match kept {
@@ -7560,11 +7562,11 @@ fn twice(path: Str) -> Result[(), DBError]
     ! FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand, Async, IO {
     let c = sqlite.connect(path)?
     with c {
-        let s = db.prepare("SELECT 1")?
+        let s = db.prepare(t"SELECT 1")?
         s.step()?
     }    // exit: the sweep finalizes s, then the close runs
     with c {    // W0611
-        match db.prepare("SELECT 1") {
+        match db.prepare(t"SELECT 1") {
             Ok(_) => {}
             Err(e) => io.println("{e}")    // prints: connection_error: connection is closed
         }

@@ -230,6 +230,8 @@ let nested = ##"contains #"inner"#"##   // depth-2 nesting
 let text = #"{{x}}"#                    // a lone { is text: "{{x}}"
 ```
 
+A `t` before the quote (`t"..."`, `t#"..."#`) makes a `Template[C]`: each hole stays apart from the text. A plain `"..."` is always a `Str`. A `Template[C]` parameter rejects a `Str` (E0310); the parameter type is what makes the call safe, not the `t`. Add the `t` to a literal, never to a `Str` variable.
+
 ## Operators
 
 | Op | Types | Notes |
@@ -485,8 +487,8 @@ pub trait BlockHandler {
 
 // Example: database transactions
 with db.transaction() {
-    db.exec("INSERT INTO users (name) VALUES ({name})")?
-    db.exec("UPDATE stats SET count = count + 1")?
+    db.exec(t"INSERT INTO users (name) VALUES ({name})")?
+    db.exec(t"UPDATE stats SET count = count + 1")?
 }
 // auto-commit on success, auto-rollback on error/early exit
 ```
