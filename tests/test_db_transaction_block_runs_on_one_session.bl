@@ -1,0 +1,147 @@
+// `with transaction()? { }` (sections/04_effects.md §4.4.4): the block runs on a session
+// that the handler in force opened, every op in it goes through that session, and the exit
+// commits on normal completion and rolls back on an Err.
+
+import std.db
+import std.db_error.{DBError}
+import std.db_row.{Row}
+import std.db.{Session, Stmt, transaction}
+
+// A driver handler in miniature: it opens a session per call, numbers them, and logs each op.
+fn driver(mut log: List[Str]) -> Handler[DB] {
+    handler DB {
+        fn query(_sql: Template[DB]) -> Result[List[Row], DBError] {
+            log.push("query")
+            Ok([])
+        }
+        fn query_one(_sql: Template[DB]) -> Result[Option[Row], DBError] { Ok(None) }
+        fn prepare(_sql: Template[DB]) -> Result[Stmt, DBError] { Err(DBError.NotFound) }
+        fn bind(_s: Stmt, _idx: Int, _val: TemplateValue) -> Result[(), DBError] { Ok(()) }
+        fn column(_s: Stmt, _idx: Int) -> TemplateValue { TemplateValue.Null }
+        fn reset(_s: Stmt) -> Result[(), DBError] { Ok(()) }
+        fn finalize(_s: Stmt) -> Result[(), DBError] { Ok(()) }
+        fn exec(_sql: Template[DB]) -> Result[(), DBError] {
+            log.push("exec no session")
+            Ok(())
+        }
+        fn execute(_sql: Template[DB]) -> Result[Int, DBError] { Ok(0) }
+        fn begin() -> Result[(), DBError] { Ok(()) }
+        fn commit() -> Result[(), DBError] { Ok(()) }
+        fn rollback() -> Result[(), DBError] { Ok(()) }
+        fn step(_s: Stmt) -> Result[Int, DBError] { Ok(101) }
+        fn open_session(parent: Option[Session]) -> Result[Session, DBError] {
+            match parent {
+                None => {
+                    log.push("open")
+                    Ok(Session.new(slot: 1))
+                }
+                Some(p) => {
+                    log.push("open under {p.slot()}")
+                    Ok(Session.new(slot: p.slot() + 1))
+                }
+            }
+        }
+        fn close_session(s: Session, commit: Bool) -> Result[(), DBError] {
+            log.push("close {s.slot()} commit={commit}")
+            Ok(())
+        }
+        fn exec_on(s: Session, _sql: Template[DB]) -> Result[(), DBError] {
+            log.push("exec_on {s.slot()}")
+            Ok(())
+        }
+        fn query_on(s: Session, _sql: Template[DB]) -> Result[List[Row], DBError] {
+            log.push("query_on {s.slot()}")
+            Ok([])
+        }
+    }
+}
+
+fn write_ok() -> Result[(), DBError] ! DB {
+    with transaction()? {
+        db.exec("INSERT")?
+        let _ = db.query("SELECT")?
+        Ok(())
+    }
+}
+
+fn write_fails() -> Result[(), DBError] ! DB {
+    with transaction()? {
+        db.exec("INSERT")?
+        return Err(DBError.ExecError("no"))
+    }
+}
+
+test "a block that completes commits its session" {
+    let mut log: List[Str] = []
+    let r = with driver(log) { write_ok() }
+    assert(r.is_ok())
+    assert_eq(log.join("|"), "open|exec_on 1|query_on 1|close 1 commit=true")
+}
+
+test "a block that leaves through an Err rolls its session back" {
+    let mut log: List[Str] = []
+    let r = with driver(log) { write_fails() }
+    assert(r.is_err())
+    assert_eq(log.join("|"), "open|exec_on 1|close 1 commit=false")
+}
+
+test "an op after the block goes to the outer handler with no session" {
+    let mut log: List[Str] = []
+    let _ = with driver(log) {
+        write_ok()?
+        db.exec("after")
+    }
+    assert_eq(log.join("|"), "open|exec_on 1|query_on 1|close 1 commit=true|exec no session")
+}
+
+// transaction() and the exit are std fns that call derived ops (open_session, close_session).
+// Under a handler that omits them, the bodies from the effect declaration run in this unit.
+fn old_ops_driver(mut log: List[Str]) -> Handler[DB] {
+    handler DB {
+        fn query(_sql: Template[DB]) -> Result[List[Row], DBError] { Ok([]) }
+        fn query_one(_sql: Template[DB]) -> Result[Option[Row], DBError] { Ok(None) }
+        fn prepare(_sql: Template[DB]) -> Result[Stmt, DBError] { Err(DBError.NotFound) }
+        fn bind(_s: Stmt, _idx: Int, _val: TemplateValue) -> Result[(), DBError] { Ok(()) }
+        fn column(_s: Stmt, _idx: Int) -> TemplateValue { TemplateValue.Null }
+        fn reset(_s: Stmt) -> Result[(), DBError] { Ok(()) }
+        fn finalize(_s: Stmt) -> Result[(), DBError] { Ok(()) }
+        fn exec(_sql: Template[DB]) -> Result[(), DBError] {
+            log.push("exec")
+            Ok(())
+        }
+        fn execute(_sql: Template[DB]) -> Result[Int, DBError] { Ok(0) }
+        fn begin() -> Result[(), DBError] {
+            log.push("begin")
+            Ok(())
+        }
+        fn commit() -> Result[(), DBError] {
+            log.push("commit")
+            Ok(())
+        }
+        fn rollback() -> Result[(), DBError] {
+            log.push("rollback")
+            Ok(())
+        }
+        fn step(_s: Stmt) -> Result[Int, DBError] { Ok(101) }
+    }
+}
+
+fn old_ops_block(fail: Bool) -> Result[(), DBError] ! DB {
+    with transaction()? {
+        db.exec("x")?
+        if fail { return Err(DBError.NotFound) }
+        Ok(())
+    }
+}
+
+test "a std fn that calls a derived op runs the default body under a handler that omits it" {
+    let mut log: List[Str] = []
+    let _ = with old_ops_driver(log) { old_ops_block(false) }
+    assert_eq(log.join("|"), "begin|exec|commit")
+}
+
+test "the default close_session rolls back when the block leaves through an Err" {
+    let mut log: List[Str] = []
+    let _ = with old_ops_driver(log) { old_ops_block(true) }
+    assert_eq(log.join("|"), "begin|exec|rollback")
+}

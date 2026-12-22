@@ -1,0 +1,172 @@
+// §4.4.4: a task spawned in a transaction block joins it, an op after the block gives
+// Err("transaction has ended"), a nested block opens a savepoint under the outer session,
+// db.begin/commit/rollback in a block are savepoints, and a savepoint opens only under the
+// innermost session. The handler below is a test driver that follows the driver rules.
+
+import std.db
+import std.db_error.{DBError}
+import std.db_row.{Row}
+import std.db.{Session, Stmt, transaction}
+
+fn driver(mut log: List[Str], mut open: List[Int]) -> Handler[DB] {
+    handler DB {
+        fn query(_sql: Template[DB]) -> Result[List[Row], DBError] { Ok([]) }
+        fn query_one(_sql: Template[DB]) -> Result[Option[Row], DBError] { Ok(None) }
+        fn prepare(_sql: Template[DB]) -> Result[Stmt, DBError] { Err(DBError.NotFound) }
+        fn bind(_s: Stmt, _idx: Int, _val: TemplateValue) -> Result[(), DBError] { Ok(()) }
+        fn column(_s: Stmt, _idx: Int) -> TemplateValue { TemplateValue.Null }
+        fn reset(_s: Stmt) -> Result[(), DBError] { Ok(()) }
+        fn finalize(_s: Stmt) -> Result[(), DBError] { Ok(()) }
+        fn exec(_sql: Template[DB]) -> Result[(), DBError] {
+            log.push("exec outside")
+            Ok(())
+        }
+        fn execute(_sql: Template[DB]) -> Result[Int, DBError] { Ok(0) }
+        fn begin() -> Result[(), DBError] { panic("db.begin outside a transaction block") }
+        fn commit() -> Result[(), DBError] { panic("db.commit outside a transaction block") }
+        fn rollback() -> Result[(), DBError] { panic("db.rollback outside a transaction block") }
+        fn step(_s: Stmt) -> Result[Int, DBError] { Ok(101) }
+        fn open_session(parent: Option[Session]) -> Result[Session, DBError] {
+            match parent {
+                None => {
+                    open.clear()
+                    open.push(1)
+                    log.push("BEGIN")
+                    Ok(Session.new(slot: 1))
+                }
+                Some(p) => {
+                    if open.last() != Some(p.slot()) {
+                        return Err(DBError.ExecError("another savepoint is open in this transaction"))
+                    }
+                    let n = p.slot() + 1
+                    open.push(n)
+                    log.push("SAVEPOINT {n}")
+                    Ok(Session.new(slot: n))
+                }
+            }
+        }
+        fn close_session(s: Session, commit: Bool) -> Result[(), DBError] {
+            if !open.contains(s.slot()) {
+                return Err(DBError.ExecError("transaction has ended"))
+            }
+            open.pop()
+            log.push("close {s.slot()} commit={commit}")
+            Ok(())
+        }
+        fn exec_on(s: Session, sql: Template[DB]) -> Result[(), DBError] {
+            if !open.contains(s.slot()) {
+                return Err(DBError.ExecError("transaction has ended"))
+            }
+            log.push("exec_on {s.slot()} {sql.parts().join("")}")
+            Ok(())
+        }
+    }
+}
+
+fn inner_fails() -> Result[(), DBError] ! DB {
+    with transaction()? {
+        db.exec("inner")?
+        return Err(DBError.ExecError("inner failed"))
+    }
+}
+
+test "a nested block is a savepoint under the outer session and rolls back alone" {
+    let mut log: List[Str] = []
+    let mut open: List[Int] = []
+    let r: Result[(), DBError] = with driver(log, open) {
+        with transaction()? {
+            db.exec("outer")?
+            let _ = inner_fails()
+            db.exec("outer again")?
+            Ok(())
+        }
+    }
+    assert(r.is_ok())
+    assert_eq(log.join("|"), "BEGIN|exec_on 1 outer|SAVEPOINT 2|exec_on 2 inner|close 2 commit=false|exec_on 1 outer again|close 1 commit=true")
+}
+
+test "begin, commit and rollback inside a block are savepoints on its session" {
+    let mut log: List[Str] = []
+    let mut open: List[Int] = []
+    let r: Result[(), DBError] = with driver(log, open) {
+        with transaction()? {
+            db.begin()?
+            db.rollback()?
+            db.begin()?
+            db.commit()?
+            Ok(())
+        }
+    }
+    assert(r.is_ok())
+    assert_eq(log.join("|"), "BEGIN|exec_on 1 SAVEPOINT blink_manual|exec_on 1 ROLLBACK TO SAVEPOINT blink_manual|exec_on 1 RELEASE SAVEPOINT blink_manual|exec_on 1 SAVEPOINT blink_manual|exec_on 1 RELEASE SAVEPOINT blink_manual|close 1 commit=true")
+}
+
+test "begin outside a block panics under the test driver" {
+    let mut log: List[Str] = []
+    let mut open: List[Int] = []
+    assert_panics {
+        let _ = with driver(log, open) { db.begin() }
+    }
+}
+
+fn late_write() -> Result[(), DBError] ! DB, Async {
+    let go = channel.new[()](buffer: 1)
+    let mut out: Result[(), DBError] = Ok(())
+    async.scope {
+        let mut hs: List[Handle[Result[(), DBError]]] = []
+        let r = with transaction()? {
+            hs.push(async.spawn(fn() {
+                let _ = go.recv()
+                db.exec("late")
+            }))
+            Ok(())
+        }
+        r?
+        go.send(())
+        out = hs.get(0).unwrap().await
+    }
+    out
+}
+
+test "an op of a task after the block gives transaction has ended" {
+    let mut log: List[Str] = []
+    let mut open: List[Int] = []
+    let r: Result[(), DBError] = with driver(log, open) { late_write() }
+    match r {
+        Ok(_) => assert(false)
+        Err(e) => assert_eq("{e}", "exec_error: transaction has ended")
+    }
+}
+
+fn task_joins() -> Result[(), DBError] ! DB, Async {
+    async.scope {
+        with transaction()? {
+            let h = async.spawn(fn() { db.exec("from task") })
+            h.await?
+            Ok(())
+        }
+    }
+}
+
+test "a task spawned in the block runs its ops in the transaction" {
+    let mut log: List[Str] = []
+    let mut open: List[Int] = []
+    let r: Result[(), DBError] = with driver(log, open) { task_joins() }
+    assert(r.is_ok())
+    assert_eq(log.join("|"), "BEGIN|exec_on 1 from task|close 1 commit=true")
+}
+
+test "a savepoint opens only under the innermost session" {
+    let mut log: List[Str] = []
+    let mut open: List[Int] = []
+    let r: Result[Session, DBError] = with driver(log, open) {
+        let top = db.open_session(None)?
+        let a = db.open_session(Some(top))?
+        let _ = a
+        db.open_session(Some(top))
+    }
+    match r {
+        Ok(_) => assert(false)
+        Err(e) => assert_eq("{e}", "exec_error: another savepoint is open in this transaction")
+    }
+}
