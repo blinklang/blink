@@ -1,0 +1,83 @@
+// A real client talks to a real server over loopback: one connection per request. The ports sit
+// below the ephemeral range and apart from the ports of the other TCP tests.
+import std.http_client.{http_do_request}
+import std.http_dispatch.{dispatch_one}
+import std.http_server.{Server, server_new, server_get, server_route}
+import std.http_types.{Request, Response, RequestOps, HeadersOps}
+import std.net_tcp.{tcp_listen, tcp_connect}
+import std.http.{NetError}
+
+fn echo_server(port: Int) -> Server[! _] {
+    let mut srv = server_new("127.0.0.1", port)
+    srv = server_get(srv, "/users/:id", fn(req: Request) -> Response {
+        Response.ok("user {req.param("id") ?? ""}")
+    })
+    srv = server_get(srv, "/report", fn(_r: Request) -> Response {
+        Response.new(200, "").with_header("Content-Length", "5120")
+    })
+    srv = server_route(srv, "HEAD", "/report", fn(_r: Request) -> Response {
+        Response.new(200, "").with_header("Content-Length", "5120")
+    })
+    srv = server_get(srv, "/trace", fn(req: Request) -> Response {
+        Response.new(200, "").with_header("X-Trace", req.header("X-Trace") ?? "")
+    })
+    srv = server_get(srv, "/ran", fn(_r: Request) -> Response { Response.ok("handler ran") })
+    srv
+}
+
+fn one_request(port: Int, req: Request) -> Result[Response, NetError] ! Net.Listen, Net.Connect, IO, Async {
+    let srv = echo_server(port)
+    let listener = tcp_listen("127.0.0.1", port).unwrap()
+    let mut out: Option[Result[Response, NetError]] = None
+    async.scope {
+        let t = async.spawn(fn() -> Result[Response, NetError] { http_do_request(req) })
+        let _ = dispatch_one(srv.routes, srv.before_hooks, srv.error_handler.on_error, listener)
+        out = Some(t.await)
+    }
+    listener.close()
+    out.unwrap()
+}
+
+test "a GET with a decoded parameter gets 200 over the wire" {
+    let r = one_request(29841, Request.new("GET", "http://127.0.0.1:29841/users/a%2Fb")).unwrap()
+    assert_eq(r.status, 200)
+    assert_eq(r.body.to_str().unwrap(), "user a/b")
+}
+
+test "a bad escape in the path gets 400 and the handler does not run" {
+    let r = one_request(29842, Request.new("GET", "http://127.0.0.1:29842/ran%zz")).unwrap()
+    assert_eq(r.status, 400)
+    assert(r.body.to_str().unwrap().contains("%zz"))
+}
+
+test "a .. piece gets 400 over the wire" {
+    let r = one_request(29843, Request.new("GET", "http://127.0.0.1:29843/users/%2e%2e")).unwrap()
+    assert_eq(r.status, 400)
+}
+
+test "a HEAD request gets the handler's Content-Length and no body" {
+    let r = one_request(29844, Request.new("HEAD", "http://127.0.0.1:29844/report")).unwrap()
+    assert_eq(r.status, 200)
+    assert_eq(r.header("Content-Length"), Some("5120"))
+}
+
+test "a GET of the same route gets the real length" {
+    let r = one_request(29845, Request.new("GET", "http://127.0.0.1:29845/report")).unwrap()
+    assert_eq(r.header("Content-Length"), Some("0"))
+}
+
+test "a received header with 0x01 that the handler copies gets a 500 and not the header" {
+    let srv = echo_server(29846)
+    let listener = tcp_listen("127.0.0.1", 29846).unwrap()
+    let stream = tcp_connect("127.0.0.1", 29846).unwrap()
+    let mut raw = Bytes.from_str("GET /trace HTTP/1.1\r\nHost: h\r\nX-Trace: a")
+    raw.push(1)
+    raw = raw.concat(Bytes.from_str("b\r\n\r\n"))
+    assert(stream.write_bytes(raw).is_ok())
+    let _ = dispatch_one(srv.routes, srv.before_hooks, srv.error_handler.on_error, listener)
+    let answer = stream.read_all()
+    assert(answer.starts_with("HTTP/1.1 500"), answer)
+    assert(!answer.contains("X-Trace: "), answer)
+    stream.close()
+    listener.close()
+}

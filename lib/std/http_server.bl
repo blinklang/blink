@@ -1,33 +1,14 @@
 // http_server.bl — HTTP server with struct types + closure handlers
 
 import std.http_types.{Request, Response, Headers, HeadersOps, RequestOps, status_reason}
-import std.http_wire.{percent_decode, url_path}
-import std.http_send.{format_response_for, settle_response}
-import std.net_tcp.{TcpConn, tcp_listen}
+import std.http_dispatch.{RouteSegment, Route, Hook, MatchResult, dispatch_connection, match_route_with, split_path}
+import std.http_send.{format_response_for}
+import std.net_tcp.{tcp_listen}
+
+pub import std.http_dispatch.{RouteSegment, Route, Hook, MatchResult, path_match, parse_request, read_http_request}
 
 // ── Route, Hook, and Server types ───────────────────────────────────
 
-@derive(Clone, Debug)
-pub type RouteSegment {
-    Literal(value: Str)
-    Param(name: Str)
-    /// A `*` at the end of a pattern: the decoded rest of the path
-    Rest
-}
-
-@derive(Clone)
-pub type Route[! _] {
-    method: Str
-    pattern: Str
-    segments: List[RouteSegment]
-    callback: fn(Request) -> Response ! _
-}
-
-@derive(Clone)
-pub type Hook[! _] {
-    name: Str
-    process: fn(Request) -> Request ! _
-}
 
 @derive(Clone)
 pub type ErrorHandler[! _] {
@@ -47,11 +28,6 @@ pub type Server[! _] {
     max_connections: Int
 }
 
-@derive(Clone, Debug)
-pub type MatchResult {
-    index: Int
-    params: List[(Str, Str)]
-}
 
 // ── Server API ──────────────────────────────────────────────────────
 
@@ -164,112 +140,9 @@ pub fn match_route(srv: Server[! _], method: Str, path: Str) -> MatchResult {
     match_route_with(srv.routes, method, path)
 }
 
-/// Check if a raw path matches pre-split route segments, collecting the decoded params.
-/// A segment with a bad escape matches nothing.
-pub fn path_match(segments: List[RouteSegment], path_parts: List[Str], mut params: List[(Str, Str)]) -> Int {
-    let mut i = 0
-    while i < segments.len() {
-        let seg = segments.get(i).unwrap()
-        match seg {
-            RouteSegment.Rest => {
-                if path_parts.len() < i {
-                    return 0
-                }
-                let mut rest: List[Str] = []
-                let mut j = i
-                while j < path_parts.len() {
-                    match percent_decode(path_parts.get(j).unwrap(), plus_is_space: false) {
-                        Ok(d) => rest.push(d)
-                        Err(_) => { return 0 }
-                    }
-                    j = j + 1
-                }
-                params.push(("*", rest.join("/")))
-                return 1
-            }
-            _ => {}
-        }
-        if i >= path_parts.len() {
-            return 0
-        }
-        let decoded = match percent_decode(path_parts.get(i).unwrap(), plus_is_space: false) {
-            Ok(d) => d
-            Err(_) => { return 0 }
-        }
-        match seg {
-            RouteSegment.Literal(v) => {
-                if v != decoded {
-                    return 0
-                }
-            }
-            RouteSegment.Param(name) => {
-                params.push((name, decoded))
-            }
-            RouteSegment.Rest => {}
-        }
-        i = i + 1
-    }
-    if segments.len() != path_parts.len() {
-        return 0
-    }
-    1
-}
 
 // ── HTTP parsing ────────────────────────────────────────────────────
 
-// A head that is not UTF-8 reads as empty until the server answers 400 for it.
-fn head_text(b: Bytes) -> Str {
-    match b.to_str() {
-        Ok(t) => t
-        Err(_) => ""
-    }
-}
-
-// The index of the first "\r\n\r\n" in `raw`, or -1.
-fn find_head_end(raw: Bytes) -> Int {
-    let n = raw.len()
-    let mut i = 0
-    while i + 3 < n {
-        if raw.get(i).unwrap() == 13 && raw.get(i + 1).unwrap() == 10 && raw.get(i + 2).unwrap() == 13 && raw.get(i + 3).unwrap() == 10 {
-            return i
-        }
-        i = i + 1
-    }
-    -1
-}
-
-/// Parse the raw bytes of an HTTP request into a Request. Every header line is kept, in order,
-/// with its name as received. The body is the bytes after the blank line.
-pub fn parse_request(raw: Bytes) -> Request {
-    let end = find_head_end(raw)
-    let head_bytes = if end < 0 { raw } else { raw.slice(0, end) }
-    let head = head_text(head_bytes)
-    let body = if end < 0 { Bytes.new() } else { raw.slice(end + 4, raw.len()) }
-    let lines = head.split("\r\n")
-    let request_line = lines.get(0) ?? ""
-    let pieces = request_line.split(" ")
-    let method = pieces.get(0) ?? ""
-    let url = pieces.get(1) ?? ""
-    let mut header_lines: List[(Str, Str)] = []
-    let mut li = 1
-    while li < lines.len() {
-        let line = lines.get(li).unwrap()
-        match line.byte_index_of(":", 0) {
-            Some(c) => {
-                if c > 0 {
-                    header_lines.push((line.byte_slice(0, c), line.byte_slice(c + 1, line.byte_len()).trim()))
-                }
-            }
-            None => {}
-        }
-        li = li + 1
-    }
-    let mut req = Request { method: method, url: url, body: body, params: [], timeout_ms: 0 }
-    for (name, value) in header_lines {
-        req = req.with_added_header(name, value)
-    }
-    req
-}
 
 // ── HTTP response formatting ────────────────────────────────────────
 
@@ -280,102 +153,7 @@ pub fn format_response(resp: Response) -> Bytes {
 
 // ── Server loops ────────────────────────────────────────────────────
 
-fn parse_content_length(headers: Str) -> Int {
-    let lower = headers.to_lower()
-    let idx = match lower.byte_index_of("content-length:", 0) {
-        Some(i) => i
-        None => { return 0 }
-    }
-    let start = idx + 15
-    let cr = match lower.byte_index_of("\r", start) {
-        Some(i) => i
-        None => { return 0 }
-    }
-    let val = lower.byte_slice(start, cr).trim()
-    // A value that is no number or is negative counts as no header.
-    match val.parse_int() {
-        Ok(n) => if n < 0 { 0 } else { n }
-        Err(_) => 0
-    }
-}
 
-pub fn read_http_request(conn: TcpConn) -> Bytes ! Net.Listen {
-    let mut raw = Bytes.new()
-    let mut head_end = -1
-    while head_end < 0 {
-        let chunk = match conn.read_bytes(4096) {
-            Ok(c) => c
-            Err(_) => Bytes.new()
-        }
-        if chunk.len() == 0 {
-            return raw
-        }
-        raw = raw.concat(chunk)
-        head_end = find_head_end(raw)
-    }
-    let head = head_text(raw.slice(0, head_end))
-    let content_length = parse_content_length("{head}\r\n")
-    let mut remaining = content_length - (raw.len() - (head_end + 4))
-    while remaining > 0 {
-        let chunk = match conn.read_bytes(if remaining > 4096 { 4096 } else { remaining }) {
-            Ok(c) => c
-            Err(_) => Bytes.new()
-        }
-        if chunk.len() == 0 {
-            return raw
-        }
-        raw = raw.concat(chunk)
-        remaining = remaining - chunk.len()
-    }
-    raw
-}
-
-fn dispatch_connection(routes: List[Route[! _]], hooks: List[Hook[! _]], err_fn: fn(Request, Str) -> Response ! _, conn: TcpConn) -> Int ! Net.Listen, IO, _ {
-    let raw = read_http_request(conn)
-    if raw.len() > 0 {
-        let mut req = parse_request(raw)
-
-        let mut hi = 0
-        while hi < hooks.len() {
-            let hook = hooks.get(hi).unwrap()
-            req = (hook.process)(req)
-            hi = hi + 1
-        }
-
-        let result = match_route_with(routes, req.method, url_path(req.url))
-        let mut resp = Response.not_found("Not Found")
-        if result.index >= 0 {
-            let matched_req = Request { params: result.params, ..req }
-            let matched_route = routes.get(result.index).unwrap()
-            resp = (matched_route.callback)(matched_req)
-        }
-
-        if resp.status <= 0 {
-            resp = err_fn(req, "handler returned invalid response")
-        }
-
-        let settled = settle_response(resp, req, err_fn)
-        let _ = conn.write_bytes(format_response_for(settled, req.method))
-    }
-    conn.close()
-    0
-}
-
-fn match_route_with(routes: List[Route[! _]], method: Str, path: Str) -> MatchResult {
-    let path_parts = split_path(path)
-    let mut i = 0
-    while i < routes.len() {
-        let route = routes.get(i).unwrap()
-        if route.method == method {
-            let mut params: List[(Str, Str)] = []
-            if path_match(route.segments, path_parts, params) == 1 {
-                return MatchResult { index: i, params: params }
-            }
-        }
-        i = i + 1
-    }
-    MatchResult { index: -1, params: [] }
-}
 
 /// Start the server and listen for connections (single-threaded)
 pub fn server_serve(srv: Server[! _]) ! Net.Listen, IO, _ {
@@ -451,19 +229,3 @@ pub fn server_serve_async(srv: Server[! _]) ! Net.Listen, IO, Async, _ {
 
 // ── Helpers ─────────────────────────────────────────────────────────
 
-fn split_path(path: Str) -> List[Str] {
-    let mut parts: List[Str] = []
-    // Cut only at / bytes, so a multi-byte codepoint in a segment stays whole.
-    let mut run = 0
-    let mut i = 0
-    while i <= path.byte_len() {
-        if i == path.byte_len() || path.byte_at(i) == 47 {
-            if i > run {
-                parts.push(path.byte_slice(run, i))
-            }
-            run = i + 1
-        }
-        i = i + 1
-    }
-    parts
-}

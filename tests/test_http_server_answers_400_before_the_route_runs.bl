@@ -1,0 +1,104 @@
+import std.http_server.{Server, server_new, server_get, match_route, parse_request}
+import std.http_send.{request_rejection}
+import std.http_types.{Request, Response, RequestOps}
+
+fn raw_get(target: Str) -> Bytes {
+    Bytes.from_str("GET {target} HTTP/1.1\r\nHost: h\r\n\r\n")
+}
+
+fn rejection_of(target: Str) -> Option[Str] {
+    let raw = raw_get(target)
+    request_rejection(raw, parse_request(raw).url)
+}
+
+fn table_server() -> Server[! _] {
+    let ok = fn(_r: Request) -> Response { Response.ok("x") }
+    let mut srv = server_new("127.0.0.1", 1)
+    srv = server_get(srv, "/health", ok)
+    srv = server_get(srv, "/users/:id", ok)
+    srv = server_get(srv, "/static/*", ok)
+    srv = server_get(srv, "/files/:name", ok)
+    srv = server_get(srv, "/x", ok)
+    srv
+}
+
+fn param_of(target: Str, name: Str) -> Option[Str] {
+    let req = parse_request(raw_get(target))
+    let found = match_route(table_server(), "GET", req.path())
+    assert(found.index >= 0, "no route for {target}")
+    let routed = Request { params: found.params, ..req }
+    routed.param(name)
+}
+
+test "a request with no problem is not rejected" {
+    assert_eq(rejection_of("/health?x=1"), None)
+    assert_eq(rejection_of("/he%61lth"), None)
+    assert_eq(rejection_of("/users/a%2Fb"), None)
+}
+
+test "GET /health?x=1 runs /health: the router matches the path only" {
+    let req = parse_request(raw_get("/health?x=1"))
+    assert(match_route(table_server(), "GET", req.path()).index >= 0)
+}
+
+test "GET /he%61lth runs /health: the literal compares with the decoded segment" {
+    let req = parse_request(raw_get("/he%61lth"))
+    assert(match_route(table_server(), "GET", req.path()).index >= 0)
+}
+
+test "GET /users/a%2Fb gives param id a/b and path() stays raw" {
+    assert_eq(param_of("/users/a%2Fb", "id"), Some("a/b"))
+    assert_eq(parse_request(raw_get("/users/a%2Fb")).path(), "/users/a%2Fb")
+}
+
+test "plus is a space only in a query" {
+    assert_eq(param_of("/users/a+b?q=a+b", "id"), Some("a+b"))
+    assert_eq(parse_request(raw_get("/users/a+b?q=a+b")).query("q"), Some("a b"))
+}
+
+test "GET /static/css/a%20b.css gives the decoded rest" {
+    assert_eq(param_of("/static/css/a%20b.css", "*"), Some("css/a b.css"))
+}
+
+test "a bad escape in the query gives 400 and names the bad text" {
+    match rejection_of("/users/1?q=100%") {
+        Some(why) => assert(why.contains("100%") || why.contains("%"), why)
+        None => panic("expected a rejection")
+    }
+}
+
+test "a bad escape in the path gives 400, not 404" {
+    match rejection_of("/nothing/%zz") {
+        Some(why) => assert(why.contains("%zz"), why)
+        None => panic("expected a rejection")
+    }
+}
+
+test "an escape that is not a valid Str gives 400" {
+    assert(rejection_of("/users/%FF").is_some())
+}
+
+test "a segment that decodes to .. gives 400" {
+    assert(rejection_of("/static/%2e%2e/x").is_some())
+    assert(rejection_of("/static/../x").is_some())
+}
+
+test "a segment that decodes to ../x has a .. piece and gives 400" {
+    assert(rejection_of("/files/..%2Fx").is_some())
+}
+
+test "a .. inside a name is not a piece" {
+    assert_eq(rejection_of("/files/a..b"), None)
+    assert_eq(param_of("/files/a..b", "name"), Some("a..b"))
+}
+
+test "the query is not checked for .. pieces" {
+    assert_eq(rejection_of("/x?next=../y"), None)
+}
+
+test "a head that is not valid UTF-8 gives 400" {
+    let mut raw = Bytes.from_str("GET /health HTTP/1.1\r\nX-Name: ")
+    raw.push(255)
+    raw = raw.concat(Bytes.from_str("\r\n\r\n"))
+    assert(request_rejection(raw, "/health").is_some())
+}

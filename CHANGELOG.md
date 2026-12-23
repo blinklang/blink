@@ -10,6 +10,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **A wait that no task can end is a deadlock panic also when the program never spawned a task (section 4.13).** `channel.recv` on an empty channel, or `send` on a full one, in a program with no spawned task hung forever. It now panics with the deadlock text. A wait with a time limit (`recv_timeout`, `time.sleep`) is not a deadlock.
 
+- **The HTTP server answers 400 before middleware, and the client refuses a bad request (section 4.4.1, 4.4.2).** The server answers 400 for a bad escape in the path or the query, a `..` piece in the path, and a request head that is not valid UTF-8; middleware and the handler do not run. `net.request` returns `Err(NetError.InvalidRequest(msg))` for a bad header line or a method that is not an HTTP token, `Err(NetError.InvalidUrl(msg))` for a url with a space or a control character, and `Err(NetError.Timeout(msg))` for a `timeout_ms` of 0 or less. Both senders write `Content-Length` from the real body and ignore a `Content-Length` or `Transfer-Encoding` line of the user. `NetError` has a new variant, `InvalidRequest(msg)`, so an exhaustive match on `NetError` needs an arm for it.
+
 ## Breaking Changes (v0.66.0)
 
 - **`trace.log(channel, msg)` keeps its built-in meaning in a file that imports a module named `trace` (sections 4.4, 8.15.7, 10.5).** Before, the call went to the `log` of that module. Any other `trace.x` still uses the module. To call the `log` of the module, import it with an alias, such as `import trace as t`, and write `t.log(..)`.
