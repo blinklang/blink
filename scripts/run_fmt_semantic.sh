@@ -27,6 +27,7 @@ check_limit() {
   limit=$(cat "$limit_file")
   [ -z "$limit" ] && return
   [ -n "${scratch:-}" ] && rm -rf "$scratch"
+  [ -n "${raw_dir:-}" ] && rm -rf "$raw_dir"
   cleanup
   echo "FAIL ($limit) ${name}"
   exit 1
@@ -103,26 +104,46 @@ fi
 # compiles a program in process finds the prelude through BLINK_ROOT.
 # Both runs share one scratch path, emptied between them: a test that prints a
 # path under it must print the same text from the original and the formatted copy.
+# Each run's whole stdout and stderr are kept in raw_dir, so a difference can be
+# shown with the test's own messages, which the outcome leaves out.
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/blink-test-XXXXXX")
+raw_dir=$(mktemp -d "${TMPDIR:-/tmp}/fmt-sem-raw-XXXXXX")
+# outcome <binary> <tag>
 outcome() {
   rm -rf "$scratch" && mkdir -m 700 "$scratch"
-  out=$(child env BLINK_TEST_SCRATCH_DIR="$scratch" BLINK_ROOT="$(pwd)" "$1" 2>/dev/null)
+  out=$(child env BLINK_TEST_SCRATCH_DIR="$scratch" BLINK_ROOT="$(pwd)" "$1" 2>"$raw_dir/$2.err")
   rc=$?
+  printf '%s\n' "$out" > "$raw_dir/$2.out"
   out=$(printf '%s\n' "$out" | sed 's/\x1b\[[0-9;]*m//g')
   if printf '%s\n' "$out" | grep -qE '^test .* \.\.\. '; then
     out=$(printf '%s\n' "$out" | grep -E '^test .* \.\.\. (ok|FAIL|PANIC|SKIP|skipped|xfail|XPASS)|^[0-9]+ passed, ')
   fi
   printf 'exit %s\n%s\n' "$rc" "$out"
 }
-orig_outcome=$(outcome "$orig_bin")
+orig_outcome=$(outcome "$orig_bin" orig)
 check_limit
-fmt_outcome=$(outcome "$fmt_bin")
+fmt_outcome=$(outcome "$fmt_bin" fmt)
 check_limit
 rm -rf "$scratch"
 cleanup
 if [ "$orig_outcome" = "$fmt_outcome" ]; then
+  rm -rf "$raw_dir"
   echo "PASS sem_${name}"
 else
+  # A runner keeps no file after the job, so the fmt stage prints this log when
+  # it fails: the two outcomes, then the end of each run's own output.
+  log_dir="${FMT_SEM_LOG_DIR:-build/logs/fmt-semantic}"
+  mkdir -p "$log_dir"
+  {
+    printf '== outcome of the original\n%s\n== outcome of the formatted copy\n%s\n' "$orig_outcome" "$fmt_outcome"
+    for tag in orig fmt; do
+      for s in out err; do
+        printf '== %s std%s (last 60 lines)\n' "$tag" "$s"
+        tail -n 60 "$raw_dir/$tag.$s" | sed 's/\x1b\[[0-9;]*m//g'
+      done
+    done
+  } > "$log_dir/$name.log"
+  rm -rf "$raw_dir"
   echo "FAIL (outcome differs) fmt_${name}"
   exit 1
 fi

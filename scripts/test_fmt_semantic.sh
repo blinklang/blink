@@ -160,6 +160,17 @@ expect test_prints_fail_in_a_pass PASS
 expect test_needs_prelude PASS
 expect test_names_its_file PASS
 expect test_fmt_breaks_run FAIL
+# An outcome difference leaves a log with both outcomes and each run's own
+# output, which the fmt stage prints, as a runner keeps no file after the job.
+log="$R/build/logs/fmt-semantic/test_fmt_breaks_run.log"
+if ! grep -q '^== outcome of the original' "$log" 2>/dev/null || ! grep -q "^== fmt stdout" "$log"; then
+    echo "test_fmt_semantic: test_fmt_breaks_run: want a log with both outcomes at $log"
+    fail=1
+fi
+if [ -e "$R/build/logs/fmt-semantic/test_plain_pass.log" ]; then
+    echo "test_fmt_semantic: test_plain_pass: a passing file wrote a semantic log"
+    fail=1
+fi
 expect test_main_and_tests FAIL
 expect test_fmt_aborts FAIL
 expect test_needs_native_object PASS
