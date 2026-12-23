@@ -109,7 +109,7 @@ fi
 # The capped re-run gets the vars set on the command line, and only those, and
 # its body sees them. dispatch prints the dispatcher's command; body runs that
 # command with --dry, through capped.sh's opt-out path, and prints the body's
-# `blink test` line, which holds BUILD_DIR and JOBS.
+# `blink test` line, which holds BUILD_DIR and TEST_JOBS.
 dispatch() {
     env -u BLINK_GATE_SCOPE -u BLINK_GATE_CAP task --dry --verbose "$@" 2>&1 |
         grep -o 'scripts/capped.sh --name .*'
@@ -118,13 +118,13 @@ body() {
     (unset BLINK_GATE_SCOPE; export BLINK_GATE_CAP=0; eval "$1 --dry") 2>&1 |
         grep -o '[^ ]*blink test tests/ --parallel .*'
 }
-# A value equal to its default is not passed on, so JOBS must differ from it.
-default_jobs=$(./scripts/default_jobs.sh)
+# A value equal to its default is not passed on, so TEST_JOBS must differ from it.
+default_jobs=$(./scripts/default_jobs.sh test)
 jobs=$((default_jobs + 1))
-line=$(dispatch test JOBS="$jobs" BUILD_DIR=bd BLINKC='/a b/x' VERSION=1.2 FMT_SEMANTIC=0 CORPUS_LINT=0 CORPUS_PM_SLICE=s)
-plain=$(dispatch test BUILD_DIR=build JOBS="$default_jobs")
+line=$(dispatch test TEST_JOBS="$jobs" BUILD_DIR=bd BLINKC='/a b/x' VERSION=1.2 FMT_SEMANTIC=0 CORPUS_LINT=0 CORPUS_PM_SLICE=s)
+plain=$(dispatch test BUILD_DIR=build TEST_JOBS="$default_jobs")
 case "$line" in
-    *" test --verbose BUILD_DIR=bd BLINKC='/a b/x' JOBS=$jobs VERSION=1.2 FMT_SEMANTIC=0 CORPUS_LINT=0 CORPUS_PM_SLICE=s") forwarded=1 ;;
+    *" test --verbose BUILD_DIR=bd BLINKC='/a b/x' TEST_JOBS=$jobs VERSION=1.2 FMT_SEMANTIC=0 CORPUS_LINT=0 CORPUS_PM_SLICE=s") forwarded=1 ;;
     *) forwarded=0 ;;
 esac
 case "$plain" in

@@ -8,11 +8,13 @@
 # left in a login shell would otherwise multiply every fan-out again. To give
 # each worker more, run fewer workers.
 #
-#   scripts/inner_jobs.sh <workers>
+# A stage with its own budget names it, as default_jobs.sh does:
+#
+#   scripts/inner_jobs.sh <workers> [test]
 case "${1:-}" in
     '' | *[!0-9]* | 0*) echo "usage: inner_jobs.sh <workers>, a positive whole number" >&2; exit 2 ;;
 esac
-b=$("$(dirname "$0")/default_jobs.sh")
+b=$("$(dirname "$0")/default_jobs.sh" ${2:+"$2"}) || exit 2
 i=$((b / $1))
 [ "$i" -lt 1 ] && i=1
 case "${BLINK_JOBS:-}" in

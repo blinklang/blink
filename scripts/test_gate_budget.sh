@@ -80,6 +80,79 @@ for cpus in 1 4 12 64; do
     done
 done
 
+# The `blink test` stage: its workers are heavier than 1G and its parent holds
+# memory too, so the count is min(cpu, (gate - parent) / worker), at least 1, and
+# the parent plus the workers fit the cap whenever more than one worker runs.
+tbudget() {
+    local cpus=$1 all=$2 mem=$3 per=$4 par=$5
+    shift 5
+    PATH="$WORK/bin:$PATH" FAKE_NPROC=$cpus FAKE_NPROC_ALL=$all \
+        BLINK_GATE_MEMORY_MAX=$mem BLINK_GATE_TEST_WORKER_MEMORY=$per BLINK_GATE_TEST_PARENT_MEMORY=$par "$@"
+}
+for cpus in 1 4 12 64; do
+    for all in "$cpus" "$((cpus * 2))"; do
+        for mem in 12G 4G 512m infinity; do
+            for per in 1400M 2G; do
+                for par in 0 3500M 16G; do
+                    case_="test stage: cpus=$cpus all=$all gate=$mem worker=$per parent=$par"
+                    b=$(tbudget "$cpus" "$all" "$mem" "$per" "$par" ./scripts/default_jobs.sh test)
+                    case "$b" in '' | *[!0-9]* | 0) bad "$case_: default_jobs test gave [$b]"; continue ;; esac
+                    if [ "$cpus" -lt "$all" ]; then c=$cpus; else c=$((cpus / 2)); fi
+                    [ "$c" -lt 1 ] && c=1
+                    want=$c
+                    gk=$(kib "$mem")
+                    if [ -n "$gk" ]; then
+                        m=$(((gk - $(kib "$par")) / $(kib "$per")))
+                        [ "$m" -lt 1 ] && m=1
+                        [ "$m" -lt "$want" ] && want=$m
+                    fi
+                    [ "$b" = "$want" ] || bad "$case_: default_jobs test gave $b, want $want"
+                    if [ -n "$gk" ] && [ "$b" -gt 1 ] &&
+                        [ $(($(kib "$par") + b * $(kib "$per"))) -gt "$gk" ]; then
+                        bad "$case_: parent + $b workers = $(($(kib "$par") + b * $(kib "$per"))) KiB, over the cap $gk KiB"
+                    fi
+                    # A worker's inner jobs come from the same stage budget.
+                    for w in 1 "$b" $((b + 1)); do
+                        i=$(tbudget "$cpus" "$all" "$mem" "$per" "$par" ./scripts/inner_jobs.sh "$w" test)
+                        want_i=$((b / w))
+                        [ "$want_i" -lt 1 ] && want_i=1
+                        [ "$i" = "$want_i" ] || bad "$case_: inner_jobs $w test gave [$i], want $want_i"
+                    done
+                done
+            done
+        done
+    done
+done
+# The defaults: 12G holds the 3500M parent and 6 workers of 1400M.
+b=$(PATH="$WORK/bin:$PATH" FAKE_NPROC=64 FAKE_NPROC_ALL=64 env -u BLINK_GATE_MEMORY_MAX -u BLINK_GATE_TEST_WORKER_MEMORY -u BLINK_GATE_TEST_PARENT_MEMORY ./scripts/default_jobs.sh test)
+[ "$b" = 6 ] || bad "64 open CPUs with the default caps gave $b test workers, want 6 ((12G - 3500M) / 1400M)"
+./scripts/default_jobs.sh nosuchstage > /dev/null 2>&1 && bad "default_jobs.sh accepted an unknown stage"
+./scripts/inner_jobs.sh 2 nosuchstage > /dev/null 2>&1 && bad "inner_jobs.sh accepted an unknown stage"
+# The stage figures leave the other stages alone.
+b=$(budget 64 64 12G 1G ./scripts/default_jobs.sh)
+[ "$b" = 12 ] || bad "the test stage figures changed the plain budget: $b, want 12"
+# Every `blink test` fan-out in the Taskfile takes the stage count, and its inner
+# jobs come from the stage budget.
+while IFS= read -r hit; do
+    case "$hit" in
+        *--parallel\ \{\{.TEST_JOBS\}\}*) ;;
+        *) bad "Taskfile.yml: a blink test fan-out does not use TEST_JOBS: $hit" ;;
+    esac
+done < <(grep -n 'blink_test_capped.sh.* test .*--parallel' Taskfile.yml)
+# A fan-out that names the stage gets inner jobs from the stage budget too: the
+# per-worker figure holds one cc per worker, so a share from the plain budget
+# would start more cc than the stage's memory covers.
+while IFS= read -r hit; do
+    case "$hit" in
+        *"inner_jobs.sh {{.TEST_JOBS}} test)"*) ;;
+        *) bad "Taskfile.yml: inner jobs for TEST_JOBS workers come from the plain budget: $hit" ;;
+    esac
+done < <(grep -n 'inner_jobs.sh {{.TEST_JOBS}}' Taskfile.yml)
+for task in __test __ci-monolith-test; do
+    awk -v t="  $task:" '$0==t{f=1;next} /^  [A-Za-z_-]+:/{f=0} f&&/inner_jobs.sh/' Taskfile.yml | grep -q 'TEST_JOBS' ||
+        bad "Taskfile.yml: $task takes no inner jobs from the test stage budget"
+done
+
 # The defaults: no BLINK_GATE_* in the env gives a 12G gate and 1G per worker.
 b=$(PATH="$WORK/bin:$PATH" FAKE_NPROC=64 FAKE_NPROC_ALL=64 env -u BLINK_GATE_MEMORY_MAX -u BLINK_GATE_WORKER_MEMORY ./scripts/default_jobs.sh)
 [ "$b" = 12 ] || bad "64 open CPUs with the default caps gave $b workers, want 12 (12G / 1G)"

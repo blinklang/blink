@@ -108,7 +108,9 @@ On this machine B is 12 in the slice (C = 12, M = 12) and outside it (C = 24 / 2
 machine with 64 open CPUs, C is 32 and M holds B to 12, so the gate does not run 32
 workers into its 12G cap.
 
-Each fan-out takes its workers from B, and `scripts/inner_jobs.sh <workers>` gives each
+The `blink test` fan-out is the exception: its workers hold more than 1G, and its parent
+process holds memory for the whole run, so it has its own count T (see "The `blink test`
+stage budget" below). A fan-out takes its workers from B, or from T for `blink test`, and `scripts/inner_jobs.sh <workers>` gives each
 worker max(1, B / workers) for the processes it starts. So workers x inner is at most B,
 or the worker count when a caller sets more workers than B.
 
@@ -117,8 +119,9 @@ or the worker count when a caller sets more workers than B.
 | Taskfile `JOBS` | `scripts/default_jobs.sh` | B: 12 |
 | `CORPUS_JOBS` | `scripts/corpus.sh` | `JOBS`: 12 |
 | `BLINK_JOBS` for every corpus row | `scripts/corpus.sh` | `inner_jobs.sh CORPUS_JOBS`: 1 |
-| `blink test --parallel` | Taskfile `__test`, `__ci-monolith`, `__ci-profile` | `JOBS`: 12 (CLI default 4) |
-| `BLINK_JOBS` for each `blink test` worker | Taskfile `__test`, `__ci-monolith`, `__ci-profile` | `inner_jobs.sh JOBS`: 1 (the CLI alone uses `nproc`) |
+| Taskfile `TEST_JOBS` | `scripts/default_jobs.sh test` | T: 6 |
+| `blink test --parallel` | Taskfile `__test`, `__ci-monolith`, `__ci-profile` | `TEST_JOBS`: 6 (CLI default 4) |
+| `BLINK_JOBS` for each `blink test` worker | Taskfile `__test`, `__ci-monolith`, `__ci-profile` | `inner_jobs.sh TEST_JOBS test`: 1 (the CLI alone uses `nproc`) |
 | `parallel -j` in the fmt stage | Taskfile `__fmt-goldens`, `__ci-profile` | `JOBS`: 12 |
 | `BLINK_JOBS` for each fmt worker | Taskfile `__fmt-goldens`, `__ci-profile` | `inner_jobs.sh JOBS`: 1 |
 | `GC_MARKERS` | `corpus.sh`, `check_clean.sh`, `__fmt-goldens`, `__test`, `__ci-monolith`, `__ci-profile` | 1 (the CLI alone does not set it, so Boehm starts one marker per CPU) |
@@ -176,6 +179,50 @@ count, and when a fan-out line in a Taskfile task (`parallel -j`, `--parallel`,
 the task. `scripts/test_corpus.sh` proves that a row's test binary gets the share and one
 marker in each corpus mode, also when the caller sets a larger `BLINK_JOBS`.
 
+## The `blink test` stage budget
+
+On 2026-12-22 a ci-release test shard (1 of 2) ended in the kernel OOM killer. The scope held
+11.7G of 12.3G as anon memory, not page cache. Parts: the `blink test` parent at 3.2G in its
+build phase, and 12 build workers at about 1.3G each (`blink __test-build` plus its `cc1`).
+`3.2G + 12 x 1.3G` is about 19G. `default_jobs.sh` had sized the stage at 12G / 1G = 12
+workers, which counted no parent and 1G for a worker that needs more.
+
+Measured on 2026-12-23 (tree at 03ff32080, gen1 `blink`, 36 random `tests/test_*.bl` files,
+`--no-per-module --parallel 12`, `BLINK_JOBS=1`, `GC_MARKERS=1`, one scope at 24G, `ps` of the
+scope's `cgroup.procs` every 0.3 s):
+
+| Process | Peak RSS |
+|---|---|
+| `blink __test-build` (one worker) | 617 MiB |
+| `cc1` under a worker (one at `BLINK_JOBS=1`) | 798 MiB |
+| worker total (build + one cc1) | 1415 MiB |
+| `blink test` parent, 36 files | 614 MiB (3.2G on the full shard: its prepass grows with the file count) |
+| scope `memory.current`, 12 workers, 36 files | 5.8 GiB (the sampler never saw all 12 builds and all 12 `cc1` at once) |
+
+The rule, in `scripts/default_jobs.sh test`:
+
+```
+T = max(1, min(C, (BLINK_GATE_MEMORY_MAX - BLINK_GATE_TEST_PARENT_MEMORY) / BLINK_GATE_TEST_WORKER_MEMORY))
+  = (12288M - 3500M) / 1400M = 6
+```
+
+Here C is the CPU count as in "Knobs and how they multiply". With the defaults, the parent
+plus the workers is `3500M + 6 x 1400M` = 11.5G, under the 12G cap. `inner_jobs.sh <workers> test`
+splits T, not B, so each worker keeps one `cc` and the 1400M figure holds. A second `cc` in a
+worker would add about 800M.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `BLINK_GATE_TEST_WORKER_MEMORY` | `1400M` | memory for each `blink test` worker (build + one cc1) |
+| `BLINK_GATE_TEST_PARENT_MEMORY` | `3500M` | memory set aside for the `blink test` parent |
+| Taskfile `TEST_JOBS` | `default_jobs.sh test` | `--parallel` of `blink test`; a caller's value wins |
+
+The parent figure is the measured worst case before the parent's prepass is made smaller.
+When that fix lands, measure the parent again and lower `BLINK_GATE_TEST_PARENT_MEMORY`; the
+stage then gets more workers with no other change. `scripts/test_gate_budget.sh` proves the
+rule: the count never lets the parent plus the workers pass the cap when more than one
+worker runs, and each `blink test` fan-out in the Taskfile takes `TEST_JOBS`.
+
 ## Budget
 
 The slice values are for this 64G machine with 24 CPUs; "Applied: the slice" gives the
@@ -199,7 +246,7 @@ rule that sizes them for another machine. A machine has these values only after 
 | Per child (one test binary or one corpus row) `MemoryMax` | 2G | 4 times the largest single process (500 MB). One runaway child dies alone. |
 | Per child `TasksMax` | 256 | Holds a per-module build at `BLINK_JOBS=24` plus GC marker threads. Stops a self-spawn chain at about 115 MB. |
 | Per child run timeout | 600 s | Same as the corpus `CORPUS_RUN_TIMEOUT`. Before the per-child caps, the fmt semantic stage had none. |
-| `BLINK_JOBS` for `blink test --parallel N` workers | B / N, at least 1 (applied) | Holds the `cc` count to the worker budget, as `corpus.sh` does. |
+| `BLINK_JOBS` for `blink test --parallel N` workers | T / N, at least 1 (applied) | Holds the `cc` count to the worker budget, as `corpus.sh` does. |
 | `GC_MARKERS` for test binaries | 1 (applied) | Same as the corpus and fmt stages. |
 
 These numbers come from one machine and one commit. Measure again when a gate adds a
