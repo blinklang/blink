@@ -11,12 +11,21 @@ name: Release
 # job here runs what `task ci-release` runs on a workstation. The shards of
 # one part split its file list with scripts/shard.sh; "Re-run failed jobs"
 # reruns one shard on the same files.
+#
+# To check a fix to one shard without a full run, dispatch with no version
+# and set "only", for example `gh workflow run release.yml --ref main -f
+# only=fmt:3`. Changing a shard count changes which files each shard holds.
 
 on:
   workflow_dispatch:
     inputs:
       version:
         description: The release to create (vX.Y.Z, equal to v + VERSION). Empty runs the gate only.
+        required: false
+        type: string
+        default: ''
+      only:
+        description: Run one part (test, fmt, corpus, rest, build-binaries) or one shard of it (fmt:3), with no version. Empty runs every job.
         required: false
         type: string
         default: ''
@@ -59,6 +68,18 @@ jobs:
           scripts/release_check.sh "$RELEASE_VERSION"
           PREV=$(git describe --tags --abbrev=0 --match 'v*' HEAD)
           scripts/release_notes.sh "$RELEASE_VERSION" "$PREV" > /dev/null
+      - name: Check only
+        if: inputs.only != ''
+        env:
+          ONLY: ${{ inputs.only }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          [ -z "$RELEASE_VERSION" ] || { echo "only runs part of the gate, so it cannot make a release"; exit 1; }
+          case "$ONLY" in
+            test | fmt | corpus | rest | build-binaries) ;;
+            test:[1-9]* | fmt:[1-9]* | corpus:[1-9]*) ;;
+            *) echo "only must be a part (test, fmt, corpus, rest, build-binaries) or part:shard, not $ONLY"; exit 1 ;;
+          esac
       - name: Install tools
         run: scripts/ci_install_tools.sh
       - name: Fetch the pinned gen0
@@ -91,20 +112,36 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4, 5, 6, 7]
     name: test (${{ matrix.shard }})
     steps: &shard_steps
+      # A job outside "only" skips its steps and passes.
+      - name: Pick
+        env:
+          ONLY: ${{ inputs.only }}
+          PART: ${{ github.job }}
+          SHARD: ${{ strategy.job-index }}
+        run: |
+          case "$ONLY" in
+            '' | "$PART" | "$PART:$((SHARD + 1))") echo RUN=1 >> "$GITHUB_ENV" ;;
+            *) echo "skipped: only=$ONLY" ;;
+          esac
       - uses: actions/checkout@v7
+        if: env.RUN == '1'
         with:
           fetch-depth: 0
       - name: Install tools
+        if: env.RUN == '1'
         run: scripts/ci_install_tools.sh
       - uses: actions/download-artifact@v8
+        if: env.RUN == '1'
         with:
           name: build-state
       - name: Unpack build/
+        if: env.RUN == '1'
         run: tar -xf build-state.tar && rm build-state.tar
       - name: Run
+        if: env.RUN == '1'
         env:
           PART: ${{ github.job }}
           SHARD_INDEX: ${{ strategy.job-index }}
@@ -118,7 +155,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     name: fmt (${{ matrix.shard }})
     steps: *shard_steps
 
@@ -129,12 +166,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3]
     name: corpus (${{ matrix.shard }})
     steps: *shard_steps
 
   rest:
     needs: prepare
+    if: inputs.only == '' || inputs.only == 'rest'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -153,6 +191,7 @@ jobs:
 
   build-binaries:
     needs: prepare
+    if: inputs.only == '' || inputs.only == 'build-binaries'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -177,7 +216,7 @@ jobs:
 
   release:
     needs: [prepare, test, fmt, corpus, rest, build-binaries]
-    if: inputs.version != ''
+    if: inputs.version != '' && inputs.only == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
