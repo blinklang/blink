@@ -196,28 +196,30 @@ scope's `cgroup.procs` every 0.3 s):
 | `blink __test-build` (one worker) | 617 MiB |
 | `cc1` under a worker (one at `BLINK_JOBS=1`) | 798 MiB |
 | worker total (build + one cc1) | 1415 MiB |
-| `blink test` parent, 36 files | 614 MiB (3.2G on the full shard: its prepass grows with the file count) |
+| `blink test` parent, 36 files | 614 MiB (3.2G on the full shard before the prepass collected between files; 1.07G after) |
 | scope `memory.current`, 12 workers, 36 files | 5.8 GiB (the sampler never saw all 12 builds and all 12 `cc1` at once) |
 
 The rule, in `scripts/default_jobs.sh test`:
 
 ```
 T = max(1, min(C, (BLINK_GATE_MEMORY_MAX - BLINK_GATE_TEST_PARENT_MEMORY) / BLINK_GATE_TEST_WORKER_MEMORY))
-  = (12288M - 3500M) / 1400M = 6
+  = (12288M - 1500M) / 1400M = 7
 ```
 
 Here C is the CPU count as in "Knobs and how they multiply". With the defaults, the parent
-plus the workers is `3500M + 6 x 1400M` = 11.5G, under the 12G cap. `inner_jobs.sh <workers> test`
+plus the workers is `1500M + 7 x 1400M` = 11.3G, under the 12G cap. `inner_jobs.sh <workers> test`
 splits T, not B, so each worker keeps one `cc` and the 1400M figure holds. A second `cc` in a
 worker would add about 800M.
 
 | Variable | Default | Effect |
 |---|---|---|
 | `BLINK_GATE_TEST_WORKER_MEMORY` | `1400M` | memory for each `blink test` worker (build + one cc1) |
-| `BLINK_GATE_TEST_PARENT_MEMORY` | `3500M` | memory set aside for the `blink test` parent |
+| `BLINK_GATE_TEST_PARENT_MEMORY` | `1500M` | memory set aside for the `blink test` parent |
 | Taskfile `TEST_JOBS` | `default_jobs.sh test` | `--parallel` of `blink test`; a caller's value wins |
 
-The parent figure is the measured worst case before the parent's prepass is made smaller.
+The parent figure is the measured 1.07G peak on ci-release test shard 1/2 (1459 files) with some margin: the
+prepass runs a full collection after each file, and its peak still rises about 0.3 MiB per file past 500
+files. On 2026-12-23 (tree at cbb4fc4fb, 6 workers) that shard peaked at 6.8G anon and 103 MiB swap.
 When that fix lands, measure the parent again and lower `BLINK_GATE_TEST_PARENT_MEMORY`; the
 stage then gets more workers with no other change. `scripts/test_gate_budget.sh` proves the
 rule: the count never lets the parent plus the workers pass the cap when more than one

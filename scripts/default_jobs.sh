@@ -29,7 +29,7 @@
 #   BLINK_GATE_MEMORY_MAX=12G          the gate's memory cap, as scripts/capped.sh sets it
 #   BLINK_GATE_WORKER_MEMORY=1G        memory to allow for each worker
 #   BLINK_GATE_TEST_WORKER_MEMORY=1400M  memory to allow for each `blink test` worker (stage test)
-#   BLINK_GATE_TEST_PARENT_MEMORY=3500M  memory to set aside for the `blink test` parent (stage test)
+#   BLINK_GATE_TEST_PARENT_MEMORY=1500M  memory to set aside for the `blink test` parent (stage test)
 case "${1:-}" in
     '' | test) stage=${1:-} ;;
     *) echo "usage: default_jobs.sh [test]" >&2; exit 2 ;;
@@ -70,7 +70,7 @@ gate=$(size BLINK_GATE_MEMORY_MAX "${BLINK_GATE_MEMORY_MAX:-12G}")
 reserve=0
 if [ "$stage" = test ]; then
     worker=$(size BLINK_GATE_TEST_WORKER_MEMORY "${BLINK_GATE_TEST_WORKER_MEMORY:-1400M}")
-    reserve=$(size BLINK_GATE_TEST_PARENT_MEMORY "${BLINK_GATE_TEST_PARENT_MEMORY:-3500M}")
+    reserve=$(size BLINK_GATE_TEST_PARENT_MEMORY "${BLINK_GATE_TEST_PARENT_MEMORY:-1500M}")
     [ -z "$reserve" ] && reserve=0
 else
     worker=$(size BLINK_GATE_WORKER_MEMORY "${BLINK_GATE_WORKER_MEMORY:-1G}")

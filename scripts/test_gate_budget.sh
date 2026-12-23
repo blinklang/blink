@@ -123,9 +123,9 @@ for cpus in 1 4 12 64; do
         done
     done
 done
-# The defaults: 12G holds the 3500M parent and 6 workers of 1400M.
+# The defaults: 12G holds the 1500M parent and 7 workers of 1400M.
 b=$(PATH="$WORK/bin:$PATH" FAKE_NPROC=64 FAKE_NPROC_ALL=64 env -u BLINK_GATE_MEMORY_MAX -u BLINK_GATE_TEST_WORKER_MEMORY -u BLINK_GATE_TEST_PARENT_MEMORY ./scripts/default_jobs.sh test)
-[ "$b" = 6 ] || bad "64 open CPUs with the default caps gave $b test workers, want 6 ((12G - 3500M) / 1400M)"
+[ "$b" = 7 ] || bad "64 open CPUs with the default caps gave $b test workers, want 7 ((12G - 1500M) / 1400M)"
 ./scripts/default_jobs.sh nosuchstage > /dev/null 2>&1 && bad "default_jobs.sh accepted an unknown stage"
 ./scripts/inner_jobs.sh 2 nosuchstage > /dev/null 2>&1 && bad "inner_jobs.sh accepted an unknown stage"
 # The stage figures leave the other stages alone.
