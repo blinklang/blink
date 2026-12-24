@@ -1,0 +1,103 @@
+// The `_` in the type of a call result is the row of the args the call was given. A fn that
+// returns such a result, and a caller that runs it, see that row and not a bare `_`
+// (sections/04_effects.md 4.15.2), and a `_` result type does not hide module state.
+
+import compile_test_helpers.{check_via_cli, e0574_sites_via_cli}
+
+fn check(src: Str, tag: Str) -> Str ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    check_via_cli(src, "{tag}_{env.pid()}")
+}
+
+fn e0574_count(src: Str, tag: Str) -> Int ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    e0574_sites_via_cli(src, "{tag}_{env.pid()}").len()
+}
+
+fn clean(src: Str, tag: Str) -> Bool ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    !check(src, tag).contains("\"severity\":\"error\"")
+}
+
+let PRE = #"fn quiet(x: Int) -> Int { x }
+fn noisy(x: Int) -> Int ! IO.Print {
+    io.println("noisy")
+    x
+}
+fn try_it(mw: fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _)) -> Int ! _ {
+    mw(quiet)(1)
+}
+fn wrap(mw: fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _), f: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _) {
+    mw(f)
+}
+fn loud(next: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! (IO.Print, _)) {
+    fn(x: Int) -> Int {
+        io.println("loud")
+        next(x)
+    }
+}
+fn id(next: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _) { next }
+let mut CNT = 0
+"#
+
+test "a result made by a middleware helper may not hide the row the helper adds" {
+    let a = PRE.concat("fn hidden(next: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _) \{ wrap(loud, next) }\n")
+    assert(e0574_count(a, "wrapcall_def") == 1)
+    let b = PRE.concat("fn pure_run() -> Int \{ try_it(fn(next) \{ wrap(loud, next) }) }\n")
+    assert(check(b, "wrapcall_lit").contains("IO.Print"))
+    let c = PRE.concat("fn pure_run() -> Int \{\n    let m = fn(next: fn(Int) -> Int ! _) \{ wrap(loud, next) }\n    try_it(m)\n}\n")
+    assert(check(c, "wrapcall_let").contains("IO.Print"))
+}
+
+test "a result made by helpers that add nothing is clean" {
+    let ok = PRE.concat("fn fine(next: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _) \{ wrap(id, wrap(id, next)) }\nfn pure_run() -> Int \{ fine(quiet)(1) }\n")
+    assert(clean(ok, "wrapcall_ok"))
+    let direct = PRE.concat("fn pure_run() -> Int \{ wrap(loud, quiet)(1) }\n")
+    assert(check(direct, "wrapcall_direct").contains("IO.Print"))
+}
+
+test "a literal that touches module state may not be returned as a `_` result" {
+    let bad = PRE.concat("fn hidden(next: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _) \{\n    fn(n: Int) -> Int \{\n        CNT = CNT + 1\n        next(n)\n    }\n}\n")
+    assert(e0574_count(bad, "state_lit") == 1)
+    let ok = PRE.concat("fn hidden(next: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _) \{\n    fn(n: Int) -> Int \{ next(n) }\n}\n")
+    assert(e0574_count(ok, "state_lit_ok") == 0)
+}
+
+test "a middleware literal whose body calls next stays refused for a pure middleware type" {
+    let src = PRE.concat(#"fn pure_run() -> Int {
+    try_it(fn(next) {
+        let g = next
+        let _ = g(2)
+        fn(n: Int) -> Int { next(n) + 1 }
+    })
+}
+"#)
+    assert(e0574_count(src, "mw_body_next") == 1)
+}
+
+test "a middleware literal given to a param with a row of its own charges what its body performs" {
+    let src = PRE.concat(#"fn try_it3(mw: fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _) ! _) -> Int ! _ {
+    mw(quiet)(1)
+}
+fn pure_run() -> Int {
+    try_it3(fn(next) {
+        let _ = noisy(3)
+        fn(n: Int) -> Int { next(n) }
+    })
+}
+"#)
+    assert(check(src, "mw_row_noisy").contains("IO.Print"))
+}
+
+test "a fn value read out of an option, list or result that holds a pure callback is pure" {
+    let opt = PRE.concat("fn some(next: fn(Int) -> Int ! _) -> Option[fn(Int) -> Int ! _] \{ Some(next) }\nfn pure_run() -> Int \{ some(quiet).unwrap()(1) }\n")
+    assert(clean(opt, "box_opt"))
+    let lst = PRE.concat("fn two(next: fn(Int) -> Int ! _) -> List[fn(Int) -> Int ! _] \{ [next, next] }\nfn pure_run() -> Int \{ two(quiet).get(1).unwrap()(1) }\n")
+    assert(clean(lst, "box_list"))
+    let res = PRE.concat("fn ok(next: fn(Int) -> Int ! _) -> Result[fn(Int) -> Int ! _, Str] \{ Ok(next) }\nfn pure_run() -> Int \{ ok(quiet).unwrap()(1) }\n")
+    assert(clean(res, "box_result"))
+}
+
+test "a fn value read out of a container that holds a noisy callback charges the caller" {
+    let opt = PRE.concat("fn some(next: fn(Int) -> Int ! _) -> Option[fn(Int) -> Int ! _] \{ Some(next) }\nfn pure_run() -> Int \{ some(noisy).unwrap()(1) }\n")
+    let out = check(opt, "box_opt_noisy")
+    assert(out.contains("IO.Print"))
+    assert(!out.contains("may not perform `_`"))
+}
