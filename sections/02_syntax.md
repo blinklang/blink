@@ -4577,7 +4577,7 @@ Every other position that takes a name is a **binding** position, and a keyword 
 - top-level names: `fn`, `type`, `trait`, `effect`, `const` and module-level `let`
 - operation names declared in an `effect` body. A handler and the effect's own module can call an operation by its bare name, so the name is not a member name.
 
-```blink pending
+```blink
 import std.http.{Request, Response}
 
 @derive(Serialize, Deserialize)

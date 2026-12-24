@@ -264,7 +264,7 @@ for g in "${group_lines[@]}"; do
     echo "ci-impact: $label $n${detail:+ ($detail)}"
     if [ "$plan_only" -eq 1 ] && [ -s "$tmp/g.$label" ]; then sed 's/^/  /' "$tmp/g.$label"; fi
 done
-echo "ci-impact: corpus rows $nrows; gate rows: self-tests, ratchet, warning-gate, handle-op-decls, std-homes, check-clean, spec-examples, spec-refs, llms-caps, lint, stdlib registry"
+echo "ci-impact: corpus rows $nrows; gate rows: self-tests, ratchet, warning-gate, handle-op-decls, std-homes, check-clean, spec-examples, spec-refs, llms-caps, keyword-table, lint, stdlib registry"
 [ "$plan_only" -eq 1 ] && exit 0
 
 # ---- run the rows

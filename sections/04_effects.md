@@ -1615,7 +1615,7 @@ pub fn handle_get_user(req: Request) -> Response ! IO, DB.Read {
 
 **The `Route` type** is one route as a value. It has a row slot too:
 
-```blink pending
+```blink
 import std.http.{Request, Response, ServerError}
 
 type Route[! _] {

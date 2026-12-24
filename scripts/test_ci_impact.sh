@@ -194,10 +194,10 @@ yes_row tests/test_sample_row.bl "an empty diff runs the sample"
 out=$(plan sections/04_effects.md)
 gates=$(printf '%s\n' "$out" | sed -n 's/^ci-impact: corpus rows [0-9]*; gate rows: //p')
 body=$(awk '/^  __ci-impact:/ { on = 1; next } on && /^  [_a-z]/ { exit } on { print }' Taskfile.yml)
-for g in ratchet warning-gate handle-op-decls std-homes check-clean spec-examples spec-refs llms-caps lint; do
+for g in ratchet warning-gate handle-op-decls std-homes check-clean spec-examples spec-refs llms-caps keyword-table lint; do
     case ", $gates," in *", $g,"*) ;; *) continue ;; esac
     case "$g" in
-        spec-refs|llms-caps) # run by __gate-selftests
+        spec-refs|llms-caps|keyword-table) # run by __gate-selftests
             continue ;;
     esac
     printf '%s\n' "$body" | grep -q "task: $g\$"; check "the Taskfile runs gate row $g that the summary names" $?

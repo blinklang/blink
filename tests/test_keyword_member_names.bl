@@ -1,0 +1,198 @@
+import std.json
+import compile_test_helpers
+
+// A keyword may name a member (sections/02_syntax.md 2.23), never a binding.
+
+@derive(Serialize, Deserialize)
+type Event {
+    type: Str
+    id: Int
+}
+
+type Route {
+    method: Str
+    pattern: Str
+    handler: fn(Int) -> Int
+}
+
+type Limits {
+    handler: fn(Int) -> Int
+    max: Int = 4
+}
+
+trait Matcher {
+    fn match(self, path: Str) -> Bool
+}
+
+impl Matcher for Route {
+    fn match(self, path: Str) -> Bool {
+        path == self.pattern
+    }
+}
+
+fn Route.new(pattern: Str, h: fn(Int) -> Int) -> Route {
+    Route { method: "GET", pattern: pattern, handler: h }
+}
+
+fn Route.for(pattern: Str) -> Route {
+    Route.new(pattern, fn(x: Int) -> Int { x + 100 })
+}
+
+fn kind(e: Event) -> Str {
+    match e {
+        Event { type: t, .. } => t
+    }
+}
+
+fn double(x: Int) -> Int { x * 2 }
+fn triple(x: Int) -> Int { x * 3 }
+
+test "a field named handler is declared, built, read and called" {
+    let r = Route { method: "GET", pattern: "/a", handler: double }
+    let h = r.handler
+    assert_eq(h(4), 8)
+    assert_eq((r.handler)(5), 10)
+}
+
+test "struct update replaces a keyword field" {
+    let old = Route { method: "GET", pattern: "/a", handler: double }
+    let r = Route { handler: triple, ..old }
+    assert_eq((r.handler)(2), 6)
+    assert_eq(r.pattern, "/a")
+    let l = Limits { handler: double }
+    let l2 = Limits { handler: triple, ..l }
+    assert_eq((l2.handler)(3), 9)
+    assert_eq(l2.max, 4)
+}
+
+test "a keyword field takes part in a struct pattern with a label" {
+    let e = Event { type: "click", id: 7 }
+    assert_eq(kind(e), "click")
+    match e {
+        Event { type: t, id: i } => {
+            assert_eq(t, "click")
+            assert_eq(i, 7)
+        }
+    }
+}
+
+test "a derived type round-trips a JSON key that is a keyword" {
+    let e = Event { type: "click", id: 7 }
+    let text = json.encode(e)
+    assert(text.contains("\"type\""))
+    match json.decode[Event]("\{\"type\": \"key\", \"id\": 3\}") {
+        Ok(back) => {
+            assert_eq(back.type, "key")
+            assert_eq(back.id, 3)
+        }
+        Err(_) => assert(false)
+    }
+}
+
+test "a method named match is declared in a trait and an impl and called with a dot" {
+    let r = Route.new("/a", double)
+    assert(r.match("/a"))
+    assert(!r.match("/b"))
+}
+
+test "a type-scoped function may be named with a keyword" {
+    let r = Route.for("/x")
+    assert_eq((r.handler)(1), 101)
+}
+
+fn compile_src(src: Str, tag: Str) -> Str ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
+    compile_test_helpers.compile_and_capture(src, tag)
+}
+
+test "fields named for, if and return compile to C and run" {
+    let src = "type K \{\n    for: Int\n    if: Int\n    return: Int\n    while: Int\n\}\nfn main() \{\n    let k = K \{ for: 1, if: 2, return: 3, while: 4 \}\n    io.println(\"\{k.for + k.if + k.return + k.while\}\")\n\}\n"
+    let r = compile_test_helpers.compile_and_run(src, "kw_c_names")
+    assert_eq(r.exit_code, 0)
+    assert(r.out.contains("10"))
+}
+
+test "an enum variant field may be named with a keyword" {
+    let src = "type Shape \{\n    Circle \{ type: Int \}\n    Dot\n\}\nfn main() \{\n    let s = Shape.Circle \{ type: 5 \}\n    match s \{\n        Shape.Circle \{ type: t \} => io.println(\"\{t\}\")\n        Shape.Dot => io.println(\"dot\")\n    \}\n\}\n"
+    let r = compile_test_helpers.compile_and_run(src, "kw_variant_field")
+    assert_eq(r.exit_code, 0)
+    assert(r.out.contains("5"))
+}
+
+test "a keyword still cannot name a local" {
+    let out = compile_src("fn main() \{ let handler = 1 \}\n", "kw_let_handler")
+    compile_test_helpers.expect_error(out, "E1103", "let handler")
+    let out2 = compile_src("fn main() \{ let type = 1 \}\n", "kw_let_type")
+    compile_test_helpers.expect_error(out2, "E1103", "let type")
+}
+
+test "a keyword cannot name a parameter" {
+    let out = compile_src("fn f(match: Int) -> Int \{ 1 \}\nfn main() \{ \}\n", "kw_param")
+    compile_test_helpers.expect_error(out, "E1103", "param")
+}
+
+test "a keyword cannot be a call-site label" {
+    let out = compile_src("fn f(a: Int) -> Int \{ a \}\nfn main() \{ let _x = f(type: 1) \}\n", "kw_label")
+    compile_test_helpers.expect_error(out, "E1103", "label")
+    compile_test_helpers.expect_contains(out, "keywords cannot name parameters", "label message")
+}
+
+test "a top-level fn named with a keyword says method names may be keywords only in impl and trait" {
+    let out = compile_src("fn match(a: Int) -> Int \{ a \}\nfn main() \{ \}\n", "kw_top_fn")
+    compile_test_helpers.expect_error(out, "E1103", "top-level fn")
+    compile_test_helpers.expect_contains(out, "impl", "top-level fn message")
+}
+
+test "an effect operation cannot be named with a keyword" {
+    let out = compile_src("effect Ev \{\n    fn type() -> Int\n\}\nfn main() \{ \}\n", "kw_effect_op")
+    compile_test_helpers.expect_error(out, "E1103", "effect op")
+}
+
+test "a type, a trait and a constant cannot be named with a keyword" {
+    compile_test_helpers.expect_error(compile_src("type match \{ a: Int \}\nfn main() \{ \}\n", "kw_type_name"), "E1103", "type name")
+    compile_test_helpers.expect_error(compile_src("const type = 1\nfn main() \{ \}\n", "kw_const_name"), "E1103", "const name")
+}
+
+test "punning a keyword field in a struct literal is E1103 with the labelled fix" {
+    let out = compile_src("type R \{ handler: Int \}\nfn main() \{\n    let _r = R \{ handler \}\n\}\n", "kw_pun_literal")
+    compile_test_helpers.expect_error(out, "E1103", "pun literal")
+    compile_test_helpers.expect_contains(out, "cannot use the short form", "pun literal message")
+    compile_test_helpers.expect_contains(out, "write `handler: <name>`", "pun literal fix")
+}
+
+test "punning a keyword field in a struct pattern is E1103 with the labelled fix" {
+    let out = compile_src("type R \{ handler: Int \}\nfn f(r: R) -> Int \{\n    match r \{\n        R \{ handler, .. \} => 0\n    \}\n\}\nfn main() \{ \}\n", "kw_pun_pattern")
+    compile_test_helpers.expect_error(out, "E1103", "pun pattern")
+    compile_test_helpers.expect_contains(out, "cannot use the short form", "pun pattern message")
+    compile_test_helpers.expect_contains(out, "write `handler: <name>`", "pun pattern fix")
+}
+
+test "a keyword after a dot on a module with no such member is a name error, not a parse error" {
+    let out = compile_src("import std.json\nfn main() \{ let _x = json.match \}\n", "kw_module_member")
+    assert(!out.contains("E1103"))
+    assert(!out.contains("E1100"))
+    assert(out.contains("\"severity\":\"error\""))
+}
+
+test "a keyword pun after another field in a literal gets the dedicated message and no cascade" {
+    let out = compile_src("type R \{ method: Int, handler: Int \}\nfn main() \{\n    let _r = R \{ method: 1, handler \}\n\}\n", "kw_pun_later_field")
+    compile_test_helpers.expect_error(out, "E1103", "later pun")
+    compile_test_helpers.expect_contains(out, "cannot use the short form", "later pun message")
+    assert(!out.contains("E1100"))
+}
+
+test "a keyword pun on its own line in a literal gets the dedicated message" {
+    let out = compile_src("type R \{ handler: Int \}\nfn main() \{\n    let _r = R \{\n        handler\n    \}\n\}\n", "kw_pun_own_line")
+    compile_test_helpers.expect_contains(out, "cannot use the short form", "own-line pun message")
+}
+
+test "mut on a keyword field label in a pattern is rejected like mut on any label" {
+    let named = compile_src("type R \{ kind: Int \}\nfn f(r: R) -> Int \{\n    match r \{\n        R \{ mut kind: t \} => t\n    \}\n\}\nfn main() \{ \}\n", "kw_mut_label_ident")
+    let kw = compile_src("type R \{ type: Int \}\nfn f(r: R) -> Int \{\n    match r \{\n        R \{ mut type: t \} => t\n    \}\n\}\nfn main() \{ \}\n", "kw_mut_label_keyword")
+    assert(named.contains("\"severity\":\"error\""))
+    assert(kw.contains("\"severity\":\"error\""))
+}
+
+test "an assertion word cannot name a parameter and gets E1103" {
+    let out = compile_src("fn f(assert: Int) -> Int \{ 1 \}\nfn main() \{ \}\n", "kw_assert_param")
+    compile_test_helpers.expect_error(out, "E1103", "assert param")
+}

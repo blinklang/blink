@@ -602,6 +602,7 @@ Each line below names a topic. `blink llms --topic <name>` prints it, and `blink
 
 ## Gotchas
 
+- A keyword may name a member (a field, a method, the name after `.`, a struct-pattern label) and never a binding: `type Route { handler: fn(Int) -> Int }` and `r.handler` are fine; `let handler = 1`, a parameter `type` and a pun `Route { handler, .. }` are `E1103`. Write `Route { handler: h, .. }`. A method named `match` is legal only in an `impl` or `trait`; a top-level `fn match` is `E1103`. The keyword table is in the spec, section 2.23
 - `{}` is NOT an empty map — use `Map.new()`. `{}` in expression position is a compile error. Similarly, use `Set.new()` for empty sets.
 - `fs.read`, `fs.write`, `fs.list_dir`, `fs.stat` and `fs.delete` return a `Result` — add `?` or match on it
 - `process.run(cmd, args)` returns `Result[ProcessResult, ProcessError]`; `r.out` is stdout and `r.success()` tests for a clean exit
