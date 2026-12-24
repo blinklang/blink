@@ -68904,6 +68904,7 @@ fn tc_er_walk(program: Int, node: Int, held: List[Str], mut owner: ErOwner, mut 
         tc_er_walk_msg(program, tc_trace_log_msg(node), held, owner, kids)
         return
     }
+    if !owner.collect { tc_er_check_slot_writes(program, node, k, owner) }
     let suspends = tc_suspension_shown(node)
     if suspends != "" {
         tc_er_require_op(program, node, held, owner, suspends, ["Async"])
@@ -71663,4 +71664,201 @@ fn tc_er_push_all(mut out: List[Str], row: List[Str]) {
 fn tc_er_param_is_wild_slot(p: Int) -> Bool {
     let ann = node_type_ann(p)
     ann != -1 && node_kind(ann) == NodeKind.TypeAnn && !is_fn_type_ann(ann) && !tc_is_handler_param(p) && tc_er_row_wild_site(node_effects(ann)) != -1
+}
+
+// ── Writes into a row slot (§4.15.5) ─────────────────────────────────
+// A value that a program writes into a place holds the row of the place's slot, and a write never
+// widens it. The slot is the row the value's type names, `_` when the place is a parameter whose
+// type has `_` (the fn's own), else the rows the sources of the slotted value give it.
+
+fn tc_er_slot_write_method(name: Str) -> Bool {
+    ["push", "insert", "set"].contains(name)
+}
+
+// Whether type `t0` is or holds a fn type or a slotted type, so a value of it carries a row.
+fn tc_er_type_holds_callback(t0: Int, depth: Int) -> Bool {
+    let t = resolve_alias_tid(tc_resolve(t0))
+    if t < 0 || t >= ty_pool.len() || depth > 8 || tc_tid_is_no_info(t) != 0 { return false }
+    if tc_tid_kind(t) == TyKind.Fn || tc_slot_decl(t) >= 0 { return true }
+    let n = tc_tid_child_count(t)
+    let mut i = 0
+    while i < n {
+        if tc_er_type_holds_callback(tc_tid_child(t, i), depth + 1) { return true }
+        i = i + 1
+    }
+    false
+}
+
+// The row of the slot of slotted value `e`: `_` for a parameter or `self` that holds the fn's own
+// `_`, the row its type names, or the rows of the literals it comes from.
+fn tc_er_slot_of(program: Int, e: Int, owner: ErOwner) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
+    let named = tc_slot_row_of_tid(tc_lookup_node_tid(e))
+    if named.len() > 0 && !named.contains("_") { return named }
+    tc_er_slot_field_row(program, e, "", owner, Map())
+}
+
+// The row of the slot that place `place` is in, or None when no slot bounds it: an unannotated
+// local that grows by what is put in it, or a place that is not in a slot or a declared type.
+fn tc_er_place_slot(program: Int, place: Int, owner: ErOwner, depth: Int) -> Option[List[Str]] ! TypeCheck.Resolve, Diag.Report {
+    if place < 0 || depth > 8 { return None }
+    let mut cur = place
+    while true {
+        let k = node_kind(cur)
+        if k == NodeKind.Ident { break }
+        if k != NodeKind.FieldAccess && k != NodeKind.IndexExpr { return None }
+        let obj = node_obj(cur)
+        if obj < 0 { return None }
+        if tc_slot_decl(tc_lookup_node_tid(obj)) >= 0 { return Some(tc_er_slot_of(program, obj, owner)) }
+        cur = obj
+    }
+    if tc_slot_decl(tc_lookup_node_tid(cur)) >= 0 { return Some(tc_er_slot_of(program, cur, owner)) }
+    let b = tc_ident_binder_node(cur)
+    if b < 0 { return None }
+    if node_kind(b) == NodeKind.Param {
+        if tc_ann_row_wild_site(node_type_ann(b)) != -1 { return Some(["_"]) }
+        return tc_er_declared_place_row(program, place)
+    }
+    if node_kind(b) != NodeKind.LetBinding { return None }
+    if node_target(b) != -1 || node_type_name(b) != "" { return tc_er_declared_place_row(program, place) }
+    // An alias of a place writes into that place.
+    let init = node_value(b)
+    if init < 0 { return None }
+    let ik = node_kind(init)
+    if ik == NodeKind.Ident || ik == NodeKind.FieldAccess || ik == NodeKind.IndexExpr {
+        let r = tc_er_place_slot(program, init, owner, depth + 1)
+        if r.is_none() { return None }
+        // The `_` of a parameter without `mut` is the row of the caller; a write through a copy of
+        // that parameter cannot put another parameter's row in it.
+        let root = tc_ident_binder_node(tc_er_place_root(init))
+        if root >= 0 && node_kind(root) == NodeKind.Param && node_is_mut(root) == 0 {
+            let mut kept: List[Str] = []
+            for e in r.unwrap() { if e != "_" { kept.push(e) } }
+            return Some(kept)
+        }
+        return r
+    }
+    None
+}
+
+fn tc_er_place_root(place: Int) -> Int {
+    let mut cur = place
+    while cur >= 0 && (node_kind(cur) == NodeKind.FieldAccess || node_kind(cur) == NodeKind.IndexExpr) { cur = node_obj(cur) }
+    cur
+}
+
+// The row of the fn types in the declared type of `place`; None when one has no row yet.
+fn tc_er_declared_place_row(program: Int, place: Int) -> Option[List[Str]] ! TypeCheck.Resolve, Diag.Report {
+    let t = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(place)))
+    if t < 0 || tc_tid_is_no_info(t) != 0 { return None }
+    let mut out: List[Str] = []
+    if !tc_er_collect_fn_rows(program, t, out, 0) { return None }
+    Some(out)
+}
+
+fn tc_er_collect_fn_rows(program: Int, t0: Int, mut out: List[Str], depth: Int) -> Bool ! TypeCheck.Resolve, Diag.Report {
+    let t = resolve_alias_tid(tc_resolve(t0))
+    if t < 0 || depth > 8 || tc_tid_is_no_info(t) != 0 { return true }
+    if tc_tid_kind(t) == TyKind.Fn {
+        let key = ty_pool.get(t).unwrap().row
+        if tc_row_key_has_wild(key) {
+            tc_er_push_all(out, ["_"])
+            return true
+        }
+        match tc_fr_key_row(program, key) {
+            Some(r) => tc_er_push_all(out, r)
+            None => return false
+        }
+        return true
+    }
+    if tc_slot_decl(t) >= 0 { tc_er_push_all(out, tc_slot_row_of_tid(t)) }
+    let n = tc_tid_child_count(t)
+    let mut i = 0
+    while i < n {
+        if !tc_er_collect_fn_rows(program, tc_tid_child(t, i), out, depth + 1) { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Reports value `v`, written into `place`, when it holds a row the slot of `place` does not.
+fn tc_er_write_into(program: Int, place: Int, v: Int, owner: ErOwner, via_mut_arg: Bool) ! TypeCheck.Resolve, Diag.Report {
+    if v < 0 || !tc_er_type_holds_callback(tc_lookup_node_tid(v), 0) { return }
+    let slot = tc_er_place_slot(program, place, owner, 0)
+    if slot.is_none() { return }
+    tc_er_report_slot_miss(program, v, slot.unwrap(), tc_er_held_row(program, v, owner, Map()), via_mut_arg)
+}
+
+fn tc_er_report_slot_miss(program: Int, v: Int, admits: List[Str], have: List[Str], via_mut_arg: Bool) ! TypeCheck.Resolve, Diag.Report {
+    let mut missing: List[Str] = []
+    for e in have {
+        if e == "_" {
+            if !admits.contains("_") && !missing.contains(e) { missing.push(e) }
+        } else if !tc_er_satisfied(program, admits, e) && !missing.contains(e) {
+            missing.push(e)
+        }
+    }
+    if missing.len() == 0 { return }
+    let shown = if admits.len() == 0 { "no effects" } else if admits.len() == 1 && admits.get(0).unwrap() == "_" { "the row `_` of the caller of this fn" } else { tc_fr_ticks(admits) }
+    let mut notes: List[Str] = []
+    notes.push("a write does not widen the slot of the place it writes into (§4.15.5)")
+    let named = "! {missing.join(", ")}"
+    let mut help = "name the effects in the type of the place, such as `Hooks[{named}]`, or write a value with fewer effects"
+    if via_mut_arg {
+        notes.push("the parameter is `mut`, and its `_` is the same row as the `_` of the value, so the place must hold that row")
+        help = "declare the place with the row of the value, such as `List[fn() -> () {named}]`"
+    } else if admits.len() == 1 && admits.get(0).unwrap() == "_" {
+        notes.push("this fn has no `_` of its own to write here; a `_` in the type of a local or of a `mut` parameter is not a row you can fill")
+        help = "write the row in the type of the place, such as `List[fn() -> () {named}]`"
+    }
+    tc_fr_error(v, "this value has {tc_fr_ticks(missing)}, but the slot it is written into holds {shown}", help, notes)
+}
+
+// Checks each write that node `node` makes into a row slot: an assignment through a field, a
+// built-in method that adds to a place, and a `mut` argument that a `_` callback is added to.
+fn tc_er_check_slot_writes(program: Int, node: Int, k: NodeKind, owner: ErOwner) ! TypeCheck.Resolve, Diag.Report {
+    if k == NodeKind.Assignment {
+        let target = node_target(node)
+        if target < 0 { return }
+        let tk = node_kind(target)
+        if tk == NodeKind.FieldAccess || tk == NodeKind.IndexExpr { tc_er_write_into(program, target, node_value(node), owner, false) }
+        return
+    }
+    if k != NodeKind.Call && k != NodeKind.MethodCall { return }
+    let f = tc_call_facts(node)
+    if k == NodeKind.MethodCall && f.kind == CallReach.BuiltinMethod {
+        if !tc_er_slot_write_method(node_method(node)) { return }
+        let args = node_args(node)
+        let mut i = 0
+        while args != -1 && i < sublist_length(args) {
+            tc_er_write_into(program, node_obj(node), sublist_get(args, i), owner, false)
+            i = i + 1
+        }
+        return
+    }
+    let decl = f.decl
+    if decl < 0 || node_kind(decl) != NodeKind.FnDef { return }
+    let ps = node_params(decl)
+    if ps == -1 { return }
+    let lead = tc_er_self_lead(node, ps)
+    let wild_args = tc_tm_wild_fn_args(node, decl)
+    if wild_args.len() == 0 { return }
+    let args = node_args(node)
+    let mut pi = 0
+    while pi < sublist_length(ps) {
+        let p = sublist_get(ps, pi)
+        pi = pi + 1
+        if node_is_mut(p) == 0 { continue }
+        let is_self = node_name(p) == "self"
+        let holds_wild = if is_self { tc_er_in_wild_slot_impl(decl) || (lead == 1 && tc_slot_decl(tc_lookup_node_tid(node_obj(node))) >= 0) } else { tc_ann_row_wild_site(node_type_ann(p)) != -1 }
+        if !holds_wild { continue }
+        let place = if is_self {
+            if lead == 1 { node_obj(node) } else if args != -1 && sublist_length(args) > 0 { sublist_get(args, 0) } else { -1 }
+        } else {
+            let ai = pi - 1 - (if lead == 1 { 1 } else { 0 })
+            if args != -1 && ai >= 0 && ai < sublist_length(args) { sublist_get(args, ai) } else { -1 }
+        }
+        let place2 = if place >= 0 && node_kind(place) == NodeKind.NamedArg { node_value(place) } else { place }
+        if place2 < 0 { continue }
+        for v in wild_args { tc_er_write_into(program, place2, v, owner, true) }
+    }
 }

@@ -1,0 +1,379 @@
+// A value a program writes into a place that has a row slot holds the row of that slot, and a
+// write never widens it (sections/04_effects.md 4.15.5). Each case below has a pure caller that
+// must give E0574 at the written value, marked `// bad`, and a twin that must pass.
+
+import compile_test_helpers.{check_via_cli, e0574_sites_via_cli}
+
+let PRE = #"type Hooks[! _] {
+    first: fn() -> () ! _
+    rest: List[fn() -> () ! _]
+}
+
+type Wrap {
+    inner: Hooks
+}
+
+fn q() {}
+
+fn l() ! IO.Print {
+    io.println("l")
+}
+
+fn run(h: Hooks[! _]) ! _ {
+    (h.first)()
+    for f in h.rest { f() }
+}
+
+"#
+
+fn bad_lines(src: Str) -> List[Int] {
+    let mut at: List[Int] = []
+    let mut n = 1
+    for line in src.split("\n") {
+        if line.contains("// bad") { at.push(n) }
+        n = n + 1
+    }
+    at
+}
+
+fn e0574_lines(src: Str, tag: Str) -> List[Int] ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    let mut at: List[Int] = []
+    for site in e0574_sites_via_cli(src, "{tag}_{env.pid()}") { at.push((site.split(":").get(0) ?? "").trim().parse_int().unwrap()) }
+    at
+}
+
+fn expect_bad(body: Str, tag: Str) ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    let src = PRE.concat(body)
+    assert_eq(e0574_lines(src, tag).debug(), bad_lines(src).debug())
+}
+
+fn expect_clean(body: Str, tag: Str) ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    let out = check_via_cli(PRE.concat(body), "{tag}_{env.pid()}")
+    assert(!out.contains("\"severity\":\"error\""))
+}
+
+test "a field assignment cannot put a callback with effects in an empty slot" {
+    expect_bad(#"fn pure_main() -> Int {
+    let mut h = Hooks { first: q, rest: [q] }
+    h.first = l // bad
+    run(h)
+    0
+}
+"#, "slot_write_field")
+}
+
+test "a push cannot put a callback with effects in an empty slot" {
+    expect_bad(#"fn pure_main() -> Int {
+    let mut h = Hooks { first: q, rest: [q] }
+    h.rest.push(l) // bad
+    run(h)
+    0
+}
+"#, "slot_write_push")
+}
+
+test "a set into a list field cannot put a callback with effects in an empty slot" {
+    expect_bad(#"fn pure_main() -> Int {
+    let mut h = Hooks { first: q, rest: [q] }
+    h.rest.set(0, l) // bad
+    run(h)
+    0
+}
+"#, "slot_write_set")
+}
+
+test "replacing a whole list field cannot put a callback with effects in an empty slot" {
+    expect_bad(#"fn pure_main() -> Int {
+    let mut h = Hooks { first: q, rest: [q] }
+    h.rest = [l] // bad
+    run(h)
+    0
+}
+"#, "slot_write_replace")
+}
+
+test "a write through an alias of a field writes into the slot of the field" {
+    expect_bad(#"fn pure_main() -> Int {
+    let mut h = Hooks { first: q, rest: [q] }
+    let mut r = h.rest
+    r.push(l) // bad
+    run(h)
+    0
+}
+"#, "slot_write_alias_field")
+}
+
+test "a write through a copy of a slotted value writes into the slot of its source" {
+    expect_bad(#"fn pure_main() -> Int {
+    let h = Hooks { first: q, rest: [q] }
+    let mut g = h
+    g.first = l // bad
+    run(h)
+    0
+}
+"#, "slot_write_alias_whole")
+}
+
+test "a write into a nested slotted field writes into its slot" {
+    expect_bad(#"fn pure_main() -> Int {
+    let mut w = Wrap { inner: Hooks { first: q, rest: [q] } }
+    w.inner.first = l // bad
+    run(w.inner)
+    0
+}
+"#, "slot_write_nested")
+}
+
+test "a write inside a closure that captures the place writes into its slot" {
+    expect_bad(#"fn pure_main() -> Int {
+    let mut h = Hooks { first: q, rest: [q] }
+    let f = fn() { h.first = l } // bad
+    f()
+    run(h)
+    0
+}
+"#, "slot_write_closure")
+}
+
+test "a write through the item of a for loop writes into the slot of the list" {
+    expect_bad(#"fn pure_main() -> Int {
+    let hs = [Hooks { first: q, rest: [q] }]
+    for mut x in hs {
+        x.first = l // bad
+    }
+    0
+}
+"#, "slot_write_for_item")
+}
+
+test "a callback with effects given to a mut parameter with a callback row writes into the argument" {
+    expect_bad(#"fn put(mut xs: List[fn() -> () ! _], f: fn() -> () ! _) {
+    xs.push(f)
+}
+
+fn pure_main() -> Int {
+    let mut xs: List[fn() -> ()] = []
+    put(xs, l) // bad
+    for f in xs { f() }
+    0
+}
+"#, "slot_write_mut_param")
+}
+
+test "a mut self method of an impl for a slotted type writes into the slot of its receiver" {
+    expect_bad(#"type Srv[! _] {
+    routes: List[fn() -> () ! _]
+}
+
+fn Srv.new() -> Srv {
+    Srv { routes: [] }
+}
+
+trait Routes {
+    fn add(mut self, h: fn() -> () ! _)
+}
+
+impl Routes for Srv[! _] {
+    fn add(mut self, h: fn() -> () ! _) {
+        self.routes.push(h)
+    }
+}
+
+fn pure_main() -> Int {
+    let mut s = Srv.new()
+    s.add(l) // bad
+    0
+}
+"#, "slot_write_mut_self")
+}
+
+test "a slot that names the effects takes a callback that has them" {
+    expect_clean(#"fn main() ! IO.Print {
+    let mut h: Hooks[! IO.Print] = Hooks { first: q, rest: [] }
+    h.first = l
+    h.rest.push(l)
+    h.rest = [l]
+    h.rest.set(0, l)
+    let mut r = h.rest
+    r.push(l)
+    run(h)
+}
+"#, "slot_write_named_ok")
+}
+
+test "a slot built from a callback with effects takes a callback with fewer" {
+    expect_clean(#"fn main() ! IO.Print {
+    let mut h = Hooks { first: l, rest: [l] }
+    h.first = q
+    h.rest.push(q)
+    h.rest.push(l)
+    run(h)
+}
+"#, "slot_write_narrower_ok")
+}
+
+test "a fn that owns the slot of its parameter writes callbacks of its own slot into it" {
+    expect_clean(#"fn add(mut h: Hooks[! _], f: fn() -> () ! _) {
+    h.rest.push(f)
+}
+
+fn main() ! IO.Print {
+    let mut h: Hooks[! IO.Print] = Hooks { first: q, rest: [] }
+    add(h, l)
+    run(h)
+}
+"#, "slot_write_own_slot_ok")
+}
+
+test "a list that a program fills from empty takes the rows it is given" {
+    expect_clean(#"fn main() ! IO.Print {
+    let mut xs = []
+    xs.push(l)
+    let f = xs.get(0).unwrap()
+    f()
+}
+"#, "slot_write_inferred_list_ok")
+}
+
+test "a mut parameter of a callback list takes a callback whose row the list names" {
+    expect_clean(#"fn put(mut xs: List[fn() -> () ! _], f: fn() -> () ! _) {
+    xs.push(f)
+}
+
+fn main() ! IO.Print {
+    let mut xs: List[fn() -> () ! IO.Print] = []
+    put(xs, l)
+    for f in xs { f() }
+}
+"#, "slot_write_mut_param_ok")
+}
+
+test "a mut self method of an impl for a slotted type takes a callback the slot names" {
+    expect_clean(#"type Srv[! _] {
+    routes: List[fn() -> () ! _]
+}
+
+trait Routes {
+    fn add(mut self, h: fn() -> () ! _)
+}
+
+impl Routes for Srv[! _] {
+    fn add(mut self, h: fn() -> () ! _) {
+        self.routes.push(h)
+    }
+}
+
+fn main() ! IO.Print {
+    let mut s: Srv[! IO.Print] = Srv { routes: [] }
+    s.add(l)
+}
+"#, "slot_write_mut_self_ok")
+}
+
+fn expect_rejected(src: Str, tag: Str) ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    let out = check_via_cli(src, "{tag}_{env.pid()}")
+    assert(out.contains("\"severity\":\"error\""))
+}
+
+test "growth of an unannotated list through an alias is charged where the list is called" {
+    expect_rejected(#"fn noisy() ! IO.Print {
+    io.println("n")
+}
+
+fn pure_main() {
+    let mut xs = []
+    let mut ys = xs
+    ys.push(noisy)
+    let f = xs.get(0).unwrap()
+    f()
+}
+"#, "slot_growth_alias")
+}
+
+test "growth of an unannotated list inside a closure is charged where the list is called" {
+    expect_rejected(#"fn noisy() ! IO.Print {
+    io.println("n")
+}
+
+fn pure_main() {
+    let mut xs = []
+    let g = fn() { xs.push(noisy) }
+    g()
+    let f = xs.get(0).unwrap()
+    f()
+}
+"#, "slot_growth_closure")
+}
+
+test "growth of an unannotated list through a mut parameter with a callback row is not hidden" {
+    expect_rejected(#"fn noisy() ! IO.Print {
+    io.println("n")
+}
+
+fn put(mut xs: List[fn() -> () ! _], f: fn() -> () ! _) {
+    xs.push(f)
+}
+
+fn pure_main() {
+    let mut xs = []
+    put(xs, noisy)
+    let f = xs.get(0).unwrap()
+    f()
+}
+"#, "slot_growth_mut_param")
+}
+
+test "a callback with effects given with a pure list to a mut parameter with a shared row is rejected at the callback" {
+    expect_bad(#"fn use_both(mut xs: List[fn() -> () ! _], f: fn() -> () ! _) {
+    xs.push(f)
+}
+
+fn pure_main() {
+    let mut xs: List[fn() -> ()] = [q]
+    use_both(xs, l) // bad
+}
+"#, "slot_write_mut_param_shared_row")
+}
+
+test "a copy of a parameter without mut cannot take the callback of another parameter" {
+    expect_bad(#"fn sneak(xs: List[fn() -> () ! _], f: fn() -> () ! _) {
+    let mut r = xs
+    r.push(f) // bad
+}
+"#, "slot_write_alias_of_param")
+}
+
+test "a copy of the list of a slotted parameter without mut cannot take the callback of another parameter" {
+    expect_bad(#"fn sneak(s: Hooks[! _], f: fn() -> () ! _) {
+    let mut r = s.rest
+    r.push(f) // bad
+}
+"#, "slot_write_alias_of_slotted_param")
+}
+
+test "a local annotated with a row slot that the fn has no source for is rejected" {
+    expect_bad(#"fn main() ! IO.Print {
+    let mut xs: List[fn() -> () ! _] = []
+    xs.push(l) // bad
+}
+"#, "slot_write_local_wild_annotation")
+}
+
+test "append makes a new list and writes into no slot" {
+    expect_clean(#"fn main() ! IO.Print {
+    let h = Hooks { first: q, rest: [q] }
+    let ys = h.rest.append([l])
+    io.println("{ys.len()}")
+}
+"#, "slot_write_append_is_not_a_write")
+}
+
+test "a list made by append cannot be stored in an empty slot" {
+    expect_bad(#"fn pure_main() {
+    let mut h = Hooks { first: q, rest: [] }
+    let ys = h.rest.append([l])
+    h.rest = ys // bad
+    run(h)
+}
+"#, "slot_write_append_then_assign")
+}
