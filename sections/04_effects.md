@@ -1445,60 +1445,154 @@ HTTP error status codes (4xx, 5xx) are **not** `NetError` variants — they are 
 
 #### 4.4.2 Net.Listen Operations
 
-**Status: v1. Resolved by panel vote: 3-2 minimal value-server, 4-1 functional middleware, 3-2 typed error handler, 4-1 validation effect. Limits, stop and the request frame: see *Server limits*, *Stopping a server* and *A panic in a request* below.**
+**Status: v1. Resolved by panel vote: 3-2 minimal value-server, 4-1 functional middleware, 3-2 typed error handler, 4-1 validation effect. Registration by builders that return a new `Server`: 5-1 for the `Route` verbs, 6-0 for the rest. Limits, stop and the request frame: see *Server limits*, *Stopping a server* and *A panic in a request* below.**
 
-The `Net.Listen` effect provides HTTP server capabilities. It has two operations: `listen` makes a `Server`, and `serve` starts it. Convenience methods register routes:
+The `Net.Listen` effect provides HTTP server capabilities. It has two operations: `listen` makes a `Server`, and `serve` starts it. Methods of `Server` register the routes:
 
-```blink
+```blink pending
 effect Net {
     effect Listen {
-        fn serve(server: Server) -> Result[(), ServerError]
+        // Runs the server: the caller is charged Net.Listen and the slot of `server`
+        fn serve(server: Server[! _]) -> Result[(), ServerError] ! _
 
-        // Makes an empty Server value
+        // Makes a Server value with no routes
         fn listen(host: Str, port: Int) -> Server
     }
 }
 ```
 
-**The `Server` type** is a value built up by route registration, then started:
+**The `Server` type** is a value. It has a row slot (§4.15.5), which holds the effects of the callbacks that the server stores:
 
-```blink fragment
-import std.http.{Request, Response}
+```blink pending
+import std.http.{Request, Response, Route, ServerError, ServerLimits}
 
-type Server {
+type Server[! _] {
     host: Str
     port: Int
-    routes: List[Route]
-    middleware: List[fn(fn(Request) -> Response) -> fn(Request) -> Response]
-    error_handler: fn(Request, ServerError) -> Response = default_error_handler
+    routes: List[Route[! _]]
+    middleware: List[fn(fn(Request) -> Response ! _) -> (fn(Request) -> Response ! _)]
+    error_handler: fn(Request, ServerError) -> Response ! _ = default_error_handler
     limits: ServerLimits = ServerLimits {}
 }
 ```
 
-Route registration and server startup follow the familiar Flask/Express/Go pattern:
+##### Registering routes
 
-```blink
-fn start_server(config: ServerConfig) ! Net.Listen, IO {
-    let server = net.listen(config.host, config.port)
-    server.route("GET", "/users/:id", handle_get_user)
-    server.route("POST", "/users", handle_create_user)
-    net.serve(server)
+Each registration method returns a new `Server`, and the old one does not change. So a program chains the calls:
+
+```blink pending
+import std.http.{Request, Response, ServerError}
+
+fn health(req: Request) -> Response {
+    Response.ok("ok")
+}
+
+fn show_user(req: Request) -> Response ! IO.Log {
+    io.log("user {req.param("id") ?? ""}")
+    Response.ok("user")
+}
+
+fn start_server(host: Str, port: Int) -> Result[(), ServerError] ! Net.Listen, IO.Log {
+    let server = net.listen(host, port)        // Server: the slot is empty
+        .get("/health", health)                // Server: `health` is pure
+        .get("/users/:id", show_user)          // Server[! IO.Log]
+    net.serve(server)                          // charged Net.Listen and IO.Log
 }
 ```
 
-Route registration builds the `Server` value and is not a `Net.Listen` operation; `net.serve(server)` is the operation that a handler answers.
+The slot of the result is the slot of the receiver and the row of the new callback. A registration calls no handler, so it charges nothing. `net.serve` calls them, so it is charged `Net.Listen` and the slot. A caller that does not declare an effect of the slot gets E0500 at `net.serve`:
+
+```blink pending
+import std.http.{Request, Response, ServerError}
+
+fn show_user(req: Request) -> Response ! IO.Log {
+    io.log("user {req.param("id") ?? ""}")
+    Response.ok("user")
+}
+
+fn start_server(host: Str, port: Int) -> Result[(), ServerError] ! Net.Listen {
+    let server = net.listen(host, port)
+        .get("/users/:id", show_user)
+    net.serve(server)                          // error[UndeclaredEffect]
+}
+```
+
+```
+error[UndeclaredEffect]: `start_server` may not perform `IO.Log`
+  --> app.bl:11:5
+   |
+11 |     net.serve(server)
+   |     ^^^^^^^^^^^^^^^^^ `serve` calls the handlers of `server`, whose row is `! IO.Log`
+   |
+   = note: `.get("/users/:id", show_user)` at app.bl:10:10 adds `IO.Log`
+   = help: add `IO.Log` to the row of `start_server`
+```
+
+The charge does not depend on the handler of `Net.Listen` that is in force: a call of `net.serve` under a mock is charged the slot too. A `with` around the call discharges an effect of the slot as it does for any call:
+
+```blink fragment
+fn start(server: Server[! (DB.Read, IO.Log)]) -> Result[(), ServerError] ! Net.Listen, IO.Log {
+    with mock_db() {
+        net.serve(server)                      // OK: the `with` discharges DB.Read
+    }
+}
+```
+
+**In a loop or a branch**, assign the new value back:
+
+```blink fragment
+let mut server = net.listen("0.0.0.0", 8080)
+for page in ["/about", "/terms"] {
+    server = server.get(page, show_page)       // OK: `show_page` is pure, so the type stays `Server`
+}
+if admin {
+    server = server.get("/admin", show_admin)  // OK: `show_admin` is pure too
+}
+```
+
+An assignment does not change the type of the binding (§4.15.5). When a handler in the loop has effects, the type of the binding names them: `let mut server: Server[! IO.Log] = net.listen("0.0.0.0", 8080)`.
+
+**A dropped result registers nothing.** A registration whose result nobody uses draws the warning W0606 (§3.2.2, *Discarded copies*):
+
+```blink fragment
+let server = net.listen("0.0.0.0", 8080)
+server.get("/users/:id", show_user)            // W0606: `server` still has no route
+net.serve(server)                              // each request gets 404
+```
+
+```
+warning[DiscardedCollectionCopy]: `.get` gives a new `Server`, and this statement drops it
+ --> app.bl:2:1
+  |
+2 | server.get("/users/:id", show_user)
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `server` does not change: it has no route "/users/:id"
+  |
+  = help: chain the call: `let server = net.listen(..).get("/users/:id", show_user)`
+  = help: or assign it: `server = server.get("/users/:id", show_user)`, with `let mut server`
+```
+
+**A function that adds routes** takes a `Server[! _]` and returns one. Its return type names the effects that it adds:
+
+```blink fragment
+fn add_user_routes(server: Server[! _]) -> Server[! (IO.Log, _)] {
+    server.get("/users/:id", show_user)
+        .post("/users", create_user)
+}
+
+let server = add_user_routes(net.listen("0.0.0.0", 8080))    // Server[! IO.Log]
+```
+
+A return type `Server[! _]` there is E0574, because `IO.Log` is not in the slot of the parameter (§4.15.2, *Whose `_` it is*).
 
 No operation of the `net` handle takes a raw file descriptor or gives one. A program that needs a TCP socket uses `tcp_connect` or `TcpListener.accept` (§4.4.6), which give a value, not a number. A call such as `net.connect(host, port)` or `net.read(fd, n)` is E0505 (see the removed-names table in §4.4).
 
-**Convenience verb methods** mirror `Net.Connect`'s pattern — sugar over `.route()`:
+**The verb methods** `.get` and `.post` are short forms of `.route`, and `.route` is a short form of `.add` with a `Route` value. These four give the same server:
 
-```blink
-// These are equivalent:
-server.route("GET", "/users/:id", handle_get_user)
-server.get("/users/:id", handle_get_user)
-
-server.route("POST", "/users", handle_create_user)
-server.post("/users", handle_create_user)
+```blink fragment
+let a = server.get("/users/:id", handle_get_user)
+let b = server.route("GET", "/users/:id", handle_get_user)
+let c = server.add(Route.get("/users/:id", handle_get_user))
+let d = server.add(Route.new("GET", "/users/:id", handle_get_user))
 ```
 
 **Handler function signature:** Every route handler receives a `Request` and returns a `Response`, declaring whatever effects it needs:
@@ -1519,18 +1613,20 @@ pub fn handle_get_user(req: Request) -> Response ! IO, DB.Read {
 }
 ```
 
-**The `Route` type** is internal to `Server`:
+**The `Route` type** is one route as a value. It has a row slot too:
 
 ```blink pending
-import std.http.{Request, Response}
+import std.http.{Request, Response, ServerError}
 
-type Route {
+type Route[! _] {
     method: Str
     pattern: Str
-    handler: fn(Request) -> Response
-    error_handler: Option[fn(Request, ServerError) -> Response] = None
+    handler: fn(Request) -> Response ! _
+    error_handler: Option[fn(Request, ServerError) -> Response ! _] = None
 }
 ```
+
+`Route.get(pattern, h)`, `Route.post(pattern, h)` and `Route.new(method, pattern, h)` make a route, and `server.add(route)` registers it. A program needs a `Route` value for a setting of one route, such as `.on_error` (*Error Recovery*, below). A `Route` that no server gets does nothing.
 
 ##### How the server reads a request
 
@@ -1563,7 +1659,7 @@ The `..` rule protects a handler that makes a file path from the path of a reque
 A pattern that has one parameter name twice panics when the route is registered:
 
 ```blink fragment
-server.get("/a/:id/b/:id", handle_pair)    // panic: route "/a/:id/b/:id" has two parameters named "id"
+let bad = server.get("/a/:id/b/:id", handle_pair)    // panic: route "/a/:id/b/:id" has two parameters named "id"
 ```
 
 ##### Sending a response
@@ -1612,12 +1708,12 @@ fn report(req: Request) -> Response {
 
 ##### Middleware
 
-Middleware uses functional wrapping: `fn(handler) -> handler`. A middleware function takes a handler and returns a new handler that wraps it:
+Middleware uses functional wrapping: `fn(handler) -> handler`. A middleware function takes a handler and returns a new handler that wraps it. It wraps handlers that it does not know, so it declares `next` with `! _`. The `_` of its result is the row of `next`:
 
-```blink fragment
+```blink
 import std.http.{Request, Response}
 
-fn with_logging(next: fn(Request) -> Response) -> (fn(Request) -> Response ! IO.Log) {
+fn with_logging(next: fn(Request) -> Response ! _) -> (fn(Request) -> Response ! (IO.Log, _)) {
     fn(req: Request) -> Response {
         io.log("Request: {req.method} {req.path()}")
         let resp = next(req)
@@ -1626,7 +1722,7 @@ fn with_logging(next: fn(Request) -> Response) -> (fn(Request) -> Response ! IO.
     }
 }
 
-fn with_auth(next: fn(Request) -> Response) -> fn(Request) -> Response {
+fn with_auth(next: fn(Request) -> Response ! _) -> (fn(Request) -> Response ! _) {
     fn(req: Request) -> Response {
         match req.header("Authorization") {
             Some(token) => {
@@ -1639,20 +1735,81 @@ fn with_auth(next: fn(Request) -> Response) -> fn(Request) -> Response {
 }
 ```
 
+`with_logging` adds `IO.Log` to each handler that it wraps. `with_auth` adds nothing.
+
 Compose by nesting — outermost wrapper runs first:
 
-```blink
+```blink fragment
 // Logging wraps auth wraps handler: log → auth check → handler → log response
-server.route("GET", "/users/:id", with_logging(with_auth(handle_get_user)))
+let server = net.listen("0.0.0.0", 8080)
+    .get("/users/:id", with_logging(with_auth(handle_get_user)))
 ```
 
-Global middleware applies to all routes:
+**`.use(mw)`** wraps each route that is registered after it. A route before it stays as it is. The first `.use` is the outermost wrapper:
 
-```blink
-server.use(with_logging)    // applies to all subsequently registered routes
-server.use(with_auth)
-server.get("/users/:id", handle_get_user)
-server.post("/users", handle_create_user)
+```blink fragment
+let server = net.listen("0.0.0.0", 8080)
+    .use(with_logging)                         // Server[! IO.Log]
+    .get("/health", health)                    // logged, no auth check
+    .use(with_auth)
+    .get("/admin", show_admin)                 // log → auth check → show_admin
+```
+
+| Request | What runs |
+|---|---|
+| `GET /health` with no `Authorization` | `with_logging`, `health`: 200 |
+| `GET /admin` with no `Authorization` | `with_logging`, `with_auth`: 401 |
+| `GET /nothing` | no route matches, so no middleware runs and nothing is logged: 404 |
+
+A `.use` after the last route wraps nothing, and the compiler gives no message for it.
+
+The slot of the result is the slot of the server and the effects that the middleware adds: `.use(with_logging)` adds `IO.Log`, and `.use(with_auth)` adds nothing.
+
+`next` must take any row, because `.use` gives the middleware every later handler. A middleware whose `next` is pure, or has a fixed row, is E0574 at the argument:
+
+```blink pending
+import std.http.{Request, Response}
+
+fn old_auth(next: fn(Request) -> Response) -> fn(Request) -> Response {
+    fn(req: Request) -> Response { next(req) }
+}
+
+fn main() ! Net.Listen {
+    let _server = net.listen("0.0.0.0", 8080)
+        .use(old_auth)                         // error[EffectMismatchInFnType]
+}
+```
+
+```
+error[EffectMismatchInFnType]: middleware for `.use` must accept a `next` with any row
+  --> auth.bl:9:14
+   |
+ 9 |         .use(old_auth)
+   |              ^^^^^^^^ `old_auth` takes a pure `next`
+   |
+   = note: `next` is declared at auth.bl:3:13
+   = help: write `fn old_auth(next: fn(Request) -> Response ! _) -> (fn(Request) -> Response ! _)`
+```
+
+Middleware can be a fn literal, and a function can make it. A literal with no type on `next` takes the type from `.use`:
+
+```blink pending
+import std.http.{Request, Response}
+
+fn with_tag(tag: Str) -> (fn(fn(Request) -> Response ! _) -> (fn(Request) -> Response ! (IO.Log, _))) {
+    fn(next) {
+        fn(req: Request) -> Response {
+            io.log(tag)
+            next(req)
+        }
+    }
+}
+
+fn main() ! Net.Listen {
+    let _server = net.listen("0.0.0.0", 8080)
+        .use(with_tag("api"))                  // Server[! IO.Log]
+        .use(fn(next) { fn(req) { next(req).with_header("X-Api", "1") } })    // adds nothing
+}
 ```
 
 **Why functional wrapping over effect handler stacking (4-1 vote):** Wrapping runs once at server startup, not per request. Effect handler stacking would run the nested `with` blocks again for each request. Functional composition is also the most universal middleware pattern across web frameworks (Express, Rack, WSGI, Go), giving LLMs strong training signal for correct code generation.
@@ -1672,10 +1829,10 @@ type ServerError {
 
 `serve` returns `Bind(msg)` when it cannot bind its host and port, for example when another process holds the port. `msg` names the address and the reason: `Bind("0.0.0.0:8080: address already in use")`. The error handler never gets `Bind`, because no request exists before the bind.
 
-Error handling is configurable via the `error_handler` field on `Server`:
+`.with_error_handler(h)` returns a new `Server` with `h` as the error handler of all routes:
 
 ```blink fragment
-import std.http.{Request, Response}
+import std.http.{Request, Response, ServerError}
 import std.json
 
 @derive(Serialize)
@@ -1703,28 +1860,42 @@ fn json_error_handler(req: Request, err: ServerError) -> Response {
     }
 }
 
-fn start_server(config: ServerConfig) ! Net.Listen, IO {
-    let mut server = net.listen(config.host, config.port)
-    server.error_handler = json_error_handler
+fn start_server(config: ServerConfig) -> Result[(), ServerError] ! Net.Listen, IO, DB.Read {
+    let server = net.listen(config.host, config.port)
+        .with_error_handler(json_error_handler)                                      // all routes: JSON errors
+        .get("/api/users/:id", handle_get_user)
+        .add(Route.get("/pages/:slug", handle_page).on_error(html_error_handler))    // this route: HTML errors
     net.serve(server)
 }
 ```
 
-Per-route overrides are supported:
+`.on_error(h)` is a method of `Route`. It returns a new `Route`, and `h` runs in place of the server's error handler for that route. `Server` has no `.on_error`, because a `Server` holds many routes:
 
-```blink
-// API routes return JSON errors
-server.get("/api/users/:id", handle_get_user).on_error(json_error_handler)
+```blink fragment
+server.get("/pages/:slug", handle_page).on_error(html_error_handler)    // error: `Server` has no method `on_error`
+// help: `.on_error` is a method of `Route`: write `.add(Route.get("/pages/:slug", handle_page).on_error(html_error_handler))`
+// help: for all routes, write `.with_error_handler(html_error_handler)`
+```
 
-// Page routes return HTML errors
-server.get("/pages/:slug", handle_page).on_error(html_error_handler)
+`net.serve` calls the error handlers too. So the row of `h` joins the slot of the new `Server` or `Route`:
+
+```blink fragment
+fn log_error(req: Request, err: ServerError) -> Response ! IO.Log {
+    io.log("failed: {req.path()}")
+    Response.internal_error("internal error")
+}
+
+let server = net.listen("0.0.0.0", 8080)                                   // Server
+let a = server.with_error_handler(log_error)                               // Server[! IO.Log]
+let b = server.add(Route.get("/health", health).on_error(log_error))       // Server[! IO.Log]
+let c = Server { error_handler: log_error, ..server }                      // Server[! IO.Log]: struct update gives the same type
 ```
 
 The default error handler returns a plain-text response: 500 for `HandlerPanic` and `Internal`, 503 for `Timeout`. Its body never holds the text of a panic message. A panic in a route handler does not stop the server (*A panic in a request*, below).
 
 ##### Server limits
 
-Each `Server` has a field `limits`. The type lives in `std.http`, and each field has a default:
+Each `Server` has a field `limits`, and `.with_limits(limits)` returns a new `Server` with other limits. The type lives in `std.http`, and each field has a default:
 
 ```blink pending
 import std.time.{Duration}
@@ -1741,18 +1912,33 @@ pub type ServerLimits {
 }
 ```
 
-A program that needs a different limit sets only that field:
+A program that needs a different limit names only that field:
 
 ```blink pending
 import std.time.{Duration}
-import std.http.{Request, Response, ServerLimits}
+import std.http.{Request, Response, ServerError, ServerLimits}
 
-fn start_upload_server() ! Net.Listen {
-    let mut server = net.listen("0.0.0.0", 8080)
-    server.limits = ServerLimits { body_bytes: 10485760, handler: Some(Duration.seconds(30)) }
-    server.post("/upload", handle_upload)
+fn handle_upload(req: Request) -> Response {
+    Response.ok("stored")
+}
+
+fn start_upload_server() -> Result[(), ServerError] ! Net.Listen {
+    let server = net.listen("0.0.0.0", 8080)
+        .with_limits(ServerLimits { body_bytes: 10485760, handler: Some(Duration.seconds(30)) })
+        .post("/upload", handle_upload)
     net.serve(server)
 }
+```
+
+The call replaces all the limits. A second call does not keep the fields of the first one:
+
+```blink fragment
+let server = net.listen("0.0.0.0", 8080)
+    .with_limits(ServerLimits { body_bytes: 10485760 })
+    .with_limits(ServerLimits { connections: 64 })     // body_bytes is 1048576 again, the default
+
+// To change one limit of a server and keep the others:
+let small = server.with_limits(ServerLimits { body_bytes: 4096, ..server.limits })    // connections stays 64
 ```
 
 Each limit, when it starts and stops, and what the client gets when the limit is reached:
@@ -1775,13 +1961,15 @@ A `Content-Length` above `body_bytes` gets 413 before the server reads the body.
 The `write` limit times the whole response. A large download on a slow client can reach it. A server that sends large bodies raises `write`:
 
 ```blink fragment
-server.limits = ServerLimits { write: Duration.seconds(300) }
+let server = net.listen("0.0.0.0", 8080)
+    .with_limits(ServerLimits { write: Duration.seconds(300) })
 ```
 
 **Bad values.** A `Duration` of zero or less, or an `Int` of zero or less, is not a limit. `serve` then returns `Err(ServerError.Internal(msg))` before it binds, and `msg` names the field. No value of a field means "no limit", as for `timeout_ms` (§4.4.1 *Timeouts*). Only `handler` can be off, and `None` turns it off:
 
 ```blink fragment
-server.limits = ServerLimits { body_bytes: 0 }
+let server = net.listen("0.0.0.0", 8080)
+    .with_limits(ServerLimits { body_bytes: 0 })
 net.serve(server)    // Err(ServerError.Internal("limits.body_bytes is 0: a limit must be above 0; 0 does not mean no limit"))
 ```
 
@@ -1805,7 +1993,7 @@ fn slow(req: Request) -> Response ! Time.Sleep {
     time.sleep(Duration.seconds(5))
     Response.ok("done")
 }
-// server.limits = ServerLimits { handler: Some(Duration.seconds(2)) }
+// with .with_limits(ServerLimits { handler: Some(Duration.seconds(2)) })
 // GET /slow: the client gets 503 at t=2; `slow` returns at t=5, and the server drops "done"
 ```
 
@@ -1820,16 +2008,22 @@ fn slow(req: Request) -> Response ! Time.Sleep {
 `serve` runs until a stop. It never returns `Ok(())` without one. A stop comes from one of two places:
 
 - **SIGTERM or SIGINT, with no code.** While `serve` runs under the built-in `Net.Listen` handler, the server holds SIGTERM and SIGINT, and each one starts a drain. When `serve` returns, the default action of each signal comes back. A program that has opened a trap on a signal (§4.4.8 *Trapping signals*) before it calls `serve` keeps that signal, and `serve` does not hold it. A mock handler holds no signal.
-- **`server.stop_on(ch)`.** `ch` is a `Channel[T]` of any `T`. A drain starts when a value arrives on `ch`, or when `ch` closes. A program that calls `stop_on` keeps the SIGTERM and SIGINT drain as well.
+- **`.stop_on(ch)`.** It returns a new `Server` that stops on `ch`, a `Channel[T]` of any `T`. A drain starts when a value arrives on `ch`, or when `ch` closes. A program that calls `stop_on` keeps the SIGTERM and SIGINT drain as well.
 
 A program that needs no stop code writes none:
 
 ```blink pending
-import std.http.{Request, Response}
+import std.http.{Request, Response, ServerError}
+import std.time.{Duration}
 
-fn main() ! Net.Listen {
+fn slow_handler(req: Request) -> Response ! Time.Sleep {
+    time.sleep(Duration.seconds(3))
+    Response.ok("done")
+}
+
+fn main() -> Result[(), ServerError] ! Net.Listen, Time.Sleep {
     let server = net.listen("0.0.0.0", 8080)
-    server.get("/slow", slow_handler)        // takes 3 s
+        .get("/slow", slow_handler)
     net.serve(server)
 }
 // GET /slow at t=0; `kill -TERM <pid>` at t=1
@@ -1839,9 +2033,10 @@ fn main() ! Net.Listen {
 A program that stops the server itself passes a channel:
 
 ```blink pending
-fn serve_until(server: Server, stop: Channel[()]) -> Result[(), ServerError] ! Net.Listen {
-    server.stop_on(stop)
-    net.serve(server)    // another task calls stop.send(()) or stop.close(): the drain starts
+import std.http.{Server, ServerError}
+
+fn serve_until(server: Server[! _], stop: Channel[()]) -> Result[(), ServerError] ! Net.Listen, _ {
+    net.serve(server.stop_on(stop))    // another task calls stop.send(()) or stop.close(): the drain starts
 }
 ```
 
@@ -1869,7 +2064,7 @@ fn stuck(req: Request) -> Response ! Time.Sleep {
     time.sleep(Duration.seconds(60))
     Response.ok("late")
 }
-// server.limits = ServerLimits { drain: Duration.seconds(5) }
+// with .with_limits(ServerLimits { drain: Duration.seconds(5) })
 // GET /stuck at t=0; SIGTERM at t=1
 // t=6: the client gets 503, and the server closes the connection
 // t=60: `stuck` returns; serve returns Err(ServerError.Timeout("drain: 1 request still open after 5s"))
@@ -1913,7 +2108,7 @@ fn get_lease(req: Request) -> Response ! IO.Print {
 // the server goes on, and the next request gets served
 ```
 
-- **The stderr line.** The server writes one line to stderr for each panic that the frame catches. The line holds the method, the route pattern (`/users/:id`, not the raw path), the panic message and its location. A panic in middleware before the router finds a route gives `no route` in place of the pattern. As for the drain lines, the spec requires those facts and not the words. If the panic came from a spawned task, the line also names its `async.spawn` site. If more tasks of the request panic before the scope has ended, the server writes one more line for each of them, and each line names the route.
+- **The stderr line.** The server writes one line to stderr for each panic that the frame catches. The line holds the method, the route pattern (`/users/:id`, not the raw path), the panic message and its location. Middleware runs only for a request that matches a route, so each line has a pattern. As for the drain lines, the spec requires those facts and not the words. If the panic came from a spawned task, the line also names its `async.spawn` site. If more tasks of the request panic before the scope has ended, the server writes one more line for each of them, and each line names the route.
 - **A panic in `error_handler`.** The frame does not catch a second time. The client gets the plain-text 500 of the default error handler, the server closes the connection, and the server goes on.
 - **A panic in cleanup.** A `close()` or `exit(false)` that panics during this unwind follows the rule for a cleanup that panics during an armed unwind (§4.7.2): the first panic stays the cause, the other cleanups run, and the client gets the 500.
 - **`on_panic`.** The hook (§2.20) does not run for a panic that this frame catches. It runs only for a panic that no frame catches.
@@ -1957,7 +2152,7 @@ pub fn get_user(id: Int) -> Result[User, ApiError] ! DB.Read {
 Custom validation handler via effect system:
 
 ```blink fragment
-import std.http.{Response}
+import std.http.{Response, ServerError}
 import std.json
 
 @derive(Serialize)
@@ -1984,9 +2179,9 @@ fn custom_validation_handler() -> Handler[Validation] {
 }
 
 // Apply to server
-fn start_server(config: ServerConfig) ! Net.Listen, IO {
+fn start_server(config: ServerConfig) -> Result[(), ServerError] ! Net.Listen, IO, DB.Read {
     let server = net.listen(config.host, config.port)
-    server.get("/users/:id", handle_get_user)
+        .get("/users/:id", handle_get_user)
     with custom_validation_handler() {
         net.serve(server)
     }
@@ -2017,7 +2212,7 @@ test "validation collects violations" {
 
 ##### Server Handler Implementation
 
-A `Net.Listen` handler implements `listen` and `serve`. Route registration methods build the `Server` value; the handler receives the fully-configured server:
+A `Net.Listen` handler implements `listen` and `serve`. Route registration methods are not operations: they build the `Server` value, and the handler receives the finished server. The `serve` of a handler may call the routes, so it takes a `Server[! _]`:
 
 ```blink fragment
 import std.http.{Request, Response}
@@ -2028,7 +2223,7 @@ fn mock_server() -> Handler[Net.Listen] {
             Server { host: host, port: port, routes: [], middleware: [],
                      error_handler: default_error_handler }
         }
-        fn serve(server: Server) -> Result[(), ServerError] {
+        fn serve(server: Server[! _]) -> Result[(), ServerError] ! _ {
             // Test implementation: verify routes are registered
             assert(server.routes.len() > 0)
             Ok(())
@@ -2039,8 +2234,8 @@ fn mock_server() -> Handler[Net.Listen] {
 test "server starts with routes" {
     with mock_server() {
         let server = net.listen("localhost", 8080)
-        server.get("/health", fn(req: Request) -> Response { Response.ok("ok") })
-        net.serve(server)
+            .get("/health", fn(req: Request) -> Response { Response.ok("ok") })
+        assert(net.serve(server).is_ok())
     }
 }
 ```
@@ -2065,7 +2260,7 @@ fn static_files(root: Str) -> (fn(Request) -> Response ! FS.Read) {
     }
 }
 
-fn add_static_route(server: Server) {
+fn add_static_route(server: Server[! _]) -> Server[! (FS.Read, _)] {
     server.get("/static/*", static_files("./public"))
 }
 ```
@@ -4735,10 +4930,9 @@ A server with its own trap passes the channel to `stop_on` (§4.4.2 *Stopping a 
 ```blink pending
 import std.process.{SIGTERM}
 
-fn run(server: Server) -> Result[(), ProcessError] ! Net.Listen, Process.Trap, IO.Print {
+fn run(server: Server[! _]) -> Result[(), ProcessError] ! Net.Listen, Process.Trap, IO.Print, _ {
     with process.trap([SIGTERM])? as trap {
-        server.stop_on(trap.channel())
-        match net.serve(server) {
+        match net.serve(server.stop_on(trap.channel())) {
             Ok(()) => io.println("drained")
             Err(_) => io.println("serve failed")
         }
@@ -4766,7 +4960,7 @@ A server that must end at once on SIGTERM, with no drain, traps the signal and e
 ```blink pending
 import std.process.{SIGTERM}
 
-fn run_no_drain(server: Server) -> Result[(), ProcessError] ! Net.Listen, Process.Trap, Env.Exit, Async {
+fn run_no_drain(server: Server[! _]) -> Result[(), ProcessError] ! Net.Listen, Process.Trap, Env.Exit, Async, _ {
     with process.trap([SIGTERM])? as trap {
         let sigs = trap.channel()
         async.scope {
@@ -8023,10 +8217,32 @@ The grammar of an effect declaration:
 effect_decl  ::= "pub"? "effect" IDENT effect_body?
 effect_body  ::= "{" ( op_sig* | child_effect* ) "}"
 child_effect ::= "effect" IDENT ( "{" op_sig* "}" )?
-op_sig       ::= "fn" IDENT "(" params? ")" ( "->" type )?
+op_sig       ::= "fn" IDENT "(" params? ")" ( "->" type )? ( "!" "_" )?
 ```
 
 `op_sig` is a function signature with no body; `params` and `type` are as in a `fn` declaration (§2). A `child_effect` has no `effect_body`, which is the two-level limit of rule 2. A `child_effect` with empty braces is the same as a bare `child_effect` (rule 4).
+
+**An operation that calls what it takes.** An operation declares no effects of its own: a call is charged the effect that holds the operation. The one row that an operation may have is `! _`, when a parameter has a `_` in its type, such as `fn() -> () ! _` or `Server[! _]` (§4.15.5). A call is then charged the effect and the row of the argument:
+
+```blink pending
+type Job[! _] {
+    run: fn() -> () ! _
+}
+
+effect Queue {
+    fn start(job: Job[! _]) ! _
+}
+
+fn nightly() ! Queue, IO.Print {
+    queue.start(Job { run: fn() { io.println("nightly") } })    // OK: charged Queue and IO.Print
+}
+
+fn hourly() ! Queue {
+    queue.start(Job { run: fn() { io.println("hourly") } })     // error[UndeclaredEffect]: IO.Print
+}
+```
+
+The charge is the same under each handler of the effect, also one that never runs the job. A `! _` on an operation with no such parameter is E0551 (§4.15.2, *Source of `_`*).
 
 **An effect and an operation take no type parameters.** In v1 the name of an effect and the name of an operation, primitive or derived, have no `[...]` after them, as the grammar above shows. A `[...]` in either place is `EffectOpTypeParams` (E0558). The compiler reads the `[...]`, reports one error at it, and goes on, so the user does not see a parse error.
 
@@ -9492,7 +9708,7 @@ error[EffectMismatchInFnType]: effect mismatch in function type
   = help: or remove `IO.Log` from the callback
 ```
 
-**A function type inside a type argument.** In a type argument (`List`, `Map`, `Option`, `Result`, a tuple), the row of a function type must match the expected row exactly. Each element of a list or map literal fits on its own, by the rule above. A row slot `T[! R]` follows §4.15.5.
+**A function type inside a type argument.** In a type argument (`List`, `Map`, `Option`, `Result`, a tuple), the row of a function type must match the expected row exactly. Each element of a list or map literal fits on its own, by the rule above. A row slot `T[! R]` follows §4.15.5. A callback whose own parameter has a `! _`, such as middleware, follows §4.15.2 *Whose `_` it is*.
 
 ```blink
 fn pure_f() -> Int {
@@ -9622,13 +9838,165 @@ fn bad_nightly() ! IO.Log {
 }
 ```
 
+**Whose `_` it is.** A signature has one `_`, with one exception: a function type or a fn literal that has a `! _` parameter of its own has its own `_`. Middleware has such a type. Its `next` is a callback with a `_`:
+
+```blink pending
+fn traced(next: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! (IO.Print, _)) {
+    fn(n: Int) -> Int {
+        io.println("call {n}")
+        next(n)
+    }
+}
+
+fn pure_next(next: fn(Int) -> Int) -> fn(Int) -> Int {
+    next
+}
+
+fn wrap(
+    mw: fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _),
+    f: fn(Int) -> Int ! _,
+) -> (fn(Int) -> Int ! _) {
+    mw(f)
+}
+
+fn double(n: Int) -> Int {
+    n * 2
+}
+
+fn main() ! IO.Print {
+    let f = wrap(traced, double)       // fn(Int) -> Int ! IO.Print: `traced` adds IO.Print
+    io.println("{f(4)}")               // prints "call 4", then "8"
+}
+
+fn run_pure() -> Int {
+    let f = wrap(traced, double)       // OK: `wrap` calls neither the result of `mw` nor `f`
+    f(4)                               // error[UndeclaredEffect]: IO.Print
+}
+
+fn run_old() -> Int {
+    wrap(pure_next, double)(4)         // error[EffectMismatchInFnType]: `next` must take any row
+}
+```
+
+In the type of `mw`:
+
+- The `_` on the parameter of `mw` means every row: `wrap` may pass any handler to `mw`. So a function that takes a pure `next`, or a `next` with a fixed row, does not fit.
+- The `_` on the result of `mw` is the row of `next` and the effects that `mw` adds. The effects that `mw` adds are part of the `_` of `wrap`, as the row of `f` is. So `mw` alone is a source of `_` (*Source of `_`*, below).
+
+The `_` of `next` is the row of `next`, and only the fn type or the literal that declares `next` knows it. A value with that row fits no place outside. It is E0574 at an argument, a `let`, an assignment, a field, a list element and a `return`:
+
+```blink pending
+fn try_it(mw: fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _)) -> Int ! _ {
+    mw(fn(n: Int) -> Int { n })(1)
+}
+
+fn main() {
+    let mut keep = fn(n: Int) -> Int { n }
+    let mut stash: List[fn(Int) -> Int] = []
+    let _ = try_it(fn(next) {
+        keep = next                    // error[EffectMismatchInFnType]
+        stash.push(next)               // error[EffectMismatchInFnType]
+        next
+    })
+}
+```
+
+With no such rule, a pure function could call `stash[0]` and run a handler that prints. The type that the compiler infers for a binding does not help: with `let mut stash = []`, the `push` is E0574 too.
+
+```
+error[EffectMismatchInFnType]: `next` cannot leave the literal that declares it
+  --> stash.bl:10:20
+   |
+10 |         stash.push(next)
+   |                    ^^^^ the row of `next` is known only in this literal
+   |
+   = note: `next` is declared at stash.bl:8:23, and its `_` means every row
+   = note: `stash` is declared outside the literal, at stash.bl:7:13
+   = help: call `next` in the literal, or return it
+```
+
+A result type names each effect that the middleware adds. An effect that it does not name is E0574, because a `_` there is the row of `next` and nothing else:
+
+```blink pending
+fn hidden(next: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _) {
+    fn(n: Int) -> Int {                // error[EffectMismatchInFnType]
+        io.println("call {n}")
+        next(n)
+    }
+}
+```
+
+```
+error[EffectMismatchInFnType]: effect mismatch in function type
+ --> hidden.bl:2:5
+  |
+2 |     fn(n: Int) -> Int {
+  |     ^^^^^^^^^^^^^^^^^ this literal does `IO.Print`, and the declared row is the row of `next`
+  |
+  = note: `io.println` at 3:9 adds `IO.Print`
+  = help: write the result type as `(fn(Int) -> Int ! (IO.Print, _))`
+```
+
+**A function that makes middleware** can have a `! _` parameter too. Then the `_` on the result of the middleware is the row of `next` and the `_` of the function around it, and the caller is charged for both:
+
+```blink
+// The type of `fallback(noisy)` is fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! (IO.Print, _))
+fn fallback(alt: fn(Int) -> Int ! _) -> (fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _)) {
+    fn(next) {
+        fn(n: Int) -> Int {
+            if n < 0 { alt(n) } else { next(n) }
+        }
+    }
+}
+
+fn noisy(n: Int) -> Int ! IO.Print {
+    io.println("below zero: {n}")
+    0
+}
+
+fn double(n: Int) -> Int {
+    n * 2
+}
+
+fn main() ! IO.Print {
+    let f = fallback(noisy)(double)    // fn(Int) -> Int ! IO.Print
+    io.println("{f(4)}")               // prints "8"
+}
+
+fn run_pure() -> Int {
+    fallback(noisy)(double)(4)         // error[UndeclaredEffect]: IO.Print
+}
+```
+
+The caller is charged the row of `alt` even when the middleware does not keep `alt`. This is rule 5 of *Handler parameters*: the charge can be too high, but no effect is hidden.
+
+```blink pending
+fn tagged(make_tag: fn() -> Int ! _) -> (fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _)) ! _ {
+    let tag = make_tag()                         // runs once, here
+    fn(next) { fn(n: Int) -> Int { next(n) + tag } }
+}
+
+fn read_tag() -> Int ! IO.Print {
+    io.println("read the tag")
+    100
+}
+
+fn main() ! IO.Print {
+    let mw = tagged(read_tag)                    // prints "read the tag"
+    let f = mw(fn(n: Int) -> Int { n })          // fn(Int) -> Int ! IO.Print, although `f` prints nothing
+    io.println("{f(1)}")                         // prints "101"
+}
+```
+
+A fn literal with no `! _` parameter has no `_` of its own. A `_` that it uses is the one around it, as in `alt` above.
+
 **Impl-chosen rows.** A trait method with no `! _` callback or handler parameter may still write `! _`. Then `_` means that each impl declares its own row for that method, and E0904 does not bound that row. A trait method that has a `! _` callback or handler parameter keeps the meaning above: `_` stands for the rows of the arguments. So the meaning of `_` in a trait method depends on whether the method has such a parameter.
 
 Only a row with no `_` bounds the impls of a trait method. Effects beside an impl-chosen `_` add to the charge at a call through a type parameter and limit no impl. They are also the row of a type that keeps the default body of the method (see *Default bodies under an impl-chosen `_`* below). For example, `! IO.Log, _` is legal on such a method, and every impl may still choose a row without `IO.Log`.
 
 The empty row stays the default contract of a trait method. Write `! _` on a method without a callback only when its impls must do effects that the trait cannot name ahead, as cleanup does. An impl for a type with a row slot takes `_` from the slot (§4.15.5). `Closeable` (§3.6) and `Scoped` (§4.7.2) are the traits of this specification that do.
 
-**Source of `_`.** A `_` in the row of a function or of an impl method needs a source: a `! _` callback or handler parameter, a type parameter whose bound has a method with a `_` row, or the row slot of the self type of an impl (§4.15.5). A `_` in the return type of a fn is sourced by its `! _` parameters, and a parameter of the form `T[! _]` is one of them. A `_` in the declaration of a trait method has no such need, because it is the impl-chosen contract above. A `final` trait method is the one exception (see *Default bodies under an impl-chosen `_`* below). An impl method that forwards the row of a type parameter has a source:
+**Source of `_`.** A `_` in the row of a function or of an impl method needs a source: a `! _` callback or handler parameter, a callback parameter whose result has a `_` row (*Whose `_` it is*, above), a type parameter whose bound has a method with a `_` row, or the row slot of the self type of an impl (§4.15.5). A `_` in the return type of a fn is sourced by its `! _` parameters, and a parameter of the form `T[! _]` is one of them. A `_` in the declaration of a trait method has no such need, because it is the impl-chosen contract above. A `final` trait method is the one exception (see *Default bodies under an impl-chosen `_`* below). An impl method that forwards the row of a type parameter has a source:
 
 ```blink
 type Guard[T] {
@@ -10097,7 +10465,7 @@ type Server[! _] {
 
 fn server_get(s: Server[! _], path: Str, h: fn(Request) -> Response ! _) -> Server[! _] {
     // `_` of the result = the slot of `s` + the row of `h`
-    Server { routes: s.routes.append(Route { path: path, handler: h }) }
+    Server { routes: s.routes.append([Route { path: path, handler: h }]) }
 }
 
 fn serve(s: Server[! _]) ! Net.Listen, _ {       // `serve` calls the routes: it is charged the slot
@@ -10121,6 +10489,52 @@ fn bad() ! Net.Listen {
 ```
 
 `s1` still has the empty row after `s2` exists. The builder copies the list: this costs O(n) per route, once at start-up.
+
+**A change through a field.** A value never widens its slot. A program may assign to a field of a `let mut` binding, or push to a list in it, when the row of the new callback fits the slot. When it does not fit, the change is E0574, and the slot stays as it is:
+
+```blink
+type Hooks[! _] {
+    first: fn() -> () ! _
+    rest: List[fn() -> () ! _]
+}
+
+fn quiet() {}
+
+fn loud() ! IO.Print {
+    io.println("loud")
+}
+
+fn add(mut list: List[fn() -> ()], f: fn() -> ()) {
+    list.push(f)
+}
+
+fn main() {
+    let mut h = Hooks { first: quiet, rest: [] }                     // Hooks: the slot is empty
+    h.first = quiet                                                  // OK
+    h.rest.push(quiet)                                               // OK
+    h.first = loud                                                   // error[EffectMismatchInFnType]
+    h.rest.push(loud)                                                // error[EffectMismatchInFnType]
+    let mut r = h.rest
+    r.push(loud)                                                     // error[EffectMismatchInFnType]: `r` is the same list
+    add(h.rest, loud)                                                // error[EffectMismatchInFnType]
+    let h2 = Hooks { first: loud, ..h }                              // OK: a new value, Hooks[! IO.Print]
+    let mut wide: Hooks[! IO.Print] = Hooks { first: quiet, rest: [] }
+    wide.first = loud                                                // OK: `loud` fits the slot
+}
+```
+
+```
+error[EffectMismatchInFnType]: effect mismatch in function type
+  --> hooks.bl:20:15
+   |
+20 |     h.first = loud
+   |               ^^^^ expected pure `fn() -> ()`, found `fn() -> () ! IO.Print`
+   |
+   = note: `h` is `Hooks` with an empty slot, and an assignment does not widen a slot
+   = help: make a new value: `Hooks { first: loud, ..h }`
+```
+
+For a field of `Server`, the help names the method that makes the new value, for example `.with_error_handler(log_error)` (§4.4.2).
 
 **A type outside the standard library.** The rules are the same for every type.
 

@@ -1095,13 +1095,14 @@ Sealing forbids an impl of the sealed trait itself. It does not forbid a user tr
 
 A sealed trait may still be named in a generic bound — e.g. `fn f[T: Sized](x: T) -> Int { x.len() }`. `Sized` spans several built-in types, so a bound on it is genuinely polymorphic. A bound on a single-implementor trait (`StrOps`, `BytesOps`, `StringBuildOps`) is legal but degenerate: it is satisfiable only by the one built-in type that implements it (e.g. `[T: StrOps]` admits only `Str`), so it carries no more abstraction than naming that type directly.
 
-**Discarded copies.** Some collection methods return a new collection and leave the receiver as it was. The warning `W0606 DiscardedCollectionCopy` fires when a statement calls such a method and drops the result. A method draws the warning when all three of these hold:
+**Discarded copies.** Some methods return a new value and leave the receiver as it was. The warning `W0606 DiscardedCollectionCopy` fires when a statement calls such a method and drops the result. A method draws the warning, for a built-in type and for a user type, when all four of these hold:
 
-- It is a row of the `ListOps`, `MapOps` or `SetOps` table above, called on a `List`, `Map` or `Set`.
-- Its row says Mutates = no.
-- It returns the receiver's own type: `List[T]` on a `List`, `Map[K, V]` on a `Map`, `Set[T]` on a `Set`.
+- It takes `self`, not `mut self`.
+- It has no `mut` parameter.
+- It has an empty row at this call.
+- It returns the receiver's own type. A row slot (§4.15.5) does not count: a method on `Server` that returns `Server[! IO]` returns the receiver's own type.
 
-These are `append`, `slice`, `reverse`, `sort`, `sort_by`, `filter` and `skip` on `List`, `filter` and `merge` on `Map`, and `union` on `Set`. A mutating method such as `push`, `pop`, `insert`, `remove` or `clear` never draws W0606: it does its work on the receiver, so a statement that drops its result is correct code.
+Such a call can change nothing that the program sees, except through a shared cell that `self` holds. In the `ListOps`, `MapOps` and `SetOps` tables above, these are `append`, `slice`, `reverse`, `sort`, `sort_by`, `filter` and `skip` on `List`, `filter` and `merge` on `Map`, and `union` on `Set`. A mutating method such as `push`, `pop`, `insert`, `remove` or `clear` never draws W0606: it does its work on the receiver, so a statement that drops its result is correct code.
 
 ```blink
 let mut xs = [1, 2]
@@ -1112,7 +1113,50 @@ let _ = xs.append([5])         // OK: `let _ =` drops the result on purpose
 xs.pop()                       // OK: pop changes xs
 ```
 
-A statement drops its result when it comes before the last statement of a block, when it is the last statement of a function that returns nothing, when it is the body of a loop, and when it is a branch of an `if` or `match` that itself drops its result. The operand of `return` is not a statement result, so it is never dropped (§3.3 *Divergence and Body Completeness*). The warning covers only the sealed built-in collection methods. It does not cover a user function or a user method, even one with the same name. `@allow(DiscardedCollectionCopy)` on the enclosing function silences it, as does `W0606 = "off"` under `[lints]`.
+A statement drops its result when it comes before the last statement of a block, when it is the last statement of a function that returns nothing, when it is the body of a loop, and when it is a branch of an `if` or `match` that itself drops its result. The operand of `return` is not a statement result, so it is never dropped (§3.3 *Divergence and Body Completeness*). The warning covers methods only, not a call of a plain function. `@allow(DiscardedCollectionCopy)` on the enclosing function silences it, as does `W0606 = "off"` under `[lints]`.
+
+```blink
+type Query {
+    table: Str
+    max: Int
+}
+
+trait QueryOps {
+    fn limit(self, n: Int) -> Self
+    fn show(self) -> Self ! IO.Print
+    fn copy_to(self, mut out: List[Str]) -> Self
+    fn size(self) -> Int
+}
+
+impl QueryOps for Query {
+    fn limit(self, n: Int) -> Query {
+        Query { max: n, ..self }
+    }
+    fn show(self) -> Query ! IO.Print {
+        io.println(self.table)
+        self
+    }
+    fn copy_to(self, mut out: List[Str]) -> Query {
+        out.push(self.table)
+        self
+    }
+    fn size(self) -> Int {
+        self.max
+    }
+}
+
+fn main() ! IO.Print {
+    let q = Query { table: "users", max: 10 }
+    let mut names: List[Str] = []
+    q.limit(5)                 // W0606: q.max is still 10
+    let small = q.limit(5)     // OK
+    let _ = q.limit(5)         // OK: dropped on purpose
+    q.show()                   // OK: the call prints
+    q.copy_to(names)           // OK: the call changes `names`
+    q.size()                   // OK: the result is not a `Query`
+    io.println("{small.max}")
+}
+```
 
 ---
 

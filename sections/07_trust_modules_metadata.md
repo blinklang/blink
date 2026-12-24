@@ -4223,7 +4223,7 @@ pub fn handle_create_user(req: Request) -> Response ! IO, DB {
 
 How the compiler identifies system boundaries:
 
-1. **HTTP handlers** — functions passed to `server.route()`, `server.get()`, `server.post()`, etc. (§4.4.2). The compiler marks these as boundary entry points at route registration time.
+1. **HTTP handlers** — functions passed to `server.route()`, `server.get()`, `server.post()`, `Route.new()`, `Route.get()` or `Route.post()` (§4.4.2). The compiler marks these as boundary entry points at that call.
 2. **`fn main()`** — the program entry point, when it processes `env.args()`
 3. **Message consumers** — functions bound to queue/topic handlers via the messaging effect
 4. **gRPC/RPC handlers** — functions exposed as service methods
