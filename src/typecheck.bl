@@ -12,7 +12,7 @@ import module_table.{entry_module_key, module_is_entry, module_is_unnamed_entry,
 import diag_catalog.{diag_catalog_name}
 import import_edit.{ImportEdit, ImportNeed, import_aliased_edit, import_module_edit, import_need}
 import parser.{
-    node_written_span, node_type_marks, node_row_span, type_bare_row_owner, is_fn_type_ann, TYPE_MARK_GROUPED, node_row_prev, type_ann_is_unit, effect_derived_ops, effect_ops, effect_decl_ops, effect_decl_op_named, node_load_rank, parser_load_order_moved, parser_live_ranges,
+    node_written_span, node_type_marks, node_row_span, type_bare_row_owner, is_fn_type_ann, COMPILER_KNOWN_TYPE_ANN, TYPE_MARK_GROUPED, node_row_prev, type_ann_is_unit, effect_derived_ops, effect_ops, effect_decl_ops, effect_decl_op_named, node_load_rank, parser_load_order_moved, parser_live_ranges,
     ann_str_val, positional_str_arg, positional_str_arg_count, impl_provided_by_closeable, closeable_impl_of, sublist_remove_members, get_annotation, is_foreign_binding, is_handle_type, runtime_handle_annotation, get_str_named_arg, has_annotation, is_literal_string_part,
     node_args, node_assoc_types, node_arms, node_body, node_captures, node_col, node_condition,
     node_effects, node_elements, node_else_body, node_end, node_fields, node_for_binder, node_guard,
@@ -71610,6 +71610,92 @@ fn tc_er_same_shape(a0: Int, b0: Int, depth: Int) -> Bool {
     true
 }
 
+// Each use of closure `c` in `n`: a `let` it is the value of goes to `holders`, a call of it to
+// `calls`, and any other use to `holders` as -1, since the closure then goes where calls of it
+// cannot be seen.
+fn tc_er_closure_uses(n: Int, c: Int, mut holders: List[Int], mut calls: List[Int], mut runners: List[Int]) ! TypeCheck.Resolve {
+    if n < 0 { return }
+    let k = node_kind(n)
+    for kid in node_value_child_ids(n) {
+        if kid == c {
+            if k == NodeKind.LetBinding && node_value(n) == c {
+                holders.push(n)
+            } else if k == NodeKind.Call && node_left(n) == c {
+                calls.push(n)
+            } else if k == NodeKind.MethodCall && tc_call_facts(n).kind == CallReach.BuiltinMethod && tc_tm_builtin_runs_callback(tc_tid_kind(resolve_alias_tid(tc_resolve(tc_lookup_node_tid(node_obj(n))))), node_method(n)) {
+                runners.push(n)
+            } else {
+                holders.push(-1)
+            }
+        }
+        tc_er_closure_uses(kid, c, holders, calls, runners)
+    }
+}
+
+fn tc_er_let_calls(n: Int, held: Int, parent: Int, mut calls: List[Int], mut escapes: List[Int]) ! TypeCheck.Resolve {
+    if n < 0 { return }
+    if node_kind(n) == NodeKind.Ident && tc_tm_let_of(n) == held {
+        if parent >= 0 && node_kind(parent) == NodeKind.Call && node_left(parent) == n {
+            calls.push(parent)
+        } else if parent >= 0 && node_kind(parent) == NodeKind.Assignment && node_target(parent) == n {
+            return
+        } else {
+            escapes.push(n)
+        }
+        return
+    }
+    for kid in node_value_child_ids(n) { tc_er_let_calls(kid, held, n, calls, escapes) }
+}
+
+// The args given for parameter `idx` of closure `c` at every call of it, or None when the
+// closure goes where its calls cannot be read. A -1 is a parameter with no arg and no default.
+fn tc_er_closure_call_args(c: Int, idx: Int, owner: ErOwner) -> Option[List[Int]] ! TypeCheck.Resolve {
+    if owner.decl < 0 || idx < 0 { return None }
+    let mut holders: List[Int] = []
+    let mut calls: List[Int] = []
+    let mut runners: List[Int] = []
+    tc_er_closure_uses(owner.decl, c, holders, calls, runners)
+    let mut escapes: List[Int] = []
+    for h in holders {
+        if h < 0 {
+            return None
+        }
+        tc_er_let_calls(owner.decl, h, -1, calls, escapes)
+    }
+    if escapes.len() > 0 || (holders.len() == 0 && calls.len() == 0 && runners.len() == 0) { return None }
+    let ps = node_params(c)
+    if ps == -1 || idx >= sublist_length(ps) { return None }
+    let mut out: List[Int] = []
+    for call in calls {
+        let args = node_args(call)
+        let mut found = -1
+        let mut i = 0
+        while args != -1 && i < sublist_length(args) {
+            let a = sublist_get(args, i)
+            if node_kind(a) == NodeKind.NamedArg {
+                if tc_er_param_index(ps, node_name(a)) == idx { found = node_value(a) }
+            } else if i == idx {
+                found = a
+            }
+            i = i + 1
+        }
+        if found < 0 { found = node_value(sublist_get(ps, idx)) }
+        out.push(found)
+    }
+    // A builtin method that runs the closure gives it the items of its receiver; `fold` gives
+    // its first param the seed and what the closure returned before.
+    for r in runners {
+        let rargs = node_args(r)
+        if node_method(r) == "fold" && idx == 0 && rargs != -1 && sublist_length(rargs) > 0 {
+            out.push(sublist_get(rargs, 0))
+            tc_er_closure_results(c, out)
+        } else {
+            out.push(node_obj(r))
+        }
+    }
+    Some(out)
+}
+
 // The row the callbacks in value `v` run: a fn value's, the slot row of a slotted value, the
 // row of a `_` field it is read from, and the union over the items of a list or tuple literal.
 fn tc_er_held_row(program: Int, v: Int, owner: ErOwner, mut memo: Map[Str, List[Str]]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
@@ -71652,6 +71738,31 @@ fn tc_er_held_row(program: Int, v: Int, owner: ErOwner, mut memo: Map[Str, List[
         if tc_er_let_may_grow(held, owner, memo) { tc_er_nested_slot_row(tc_lookup_node_tid(v), out, true) }
         memo.insert(key, out)
         return out
+    }
+    // A param of a closure that writes its own type holds what each call of the closure gives it:
+    // its `_` is the closure's. An unwritten type is the one the fn that takes the closure gives.
+    let pb = if k == NodeKind.Ident && !owner.sources { tc_ident_binder_node(v) } else { -1 }
+    if pb >= 0 && node_kind(pb) == NodeKind.Param && node_type_ann(pb) != -1 && tc_er_type_holds_callback(vt, 0) {
+        let c = tc_param_owner(pb)
+        if c >= 0 && node_kind(c) == NodeKind.Closure {
+            let key = "clparam.{pb}"
+            match memo.get(key) {
+                Some(r) => return r
+                None => {}
+            }
+            memo.insert(key, [])
+            let mut row: List[Str] = []
+            match tc_er_closure_call_args(c, tc_param_index(c, pb), owner) {
+                Some(vals) => {
+                    for x in vals {
+                        if x < 0 { tc_er_push_all(row, [FR_ROW_UNKNOWN]) } else { tc_er_push_all(row, tc_er_held_row(program, x, owner, memo)) }
+                    }
+                }
+                None => row = [FR_ROW_UNKNOWN]
+            }
+            memo.insert(key, row)
+            return row
+        }
     }
     // A read whose type states its row holds that row alone: the other parts of the value it is
     // read from do not run here (§4.15.1).
@@ -71941,7 +72052,7 @@ fn tc_er_returned_rows(program: Int, f: Int, owner: ErOwner, mut memo: Map[Str, 
     }
     if seen { return out }
     let t = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(f)))
-    if t < 0 || tc_tid_kind(t) != TyKind.Fn { return out }
+    if t < 0 || tc_tid_kind(t) != TyKind.Fn { return [FR_ROW_UNKNOWN] }
     let r = resolve_alias_tid(tc_resolve(tc_fn_tid_ret(t)))
     if r >= 0 && tc_tid_kind(r) == TyKind.Fn {
         tc_er_push_all(out, tc_fr_type_row_read(program, r))
@@ -71978,19 +72089,63 @@ fn tc_er_ann_arity(ann: Int) -> Int {
     sublist_length(els)
 }
 
+// The alias declaration that annotation `ann` writes, or -1.
+fn tc_er_alias_of(ann: Int) -> Int ! State {
+    if ann == -1 || node_kind(ann) != NodeKind.TypeAnn || node_op(ann) == COMPILER_KNOWN_TYPE_ANN { return -1 }
+    if tc_aliases.underlying.len() == 0 { return -1 }
+    let decl = tc_alias_decl_of_written(node_name(ann))
+    if decl < 0 { return -1 }
+    let tps = node_type_params(decl)
+    let want = if tps == -1 { 0 } else { sublist_length(tps) }
+    if want != tc_er_ann_arity(ann) { return -1 }
+    decl
+}
+
+fn tc_er_ann_names_of(decl: Int) -> List[Str] {
+    let mut out: List[Str] = []
+    let tps = node_type_params(decl)
+    let mut i = 0
+    while tps != -1 && i < sublist_length(tps) {
+        out.push(node_name(sublist_get(tps, i)))
+        i = i + 1
+    }
+    out
+}
+
 // The annotation a bare type parameter of a declaration stands for, and the name space of that.
-fn tc_er_ann_at(ann0: Int, env0: List[Map[Str, Int]]) -> ErAnnAt {
+// An alias is its target, with the alias's type parameters standing for the arguments written.
+fn tc_er_ann_at(ann0: Int, env0: List[Map[Str, Int]]) -> ErAnnAt ! State {
     let mut ann = ann0
     let mut env: List[Map[Str, Int]] = []
     for m in env0 { env.push(m) }
-    while ann != -1 && env.len() > 0 && node_kind(ann) == NodeKind.TypeAnn && node_type_ann(ann) == -1 && tc_er_ann_arity(ann) == 0 {
-        match env.get(env.len() - 1).unwrap().get(node_name(ann)) {
-            Some(x) => {
-                ann = x
-                env.pop()
+    let mut guard = 0
+    while ann != -1 && node_kind(ann) == NodeKind.TypeAnn && guard < 32 {
+        guard = guard + 1
+        let al = tc_er_alias_of(ann)
+        if al >= 0 {
+            let mut m: Map[Str, Int] = Map()
+            let tps = node_type_params(al)
+            let els = node_elements(ann)
+            let mut i = 0
+            while tps != -1 && els != -1 && i < sublist_length(tps) {
+                m.insert(node_name(sublist_get(tps, i)), sublist_get(els, i))
+                i = i + 1
             }
-            None => break
+            env.push(m)
+            ann = node_value(al)
+            continue
         }
+        if env.len() > 0 && node_type_ann(ann) == -1 && tc_er_ann_arity(ann) == 0 {
+            match env.get(env.len() - 1).unwrap().get(node_name(ann)) {
+                Some(x) => {
+                    ann = x
+                    env.pop()
+                    continue
+                }
+                None => {}
+            }
+        }
+        break
     }
     ErAnnAt { ann: ann, env: env }
 }
@@ -72003,7 +72158,7 @@ fn tc_er_env_with(env: List[Map[Str, Int]], m: Map[Str, Int]) -> List[Map[Str, I
 }
 
 // Whether annotation `ann0` names one of the type parameters `names` anywhere.
-fn tc_er_ann_hits(ann0: Int, names: List[Str], env0: List[Map[Str, Int]]) -> Bool {
+fn tc_er_ann_hits(ann0: Int, names: List[Str], env0: List[Map[Str, Int]]) -> Bool ! State {
     let at = tc_er_ann_at(ann0, env0)
     let ann = at.ann
     if ann == -1 || node_kind(ann) != NodeKind.TypeAnn { return false }
@@ -72018,31 +72173,52 @@ fn tc_er_ann_hits(ann0: Int, names: List[Str], env0: List[Map[Str, Int]]) -> Boo
     false
 }
 
-fn tc_er_ann_has_fn(ann: Int) -> Bool {
-    if ann == -1 || node_kind(ann) != NodeKind.TypeAnn { return false }
+fn tc_er_builtin_type_name(name: Str) -> Bool {
+    is_primitive_type(name) != 0 || ["List", "Map", "Set", "Option", "Result", "Tuple", "Channel", "Iterator", "Void", "Ptr"].contains(name)
+}
+
+// Whether annotation `ann` writes a fn type, or names a declaration that holds one, nested
+// declarations and aliases included. A name that cannot be looked up counts as holding one.
+fn tc_er_ann_reads_fn(ann: Int, tps: List[Str], mut seen: Set[Int]) -> Bool ! State {
+    if ann == -1 { return false }
+    if node_kind(ann) != NodeKind.TypeAnn { return true }
     if is_fn_type_ann(ann) { return true }
-    if tc_er_ann_has_fn(node_type_ann(ann)) { return true }
+    let al = tc_er_alias_of(ann)
+    if al >= 0 {
+        if tc_er_ann_reads_fn(node_value(al), tc_er_ann_names_of(al), seen) { return true }
+    } else {
+        let name = node_name(ann)
+        if !tps.contains(name) && !tc_er_builtin_type_name(name) {
+            let tid = lookup_named_type(strip_module_qualifier(name))
+            if tid < 0 || tc_er_decl_reads_fn(tc_tid_decl_node(tid), seen) { return true }
+        }
+    }
+    if tc_er_ann_reads_fn(node_type_ann(ann), tps, seen) { return true }
     let els = node_elements(ann)
     let mut i = 0
     while els != -1 && i < sublist_length(els) {
-        if tc_er_ann_has_fn(sublist_get(els, i)) { return true }
+        if tc_er_ann_reads_fn(sublist_get(els, i), tps, seen) { return true }
         i = i + 1
     }
     false
 }
 
-// Whether a struct or enum declaration writes a fn type in a field or a payload.
-fn tc_er_decl_has_fn(td: Int) -> Bool {
-    if td < 0 { return false }
+// Whether a struct or enum declaration holds a fn type in a field or a payload, read through
+// the declarations it names. One it cannot read counts as holding one.
+fn tc_er_decl_reads_fn(td: Int, mut seen: Set[Int]) -> Bool ! State {
+    if td < 0 { return true }
+    if seen.contains(td) { return false }
+    seen.insert(td)
+    let tps = tc_er_ann_names_of(td)
     let flds = node_fields(td)
     let mut i = 0
     while flds != -1 && i < sublist_length(flds) {
         let f = sublist_get(flds, i)
-        if tc_er_ann_has_fn(node_value(f)) { return true }
+        if tc_er_ann_reads_fn(node_value(f), tps, seen) { return true }
         let vf = node_fields(f)
         let mut j = 0
         while vf != -1 && j < sublist_length(vf) {
-            if tc_er_ann_has_fn(node_value(sublist_get(vf, j))) { return true }
+            if tc_er_ann_reads_fn(node_value(sublist_get(vf, j)), tps, seen) { return true }
             j = j + 1
         }
         i = i + 1
@@ -72057,8 +72233,12 @@ fn tc_er_ann_fn_above(ann0: Int, names: List[Str], env0: List[Map[Str, Int]]) ->
     let ann = at.ann
     if !tc_er_ann_hits(ann, names, at.env) { return false }
     if is_fn_type_ann(ann) { return true }
-    let tid = lookup_named_type(strip_module_qualifier(node_name(ann)))
-    if tid >= 0 && tc_er_decl_has_fn(tc_tid_decl_node(tid)) { return true }
+    if at.env.len() == 0 && names.contains(node_name(ann)) { return false }
+    if !tc_er_builtin_type_name(node_name(ann)) {
+        let tid = lookup_named_type(strip_module_qualifier(node_name(ann)))
+        let mut seen: Set[Int] = Set()
+        if tid < 0 || tc_er_decl_reads_fn(tc_tid_decl_node(tid), seen) { return true }
+    }
     if tc_er_ann_fn_above(node_type_ann(ann), names, at.env) { return true }
     let els = node_elements(ann)
     let mut i = 0
@@ -72069,14 +72249,110 @@ fn tc_er_ann_fn_above(ann0: Int, names: List[Str], env0: List[Map[Str, Int]]) ->
     false
 }
 
-// The calls of a method that puts values into local `decl`: `push`, `insert` and the like.
-fn tc_er_let_put_calls(n: Int, decl: Int, mut out: List[Int]) ! TypeCheck.Resolve {
-    if n < 0 { return }
-    if node_kind(n) == NodeKind.MethodCall {
-        let obj = node_obj(n)
-        if obj >= 0 && node_kind(obj) == NodeKind.Ident && tc_ident_binder_node(obj) == decl { out.push(n) }
+fn tc_er_put_method(name: Str) -> Bool {
+    ["push", "insert", "add", "push_front", "push_back", "send", "set", "extend", "append", "union"].contains(name)
+}
+
+// Whether parameter `i` of call `call` is `mut`, or the callee is not known: the call may then
+// write through the argument.
+fn tc_er_call_may_write_arg(call: Int, arg: Int) -> Bool ! TypeCheck.Resolve {
+    let f = tc_call_facts(call)
+    if f.kind == CallReach.Builtin || f.kind == CallReach.BuiltinMethod { return false }
+    let d = tc_call_decl_node(call)
+    if d < 0 || node_kind(d) != NodeKind.FnDef { return true }
+    let ps = node_params(d)
+    if ps == -1 { return true }
+    let args = node_args(call)
+    let lead = tc_er_self_lead(call, ps)
+    let mut i = 0
+    while args != -1 && i < sublist_length(args) {
+        let a = sublist_get(args, i)
+        if a == arg {
+            let named = node_kind(a) == NodeKind.NamedArg
+            let pidx = if named { tc_er_param_index(ps, node_name(a)) } else { i + lead }
+            if pidx < 0 || pidx >= sublist_length(ps) { return true }
+            return node_is_mut(sublist_get(ps, pidx)) == 1
+        }
+        i = i + 1
     }
-    for kid in node_value_child_ids(n) { tc_er_let_put_calls(kid, decl, out) }
+    true
+}
+
+// Classifies one use of the `let mut` local `decl` that `ident` is. A whole-name put method is
+// pushed to `out` as the call; a use that may put a value in a way this read cannot follow is
+// pushed as -1. Reads, and uses that only take items out, push nothing.
+fn tc_er_let_use(ident: Int, stack: List[Int], mut out: List[Int]) ! TypeCheck.Resolve {
+    let mut top = ident
+    let mut si = stack.len() - 1
+    while si >= 0 {
+        let p = stack.get(si).unwrap()
+        let pk = node_kind(p)
+        if (pk == NodeKind.FieldAccess || pk == NodeKind.IndexExpr) && node_obj(p) == top {
+            top = p
+            si = si - 1
+        } else {
+            break
+        }
+    }
+    let whole = top == ident
+    if si < 0 { return }
+    let mut parent = stack.get(si).unwrap()
+    let mut at = top
+    if node_kind(parent) == NodeKind.NamedArg && si > 0 {
+        at = parent
+        si = si - 1
+        parent = stack.get(si).unwrap()
+    }
+    let pk = node_kind(parent)
+    if (pk == NodeKind.Assignment || pk == NodeKind.CompoundAssign) && node_target(parent) == top {
+        if !whole { out.push(-1) }
+        return
+    }
+    if pk == NodeKind.MethodCall && node_obj(parent) == top {
+        let method = node_method(parent)
+        let f = tc_call_facts(parent)
+        if f.kind == CallReach.BuiltinMethod {
+            if tc_er_put_method(method) {
+                out.push(if whole { parent } else { -1 })
+                return
+            }
+            let recv = tc_tid_kind(resolve_alias_tid(tc_resolve(tc_lookup_node_tid(top))))
+            let args = node_args(parent)
+            let mut i = 0
+            while args != -1 && i < sublist_length(args) {
+                let at2 = tc_lookup_node_tid(sublist_get(args, i))
+                if tc_er_type_holds_callback(at2, 0) && !tc_tm_builtin_runs_callback(recv, method) { out.push(-1) }
+                i = i + 1
+            }
+            return
+        }
+        let d = tc_call_decl_node(parent)
+        let ps = if d >= 0 && node_kind(d) == NodeKind.FnDef { node_params(d) } else { -1 }
+        let self_mut = ps != -1 && sublist_length(ps) > 0 && node_name(sublist_get(ps, 0)) == "self" && node_is_mut(sublist_get(ps, 0)) == 1
+        if ps == -1 || self_mut { out.push(-1) }
+        return
+    }
+    if pk == NodeKind.Call || pk == NodeKind.MethodCall {
+        if node_obj(parent) != top && node_left(parent) != top && tc_er_call_may_write_arg(parent, at) { out.push(-1) }
+        return
+    }
+    // A copy that shares the container: a later write through the copy is not seen from here.
+    let tt = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(top)))
+    let shares = tt >= 0 && tc_tid_kind(tt) != TyKind.Fn && tc_er_type_holds_callback(tt, 0)
+    if shares && (pk == NodeKind.LetBinding || pk == NodeKind.Assignment || pk == NodeKind.ListLit || pk == NodeKind.TupleLit || pk == NodeKind.StructLitField || pk == NodeKind.SpreadExpr) {
+        out.push(-1)
+    }
+}
+
+fn tc_er_let_uses(n: Int, decl: Int, mut stack: List[Int], mut out: List[Int]) ! TypeCheck.Resolve {
+    if n < 0 { return }
+    if node_kind(n) == NodeKind.Ident && tc_ident_binder_node(n) == decl {
+        tc_er_let_use(n, stack, out)
+        return
+    }
+    stack.push(n)
+    for kid in node_value_child_ids(n) { tc_er_let_uses(kid, decl, stack, out) }
+    stack.pop()
 }
 
 fn tc_er_supply_unread(program: Int, v: Int, ann: Int, names: List[Str], env: List[Map[Str, Int]], owner: ErOwner, mut memo: Map[Str, List[Str]]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
@@ -72119,6 +72395,17 @@ fn tc_er_supply_at(program: Int, v: Int, ann0: Int, names: List[Str], env0: List
         }
         return out
     }
+    if k == NodeKind.BinOp && node_op(v) == "??" {
+        tc_er_push_all(out, tc_er_supply_at(program, node_right(v), ann, names, env, owner, memo, d))
+        let left = node_left(v)
+        let some_arg = if node_kind(left) == NodeKind.Call && node_kind(node_left(left)) == NodeKind.Ident && node_name(node_left(left)) == "Some" && node_args(left) != -1 && sublist_length(node_args(left)) == 1 { sublist_get(node_args(left), 0) } else { -1 }
+        if some_arg >= 0 {
+            tc_er_push_all(out, tc_er_supply_at(program, some_arg, ann, names, env, owner, memo, d))
+        } else if !(node_kind(left) == NodeKind.Ident && node_name(left) == "None") {
+            tc_er_push_all(out, tc_er_supply_unread(program, left, ann, names, env, owner, memo))
+        }
+        return out
+    }
     let named = if k == NodeKind.Ident { tc_fn_value_decl_node(v) } else { -1 }
     let name = node_name(ann)
     let nels = tc_er_ann_arity(ann)
@@ -72131,15 +72418,20 @@ fn tc_er_supply_at(program: Int, v: Int, ann0: Int, names: List[Str], env0: List
             // Another fn may put into a module `let mut`.
             if tc_ident_binder_node(v) < 0 { return [FR_ROW_UNKNOWN] }
             let mut puts: List[Int] = []
-            tc_er_let_put_calls(owner.decl, decl, puts)
+            let mut stack: List[Int] = []
+            tc_er_let_uses(owner.decl, decl, stack, puts)
             for m in puts {
+                if m < 0 {
+                    if !out.contains(FR_ROW_UNKNOWN) { out.push(FR_ROW_UNKNOWN) }
+                    continue
+                }
                 let margs = node_args(m)
                 if margs == -1 || sublist_length(margs) == 0 { continue }
                 let method = node_method(m)
                 let last = sublist_get(margs, sublist_length(margs) - 1)
                 if method == "extend" || method == "append" || method == "union" {
                     tc_er_push_all(out, tc_er_supply_at(program, last, ann, names, env, owner, memo, d))
-                } else if method == "push" || method == "insert" || method == "add" || method == "push_front" || method == "push_back" || method == "send" {
+                } else {
                     let ei = if name == "Map" && nels == 2 { 1 } else { 0 }
                     if nels > ei { tc_er_push_all(out, tc_er_supply_at(program, last, sublist_get(els, ei), names, env, owner, memo, d)) } else { out.push(FR_ROW_UNKNOWN) }
                 }
