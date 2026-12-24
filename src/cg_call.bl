@@ -53,7 +53,7 @@ import layout.{
     container_slot_spelling, field_layout_of, address_layout_of, fn_pointer_spelling_of,
     binder_scope_push, binder_scope_pop, bind_binder_mut, binder_c_name_of, pointer_spelling, handle_pointee_spelling,
     tid_holds_tag_member, spawn_pair_spelling, task_entry_spelling, pool_spelling,
-    async_scope_handles_spelling, list_slots_hold_no_pointer,
+    async_scope_handles_spelling, list_slots_hold_no_pointer, SPAWN_SCOPE_BINDER,
 }
 import mono.{has_own_binders, instances, instance_for_call, instance_of_poly_method, tid_in_instance, mark_instance_named}
 import cg_reg.{cg_reg_fn_decls, cg_reg_builtin_op_decl, cg_reg_fns_named, cg_reg_impl_decls, cg_reg_impl_of, cg_reg_tid_for_decl}
@@ -74,7 +74,7 @@ import ir.{
     ir_return, ir_verify_in_frame, ir_kind, ir_c_name, ir_c_spelling, ir_slot_form, ir_span, ir_tid, IrKind,
 }
 import cg_expr.{
-    lower_expr, lower_expr_as_value, cg_expr_display_text, x_global_read, x_check_module_head, cg_expr_async_scope_current, cg_expr_push_pending, cg_expr_pending_count, cg_expr_take_pending,
+    lower_expr, lower_expr_as_value, cg_expr_display_text, x_global_read, x_check_module_head, cg_expr_push_pending, cg_expr_pending_count, cg_expr_take_pending,
     x_unbox_payload, x_layout_checked, lower_value_as_text, cg_expr_option_some, cg_expr_option_none, cg_expr_option_wrap,
     x_is_c_comparable, cg_expr_builds_carrier, cg_expr_carrier_ctor, cg_expr_lower_carrier_ctor, cg_expr_sequence, cg_expr_lower_pair,
     x_lower_default, cg_expr_pending_leaves_from, cg_expr_field_value, cg_expr_field_stored, x_panic_at, x_panic_what, x_site_args, x_site_text, x_site_string,
@@ -2791,6 +2791,9 @@ fn lower_async_call(node: Int) -> Int ! Diag.Report {
         if task_symbol == "" { return -1 }
     }
 
+    let void_rec = layout_of(TYPE_VOID, Position.Return)
+    if spawn_push_owner_check(node, void_rec) < 0 { return -1 }
+
     let handle_name = c_mint_local("spawn")
     cg_expr_push_pending(node, ir_let(tid, node, handle_rec.c_spelling, handle_name, handle_rec.slot_form,
         ir_call_runtime(tid, node, handle_rec.c_spelling, c_runtime_helper("handle_new"), handle_rec.slot_form, [])))
@@ -2805,7 +2808,6 @@ fn lower_async_call(node: Int) -> Int ! Diag.Report {
                 [closure_val, ir_var_ref(tid, node, handle_rec.c_spelling, handle_name, handle_rec.slot_form), cg_eff_ev_value(node)]))))
     let pair = ir_var_ref(TYPE_INT, node, pointer_spelling(spawn_pair_spelling()), pair_name, SlotForm.PointerBoxed)
 
-    let void_rec = layout_of(TYPE_VOID, Position.Return)
     cg_expr_push_pending(node, ir_expr_stmt(node, ir_call_runtime(TYPE_VOID, node, void_rec.c_spelling,
         c_runtime_helper("threadpool_submit_task_sited"), void_rec.slot_form,
         cc_wait_args(node, [
@@ -2815,20 +2817,48 @@ fn lower_async_call(node: Int) -> Int ! Diag.Report {
             ir_var_ref(tid, node, handle_rec.c_spelling, handle_name, handle_rec.slot_form),
         ]))))
 
-    // An enclosing async.scope owns every handle spawned inside it, so it can drain them on
-    // exit; a spawn reached with no scope open (cg_expr_async_scope_current answers "") is
-    // left to be awaited by hand, exactly as before this scope-owned list existed.
-    let scope_name = cg_expr_async_scope_current()
-    if scope_name != "" {
-        cg_expr_push_pending(node, ir_expr_stmt(node, ir_call_runtime(TYPE_VOID, node, void_rec.c_spelling,
-            c_runtime_helper("list_push"), void_rec.slot_form,
-            [
-                ir_var_ref(TYPE_INT, node, async_scope_handles_spelling(), scope_name, SlotForm.InlineWord),
-                ir_var_ref(tid, node, handle_rec.c_spelling, handle_name, handle_rec.slot_form),
-            ])))
-    }
+    if spawn_push_adopt(node, void_rec, tid, handle_rec, handle_name) < 0 { return -1 }
 
     ir_var_ref(tid, node, handle_rec.c_spelling, handle_name, handle_rec.slot_form)
+}
+
+// The scope that owns the task is the one written around the spawn in this function; a
+// closure reaches it through the capture word its literal carries. The check runs before the
+// task starts, so a spawn after the scope ended starts nothing.
+fn spawn_push_owner_check(node: Int, void_rec: LayoutRecord) -> Int ! Diag.Report {
+    let owner = spawn_owner_list(node)
+    if owner < 0 { return -1 }
+    cg_expr_push_pending(node, ir_expr_stmt(node, ir_call_runtime(TYPE_VOID, node, void_rec.c_spelling,
+        c_runtime_helper("async_spawn_check"), void_rec.slot_form, cc_wait_args(node, [owner]))))
+    0
+}
+
+// The adopt runs after the submit, which can unwind, so a handle that never started is
+// never on the list.
+fn spawn_push_adopt(node: Int, void_rec: LayoutRecord, tid: Int, handle_rec: LayoutRecord, handle_name: Str) -> Int ! Diag.Report {
+    let owner = spawn_owner_list(node)
+    if owner < 0 { return -1 }
+    cg_expr_push_pending(node, ir_expr_stmt(node, ir_call_runtime(TYPE_VOID, node, void_rec.c_spelling,
+        c_runtime_helper("async_scope_adopt"), void_rec.slot_form,
+        [
+            owner,
+            ir_var_ref(tid, node, handle_rec.c_spelling, handle_name, handle_rec.slot_form),
+        ])))
+    0
+}
+
+// The handle list of the `async.scope` that owns a spawn: the binder the scope bound for
+// its body, read as the list it is. A closure holds the same word as a capture.
+fn spawn_owner_list(node: Int) -> Int ! Diag.Report {
+    let c_name = binder_c_name_of(current_binder_scope(), SPAWN_SCOPE_BINDER)
+    if c_name == "" {
+        diag_ice_at("SpawnHasNoOwnerScope", UNSOLVED_TYPEVAR_AT_CODEGEN,
+            "`async.spawn` reached codegen with no `async.scope` around it", node,
+            "check must refuse a spawn with no owner scope (E0652) before codegen; this is a compiler bug")
+        return -1
+    }
+    ir_cast(TYPE_INT, node, async_scope_handles_spelling(),
+        ir_var_ref(TYPE_INT, node, async_scope_handles_spelling(), c_name, SlotForm.InlineWord))
 }
 
 // `h.await` blocks for the pool thread's answer and reads it back at h's own element type.

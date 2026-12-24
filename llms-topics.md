@@ -332,6 +332,7 @@ Rows of the type table that the core leaves out.
 - **A field behind a `Ptr` is not a place.** `p.f = v` and `p.f += v` for `p: Ptr[S]` are `E0611 NotAPlace`, whatever the root is. Write `p.f.write(v)` (same path at any depth, `p.a.b.write(v)`; `h.q.read().b.write(v)` when the path goes through a `Ptr` field), or `p.f.write(p.f.read() + v)`, which is a read and then a write, not one atomic step. When the fix binds a non-trivial right side first, the `let` carries the field type: `let iov_len: U64 = 18446744073709551615 - 1`, then `p.iov_len.write(iov_len)`.
 - **Before 1.0 a new error is an error in the first release that has it; there is no warning release.** An error that has a fix keeps it, and `blink fix` applies it. The warning-first rule applies from 1.0 (§8.16.1).
 - **A closure passed to `async.spawn` may not capture a mutable root: `E0650 MutableCaptureInSpawn`.** A mutable root is a `let mut`, a `mut` pattern binder, a `mut` parameter, a `mut` binder in a parameter pattern, or `mut self`. A read is an error too. `fn f(mut b: Bytes)` with `async.spawn(fn() { b.push(1) })` is `E0650` at `b`, and a label marks its `mut`. Copy it into a `let` before the spawn (`let snap = b`) and capture the copy, or send values over a channel.
+- **A spawn needs an `async.scope` written around it in the same function: `E0652 SpawnOutsideScope`.** A closure literal does not end the search, so a spawn in a closure in a scope belongs to that scope. A named fn, a method, `main`, a `test`, a handler op and a closure passed directly to `async.spawn` end it. The closure holds the scope of one run. A call after that scope ended, or in a task that did not open it, panics at the spawn (`its `async.scope` at file:line:col has ended` or `was opened by another task`) and starts no task.
 
 ## Type Rules: Module State and Generic Bodies (state, generic body)
 
@@ -490,8 +491,7 @@ shuffle(xs)                     // -> List[T]: a new list; xs does not change
 choice(xs)                      // -> Option[T]: None for an empty list
 
 // Async (effect: Async)
-async.scope { ... }             // synchronous scope for spawned tasks
-async.spawn(fn() { ... })       // spawn task, returns Handle; see "Async Tasks and async.spawn"
+async.scope { async.spawn(fn() { ... }) }  // a spawn needs a scope around it: E0652; see "Async Tasks and async.spawn"
 
 // Channel[T]
 let ch = channel.new[Int](buffer: 8)  // bounded queue; the buffer size is required

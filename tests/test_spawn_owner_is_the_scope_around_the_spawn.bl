@@ -1,0 +1,187 @@
+import std.time.{Duration}
+
+effect Jobs {
+    effect Run {
+        fn run(n: Int) -> Int
+    }
+}
+
+fn start_jobs(launch: fn(fn() ! IO) ! (Async, IO)) ! Async, IO {
+    launch(fn() { io.println("job") })
+}
+
+fn each(xs: List[Int], f: fn(Int) ! _) ! Async, _ {
+    async.scope {
+        for x in xs { f(x) }
+    }
+}
+
+fn walk(n: Int, prev: Option[fn() ! (Async, IO, Time)], log: Channel[Str]) ! Async, IO, Time {
+    async.scope {
+        let go = fn() {
+            let _ = async.spawn(fn() {
+                time.sleep(Duration.ms(50))
+                log.send("task done")
+            })
+        }
+        match prev {
+            Some(f) => f()
+            None => {}
+        }
+        if n > 0 { walk(n - 1, Some(go), log) }
+    }
+    log.send("walk({n}) ended")
+}
+
+fn make(log: Channel[Str]) -> (fn() ! (Async, IO)) ! Async {
+    async.scope {
+        fn() {
+            let _ = async.spawn(fn() { log.send("late") })
+        }
+    }
+}
+
+fn drain(log: Channel[Str]) -> List[Str] ! Async {
+    log.close()
+    let mut out: List[Str] = []
+    for line in log { out.push(line) }
+    out
+}
+
+test "a closure passed to a helper spawns into the scope of its writer" {
+    let log = channel.new[Str](buffer: 16)
+    async.scope {
+        start_jobs(fn(job) {
+            let _ = async.spawn(fn() { log.send("job") })
+        })
+    }
+    log.send("after scope")
+    assert_eq(drain(log), ["job", "after scope"])
+}
+
+test "a spawn in a closure literal is joined by the scope around the literal" {
+    let log = channel.new[Str](buffer: 16)
+    async.scope {
+        let hs = [1, 2].map(fn(n) {
+            async.spawn(fn() {
+                time.sleep(Duration.ms(30))
+                log.send("task {n}")
+                n
+            })
+        })
+        log.send("spawned {hs.len()}")
+    }
+    log.send("after scope")
+    let seen = drain(log)
+    assert_eq(seen.get(0).unwrap(), "spawned 2")
+    assert_eq(seen.get(3).unwrap(), "after scope")
+    assert_eq(seen.len(), 4)
+}
+
+test "an inner scope does not take a task of a closure written in the outer scope" {
+    let log = channel.new[Str](buffer: 16)
+    async.scope {
+        let go = fn() {
+            let _ = async.spawn(fn() {
+                time.sleep(Duration.ms(50))
+                log.send("task done")
+            })
+        }
+        async.scope {
+            go()
+        }
+        log.send("inner scope ended")
+    }
+    log.send("outer scope ended")
+    assert_eq(drain(log), ["inner scope ended", "task done", "outer scope ended"])
+}
+
+test "a helper that opens a scope does not wait for the readers of its caller" {
+    let ch = channel.new[Int](buffer: 4)
+    let log = channel.new[Str](buffer: 16)
+    async.scope {
+        each([1, 2], fn(_x) {
+            let _ = async.spawn(fn() {
+                for n in ch { log.send("got {n}") }
+            })
+        })
+        ch.send(10)
+        ch.close()
+    }
+    log.send("done")
+    assert_eq(drain(log), ["got 10", "done"])
+}
+
+test "a closure from an outer call of a recursive function spawns into that call's scope" {
+    let log = channel.new[Str](buffer: 16)
+    walk(1, None, log)
+    assert_eq(drain(log), ["walk(0) ended", "task done", "walk(1) ended"])
+}
+
+test "a closure called after its scope ended panics at the spawn" {
+    let log = channel.new[Str](buffer: 16)
+    let go = make(log)
+    assert_panics(matching: "its `async.scope` at") {
+        async.scope {
+            go()
+        }
+    }
+    assert_eq(drain(log).len(), 0)
+}
+
+test "the panic of a late spawn names the spawn, the scope and the cause" {
+    let log = channel.new[Str](buffer: 16)
+    let go = make(log)
+    assert_panics(matching: "has ended") {
+        go()
+    }
+}
+
+test "a closure run by another task panics at the spawn" {
+    assert_panics(matching: "was opened by another task") {
+        async.scope {
+            let body = fn() {
+                let _ = async.spawn(fn() { io.println("inner") })
+            }
+            async.spawn(body)
+        }
+    }
+}
+
+test "a closure that another task runs after its scope ended still names the other task" {
+    let mut saved: List[fn() ! (Async, IO)] = []
+    async.scope {
+        saved.push(fn() { let _ = async.spawn(fn() { io.println("inner") }) })
+    }
+    let body = saved.get(0).unwrap()
+    assert_panics(matching: "was opened by another task") {
+        async.scope {
+            async.spawn(body)
+        }
+    }
+}
+
+test "a task that opens its own scope joins what it spawns" {
+    let log = channel.new[Str](buffer: 16)
+    async.scope {
+        async.spawn(fn() {
+            async.scope {
+                async.spawn(fn() { log.send("inner") })
+            }
+            log.send("task ended")
+        })
+    }
+    assert_eq(drain(log), ["inner", "task ended"])
+}
+
+test "an operation that opens a scope owns its own tasks" {
+    with handler Jobs {
+        fn run(n: Int) -> Int {
+            async.scope {
+                async.spawn(fn() { n * 2 }).await
+            }
+        }
+    } {
+        assert_eq(jobs.run(1), 2)
+    }
+}

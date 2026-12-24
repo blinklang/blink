@@ -1,0 +1,154 @@
+import compile_test_helpers
+
+// An `async.spawn` with no `async.scope` written around it in the same function is
+// SpawnOutsideScope (E0652, sections/04_effects.md 4.13 "The owner of a task"). The help
+// depends on the place of the spawn.
+
+fn rejected(src: Str, tag: Str) -> Str ! FS.Delete, FS.Read, FS.Write, Process.Spawn, Env.Read, IO.Print {
+    let out = compile_test_helpers.compile_and_capture(src, tag)
+    compile_test_helpers.expect_error(out, "E0652", "{tag}: a spawn with no scope is E0652")
+    out
+}
+
+fn accepted(src: Str, tag: Str) ! FS.Delete, FS.Read, FS.Write, Process.Spawn, Env.Read, IO.Print {
+    let out = compile_test_helpers.compile_and_capture(src, tag)
+    compile_test_helpers.expect_compiles_clean(out, "{tag}: compiles with no error")
+}
+
+test "a spawn in main with no scope is rejected and says to add a scope" {
+    let out = rejected(#"fn main() ! IO {
+    async.spawn(fn() { io.println("x") })
+    io.println("main done")
+}
+"#, "_owner_main")
+    compile_test_helpers.expect_contains(out, "put the spawn, and the code that runs beside it, in `async.scope", "main help")
+}
+
+test "a spawn in a test with no scope is rejected" {
+    let out = rejected(#"test "no implicit scope" {
+    let h = async.spawn(fn() { 7 })
+    assert_eq(h.await, 7)
+}
+"#, "_owner_test")
+    compile_test_helpers.expect_contains(out, "put the spawn", "test help")
+}
+
+test "a spawn in a named function is rejected and a scope of the caller does not count" {
+    let out = rejected(#"fn start() ! Async, IO {
+    async.spawn(fn() { io.println("saved") })
+}
+
+fn main() {
+    async.scope {
+        start()
+    }
+}
+"#, "_owner_named")
+    compile_test_helpers.expect_contains(out, "does not count", "the caller scope note")
+}
+
+test "a function that returns a handle is not told to add a scope" {
+    let out = rejected(#"fn start_seven() -> Handle[Int] ! Async {
+    async.spawn(fn() { 7 })
+}
+
+fn main() {
+    async.scope {
+        io.println("{start_seven().await}")
+    }
+}
+"#, "_owner_handle")
+    compile_test_helpers.expect_contains(out, "let the caller spawn it", "handle help")
+    assert(!out.contains("open an `async.scope"), "a handle result gets no add-a-scope help:\n{out}")
+}
+
+test "a function that returns a type with Handle in its name is not told about a handle" {
+    let out = rejected(#"type EventHandler { n: Int }
+
+fn start() -> EventHandler ! Async {
+    let _ = async.spawn(fn() { 1 })
+    EventHandler { n: 1 }
+}
+
+fn main() {}
+"#, "_owner_name_with_handle")
+    compile_test_helpers.expect_contains(out, "does not count", "named fn help")
+    assert(!out.contains("handle of an ended task"), "no handle note:\n{out}")
+}
+
+test "a function that returns a list or an option of handles gets the handle help" {
+    let out = rejected(#"fn many() -> List[Handle[Int]] ! Async {
+    [async.spawn(fn() -> Int { 1 })]
+}
+
+fn maybe() -> Option[Handle[Int]] ! Async {
+    Some(async.spawn(fn() -> Int { 1 }))
+}
+
+fn main() {}
+"#, "_owner_nested_handle")
+    compile_test_helpers.expect_contains(out, "handle of an ended task", "handle note")
+    assert(!out.contains("does not count"), "no named fn note:\n{out}")
+}
+
+test "a spawn in a closure written outside every scope is rejected" {
+    rejected(#"fn main() {
+    let go = fn() -> Handle[Int] { async.spawn(fn() { 7 }) }
+    async.scope {
+        io.println("{go().await}")
+    }
+}
+"#, "_owner_closure")
+}
+
+test "a spawn in a spawned task with no scope is rejected" {
+    let out = rejected(#"fn main() {
+    async.scope {
+        async.spawn(fn() {
+            async.spawn(fn() { io.println("inner") })
+        })
+    }
+}
+"#, "_owner_task")
+    compile_test_helpers.expect_contains(out, "this task has no `async.scope`", "task message")
+    compile_test_helpers.expect_contains(out, "open an `async.scope", "task help")
+}
+
+test "a spawn in a handler operation is rejected even inside a scope around the handler" {
+    let out = rejected(#"effect Jobs {
+    effect Run {
+        fn run(n: Int) -> Int
+    }
+}
+
+fn main() {
+    async.scope {
+        with handler Jobs {
+            fn run(n: Int) -> Int {
+                async.spawn(fn() { n * 2 }).await
+            }
+        } {
+            io.println("{jobs.run(1)}")
+        }
+    }
+}
+"#, "_owner_op")
+    compile_test_helpers.expect_contains(out, "open an `async.scope", "op help")
+}
+
+test "a spawn in a closure inside a scope, and in a scope inside a task, is accepted" {
+    accepted(#"fn main() {
+    async.scope {
+        let go = fn() {
+            let _ = async.spawn(fn() { 1 })
+        }
+        go()
+        async.spawn(fn() {
+            async.scope {
+                async.spawn(fn() { 2 })
+            }
+        })
+    }
+}
+"#, "_owner_ok")
+}

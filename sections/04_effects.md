@@ -8473,7 +8473,7 @@ An ordinary closure literal does not end the search: a closure body is part of t
 
 If the search ends with no `async.scope`, the spawn is `SpawnOutsideScope` (E0652) in `blink check`. `main` and `test` blocks have no implicit scope:
 
-```blink pending
+```blink
 import std.time.{Duration}
 
 fn main() {
@@ -8519,7 +8519,7 @@ fn main() {
 
 *A helper that spawns.* A scope that the caller opens does not count, so `start` is an error whoever calls it. The row `! Async` does not mean that a function needs an open scope, because no function can need one:
 
-```blink pending
+```blink
 import std.time.{Duration}
 
 fn start() ! Async, IO, Time {
@@ -8653,7 +8653,7 @@ fn main() {
 
 A closure written outside every scope has no owner scope, also when all its calls are in one:
 
-```blink pending
+```blink
 fn main() {
     let go = fn() -> Handle[Int] { async.spawn(fn() { 7 }) }        // error[SpawnOutsideScope]
     async.scope {
@@ -8729,7 +8729,7 @@ panic: `async.spawn` at src/main.bl:4:21: its `async.scope` at src/main.bl:2:5 h
 For the second:
 
 ```
-panic: `async.spawn` at src/main.bl:4:21: its `async.scope` at src/main.bl:2:5 is open in another task
+panic: `async.spawn` at src/main.bl:4:21: its `async.scope` at src/main.bl:2:5 was opened by another task
 ```
 
 It is an ordinary panic of the task that makes the call (§2.20, and *A panic in a task*, below). A route closure of an HTTP server runs in the task of its request, so a scope around `net.serve` cannot own its tasks. Each request to `/save` below gets a 500, and the server goes on (§4.4.2 *A panic in a request*). The repair is an `async.scope` in the route:
@@ -8753,7 +8753,7 @@ fn main() {
 
 *A spawn in a task.* A task that spawns opens its own scope. So the task that spawns a task is always the task that joins it:
 
-```blink pending
+```blink
 fn main() {
     async.scope {
         async.spawn(fn() {
@@ -8793,7 +8793,7 @@ fn main() {
 
 *A spawn in a handler operation.* An operation can run in the task that performs it or in the home task (§2.8 *Handlers in a spawned task*), and its text does not show which. So a scope around the `with handler` does not count:
 
-```blink pending
+```blink
 effect Jobs {
     effect Run {
         fn run(n: Int) -> Int

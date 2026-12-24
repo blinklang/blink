@@ -225,6 +225,8 @@ typedef struct blink_scope {
     int64_t col;
     int stop;
     int drained;
+    int ended;
+    int64_t owner_task;
     int framed;
     int unwind_at_open;
     int skip_at_open;
@@ -1605,6 +1607,8 @@ BLINK_RT_FN blink_list* blink_async_scope_open_framed(const char* file, int64_t 
 BLINK_RT_FN void* blink_async_scope_frame(blink_list* l);
 BLINK_RT_FN void blink_async_scope_stop_landing(blink_list* l);
 BLINK_RT_FN void blink_async_scope_exit_framed(blink_list* l);
+BLINK_RT_FN void blink_async_spawn_check(blink_list* l, const char* file, int64_t line, int64_t col);
+BLINK_RT_FN void blink_async_scope_adopt(blink_list* l, blink_handle* h);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN blink_list* blink_async_scope_open_framed(const char* file, int64_t line, int64_t col) {
     blink_scope* s = (blink_scope*)blink_alloc_shared(sizeof(blink_scope));
@@ -1614,14 +1618,20 @@ BLINK_RT_FN blink_list* blink_async_scope_open_framed(const char* file, int64_t 
     s->file = file;
     s->line = line;
     s->col = col;
+    s->owner_task = __blink_task_id;
     s->framed = __blink_panic_armed > 0 || __blink_panic_test_hook != NULL || __blink_task_framed;
     s->unwind_at_open = __blink_unwinding;
     s->skip_at_open = __blink_test_skip_state();
     pthread_mutex_init(&s->mu, NULL);
     __blink_scope_cur = s;
     __blink_scope_own = s;
+    /* A closure may hold this list after an enclosing arena ended, so the list lives on the
+       GC heap whatever arena is active here. */
+    blink_arena_t* saved_arena = __blink_current_arena;
+    __blink_current_arena = NULL;
     blink_list* l = blink_list_new();
     blink_list_push(l, s);
+    __blink_current_arena = saved_arena;
     s->tasks = l;
     return l;
 }
@@ -1679,17 +1689,44 @@ static void blink_scope_forward_cause(blink_scope* s, blink_scope* to) {
     blink_scope_hand_over_others(s);
 }
 
+/* The list is read again at each step under the lock, so a handle adopted while the join runs
+   is joined too. */
 static void blink_scope_join_all(blink_list* l) {
-    int64_t n = blink_list_len(l);
+    blink_scope* s = (blink_scope*)blink_list_get(l, 0);
+    /* Set before the first join: a join can panic and never return, and the scope is over then
+       too. Only the opening task adopts, and it waits in this loop. */
+    __atomic_store_n(&s->ended, 1, __ATOMIC_RELEASE);
     __blink_cleanup_inert++;
-    for (int64_t i = 1; i < n; i++) {
-        blink_handle* h = (blink_handle*)blink_list_get(l, i);
+    for (int64_t i = 1;; i++) {
+        pthread_mutex_lock(&s->mu);
+        blink_handle* h = i < blink_list_len(l) ? (blink_handle*)blink_list_get(l, i) : NULL;
+        pthread_mutex_unlock(&s->mu);
+        if (!h) break;
         if (h->status == BLINK_HANDLE_RUNNING) {
-            blink_scope* s = (blink_scope*)blink_list_get(l, 0);
             blink_handle_join_op(h, "scope exit", s->file, s->line, s->col);
         }
     }
     __blink_cleanup_inert--;
+}
+
+/* A spawn belongs to the scope written around it. A closure holds that scope's list, so the
+   spawn checks the scope is still open and is open in this task: no task starts otherwise, and
+   no other scope takes it. */
+BLINK_RT_FN void blink_async_spawn_check(blink_list* l, const char* file, int64_t line, int64_t col) {
+    blink_scope* s = (blink_scope*)blink_list_get(l, 0);
+    const char* why = NULL;
+    if (s->owner_task != __blink_task_id) why = "was opened by another task";
+    else if (__atomic_load_n(&s->ended, __ATOMIC_ACQUIRE)) why = "has ended";
+    if (!why) return;
+    __blink_panic_dispatch(blink_str_format("panic: `async.spawn` at %s:%lld:%lld: its `async.scope` at %s:%lld:%lld %s",
+        file, (long long)line, (long long)col, s->file, (long long)s->line, (long long)s->col, why));
+}
+
+BLINK_RT_FN void blink_async_scope_adopt(blink_list* l, blink_handle* h) {
+    blink_scope* s = (blink_scope*)blink_list_get(l, 0);
+    pthread_mutex_lock(&s->mu);
+    blink_list_push(l, h);
+    pthread_mutex_unlock(&s->mu);
 }
 
 /* The opener of a scope raises what stopped it. A failed assertion or a skip() of a task is the
@@ -1826,7 +1863,6 @@ BLINK_RT_FN void blink_async_scope_exit_framed(blink_list* l) {
             __blink_scope_cur = s->parent;
             __blink_scope_own = s->own_prev;
         }
-        blink_list_free(l);
         return;
     }
     int unwinding = __blink_unwinding > s->unwind_at_open;
@@ -1850,7 +1886,6 @@ BLINK_RT_FN void blink_async_scope_exit_framed(blink_list* l) {
     if (skip_outcome && cause) __blink_test_skip_clear();
     blink_scope* stopped_scope = __blink_cleanup_inert ? NULL : blink_scope_stopped_above(s->parent);
     int stopped_above = stopped_scope != NULL;
-    blink_list_free(l);
     /* Before a stop above unwinds this thread: the cleanup entries of the tasks must reach it. */
     blink_scope_hand_over_warnings(s);
     if (unwinding) {
