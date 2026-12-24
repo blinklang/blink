@@ -108,3 +108,126 @@ test "a caller that declares the effect may call a slotted value built from a mi
 "#)
     assert(!has_error(src, "srv_mw_decl_ok", "\"severity\":\"error\""))
 }
+
+let ESC = #"type Box { f: fn(Int) -> Int }
+fn take(g: fn(Int) -> Int) -> Int { g(1) }
+fn try_it(mw: fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _)) -> Int ! _ {
+    mw(fn(n: Int) -> Int { n })(1)
+}
+"#
+
+fn esc_says(body: Str, tag: Str) -> Bool ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    let src = ESC.concat("fn probe() \{ let _ = try_it(fn(next) \{ {body} \}) \}\n")
+    has_error(src, tag, "cannot leave the literal that declares it")
+}
+
+test "`next` kept in an outer variable by assignment says it cannot leave its literal" {
+    let src = ESC.concat(#"fn probe() { let mut keep = fn(n: Int) -> Int { n }
+  let _ = try_it(fn(next) { keep = next  next }) }
+"#)
+    assert(has_error(src, "esc_assign", "cannot leave the literal that declares it"))
+}
+
+test "`next` pushed into an outer list of a declared type says it cannot leave its literal" {
+    let src = ESC.concat(#"fn probe() { let mut st: List[fn(Int) -> Int] = []
+  let _ = try_it(fn(next) { st.push(next)  next }) }
+"#)
+    assert(has_error(src, "esc_push_typed", "cannot leave the literal that declares it"))
+}
+
+test "`next` pushed into an outer list of an inferred type says it cannot leave its literal" {
+    let src = ESC.concat(#"fn probe() { let mut st = []
+  let _ = try_it(fn(next) { st.push(next)  next }) }
+"#)
+    assert(has_error(src, "esc_push_inferred", "cannot leave the literal that declares it"))
+}
+
+test "`next` stored in a struct field says it cannot leave its literal" {
+    assert(esc_says("let b = Box \{ f: next \}  next", "esc_field"))
+}
+
+test "`next` passed to a fn that takes a pure callback says it cannot leave its literal" {
+    assert(esc_says("let _ = take(next)  next", "esc_arg"))
+}
+
+test "`next` used as the literal's own result, through a let, or by a call in a closure stays legal" {
+    assert(!has_error(ESC.concat(#"fn probe() { let _ = try_it(fn(next) { next }) }
+"#), "esc_ok_ret", "\"severity\":\"error\""))
+    assert(!has_error(ESC.concat(#"fn probe() { let _ = try_it(fn(next) { let y = next  y }) }
+"#), "esc_ok_let", "\"severity\":\"error\""))
+    assert(!has_error(ESC.concat(#"fn probe() { let _ = try_it(fn(next) { fn(n: Int) -> Int { next(n) + 1 } }) }
+"#), "esc_ok_closure", "\"severity\":\"error\""))
+    assert(!has_error(ESC.concat(#"fn probe() { let _ = try_it(fn(next) { let l = [next]  next }) }
+"#), "esc_ok_local_list", "\"severity\":\"error\""))
+}
+
+let MWS = #"fn noisy(n: Int) -> Int ! IO.Print { io.println("n")  n }
+fn quiet(n: Int) -> Int { n }
+fn noisy_ok(n: Int) -> Bool ! IO.Print { io.println("ok")  n > 0 }
+fn quiet_ok(n: Int) -> Bool { n > 0 }
+fn read_tag() -> Int ! IO.Print { io.println("t")  100 }
+fn one() -> Int { 1 }
+fn both(a: fn(Int) -> Int ! _, b: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _) { fn(n: Int) -> Int { a(n) + b(n) } }
+fn guard(ok: fn(Int) -> Bool ! _) -> (fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _)) { fn(next: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _) { fn(n: Int) -> Int { if ok(n) { next(n) } else { 0 } } } }
+fn once(f: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _) ! _ { let r = f(0)  fn(n: Int) -> Int { n + r } }
+fn tagged(make_tag: fn() -> Int ! _) -> (fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _)) ! _ { let tag = make_tag()  fn(next: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _) { fn(n: Int) -> Int { next(n) + tag } } }
+"#
+
+fn mws_clean(body: Str, tag: Str) -> Bool ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    !has_error(MWS.concat(body), tag, "\"severity\":\"error\"")
+}
+
+test "a pure caller of `both` is charged for the noisy callback" {
+    assert(has_error(MWS.concat("fn pc() -> Int \{ both(noisy, quiet)(1) \}\n"), "both_bad", "IO.Print"))
+    assert(mws_clean("fn pc() -> Int \{ both(quiet, quiet)(1) \}\n", "both_ok"))
+    assert(mws_clean("fn pc() -> Int ! IO.Print \{ both(quiet, noisy)(1) \}\n", "both_decl"))
+}
+
+test "a pure caller of `guard` is charged for the noisy predicate or the noisy next" {
+    assert(has_error(MWS.concat("fn pc() -> Int \{ guard(noisy_ok)(quiet)(1) \}\n"), "guard_bad_ok", "IO.Print"))
+    assert(has_error(MWS.concat("fn pc() -> Int \{ guard(quiet_ok)(noisy)(1) \}\n"), "guard_bad_next", "IO.Print"))
+    assert(mws_clean("fn pc() -> Int \{ guard(quiet_ok)(quiet)(1) \}\n", "guard_ok"))
+}
+
+test "a pure caller of `once` is charged for the noisy callback it runs at once" {
+    assert(has_error(MWS.concat("fn pc() -> Int \{ once(noisy)(1) \}\n"), "once_bad", "IO.Print"))
+    assert(mws_clean("fn pc() -> Int \{ once(quiet)(1) \}\n", "once_ok"))
+}
+
+test "a pure caller of `tagged` is charged for the noisy tag or the noisy next" {
+    assert(has_error(MWS.concat("fn pc() -> Int \{ tagged(read_tag)(quiet)(1) \}\n"), "tagged_bad_tag", "IO.Print"))
+    assert(has_error(MWS.concat("fn pc() -> Int \{ tagged(one)(noisy)(1) \}\n"), "tagged_bad_next", "IO.Print"))
+    assert(mws_clean("fn pc() -> Int \{ tagged(one)(quiet)(1) \}\n", "tagged_ok"))
+    assert(mws_clean("fn pc() -> Int ! IO.Print \{ tagged(read_tag)(quiet)(1) \}\n", "tagged_decl"))
+}
+
+test "a pure caller of a fn with two `_` callbacks is charged for the noisy one" {
+    let src = #"fn noisy(n: Int) -> Int ! IO.Print { io.println("n")  n }
+fn quiet(n: Int) -> Int { n }
+fn two(a: fn(Int) -> Int ! _, b: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _) { fn(n: Int) -> Int { a(b(n)) } }
+fn pc() -> Int { two(quiet, noisy)(1) }
+"#
+    assert(has_error(src, "two_wild_bad", "IO.Print"))
+    let ok = #"fn quiet(n: Int) -> Int { n }
+fn two(a: fn(Int) -> Int ! _, b: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _) { fn(n: Int) -> Int { a(b(n)) } }
+fn pc() -> Int { two(quiet, quiet)(1) }
+"#
+    assert(!has_error(ok, "two_wild_ok", "\"severity\":\"error\""))
+}
+
+test "a pure caller of a middleware method of an impl is charged for the effect the impl adds" {
+    let src = #"trait Mk { fn make(self, next: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _) }
+type Loud {}
+impl Mk for Loud {
+    fn make(self, next: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! (IO.Print, _)) {
+        fn(n: Int) -> Int { io.println("x")  next(n) }
+    }
+}
+fn quiet(n: Int) -> Int { n }
+fn pure_direct() -> Int {
+    let l = Loud {}
+    l.make(quiet)(1)
+}
+"#
+    assert(has_error(src, "mw_trait_impl_bad", "IO.Print"))
+}

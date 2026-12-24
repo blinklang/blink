@@ -70828,7 +70828,24 @@ fn tc_fr_report_top(v: Int, want: Int, got: Int, owner: ErOwner, missing0: List[
     let x = missing.join(", ")
     let first = tc_fr_top_help(slot, x, tc_fr_text_with_row(want, plus.sort()))
     let help = if first == "" { "remove `{x}` from the callback" } else { "{first}\nor remove `{x}` from the callback" }
+    if tc_fr_is_literal_callback(v) {
+        let mut own: List[Str] = []
+        own.push("`{node_name(v)}` is declared by a closure literal, where `_` means the row that the caller of the literal picks")
+        own.push("the place it is written into is declared outside that literal (§4.15.2)")
+        tc_fr_error(v, "`{node_name(v)}` cannot leave the literal that declares it", "call `{node_name(v)}` in the literal, or return it", own)
+        return
+    }
     tc_fr_error(v, label, help, notes)
+}
+
+// A callback parameter of a closure literal, with `_` in its row.
+fn tc_fr_is_literal_callback(v: Int) -> Bool ! TypeCheck.Resolve {
+    if node_kind(v) != NodeKind.Ident { return false }
+    let b = tc_ident_binder_node(v)
+    if b < 0 || node_kind(b) != NodeKind.Param { return false }
+    let t = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(v)))
+    if t < 0 || tc_tid_kind(t) != TyKind.Fn || !tc_row_key_has_wild(ty_pool.get(t).unwrap().row) { return false }
+    tc_er_param_closure(b) >= 0
 }
 
 // The row entry of fn `c` that declares the first effect of `missing`, or its first entry.
@@ -72239,6 +72256,7 @@ fn tc_er_write_into(program: Int, place: Int, v: Int, owner: ErOwner, via_mut_ar
     if v < 0 || !tc_er_type_holds_callback(tc_lookup_node_tid(v), 0) { return }
     let have = tc_er_held_row(program, v, owner, Map())
     if have.len() == 0 { return }
+    if tc_er_callback_leaves_literal(program, place, v, owner) { return }
     match tc_er_place_slots(program, place, owner, 0, whole, Set()) {
         Some(slots) => {
             for slot in slots {
@@ -72262,6 +72280,60 @@ fn tc_er_write_into(program: Int, place: Int, v: Int, owner: ErOwner, via_mut_ar
             tc_fr_error(v, "the row of the place this value is written into is not known", "give the place a type that names the row, such as `List[fn() -> () ! IO.Print]`", notes)
         }
     }
+}
+
+// The `_` of a callback that a closure literal takes is the row the caller of the literal picks,
+// so the callback may not be written into a place declared outside the literal (§4.15.2).
+fn tc_er_callback_leaves_literal(program: Int, place: Int, v: Int, owner: ErOwner) -> Bool ! TypeCheck.Resolve, Diag.Report {
+    if node_kind(v) != NodeKind.Ident { return false }
+    let b = tc_ident_binder_node(v)
+    if b < 0 || node_kind(b) != NodeKind.Param { return false }
+    if !tc_fr_type_row_read(program, resolve_alias_tid(tc_resolve(tc_lookup_node_tid(v)))).contains("_") { return false }
+    let c = tc_er_param_closure(b)
+    if c < 0 { return false }
+    let mut roots: List[Int] = []
+    tc_er_container_roots(program, place, owner, Set(), roots)
+    let mut outside = roots.len() == 0
+    for r in roots {
+        if !tc_er_node_within(c, r) { outside = true }
+    }
+    if !outside { return false }
+    let mut notes: List[Str] = []
+    notes.push("`{node_name(v)}` is declared by a closure literal, where `_` means the row that the caller of the literal picks")
+    notes.push("the place it is written into is declared outside that literal (§4.15.2)")
+    tc_fr_error(v, "`{node_name(v)}` cannot leave the literal that declares it", "call `{node_name(v)}` in the literal, or return it", notes)
+    true
+}
+
+fn tc_er_param_closure(param: Int) -> Int {
+    let n = node_count()
+    let mut i = 0
+    while i < n {
+        if node_kind(i) == NodeKind.Closure {
+            let ps = node_params(i)
+            let mut j = 0
+            while ps != -1 && j < sublist_length(ps) {
+                if sublist_get(ps, j) == param { return i }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    -1
+}
+
+fn tc_er_node_within(outer: Int, inner: Int) -> Bool {
+    if outer == inner { return true }
+    let ps = if node_kind(outer) == NodeKind.Closure { node_params(outer) } else { -1 }
+    let mut j = 0
+    while ps != -1 && j < sublist_length(ps) {
+        if sublist_get(ps, j) == inner { return true }
+        j = j + 1
+    }
+    for kid in node_value_child_ids(outer) {
+        if tc_er_node_within(kid, inner) { return true }
+    }
+    false
 }
 
 fn tc_er_report_slot_miss(program: Int, v: Int, admits: List[Str], have: List[Str], via_mut_arg: Bool) -> Bool ! TypeCheck.Resolve, Diag.Report {
