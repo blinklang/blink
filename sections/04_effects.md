@@ -6723,12 +6723,14 @@ with pg_connect(url)?, db.transaction()? {
 
 Scoped resources respect structured concurrency boundaries. A `Closeable` bound in a `with...as` cannot be sent to a spawned task (it would escape the scope):
 
-```blink
+```blink pending
 fn bad_example() ! FS, Async {
     with fs.open("data.txt")? as file {
-        async.spawn(fn() {
-            fs.read_all(file)  // COMPILE ERROR E0601: closeable `file` escapes scope
-        })
+        async.scope {
+            async.spawn(fn() {
+                fs.read_all(file)  // error[E0601]: closeable `file` escapes scope
+            })
+        }
     }
 }
 ```
@@ -7820,10 +7822,12 @@ Because `exit(false)` cannot observe *which* path triggered the unwind, handler 
 ```blink pending
 fn bad_example() -> Result[(), DBError] ! DB, Async {
     with db.transaction()? as tx {
-        async.spawn(fn() {
-            // COMPILE ERROR: `tx` escapes Scoped scope
-            use_tx(tx)
-        })
+        async.scope {
+            async.spawn(fn() {
+                // COMPILE ERROR: `tx` escapes Scoped scope
+                use_tx(tx)
+            })
+        }
     }
     Ok(())
 }
@@ -8354,7 +8358,7 @@ These forms are compiler-known. They are not handle ops: `Async` is a leaf effec
 | Primitive | Purpose |
 |-----------|---------|
 | `async.scope { ... }` | Structured concurrency boundary. All spawned tasks must complete before the scope exits. *(v1: special syntax; v2: may become a `Scoped` type — see §4.7.2)* |
-| `async.spawn(fn() { ... })` | Launch a concurrent task within the current scope. Returns `Handle[T]`. |
+| `async.spawn(fn() { ... })` | Launch a concurrent task in the `async.scope` written around the call (*The owner of a task*, below). Returns `Handle[T]`. |
 | `handle.await` | Wait for a spawned task's result. Postfix keyword on a `Handle[T]`, not a method call. Returns `T`. |
 | `channel.new[T](buffer: N)` | Create a buffered channel for inter-task communication. |
 
@@ -8457,6 +8461,407 @@ fn run_all(gs: List[fn() -> Int]) -> List[Int] ! Async {
     }
 }
 ```
+
+**The owner of a task.** Each `async.spawn` belongs to one `async.scope`: the innermost `async.scope { }` written around the spawn in the same function. That scope is the *owner* of the task. It joins the task, and it stops the task when a panic leaves the scope. To find the owner, look up from the `async.spawn` to the first `async.scope {` whose braces hold it.
+
+An ordinary closure literal does not end the search: a closure body is part of the text around it. Four bodies do end it:
+
+- a named function or a method
+- a `main` or a `test` block
+- an operation of a handler, `fn op(...) { }` in a `with handler`
+- a closure literal passed directly to `async.spawn`, because it is the body of another task
+
+If the search ends with no `async.scope`, the spawn is `SpawnOutsideScope` (E0652) in `blink check`. `main` and `test` blocks have no implicit scope:
+
+```blink pending
+import std.time.{Duration}
+
+fn main() {
+    async.spawn(fn() {              // error[SpawnOutsideScope]
+        time.sleep(Duration.ms(200))
+        io.println("task done")
+    })
+    io.println("main done")
+}
+
+test "a test has no implicit scope" {
+    let h = async.spawn(fn() { 7 })     // error[SpawnOutsideScope]
+    assert_eq(h.await, 7)
+}
+```
+
+```
+error[SpawnOutsideScope]: `async.spawn` has no `async.scope` around it
+ --> src/main.bl:4:5
+  |
+4 |     async.spawn(fn() {
+  |     ^^^^^^^^^^^ no scope waits for this task
+  |
+  = help: put the spawn, and the code that runs beside it, in `async.scope { ... }`
+```
+
+The end of the scope is where the program waits, and only the author can choose that place. So the fix is not machine-applicable. The repaired `main`:
+
+```blink
+import std.time.{Duration}
+
+fn main() {
+    async.scope {
+        async.spawn(fn() {
+            time.sleep(Duration.ms(200))
+            io.println("task done")
+        })
+        io.println("main done")
+    }
+}
+// prints "main done", then "task done"
+```
+
+*A helper that spawns.* A scope that the caller opens does not count, so `start` is an error whoever calls it. The row `! Async` does not mean that a function needs an open scope, because no function can need one:
+
+```blink pending
+import std.time.{Duration}
+
+fn start() ! Async, IO, Time {
+    async.spawn(fn() {              // error[SpawnOutsideScope]
+        time.sleep(Duration.ms(50))
+        io.println("saved")
+    })
+}
+
+fn start_seven() -> Handle[Int] ! Async {
+    async.spawn(fn() { 7 })         // error[SpawnOutsideScope]
+}
+
+fn main() {
+    async.scope {
+        start()
+        io.println("{start_seven().await}")
+    }
+}
+```
+
+The usual repair is that the helper does the work and the caller spawns it. A helper that needs tasks of its own opens a scope, and those tasks have ended when it returns:
+
+```blink
+import std.time.{Duration}
+
+fn save(n: Int) ! IO, Time {
+    time.sleep(Duration.ms(50))
+    io.println("saved {n}")
+}
+
+fn save_all(ns: List[Int]) ! Async, IO, Time {
+    async.scope {
+        for n in ns {
+            async.spawn(fn() { save(n) })
+        }
+    }
+}
+
+fn seven() -> Int { 7 }
+
+fn main() {
+    async.scope {
+        async.spawn(fn() { save(1) })       // the caller spawns the work
+        let h = async.spawn(seven)
+        io.println("{h.await}")
+    }
+    save_all([2])                           // returns when its task has ended
+    io.println("all saved")
+}
+// prints 7, "saved 1", "saved 2", "all saved"
+```
+
+A helper that must add tasks to a scope of its caller takes a closure that spawns. The parameter shows the need in the signature:
+
+```blink
+fn start_jobs(launch: fn(fn() ! IO) ! (Async, IO)) ! Async, IO {
+    launch(fn() { io.println("job") })
+}
+
+fn main() {
+    async.scope {
+        start_jobs(fn(job) {
+            let _ = async.spawn(job)        // written in the scope of `main`, so that scope owns the task
+        })
+    }
+    io.println("after scope")
+}
+// prints "job", then "after scope"
+```
+
+The error gives the facts that fit the place. The words are free:
+
+| Place of the spawn | What the message or help says |
+|--------------------|-------------------------------|
+| `main` or a `test` block | Put the spawn, and the code that runs beside it, in `async.scope { ... }`. |
+| A named function or a method | Let the caller spawn the function, or open a scope in it. A note says that a scope of the caller does not count. |
+| A function whose result type holds a `Handle` | Return the work, and let the caller spawn it. The help does not say to add a scope: the scope would wait, and the caller would get the handle of an ended task. |
+| A closure passed directly to `async.spawn` | The closure is another task. Open a scope in that task. |
+| An operation of a handler | A scope outside the operation does not count. Open a scope in the operation. |
+
+`Handle[T]` stays a legal result type. A closure in a scope can return one, as in `urls.map(fn(u) { async.spawn(fn() { fetch(u) }) })`.
+
+*A spawn in a closure.* The owner is the scope around the closure literal, not a scope around the call:
+
+```blink
+import std.time.{Duration}
+
+fn main() {
+    async.scope {
+        let go = fn() {
+            let _ = async.spawn(fn() {
+                time.sleep(Duration.ms(50))
+                io.println("task done")
+            })
+        }
+        async.scope {
+            go()                    // the outer scope owns the task
+        }
+        io.println("inner scope ended")
+    }
+    io.println("outer scope ended")
+}
+// prints "inner scope ended", "task done", "outer scope ended"
+```
+
+So a function that opens a scope for its own use never takes the tasks of a closure that its caller wrote. `each` below does not wait for the readers. If it did, `main` could not reach `ch.close()`, and the program would be in a deadlock:
+
+```blink
+fn each(xs: List[Int], f: fn(Int) ! _) ! Async, _ {
+    async.scope {
+        for x in xs { f(x) }
+    }
+}
+
+fn main() {
+    let ch = channel.new[Int](buffer: 4)
+    async.scope {
+        each([1, 2], fn(_x) {
+            let _ = async.spawn(fn() {      // the scope of `main` owns both readers
+                for n in ch { io.println("got {n}") }
+            })
+        })
+        ch.send(10)
+        ch.close()
+    }
+    io.println("done")
+}
+// prints "got 10", then "done"
+```
+
+A closure written outside every scope has no owner scope, also when all its calls are in one:
+
+```blink pending
+fn main() {
+    let go = fn() -> Handle[Int] { async.spawn(fn() { 7 }) }        // error[SpawnOutsideScope]
+    async.scope {
+        io.println("{go().await}")
+    }
+}
+```
+
+A closure captures one run of its scope, as it captures one run of each local. In a recursive function, a closure from an outer call spawns into the scope of that outer call:
+
+```blink
+import std.time.{Duration}
+
+fn walk(n: Int, prev: Option[fn() ! (Async, IO, Time)]) ! Async, IO, Time {
+    async.scope {
+        let go = fn() {
+            let _ = async.spawn(fn() {
+                time.sleep(Duration.ms(50))
+                io.println("task done")
+            })
+        }
+        match prev {
+            Some(f) => f()          // `f` is from walk(1), so the scope of walk(1) owns the task
+            None => {}
+        }
+        if n > 0 { walk(n - 1, Some(go)) }
+    }
+    io.println("walk({n}) ended")
+}
+
+fn main() {
+    walk(1, None)
+}
+// prints "walk(0) ended", "task done", "walk(1) ended"
+```
+
+*A closure that left its scope.* A closure can be called when its scope has ended, or in a task that did not open the scope. Then the `async.spawn` panics, and no task starts. Another scope that is open at the call does not take the task. A closure type does not show its captures, so `blink check` does not report this:
+
+```blink
+fn make() -> (fn() ! (Async, IO)) ! Async {
+    async.scope {
+        fn() {
+            let _ = async.spawn(fn() { io.println("late") })
+        }
+    }
+}
+
+fn main() {
+    let go = make()
+    async.scope {
+        go()                        // PANIC at the spawn in `make`: its scope has ended
+    }
+}
+```
+
+```blink
+fn main() {
+    async.scope {
+        let body = fn() {
+            let _ = async.spawn(fn() { io.println("inner") })
+        }
+        async.spawn(body)           // PANIC at the spawn in `body`: another task opened the scope
+    }
+}
+```
+
+The panic message names the `async.spawn` site and the site of its `async.scope`. It also says which cause applies, because the repairs differ: the scope has ended, or another task opened it. Other wording is not specified. For the first program:
+
+```
+panic: `async.spawn` at src/main.bl:4:21: its `async.scope` at src/main.bl:2:5 has ended
+```
+
+For the second:
+
+```
+panic: `async.spawn` at src/main.bl:4:21: its `async.scope` at src/main.bl:2:5 is open in another task
+```
+
+It is an ordinary panic of the task that makes the call (§2.20, and *A panic in a task*, below). A route closure of an HTTP server runs in the task of its request, so a scope around `net.serve` cannot own its tasks. Each request to `/save` below gets a 500, and the server goes on (§4.4.2 *A panic in a request*). The repair is an `async.scope` in the route:
+
+```blink pending
+import std.http.{Request, Response}
+
+fn audit(path: Str) ! IO { io.println("audit {path}") }
+
+fn main() {
+    async.scope {
+        let server = net.listen("127.0.0.1", 8080)
+            .get("/save", fn(req: Request) -> Response {
+                async.spawn(fn() { audit(req.path()) })     // PANIC: another task opened the scope
+                Response.ok("saved")
+            })
+        net.serve(server).unwrap()
+    }
+}
+```
+
+*A spawn in a task.* A task that spawns opens its own scope. So the task that spawns a task is always the task that joins it:
+
+```blink pending
+fn main() {
+    async.scope {
+        async.spawn(fn() {
+            async.spawn(fn() { io.println("inner") })       // error[SpawnOutsideScope]
+        })
+    }
+}
+```
+
+```
+error[SpawnOutsideScope]: this task has no `async.scope` for `async.spawn`
+ --> src/main.bl:4:13
+  |
+3 |         async.spawn(fn() {
+  |                     -- this closure is another task
+4 |             async.spawn(fn() { io.println("inner") })
+  |             ^^^^^^^^^^^
+  |
+  = help: open an `async.scope { ... }` in this task
+```
+
+The repaired program:
+
+```blink
+fn main() {
+    async.scope {
+        async.spawn(fn() {
+            async.scope {
+                async.spawn(fn() { io.println("inner") })
+            }
+            io.println("task ended")
+        })
+    }
+}
+// prints "inner", then "task ended"
+```
+
+*A spawn in a handler operation.* An operation can run in the task that performs it or in the home task (§2.8 *Handlers in a spawned task*), and its text does not show which. So a scope around the `with handler` does not count:
+
+```blink pending
+effect Jobs {
+    effect Run {
+        fn run(n: Int) -> Int
+    }
+}
+
+fn main() {
+    async.scope {
+        with handler Jobs {
+            fn run(n: Int) -> Int {
+                async.spawn(fn() { n * 2 }).await       // error[SpawnOutsideScope]
+            }
+        } {
+            io.println("{jobs.run(1)}")
+        }
+    }
+}
+```
+
+With a scope in the operation, its tasks end before the operation returns:
+
+```blink
+effect Jobs {
+    effect Run {
+        fn run(n: Int) -> Int
+    }
+}
+
+fn main() {
+    with handler Jobs {
+        fn run(n: Int) -> Int {
+            async.scope {
+                async.spawn(fn() { n * 2 }).await
+            }
+        }
+    } {
+        io.println("{jobs.run(1)}")         // 2
+    }
+}
+```
+
+An operation that starts work and does not wait for it sends the work on a channel to a task that already runs:
+
+```blink
+effect Mail {
+    effect Send {
+        fn queue(to: Str)
+    }
+}
+
+fn main() {
+    let jobs = channel.new[Str](buffer: 8)
+    async.scope {
+        async.spawn(fn() {
+            for to in jobs { io.println("sent to {to}") }
+        })
+        with handler Mail {
+            fn queue(to: Str) { jobs.send(to) }
+        } {
+            mail.queue("ann")
+        }
+        jobs.close()
+    }
+}
+// prints "sent to ann"
+```
+
+**Panel vote: 6-0** that the scope written around the spawn owns the task, **6-0** that a task that spawns opens its own scope, **6-0** that a handler operation that spawns opens its own scope. See [decisions/spawn-owner-scope.md](../decisions/spawn-owner-scope.md).
 
 **`Async` has no handler.** In v1, `Async` declares no operations. A `handler Async { ... }`, or a `with` that names `Async`, is `EffectNotHandleable` (E0545), as for `State` (§4.16.1). A handler with clauses is E0545 too: the compiler does not check a clause of `handler Async` against the effect, and E0545 takes the place of `UnknownHandlerOp` (E0549). Each such handler gets one E0545. The message names `Async` and says that it has no operations in v1. A `note:` names `async.spawn` and `async.scope` as core primitives. The help says to delete the `with handler` and keep its body, and the fix is machine-applicable.
 
@@ -8614,7 +9019,8 @@ fn main() {
 
 **Structured concurrency guarantees:**
 
-- No spawn without a scope: a task cannot outlive its scope.
+- No spawn without a scope: the `async.scope` written around the spawn owns the task (*The owner of a task*, above), and a task cannot outlive its scope.
+- When a function returns, each task of the scopes in its body has ended. A task that a call leaves running comes from a closure that the function got from outside, and it belongs to the scope around that closure.
 - A scope waits for all its tasks, awaited or not. It never stops a task because no code awaits it.
 - A panic in a task never gets lost. It ends the process, or it goes on in the task that opened the scope (*A panic in a task*, below).
 - When a panic, a failed assertion or a `skip()` leaves a scope, the scope stops its other tasks and waits until they end. No other event stops a task, and the language has no call that stops one.
@@ -8859,7 +9265,7 @@ Use `recv()` when only a value or a `close()` can end the wait. A loop that call
 
 **Effects on `main` — implicit `Async`:**
 
-`main` has implicit effects (see section 4.6), which includes `Async`. This means `main` can use `async.scope` directly without declaring `! Async`:
+`main` has implicit effects (see section 4.6), which includes `Async`. This means `main` can use `async.scope` directly without declaring `! Async`. It does not open a scope: a spawn in `main` with no `async.scope` around it is E0652 (*The owner of a task*, above).
 
 ```blink
 fn main() {
@@ -10322,7 +10728,7 @@ error[UnhandledEffect]: unhandled effect `Counter.Inc` in `main`
 
 In a fn that is not a root, the same call is E0500 at the call, and the `note:` names the same line.
 
-**async.spawn (§4.13):** For `f: fn() -> T ! r`, `async.spawn(f)` has the type `Handle[T]` and charges `Async + r` at the spawn site (§4.13 *The type of a spawn*). The task's row is part of the row of the fn that spawns it. The existing E0650 restriction on captures of a mutable root still applies, and so does the freeze of the shared cells its captures reach (§2.8 *Shared cells in a spawned task*). A handler in force at the spawn site whose captures reach a shared cell is homed (§2.8 *Handlers in a spawned task*). A function value whose row contains `State` cannot be spawned (E0651, §4.16.6).
+**async.spawn (§4.13):** For `f: fn() -> T ! r`, `async.spawn(f)` has the type `Handle[T]` and charges `Async + r` at the spawn site (§4.13 *The type of a spawn*). The spawn must be written in an `async.scope` of the same function (E0652, §4.13 *The owner of a task*); the row does not change with it. The task's row is part of the row of the fn that spawns it. The existing E0650 restriction on captures of a mutable root still applies, and so does the freeze of the shared cells its captures reach (§2.8 *Shared cells in a spawned task*). A handler in force at the spawn site whose captures reach a shared cell is homed (§2.8 *Handlers in a spawned task*). A function value whose row contains `State` cannot be spawned (E0651, §4.16.6).
 
 #### 4.15.5 A Type That Stores a Callback
 

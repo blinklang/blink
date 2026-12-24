@@ -573,7 +573,7 @@ These rules are **deterministic and context-free** — no lookahead heuristics, 
 
 Closures use the `fn` keyword — the same keyword as named functions. There is no alternate short form.
 
-```blink
+```blink pending
 let evens = numbers.filter(fn(x) { x % 2 == 0 })
 
 let doubled = data
@@ -581,7 +581,9 @@ let doubled = data
     |> filter(fn(x) { x > 0 })
     |> collect()
 
-async.spawn(fn() { fetch_user(user_id) })
+async.scope {
+    async.spawn(fn() { fetch_user(user_id) })
+}
 
 let add = fn(a: Int, b: Int) -> Int { a + b }
 ```
@@ -640,18 +642,22 @@ For a shared cell, a new `let` is a second name for the same cell, not a copy. `
 Closures passed to `async.spawn` **cannot capture a mutable root**. A mutable root is a name that can start a mutation (§3.2.2 *Construction and Mutability*): a `let mut` binding, a `mut` pattern binder (§3.5 *Mutable Binders*), a `mut` parameter, a `mut` binder in a parameter pattern, or `mut self`. A capture of any of them would create a data race between the spawned task and the enclosing scope. This is a compile error:
 
 ```blink
-let mut count = 0
-async.spawn(fn() { count += 1 })  // COMPILE ERROR E0650
+fn main() {
+    let mut count = 0
+    async.scope {
+        async.spawn(fn() { count += 1 })  // error[E0650]
+    }
+}
 ```
 
 ```
 error[MutableCaptureInSpawn]: mutable binding captured in spawned task
- --> app.bl:3:18
+ --> app.bl:4:28
   |
-1 | let mut count = 0
-  |         ----- mutable binding declared here
-3 | async.spawn(fn() { count += 1 })
-  |             ^^^    ^^^^^ mutable capture not permitted in spawn
+2 |     let mut count = 0
+  |             ----- mutable binding declared here
+4 |         async.spawn(fn() { count += 1 })
+  |                     ^^^    ^^^^^ mutable capture not permitted in spawn
   |
   = note: spawned tasks cannot share mutable state — data race risk
   = note: binding a List does not copy it (§3.6)
@@ -728,15 +734,21 @@ error[MutableCaptureInSpawn]: mutable binding captured in spawned task
 An immutable capture of a value that reaches no shared cell is safe. The value cannot change while the task runs:
 
 ```blink
-let limit = config.max_items
-async.spawn(fn() {
-    process(limit)  // OK: an Int never changes
-})
+fn process(limit: Int) ! IO { io.println("limit {limit}") }
+
+fn main() {
+    let limit = 10
+    async.scope {
+        async.spawn(fn() {
+            process(limit)  // OK: an Int never changes
+        })
+    }
+}
 ```
 
 **Shared cells in a spawned task.** An immutable capture can still reach a shared cell (§3.6 *Shared cells*), at any depth. Another name can change that cell: a `let mut` alias, a `mut` parameter, or a struct field. So `async.spawn` freezes it:
 
-- From `async.spawn` until the spawner joins the task, each shared cell that the closure's captures reach is read-only. The spawner joins the task with `h.await`, or when the enclosing `async.scope` exits.
+- From `async.spawn` until the spawner joins the task, each shared cell that the closure's captures reach is read-only. The spawner joins the task with `h.await`, or when the `async.scope` that owns the task exits (§4.13 *The owner of a task*).
 - A write to a frozen cell, through any name and from any task, panics. A cell that more than one task reaches stays frozen until each of those tasks is joined.
 - Reads do not change.
 
@@ -777,10 +789,17 @@ A synchronized object (§3.6 *Synchronized objects*) is not frozen. A task and i
 For inter-task communication with mutable state, use channels:
 
 ```blink
-let ch = channel.new[Int](buffer: 10)
-async.spawn(fn() {
-    ch.send(compute_result())  // explicit communication, no shared mutation
-})
+fn compute_result() -> Int { 42 }
+
+fn main() {
+    let ch = channel.new[Int](buffer: 10)
+    async.scope {
+        async.spawn(fn() {
+            ch.send(compute_result())  // explicit communication, no shared mutation
+        })
+        io.println("{ch.recv() ?? 0}")
+    }
+}
 ```
 
 `ch.send` copies each shared cell the sent value reaches, so the receiver gets its own (§4.13 *Channel operations*).
@@ -884,6 +903,7 @@ Same logic applies to arena-allocated values — closures capturing arena bindin
 - No explicit capture syntax (no `move`, no capture lists)
 - `async.spawn` closures: immutable captures only. A capture of a mutable root is compile error E0650: a `let mut` binding, a `mut` pattern binder (§3.5 *Mutable Binders*), a `mut` parameter, a `mut` binder in a parameter pattern, or `mut self`
 - A function value passed to `async.spawn` whose row contains `State`, closure or named function, is compile error E0651 (§4.16.6)
+- An `async.spawn` with no `async.scope` written around it in the same function is compile error E0652, also in a closure. A closure that spawns after its scope has ended, or in another task, panics (§4.13 *The owner of a task*)
 - `async.spawn` freezes each shared cell its captures reach until the spawner joins the task; a write to a frozen cell panics
 - A handler in force at an `async.spawn` site whose captures reach a shared cell is homed: its ops run on the task that ran its `with`
 - `Closeable`/arena captures: existing escape rules (E0601/E0700) apply transitively through closures
