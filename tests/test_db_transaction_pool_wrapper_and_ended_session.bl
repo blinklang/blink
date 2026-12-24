@@ -1,0 +1,195 @@
+// §4.4.4: a nested block on a pool of one connection is a savepoint and takes no second
+// connection; a wrapper that implements `transaction` sees only the outermost call and skips
+// its own open_session clause with default.transaction(); an op on a session that a direct
+// db.close_session has ended gives Err. The handlers are test drivers that follow the driver rules.
+
+import std.db
+import std.db.{DBError}
+import std.db_row.{Row}
+import std.db.{Session, Stmt, Transaction}
+
+fn pool_of_one(free: Channel[Int], mut log: List[Str]) -> Handler[DB ! Async] {
+    handler DB {
+        fn query(_sql: Template[DB]) -> Result[List[Row], DBError] { Ok([]) }
+        fn query_one(_sql: Template[DB]) -> Result[Option[Row], DBError] { Ok(None) }
+        fn prepare(_sql: Template[DB]) -> Result[Stmt, DBError] { Err(DBError.NotFound) }
+        fn bind(_s: Stmt, _idx: Int, _val: TemplateValue) -> Result[(), DBError] { Ok(()) }
+        fn column(_s: Stmt, _idx: Int) -> TemplateValue { TemplateValue.Null }
+        fn reset(_s: Stmt) -> Result[(), DBError] { Ok(()) }
+        fn finalize(_s: Stmt) -> Result[(), DBError] { Ok(()) }
+        fn exec(_sql: Template[DB]) -> Result[(), DBError] { Ok(()) }
+        fn execute(_sql: Template[DB]) -> Result[Int, DBError] { Ok(0) }
+        fn begin() -> Result[(), DBError] { panic("db.begin outside a transaction block") }
+        fn commit() -> Result[(), DBError] { panic("db.commit outside a transaction block") }
+        fn rollback() -> Result[(), DBError] { panic("db.rollback outside a transaction block") }
+        fn step(_s: Stmt) -> Result[Int, DBError] { Ok(101) }
+        fn open_session(parent: Option[Session]) -> Result[Session, DBError] {
+            match parent {
+                None => {
+                    match free.recv_timeout(Duration.ms(20)) {
+                        Received.Value(_) => {
+                            log.push("BEGIN")
+                            Ok(Session.new(slot: 1))
+                        }
+                        Received.TimedOut => Err(DBError.PoolTimeout("no free connection"))
+                        Received.Closed => Err(DBError.ConnectionError("pool closed"))
+                    }
+                }
+                Some(p) => {
+                    log.push("SAVEPOINT {p.slot() + 1}")
+                    Ok(Session.new(slot: p.slot() + 1))
+                }
+            }
+        }
+        fn close_session(s: Session, commit: Bool) -> Result[(), DBError] {
+            log.push("close {s.slot()} commit={commit}")
+            if s.slot() == 1 { free.send(1) }
+            Ok(())
+        }
+        fn exec_on(s: Session, _sql: Template[DB]) -> Result[(), DBError] {
+            log.push("exec_on {s.slot()}")
+            Ok(())
+        }
+    }
+}
+
+fn nested() -> Result[(), DBError] ! DB {
+    with db.transaction()? {
+        db.exec(t"outer")?
+        with db.transaction()? {
+            db.exec(t"inner")?
+        }
+        Ok(())
+    }
+}
+
+fn one_connection() -> Channel[Int] ! Async {
+    let free = channel.new[Int](buffer: 1)
+    free.send(1)
+    free
+}
+
+test "a nested block on a pool of one connection opens a savepoint and does not wait" {
+    let mut log: List[Str] = []
+    let free = one_connection()
+    let r: Result[(), DBError] = with pool_of_one(free, log) { nested() }
+    assert(r.is_ok())
+    assert_eq(log.join("|"), "BEGIN|exec_on 1|SAVEPOINT 2|exec_on 2|close 2 commit=true|close 1 commit=true")
+}
+
+test "a second top-level session on a pool of one connection gives PoolTimeout" {
+    let mut log: List[Str] = []
+    let free = one_connection()
+    let r: Result[(), DBError] = with pool_of_one(free, log) {
+        // _held keeps the pool's only connection on purpose, to force PoolTimeout
+        let _held = db.open_session(None)?
+        match db.open_session(None) {
+            Ok(_) => assert(false)
+            Err(e) => assert_eq("{e}", "pool_timeout: no free connection")
+        }
+        Ok(())
+    }
+    assert(r.is_ok())
+}
+
+test "a block runs again once the pool gets its connection back" {
+    let mut log: List[Str] = []
+    let free = one_connection()
+    let r: Result[(), DBError] = with pool_of_one(free, log) {
+        nested()?
+        nested()
+    }
+    assert(r.is_ok())
+}
+
+fn session_driver(mut log: List[Str], mut open: List[Int]) -> Handler[DB] {
+    handler DB {
+        fn query(_sql: Template[DB]) -> Result[List[Row], DBError] { Ok([]) }
+        fn query_one(_sql: Template[DB]) -> Result[Option[Row], DBError] { Ok(None) }
+        fn prepare(_sql: Template[DB]) -> Result[Stmt, DBError] { Err(DBError.NotFound) }
+        fn bind(_s: Stmt, _idx: Int, _val: TemplateValue) -> Result[(), DBError] { Ok(()) }
+        fn column(_s: Stmt, _idx: Int) -> TemplateValue { TemplateValue.Null }
+        fn reset(_s: Stmt) -> Result[(), DBError] { Ok(()) }
+        fn finalize(_s: Stmt) -> Result[(), DBError] { Ok(()) }
+        fn exec(_sql: Template[DB]) -> Result[(), DBError] { Ok(()) }
+        fn execute(_sql: Template[DB]) -> Result[Int, DBError] { Ok(0) }
+        fn begin() -> Result[(), DBError] { Ok(()) }
+        fn commit() -> Result[(), DBError] { Ok(()) }
+        fn rollback() -> Result[(), DBError] { Ok(()) }
+        fn step(_s: Stmt) -> Result[Int, DBError] { Ok(101) }
+        fn open_session(parent: Option[Session]) -> Result[Session, DBError] {
+            let n = match parent {
+                None => 1
+                Some(p) => p.slot() + 1
+            }
+            open.push(n)
+            log.push("open {n}")
+            Ok(Session.new(slot: n))
+        }
+        fn close_session(s: Session, commit: Bool) -> Result[(), DBError] {
+            if !open.contains(s.slot()) {
+                return Err(DBError.ExecError("transaction has ended"))
+            }
+            open.pop()
+            log.push("close {s.slot()} commit={commit}")
+            Ok(())
+        }
+        fn exec_on(s: Session, _sql: Template[DB]) -> Result[(), DBError] {
+            if !open.contains(s.slot()) {
+                return Err(DBError.ExecError("transaction has ended"))
+            }
+            log.push("exec_on {s.slot()}")
+            Ok(())
+        }
+    }
+}
+
+fn wrapper(mut log: List[Str]) -> Handler[DB ! DB] {
+    handler DB {
+        fn transaction() -> Result[Transaction, DBError] {
+            log.push("wrapper transaction")
+            default.transaction()
+        }
+        fn open_session(parent: Option[Session]) -> Result[Session, DBError] {
+            log.push("wrapper open_session")
+            default.open_session(parent)
+        }
+        fn close_session(s: Session, commit: Bool) -> Result[(), DBError] {
+            log.push("wrapper close_session")
+            default.close_session(s, commit)
+        }
+        fn query_on(s: Session, sql: Template[DB]) -> Result[List[Row], DBError] { default.query_on(s, sql) }
+        fn query_one_on(s: Session, sql: Template[DB]) -> Result[Option[Row], DBError] { default.query_one_on(s, sql) }
+        fn prepare_on(s: Session, sql: Template[DB]) -> Result[Stmt, DBError] { default.prepare_on(s, sql) }
+        fn exec_on(s: Session, sql: Template[DB]) -> Result[(), DBError] { default.exec_on(s, sql) }
+        fn execute_on(s: Session, sql: Template[DB]) -> Result[Int, DBError] { default.execute_on(s, sql) }
+    }
+}
+
+test "a wrapper transaction clause sees the outermost call, skips its own open_session, and still gets close_session" {
+    let mut log: List[Str] = []
+    let mut open: List[Int] = []
+    let r: Result[(), DBError] = with session_driver(log, open), wrapper(log) { nested() }
+    assert(r.is_ok())
+    assert_eq(log.join("|"), "wrapper transaction|open 1|exec_on 1|wrapper open_session|open 2|exec_on 2|wrapper close_session|close 2 commit=true|wrapper close_session|close 1 commit=true")
+}
+
+test "an op on a session that db.close_session has ended gives Err" {
+    let mut log: List[Str] = []
+    let mut open: List[Int] = []
+    let r: Result[(), DBError] = with session_driver(log, open) {
+        let s = db.open_session(None)?
+        db.close_session(s, true)?
+        match db.exec_on(s, t"late") {
+            Ok(_) => assert(false)
+            Err(e) => assert_eq("{e}", "exec_error: transaction has ended")
+        }
+        match db.close_session(s, true) {
+            Ok(_) => assert(false)
+            Err(e) => assert_eq("{e}", "exec_error: transaction has ended")
+        }
+        Ok(())
+    }
+    assert(r.is_ok())
+    assert_eq(log.join("|"), "open 1|close 1 commit=true")
+}

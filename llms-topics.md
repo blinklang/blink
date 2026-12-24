@@ -579,8 +579,8 @@ Stmt.new()                      // -> Stmt ! State: a new token, == only to its 
 // add State for you yet.
 // Not built yet: a Stmt field in a @derive(Debug) type.
 
-// Transactions (effect: DB.Write) — via BlockHandler
-with db.transaction() {         // scoped: auto-commit on success, auto-rollback on error
+// Transactions (DB.Write): topic db-transaction
+with db.transaction()? {        // commit, or rollback on error
     db.exec(t"INSERT ...")?
 }
 db.begin()                      // -> Result[(), DBError] (manual)
@@ -615,6 +615,30 @@ fn uniform(lo: Float, hi: Float) -> Float ! Rand {
 For a fixed stream in a test, install a handler: `handler Rand { fn int(lo: Int, hi: Int) -> Int { lo } ... }`
 implements the operations `int(lo, hi)` (closed range), `float()` and `bytes(n)`. `rand.int`
 checks each result of a handler and panics with `Rand handler contract violated` on a value out of range.
+
+## DB Transactions (db-transaction, transaction)
+
+```blink
+import std.db
+import std.db.{DBError}
+
+fn add(name: Str) -> Result[(), DBError] ! DB {
+    with db.transaction()? {
+        db.exec(t"INSERT INTO users (name) VALUES ({name})")?
+    }
+    Ok(())
+}
+```
+
+- `transaction` is an op of `DB.Write` (a derived op). A handler may implement it. `import std.db.{transaction}` is E1023. A fn with only `DB.Read` that calls it is E0500.
+- The call opens a session and returns `Result[Transaction, DBError]`. An `Err` shows at the `with` line, and the block does not run. The block commits on normal exit and rolls back on `return Err`, `?` or a panic.
+- Every `db.*` call in the block runs on that one session.
+- A nested `db.transaction()` opens a savepoint on the same connection. It takes no second connection, so it cannot give `PoolTimeout`.
+- A task spawned in the block joins the transaction. Its op after the block gives `Err(ExecError("transaction has ended"))` on a driver handler.
+- In the block, `db.begin()`, `db.commit()` and `db.rollback()` are savepoints on the session. Outside a block they panic on a driver handler.
+- A handler that wraps a driver handler implements `open_session`, not `transaction`: a `transaction` clause sees only the outermost call, and `default.transaction()` skips the `open_session` clause of the wrapper. It forwards the other session ops, each in a clause of its own.
+- A driver handler gives `Err` for an op on an ended session, and opens a savepoint only under the innermost open session. A `transaction` clause that fails early gives `Err(ConnectionError(..))`.
+- A mock that has none of the session ops still serves the block: the default bodies call its `begin`, `commit` and `rollback` clauses.
 
 ## String Methods
 

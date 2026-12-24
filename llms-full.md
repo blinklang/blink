@@ -489,7 +489,7 @@ pub trait BlockHandler {
 }
 
 // Example: database transactions
-with db.transaction() {
+with db.transaction()? {
     db.exec(t"INSERT INTO users (name) VALUES ({name})")?
     db.exec(t"UPDATE stats SET count = count + 1")?
 }

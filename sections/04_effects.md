@@ -2278,7 +2278,7 @@ fn late_write() -> Result[(), DBError] ! DB, Async, IO.Print {
     let go = channel.new[()](buffer: 1)
     async.scope {
         let mut hs: List[Handle[Result[(), DBError]]] = []
-        let r = with db.transaction()? {
+        let r: Result[(), DBError] = with db.transaction()? {
             hs.push(async.spawn(fn() {
                 let _ = go.recv()                          // waits until the block has ended
                 db.exec(t"INSERT INTO log VALUES ('late')")
@@ -2287,7 +2287,7 @@ fn late_write() -> Result[(), DBError] ! DB, Async, IO.Print {
         }
         r?
         go.send(())
-        match hs[0].await {
+        match hs.get(0).unwrap().await {
             Ok(_) => {}
             Err(e) => io.println("{e}")    // prints: exec_error: transaction has ended
         }
