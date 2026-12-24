@@ -1,0 +1,216 @@
+// A fn whose result row is the row of its callback parameter may return only values that
+// hold no more than that row, however the value is built or reached (sections/04_effects.md
+// 4.15.2). The error is in the fn that returns the value, whether or not anyone calls it.
+
+import compile_test_helpers.{check_via_cli, e0574_sites_via_cli}
+
+fn has_error(src: Str, tag: Str, code: Str) -> Bool ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    check_via_cli(src, "{tag}_{env.pid()}").contains(code)
+}
+
+fn e0574_count(src: Str, tag: Str) -> Int ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    e0574_sites_via_cli(src, "{tag}_{env.pid()}").len()
+}
+
+let PRE = #"type Srv[! _] {
+    h: fn(Int) -> Int ! _
+}
+fn quiet(x: Int) -> Int { x }
+fn noisy(x: Int) -> Int ! IO.Print {
+    io.println("noisy")
+    x
+}
+fn try_it(mw: fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _)) -> Int ! _ {
+    mw(quiet)(1)
+}
+fn wrap(mw: fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _), f: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _) {
+    mw(f)
+}
+fn loud(next: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! (IO.Print, _)) {
+    fn(x: Int) -> Int {
+        io.println("loud")
+        next(x)
+    }
+}
+"#
+
+fn hidden_with(body: Str) -> Str {
+    PRE.concat("fn hidden(next: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _) \{\n").concat(body).concat("}\n")
+}
+
+test "a result built from call that does more than the callback row is refused in the fn" {
+    let src = hidden_with(#"    loud(next)
+"#)
+    assert(e0574_count(src, "hid_call_def") == 1)
+    let called = src.concat("fn pure_run() -> Int \{ hidden(quiet)(1) }\n")
+    assert(has_error(called, "hid_call_call", "IO.Print"))
+}
+
+test "a result built from named that does more than the callback row is refused in the fn" {
+    let src = hidden_with(#"    noisy
+"#)
+    assert(e0574_count(src, "hid_named_def") == 1)
+    let called = src.concat("fn pure_run() -> Int \{ hidden(quiet)(1) }\n")
+    assert(has_error(called, "hid_named_call", "IO.Print"))
+}
+
+test "a result built from struct that does more than the callback row is refused in the fn" {
+    let src = hidden_with(#"    let s = Srv { h: fn(n: Int) -> Int {
+        io.println("h")
+        next(n)
+    } }
+    s.h
+"#)
+    assert(e0574_count(src, "hid_struct_def") == 1)
+    let called = src.concat("fn pure_run() -> Int \{ hidden(quiet)(1) }\n")
+    assert(has_error(called, "hid_struct_call", "IO.Print"))
+}
+
+test "a result built from list that does more than the callback row is refused in the fn" {
+    let src = hidden_with(#"    let l = [fn(n: Int) -> Int {
+        io.println("h")
+        next(n)
+    }]
+    l.get(0).unwrap()
+"#)
+    assert(e0574_count(src, "hid_list_def") == 1)
+    let called = src.concat("fn pure_run() -> Int \{ hidden(quiet)(1) }\n")
+    assert(has_error(called, "hid_list_call", "IO.Print"))
+}
+
+test "a result reached through a let that does more than the callback row is refused in the fn with no caller" {
+    let src = hidden_with(#"    let g = fn(n: Int) -> Int {
+        io.println("h")
+        next(n)
+    }
+    g
+"#)
+    assert(e0574_count(src, "hid_let_def") == 1)
+}
+
+test "a result reached through a letmut that does more than the callback row is refused in the fn with no caller" {
+    let src = hidden_with(#"    let mut g = fn(n: Int) -> Int { n }
+    g = fn(n: Int) -> Int {
+        io.println("h")
+        next(n)
+    }
+    g
+"#)
+    // the write into `g` and the returned `g` each carry the error
+    assert(e0574_count(src, "hid_letmut_def") >= 1)
+}
+
+test "a result reached through an if that does more than the callback row is refused in the fn with no caller" {
+    let src = hidden_with(#"    if 1 > 0 {
+        fn(n: Int) -> Int {
+            io.println("h")
+            next(n)
+        }
+    } else {
+        next
+    }
+"#)
+    assert(e0574_count(src, "hid_if_def") == 1)
+}
+
+test "a result reached through a match that does more than the callback row is refused in the fn with no caller" {
+    let src = hidden_with(#"    match 1 {
+        1 => fn(n: Int) -> Int {
+            io.println("h")
+            next(n)
+        }
+        _ => next
+    }
+"#)
+    assert(e0574_count(src, "hid_match_def") == 1)
+}
+
+test "a result that only forwards or calls the callback is accepted" {
+    assert(e0574_count(hidden_with("    next\n"), "hid_fwd") == 0)
+    assert(e0574_count(hidden_with("    fn(n: Int) -> Int \{ next(n) + 1 }\n"), "hid_lit") == 0)
+    assert(e0574_count(hidden_with("    let s = Srv \{ h: next }\n    s.h\n"), "hid_srv") == 0)
+    assert(e0574_count(hidden_with("    [next].get(0).unwrap()\n"), "hid_list_ok") == 0)
+}
+
+test "a result that names the effect it adds is accepted" {
+    let src = PRE.concat(#"fn hidden(next: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! (IO.Print, _)) {
+    loud(next)
+}
+fn io_run() -> Int ! IO.Print { hidden(quiet)(1) }
+"#)
+    assert(e0574_count(src, "hid_named_row") == 0)
+    assert(!has_error(src, "hid_named_row2", "\"severity\":\"error\""))
+}
+
+test "a pure caller of try_it is charged for the effect of the returned middleware literal" {
+    let bad = PRE.concat(#"fn pure_run() -> Int {
+    try_it(fn(next) {
+        fn(n: Int) -> Int {
+            io.println("lit")
+            next(n)
+        }
+    })
+}
+"#)
+    assert(has_error(bad, "try_lit_bad", "IO.Print"))
+    let ok = PRE.concat(#"fn pure_run() -> Int {
+    try_it(fn(next) {
+        fn(n: Int) -> Int { next(n) + 1 }
+    })
+}
+"#)
+    assert(!has_error(ok, "try_lit_ok", "\"severity\":\"error\""))
+    let io_ok = PRE.concat(#"fn io_run() -> Int ! IO.Print {
+    try_it(fn(next) {
+        fn(n: Int) -> Int {
+            io.println("lit")
+            next(n)
+        }
+    })
+}
+"#)
+    assert(!has_error(io_ok, "try_lit_io", "\"severity\":\"error\""))
+}
+
+test "a middleware literal that prints in its own body stays refused" {
+    let src = PRE.concat(#"fn pure_run() -> Int {
+    try_it(fn(next) {
+        io.println("body")
+        next
+    })
+}
+"#)
+    assert(has_error(src, "try_lit_body", "\"severity\":\"error\""))
+}
+
+test "a middleware literal given to wrap and called at once charges the caller" {
+    let bad = PRE.concat(#"fn pure_run() -> Int {
+    wrap(fn(next) {
+        fn(n: Int) -> Int {
+            io.println("lit")
+            next(n)
+        }
+    }, quiet)(1)
+}
+"#)
+    assert(has_error(bad, "wrap_lit_bad", "IO.Print"))
+    assert(!has_error(bad, "wrap_lit_ice", "NodeCarriesNoType"))
+    let ok = PRE.concat(#"fn pure_run() -> Int {
+    wrap(fn(next) {
+        fn(n: Int) -> Int { next(n) + 1 }
+    }, quiet)(1)
+}
+"#)
+    assert(!has_error(ok, "wrap_lit_ok", "\"severity\":\"error\""))
+}
+
+test "a closure literal argument of a call that is called at once is typed" {
+    let src = #"fn mk(g: fn() -> Int) -> (fn(Int) -> Int) {
+    let t = g()
+    fn(n: Int) -> Int { n + t }
+}
+fn pc() -> Int { mk(fn() -> Int { 1 })(1) }
+"#
+    assert(!has_error(src, "iife_chain", "NodeCarriesNoType"))
+    assert(!has_error(src, "iife_chain_ok", "\"severity\":\"error\""))
+}

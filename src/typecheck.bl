@@ -62340,6 +62340,10 @@ fn tc_check_body(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
         if cb_callee != -1 && node_kind(cb_callee) == NodeKind.Closure {
             tc_check_body(cb_callee)
         }
+        // A callee that is itself a call holds closure arguments of its own: `mk(fn() { .. })(1)`.
+        if cb_callee != -1 && node_kind(cb_callee) == NodeKind.Call {
+            tc_check_body(cb_callee)
+        }
         let walk_before = tc_report_mark()
         tc_check_callable_arg_bodies(node_args(node), -1)
         tc_check_alias_args(node)
@@ -69042,7 +69046,20 @@ fn tc_er_check_hidden_effects(program: Int, vals: List[Int], rt0: Int, owner: Er
     if rt < 0 || tc_tid_is_no_info(rt) != 0 || tc_tid_kind(rt) != TyKind.Fn { return }
     let declared = tc_row_key_effects(rt)
     for v in vals {
-        if v < 0 || node_kind(v) != NodeKind.Closure { continue }
+        if v < 0 { continue }
+        if node_kind(v) != NodeKind.Closure {
+            // A value that is no literal holds the row of what it is made from, and a row it does
+            // not name would be hidden from every caller as a literal's would be.
+            if declared.contains("_") {
+                let mut missing: List[Str] = []
+                for e in tc_er_held_row(program, v, owner, Map()) {
+                    if e == "State" || e == "_" || declared.contains(e) || missing.contains(e) { continue }
+                    missing.push(e)
+                }
+                if missing.len() > 0 { tc_er_report_hidden(v, declared, missing, -1, "", owner) }
+            }
+            continue
+        }
         if declared.contains("_") && node_effects(v) == -1 {
             let mut inner = tc_er_collect_owner(owner)
             tc_er_walk(program, node_body(v), declared, inner, kids)
@@ -69054,19 +69071,22 @@ fn tc_er_check_hidden_effects(program: Int, vals: List[Int], rt0: Int, owner: Er
                 missing.push(m.eff)
                 if at < 0 { at = m.site  what = m.what }
             }
-            if missing.len() > 0 {
-                let mut shown: List[Str] = []
-                for e in declared { if e != "_" { shown.push(tc_effect_spelling_at(e, owner.decl)) } }
-                for e in missing { shown.push(tc_effect_spelling_at(e, owner.decl)) }
-                let mut notes: List[Str] = []
-                if at >= 0 { notes.push("{if what == "" { "a call" } else { what }} at {node_line(at)}:{node_col(at)} adds `{shown.get(shown.len() - 1).unwrap()}`") }
-                tc_fr_error(v, "this literal does `{shown.get(shown.len() - 1).unwrap()}`, and the declared row is the row of its callback parameter", "write the result type with the effects named: `! ({shown.join(", ")}, _)`", notes)
-            }
+            if missing.len() > 0 { tc_er_report_hidden(v, declared, missing, at, what, owner) }
         }
         let mut inner_vals: List[Int] = []
         tc_er_closure_results(v, inner_vals)
         tc_er_check_hidden_effects(program, inner_vals, tc_fn_tid_ret(rt), owner, kids)
     }
+}
+
+fn tc_er_report_hidden(v: Int, declared: List[Str], missing: List[Str], at: Int, what: Str, owner: ErOwner) ! TypeCheck.Resolve, Diag.Report {
+    let mut shown: List[Str] = []
+    for e in declared { if e != "_" { shown.push(tc_effect_spelling_at(e, owner.decl)) } }
+    for e in missing { shown.push(tc_effect_spelling_at(e, owner.decl)) }
+    let mut notes: List[Str] = []
+    if at >= 0 { notes.push("{if what == "" { "a call" } else { what }} at {node_line(at)}:{node_col(at)} adds `{shown.get(shown.len() - 1).unwrap()}`") }
+    let who = if node_kind(v) == NodeKind.Closure { "this literal" } else { "this value" }
+    tc_fr_error(v, "{who} does `{shown.get(shown.len() - 1).unwrap()}`, and the declared row is the row of its callback parameter", "write the result type with the effects named: `! ({shown.join(", ")}, _)`", notes)
 }
 
 // A value a fn returns as a slotted type holds the row that type names, and a fn with a `_` of
@@ -71752,7 +71772,7 @@ fn tc_er_slot_arg_rows(program: Int, node: Int, decl: Int, owner: ErOwner, mut m
             } else if tc_er_bound_runs_slot(p, tparams, binds) {
                 tc_er_push_all(out, tc_er_held_row(program, v, owner, memo))
             } else if node_type_ann(p) != -1 && tc_ann_row_wild_site(node_type_ann(p)) != -1 {
-                tc_er_push_all(out, tc_er_middleware_row(v))
+                tc_er_push_all(out, tc_er_middleware_row(program, v, owner))
             }
         }
         i = i + 1
@@ -71762,14 +71782,27 @@ fn tc_er_slot_arg_rows(program: Int, node: Int, decl: Int, owner: ErOwner, mut m
 
 // A fn given as a middleware, one that takes a callback and returns a fn, adds the effects its
 // result names to the `_` of the call that takes it, as `(IO, _)` adds `IO` (§4.15.2).
-fn tc_er_middleware_row(v: Int) -> List[Str] ! TypeCheck.Resolve {
+fn tc_er_middleware_row(program: Int, v: Int, owner: ErOwner) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
     let mut out: List[Str] = []
     let t = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(v)))
     if t < 0 || tc_tid_kind(t) != TyKind.Fn { return out }
     let r = resolve_alias_tid(tc_resolve(tc_fn_tid_ret(t)))
-    if r < 0 || tc_tid_kind(r) != TyKind.Fn { return out }
-    for e in tc_row_key_effects(r) {
-        if e != "_" { out.push(e) }
+    if r >= 0 && tc_tid_kind(r) == TyKind.Fn {
+        for e in tc_row_key_effects(r) {
+            if e != "_" { out.push(e) }
+        }
+    }
+    // A literal's inferred result type names no effect its returned literal performs, so the
+    // returned values give the row.
+    for c in tc_tm_closures_of([v], owner.assigns) {
+        if node_kind(c) != NodeKind.Closure { continue }
+        let mut vals: List[Int] = []
+        tc_er_closure_results(c, vals)
+        for x in vals {
+            for e in tc_er_held_row(program, x, owner, Map()) {
+                if e != "_" && e != "State" && !out.contains(e) { out.push(e) }
+            }
+        }
     }
     out
 }
