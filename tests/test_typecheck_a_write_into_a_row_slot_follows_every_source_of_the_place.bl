@@ -1,0 +1,640 @@
+// The row slot of a place comes from every source of the place, and a place whose slot cannot be
+// told is an error (sections/04_effects.md 4.15.5). Each case has a pure fn that must give E0574
+// at the written value, marked `// bad`, and a twin that must pass.
+
+import compile_test_helpers.{check_via_cli, e0574_sites_via_cli}
+
+let PRE = #"type Hooks[! _] {
+    first: fn() -> () ! _
+    rest: List[fn() -> () ! _]
+}
+
+type Wrap {
+    inner: Hooks
+}
+
+type Box[T] {
+    v: T
+}
+
+type Outer[T] {
+    b: Box[T]
+}
+
+fn q() {}
+
+fn l() ! IO.Print {
+    io.println("l")
+}
+
+fn run(h: Hooks[! _]) ! _ {
+    (h.first)()
+    for f in h.rest { f() }
+}
+
+"#
+
+fn bad_lines(src: Str) -> List[Int] {
+    let mut at: List[Int] = []
+    let mut n = 1
+    for line in src.split("\n") {
+        if line.contains("// bad") { at.push(n) }
+        n = n + 1
+    }
+    at
+}
+
+fn e0574_lines(src: Str, tag: Str) -> List[Int] ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    let mut at: List[Int] = []
+    for site in e0574_sites_via_cli(src, "{tag}_{env.pid()}") { at.push((site.split(":").get(0) ?? "").trim().parse_int().unwrap()) }
+    at
+}
+
+fn expect_bad(body: Str, tag: Str) ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    let src = PRE.concat(body)
+    assert_eq(e0574_lines(src, tag).debug(), bad_lines(src).debug())
+}
+
+fn expect_clean(body: Str, tag: Str) ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    let out = check_via_cli(PRE.concat(body), "{tag}_{env.pid()}")
+    assert(!out.contains("\"severity\":\"error\""))
+}
+
+test "a copy of a list made by a generic fn has no known slot" {
+    expect_bad(#"fn id[T](x: T) -> T {
+    x
+}
+
+fn pure_main() {
+    let mut h = Hooks { first: q, rest: [] }
+    let mut r = id(h.rest)
+    r.push(l) // bad
+    run(h)
+}
+"#, "slot_src_id_call")
+}
+
+test "a list chosen by an if has the slot of each branch" {
+    expect_bad(#"fn pure_main(c: Bool) {
+    let mut h = Hooks { first: q, rest: [] }
+    let mut r = if c { h.rest } else { h.rest }
+    r.push(l) // bad
+    run(h)
+}
+"#, "slot_src_if_alias")
+}
+
+test "a list bound by a match pattern has the slot of the value matched" {
+    expect_bad(#"fn pure_main() {
+    let mut h = Hooks { first: q, rest: [] }
+    match h {
+        Hooks { rest: mut r, .. } => r.push(l) // bad
+    }
+    run(h)
+}
+"#, "slot_src_match_binder")
+}
+
+test "a list taken from a list literal has the slot of its element" {
+    expect_bad(#"fn pure_main() {
+    let mut h = Hooks { first: q, rest: [] }
+    let xs = [h.rest]
+    for mut r in xs {
+        r.push(l) // bad
+    }
+    run(h)
+}
+"#, "slot_src_list_literal")
+}
+
+test "a generic mut parameter takes the callback in the row of the list" {
+    expect_bad(#"fn put[T](mut xs: List[T], x: T) {
+    xs.push(x)
+}
+
+fn pure_main() {
+    let mut h = Hooks { first: q, rest: [] }
+    put(h.rest, l) // bad
+    run(h)
+}
+"#, "slot_src_generic_put")
+}
+
+test "a slotted value given to a mut parameter writes its row into the slot of the place" {
+    expect_bad(#"fn merge(mut a: Hooks[! _], b: Hooks[! _]) ! _ {
+    a.rest.push(b.first)
+}
+
+fn pure_main() {
+    let mut h = Hooks { first: q, rest: [] }
+    let o = Hooks { first: l, rest: [] }
+    merge(h, o) // bad
+    run(h)
+}
+"#, "slot_src_slotted_arg")
+}
+
+test "a whole value written to a local cannot widen the slot of its first value" {
+    expect_bad(#"fn pure_main() {
+    let mut h = Hooks { first: q, rest: [] }
+    h = Hooks { first: l, rest: [] } // bad
+    run(h)
+}
+"#, "slot_src_rebind")
+}
+
+test "a slot that names its effects takes whole-value writes of those effects" {
+    expect_clean(#"fn main() ! IO.Print {
+    let mut h: Hooks[! IO] = Hooks { first: q, rest: [] }
+    h.first = l
+    h.rest = [l, q]
+    run(h)
+}
+"#, "slot_src_wide_ok")
+}
+
+test "a mut parameter whose slot names a row and a fn row takes a callback of the fn row" {
+    expect_clean(#"fn add(mut h: Hooks[! (IO.Print, _)], f: fn() -> () ! _) ! _ {
+    h.rest.push(f)
+    h.rest.push(l)
+}
+
+fn main() ! IO.Print {
+    let mut h: Hooks[! IO.Print] = Hooks { first: q, rest: [] }
+    add(h, q)
+    run(h)
+}
+"#, "slot_src_mixed_param_ok")
+}
+
+test "a list that starts as an empty literal keeps its growth" {
+    expect_clean(#"fn main() ! IO.Print {
+    let mut xs = []
+    xs.push(l)
+    for f in xs { f() }
+}
+"#, "slot_src_growth_ok")
+}
+
+test "a list chosen by an if takes a callback its slot names" {
+    expect_clean(#"fn pick(c: Bool) ! IO.Print {
+    let mut h: Hooks[! IO.Print] = Hooks { first: q, rest: [] }
+    let mut r = if c { h.rest } else { h.rest }
+    r.push(l)
+    run(h)
+}
+"#, "slot_src_if_alias_ok")
+}
+
+test "a clone of a slotted list keeps the slot" {
+    expect_bad(#"fn pure_main() {
+    let mut h = Hooks { first: q, rest: [] }
+    let mut ys = h.rest.clone()
+    ys.push(l) // bad
+    run(h)
+}
+"#, "slot_src_clone")
+}
+
+test "a list taken out of a list literal by get has the slot of its element" {
+    expect_bad(#"fn pure_main() {
+    let mut h = Hooks { first: q, rest: [] }
+    let xs = [h.rest]
+    let mut r = xs.get(0).unwrap()
+    r.push(l) // bad
+    run(h)
+}
+"#, "slot_src_get")
+}
+
+test "a list taken out of a list literal by get in a for has the slot of its element" {
+    expect_bad(#"fn pure_main() {
+    let mut h = Hooks { first: q, rest: [] }
+    let xs = [h.rest]
+    for mut r in [xs.get(0).unwrap()] {
+        r.push(l) // bad
+    }
+    run(h)
+}
+"#, "slot_src_get_for")
+}
+
+test "a list taken out of a list literal by get in a match has the slot of its element" {
+    expect_bad(#"fn pure_main() {
+    let mut h = Hooks { first: q, rest: [] }
+    let xs = [h.rest]
+    match xs.get(0) {
+        Some(mut r) => r.push(l) // bad
+        None => {}
+    }
+    run(h)
+}
+"#, "slot_src_get_match")
+}
+
+test "a clone of a list with concrete rows grows by those rows" {
+    expect_clean(#"fn main() ! IO.Print {
+    let xs: List[fn() -> () ! IO.Print] = [l]
+    let mut ys = xs.clone()
+    ys.push(l)
+    for f in ys { f() }
+}
+"#, "slot_src_clone_ok")
+}
+
+test "a filtered list with concrete rows grows by those rows" {
+    expect_clean(#"fn main() ! IO.Print {
+    let a: List[fn() -> () ! IO.Print] = [l, l]
+    let mut b = a.filter(fn(f) { true })
+    b.push(l)
+    for f in b { f() }
+}
+"#, "slot_src_filter_ok")
+}
+
+test "an arm that returns or panics is not a source of the place" {
+    expect_clean(#"fn pick(b: Bool) ! IO.Print {
+    let a: List[fn() -> () ! IO.Print] = [l]
+    let mut xs = if b { a } else { return }
+    xs.push(l)
+    for f in xs { f() }
+}
+
+fn main() ! IO.Print {
+    let a: List[fn() -> () ! IO.Print] = [l]
+    let mut xs = if a.len() == 1 { a } else { panic("no") }
+    xs.push(l)
+    pick(true)
+}
+"#, "slot_src_no_value_arm_ok")
+}
+
+test "an empty built-in container without an annotation grows" {
+    expect_clean(#"fn main() ! IO.Print {
+    let mut m = Map()
+    m.insert("a", l)
+    let mut xs = List.new()
+    xs.push(l)
+    (m.get("a").unwrap())()
+}
+"#, "slot_src_empty_builtin_ok")
+}
+
+test "a long chain of aliases and a cycle of aliases are followed" {
+    expect_clean(#"fn main() ! IO.Print {
+    let mut a: List[fn() -> () ! IO.Print] = [l]
+    let mut b: List[fn() -> () ! IO.Print] = [l]
+    b = a
+    a = b
+    a = if a.len() > 0 { a } else { [l] }
+    a.push(l)
+    for f in a { f() }
+}
+"#, "slot_src_cycle_ok")
+}
+
+test "a fn value with a concrete row is written into a list of that row" {
+    expect_clean(#"type Names {
+    namers: List[fn() -> Str ! State]
+}
+
+let mut names: Names = Names { namers: [] }
+
+fn put(c_name: fn() -> Str ! State) ! State {
+    names.namers.push(c_name)
+}
+
+fn main() ! State {
+    put(fn() -> Str { "x" })
+}
+"#, "slot_src_concrete_field_ok")
+}
+
+test "a list put into an empty list later is a source of the items read out of it" {
+    expect_bad(#"fn pure_main() {
+    let mut h = Hooks { first: q, rest: [] }
+    let mut o = []
+    o.push(h.rest)
+    let mut r = o.get(0).unwrap()
+    r.push(l) // bad
+    run(h)
+}
+"#, "slot_src_pushlater")
+}
+
+test "a list put into a container is a source of the items of a loop over it" {
+    expect_bad(#"fn pure_main() {
+    let mut h = Hooks { first: q, rest: [] }
+    let mut o = List.new()
+    o.push(h.rest)
+    for mut r in o { r.push(l) } // bad
+    run(h)
+}
+"#, "slot_src_pushlater_for")
+}
+
+test "a list inserted into an empty map is a source of the values read out of it" {
+    expect_bad(#"fn pure_main() {
+    let mut h = Hooks { first: q, rest: [] }
+    let mut m = Map()
+    m.insert("a", h.rest)
+    let mut r = m.get("a").unwrap()
+    r.push(l) // bad
+    run(h)
+}
+"#, "slot_src_mapinsert")
+}
+
+test "a list put in through an alias of the container is a source" {
+    expect_bad(#"fn pure_main() {
+    let mut h = Hooks { first: q, rest: [] }
+    let mut o = []
+    let mut p = o
+    p.push(h.rest)
+    let mut r = o.get(0).unwrap()
+    r.push(l) // bad
+    run(h)
+}
+"#, "slot_src_pushlater_alias")
+}
+
+test "a list put in by a mut argument is a source" {
+    expect_bad(#"fn put(mut o: List[List[fn() -> () ! _]], x: List[fn() -> () ! _]) {
+    o.push(x)
+}
+
+fn pure_main() {
+    let mut h = Hooks { first: q, rest: [] }
+    let mut o = []
+    put(o, h.rest)
+    let mut r = o.get(0).unwrap()
+    r.push(l) // bad
+    run(h)
+}
+"#, "slot_src_pushlater_mutarg")
+}
+
+test "a list a closure gives back is a source of the call" {
+    expect_bad(#"fn pure_main() {
+    let mut h = Hooks { first: q, rest: [] }
+    let g = fn() { h.rest }
+    let mut r = g()
+    r.push(l) // bad
+    run(h)
+}
+"#, "slot_src_closure_tail")
+}
+
+test "a list a closure returns is a source of the call" {
+    expect_bad(#"fn pure_main() {
+    let mut h = Hooks { first: q, rest: [] }
+    let g = fn() { return h.rest }
+    let mut r = g()
+    r.push(l) // bad
+    run(h)
+}
+"#, "slot_src_closure_return")
+}
+
+test "a list a closure assigns to a captured local is a source" {
+    expect_bad(#"fn pure_main() {
+    let mut h = Hooks { first: q, rest: [] }
+    let mut r = []
+    let f = fn() { r = h.rest }
+    f()
+    r.push(l) // bad
+    run(h)
+}
+"#, "slot_src_closure_assign")
+}
+
+test "a list read out of a map with a fallback has the slot of each side" {
+    expect_bad(#"fn pure_main() {
+    let mut h = Hooks { first: q, rest: [] }
+    let m: Map[Str, List[fn() -> () ! _]] = Map()
+    let mut r = m.get("a") ?? h.rest
+    r.push(l) // bad
+    run(h)
+}
+"#, "slot_src_map_fallback")
+}
+
+test "two aliases of one list that an assign swaps keep the slot" {
+    expect_clean(#"fn main() ! IO.Print {
+    let mut h = Hooks { first: l, rest: [l] }
+    let mut a = h.rest
+    let mut b = h.rest
+    let t = a
+    a = b
+    b = t
+    a.push(l)
+    b.push(l)
+    run(h)
+}
+"#, "slot_src_swap_ok")
+}
+
+test "a list that two sources share is counted once" {
+    expect_clean(#"fn main(c: Bool) ! IO.Print {
+    let mut h = Hooks { first: l, rest: [l] }
+    let a = h.rest
+    let b = a
+    let d = a
+    let mut z = if c { b } else { d }
+    z.push(l)
+    for mut y in [a, a] { y.push(l) }
+    run(h)
+}
+"#, "slot_src_diamond_ok")
+}
+
+test "a callback put into an empty list later is an item, not a place" {
+    expect_clean(#"fn main() ! IO.Print {
+    let mut o = []
+    let mut i: List[fn() -> () ! IO.Print] = []
+    o.push(i)
+    let mut r = o.get(0).unwrap()
+    r.push(l)
+}
+"#, "slot_src_pushlater_own_ok")
+}
+
+test "a map of callbacks and a closure that grows its own capture are clean" {
+    expect_clean(#"fn main() ! IO.Print {
+    let mut m = Map()
+    m.insert("a", l)
+    let mut v = m.values()
+    v.push(l)
+    let mut r = []
+    let g = fn() { r.push(l) }
+    g()
+}
+"#, "slot_src_own_values_ok")
+}
+
+test "a list put in later and written to is clean when the slot is wide" {
+    expect_clean(#"fn loud_main() ! IO.Print {
+    let mut h = Hooks { first: l, rest: [l] }
+    let mut o = []
+    o.push(h.rest)
+    let mut r = o.get(0).unwrap()
+    r.push(l)
+    let g = fn() { h.rest }
+    let mut z = g()
+    z.push(l)
+    run(h)
+}
+"#, "slot_src_pushlater_wide_ok")
+}
+
+test "an alias that is assigned again has the slot of each value" {
+    expect_bad(#"fn pure_main() {
+    let mut h = Hooks { first: q, rest: [] }
+    let a = Hooks { first: q, rest: [] }
+    let mut r = a.rest
+    r = h.rest
+    r.push(l) // bad
+    run(h)
+    run(a)
+}
+"#, "slot_src_reassign")
+}
+
+test "a local that names a wider row than the slot it takes is an error" {
+    expect_bad(#"fn pure_main() {
+    let h = Hooks { first: q, rest: [] }
+    let mut r: List[fn() -> () ! IO.Print] = h.rest // bad
+    r.push(l)
+    run(h)
+}
+"#, "slot_src_annotated_wider")
+}
+
+test "a local that names a row for a list a generic fn gave back is an error" {
+    expect_bad(#"fn id[T](x: T) -> T {
+    x
+}
+
+fn pure_main() {
+    let h = Hooks { first: q, rest: [] }
+    let mut r: List[fn() -> () ! IO.Print] = id(h.rest) // bad
+    r.push(l)
+    run(h)
+}
+"#, "slot_src_annotated_id")
+}
+
+test "a local that names a row for a list of a slot the caller gives is an error" {
+    expect_bad(#"fn pm(h: Hooks[! _]) {
+    let mut r: List[fn() -> () ! IO.Print] = h.rest // bad
+    r.push(l)
+}
+
+fn main() {}
+"#, "slot_src_annotated_param")
+}
+
+test "a local that names the row of the slot it takes is clean" {
+    expect_clean(#"fn main() ! IO.Print {
+    let h = Hooks { first: l, rest: [l] }
+    let mut r: List[fn() -> () ! IO.Print] = h.rest
+    r.push(l)
+    let mut z: List[fn() -> () ! IO.Print] = id(h.rest)
+    z.push(l)
+    run(h)
+}
+
+fn id[T](x: T) -> T {
+    x
+}
+"#, "slot_src_annotated_same_ok")
+}
+
+test "the same writes under a wide slot are clean" {
+    expect_clean(#"fn put(mut o: List[List[fn() -> () ! _]], x: List[fn() -> () ! _]) {
+    o.push(x)
+}
+
+fn main(c: Bool) ! IO.Print {
+    let mut h = Hooks { first: l, rest: [l] }
+    let a = Hooks { first: l, rest: [l] }
+    let mut r = a.rest
+    r = h.rest
+    r.push(l)
+    let mut o = List.new()
+    o.push(h.rest)
+    for mut x in o { x.push(l) }
+    let mut m = Map()
+    m.insert("a", h.rest)
+    let mut y = m.get("a").unwrap()
+    y.push(l)
+    let mut p = []
+    let mut p2 = p
+    p2.push(h.rest)
+    let mut y2 = p.get(0).unwrap()
+    y2.push(l)
+    let mut q2 = []
+    put(q2, h.rest)
+    let mut y3 = q2.get(0).unwrap()
+    y3.push(l)
+    let g = fn() { return h.rest }
+    let mut z = g()
+    z.push(l)
+    let mut cap = []
+    let f = fn() { cap = h.rest }
+    f()
+    cap.push(l)
+    run(h)
+}
+"#, "slot_src_wide_twins_ok")
+}
+
+test "a generic field written later has the slot of the value written" {
+    expect_bad(#"fn pure_main() {
+    let mut h = Hooks { first: q, rest: [] }
+    let mut b = Box { v: [] }
+    b.v = h.rest
+    b.v.push(l) // bad
+    run(h)
+}
+"#, "slot_field_later")
+}
+
+test "a list read from a generic field written later has the slot of the value written" {
+    expect_bad(#"fn pure_main() {
+    let mut h = Hooks { first: q, rest: [] }
+    let mut b = Box { v: [] }
+    b.v = h.rest
+    let mut r = b.v
+    r.push(l) // bad
+    run(h)
+}
+"#, "slot_field_later_alias")
+}
+
+test "a nested generic field written later has the slot of the value written" {
+    expect_bad(#"fn pure_main() {
+    let mut h = Hooks { first: q, rest: [] }
+    let mut a = Outer { b: Box { v: [] } }
+    a.b.v = h.rest
+    a.b.v.push(l) // bad
+    run(h)
+}
+"#, "slot_field_later_nested")
+}
+
+test "a generic field written later with a wide slot takes the same writes" {
+    expect_clean(#"fn io_main() ! IO.Print {
+    let mut h: Hooks[! IO.Print] = Hooks { first: q, rest: [] }
+    let mut b = Box { v: [] }
+    b.v = h.rest
+    b.v.push(l)
+    let mut r = b.v
+    r.push(l)
+    let mut a = Outer { b: Box { v: [] } }
+    a.b.v = h.rest
+    a.b.v.push(l)
+    run(h)
+}
+"#, "slot_field_later_wide_ok")
+}
