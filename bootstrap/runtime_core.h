@@ -29,6 +29,15 @@
 #include <string.h>
 #include <stddef.h>
 #include <time.h>
+
+/* Whole milliseconds from t0 to t1, rounded down. The difference is taken in nanoseconds first:
+   a wait that crosses a second boundary has a negative nanosecond part, and C division rounds a
+   negative part toward zero, which would count a millisecond that has not passed. */
+static inline int64_t blink_elapsed_ms(const struct timespec* t0, const struct timespec* t1) {
+    int64_t ns = ((int64_t)t1->tv_sec - (int64_t)t0->tv_sec) * 1000000000LL +
+                 ((int64_t)t1->tv_nsec - (int64_t)t0->tv_nsec);
+    return ns <= 0 ? 0 : ns / 1000000;
+}
 #include <unistd.h>
 #ifndef _WIN32
 #include <sys/wait.h>
@@ -89,6 +98,20 @@ extern char* realpath(const char* __restrict path, char* __restrict resolved);
    the pair, as an `@ffi` wrapper does (see blink_foreign_wait_enter). */
 BLINK_RT_FN int blink_foreign_wait_enter(void);
 BLINK_RT_FN void blink_foreign_wait_exit(int entered);
+BLINK_RT_FN void blink_stop_unwind(void);
+BLINK_RT_FN void blink_stop_point(void);
+typedef struct { int skipped; char reason[256]; } blink_skip_state;
+BLINK_RT_FN void __blink_test_task_state_reset(void);
+BLINK_RT_FN void __blink_test_skip_save(blink_skip_state* st);
+BLINK_RT_FN void __blink_test_skip_restore(const blink_skip_state* st);
+BLINK_RT_FN void* __blink_test_skip_pending_outcome(void);
+BLINK_RT_FN void __blink_test_skip_clear(void);
+BLINK_RT_FN int __blink_test_skip_state(void);
+BLINK_RT_FN int blink_foreign_wait_enter_held(void);
+BLINK_RT_FN int blink_scope_active(void);
+struct pollfd;
+BLINK_RT_FN int blink_stoppable_poll(struct pollfd* fds, unsigned long n, int timeout_ms);
+#define BLINK_STOP_SLICE_MS 25
 
 #define BLINK_ARENA_DEFAULT_CHUNK_SIZE ((int64_t)(64 * 1024))
 #define BLINK_ARENA_ALIGN ((int64_t)16)
@@ -180,9 +203,13 @@ typedef struct {
     __thread int __blink_cleanup_warning_count = 0;
     __thread char __blink_other_panics[BLINK_OTHER_PANIC_MAX][BLINK_OTHER_PANIC_MSG_SIZE];
     __thread int __blink_other_panic_count = 0;
+    __thread int64_t __blink_other_panic_ns[BLINK_OTHER_PANIC_MAX];
     __thread void (*__blink_panic_test_hook)(const char* msg) = NULL;
     __thread const char* __blink_io_read_site_file = NULL;
     __thread int64_t __blink_io_read_site_line = 0;
+    __thread const char* __blink_task_site_file = NULL;
+    __thread int64_t __blink_task_site_line = 0;
+    __thread int64_t __blink_task_site_col = 0;
   #else
     extern __thread int __blink_panic_armed;
     extern __thread jmp_buf __blink_panic_jmp;
@@ -198,9 +225,13 @@ typedef struct {
     extern __thread int __blink_cleanup_warning_count;
     extern __thread char __blink_other_panics[BLINK_OTHER_PANIC_MAX][BLINK_OTHER_PANIC_MSG_SIZE];
     extern __thread int __blink_other_panic_count;
+    extern __thread int64_t __blink_other_panic_ns[BLINK_OTHER_PANIC_MAX];
     extern __thread void (*__blink_panic_test_hook)(const char* msg);
     extern __thread const char* __blink_io_read_site_file;
     extern __thread int64_t __blink_io_read_site_line;
+    extern __thread const char* __blink_task_site_file;
+    extern __thread int64_t __blink_task_site_line;
+    extern __thread int64_t __blink_task_site_col;
   #endif
 #else
 static __thread int __blink_panic_armed = 0;
@@ -220,9 +251,14 @@ static __thread char __blink_cleanup_warnings[BLINK_CLEANUP_WARN_MAX][BLINK_CLEA
 static __thread int __blink_cleanup_warning_count = 0;
 static __thread char __blink_other_panics[BLINK_OTHER_PANIC_MAX][BLINK_OTHER_PANIC_MSG_SIZE];
 static __thread int __blink_other_panic_count = 0;
+static __thread int64_t __blink_other_panic_ns[BLINK_OTHER_PANIC_MAX];
 static __thread void (*__blink_panic_test_hook)(const char* msg) = NULL;
 BLINK_UNUSED static __thread const char* __blink_io_read_site_file = NULL;
 BLINK_UNUSED static __thread int64_t __blink_io_read_site_line = 0;
+/* The async.spawn site of the task this thread runs now, or NULL for a thread that runs no task. */
+BLINK_UNUSED static __thread const char* __blink_task_site_file = NULL;
+BLINK_UNUSED static __thread int64_t __blink_task_site_line = 0;
+BLINK_UNUSED static __thread int64_t __blink_task_site_col = 0;
 #endif
 
 BLINK_RT_FN size_t __blink_cleanup_depth(void);
@@ -364,17 +400,34 @@ BLINK_RT_FN void __blink_cleanup_warn_push(const char* msg) {
 }
 #endif
 
-/* Append a panic that came after the first outcome of a scope. Drops past the cap; the count
- * keeps the true total. */
+/* The monotonic clock in nanoseconds: the time of a failure, so panics are ordered as they came. */
+static inline int64_t __blink_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000 + (int64_t)ts.tv_nsec;
+}
+
+/* Append a panic that came after the first outcome of a scope, at the time it began (0 is now).
+ * The list stays in the order the panics began. Drops past the cap; the count keeps the true
+ * total. */
+BLINK_RT_FN void __blink_other_panic_push_at(const char* msg, int64_t ns);
 BLINK_RT_FN void __blink_other_panic_push(const char* msg);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN void __blink_other_panic_push(const char* msg) {
+BLINK_RT_FN void __blink_other_panic_push_at(const char* msg, int64_t ns) {
+    if (ns == 0) ns = __blink_now_ns();
     if (__blink_other_panic_count < BLINK_OTHER_PANIC_MAX) {
-        snprintf(__blink_other_panics[__blink_other_panic_count],
-                 BLINK_OTHER_PANIC_MSG_SIZE, "%s", msg ? msg : "");
+        int pos = __blink_other_panic_count;
+        while (pos > 0 && __blink_other_panic_ns[pos - 1] > ns) pos--;
+        for (int i = __blink_other_panic_count; i > pos; i--) {
+            memcpy(__blink_other_panics[i], __blink_other_panics[i - 1], BLINK_OTHER_PANIC_MSG_SIZE);
+            __blink_other_panic_ns[i] = __blink_other_panic_ns[i - 1];
+        }
+        snprintf(__blink_other_panics[pos], BLINK_OTHER_PANIC_MSG_SIZE, "%s", msg ? msg : "");
+        __blink_other_panic_ns[pos] = ns;
     }
     __blink_other_panic_count++;
 }
+BLINK_RT_FN void __blink_other_panic_push(const char* msg) { __blink_other_panic_push_at(msg, 0); }
 #endif
 
 /* Shared panic dispatch. If a cleanup thunk is currently draining (E0824): the
@@ -391,22 +444,51 @@ BLINK_RT_FN void __blink_other_panic_push(const char* msg) {
  * runner registered it to record the failure and longjmp back to its per-test
  * frame so an uncaught panic fails one test instead of killing the whole binary.
  * If none of those: the panic is uncaught, so report it and exit 101 (spec §2.20). */
+#define BLINK_TASK_OUTCOME_SKIP 1
+#define BLINK_TASK_OUTCOME_ASSERT 2
+BLINK_RT_FN void* __blink_test_task_take_outcome(void);
+BLINK_RT_FN void* __blink_test_task_take_drain_failure(void);
+BLINK_RT_FN void* __blink_test_task_skip_outcome(void);
+BLINK_RT_FN int __blink_test_task_outcome_kind(void* o);
+BLINK_RT_FN const char* __blink_test_task_outcome_text(void* o);
+BLINK_RT_FN void __blink_test_task_outcome_free(void* o);
+BLINK_RT_FN void __blink_test_task_outcome_raise(void* o, const char* cause);
+BLINK_RT_FN void __blink_test_note_fail_time(void);
+BLINK_RT_FN void __blink_test_hint_fail_time(int64_t ns);
+BLINK_RT_FN int64_t __blink_test_fail_time_ns(void);
+BLINK_RT_FN int __blink_test_swap_inflight(const char* first, void* outcome, int64_t first_ns);
+BLINK_RT_FN void blink_scopes_abandon(const char* msg);
+BLINK_RT_FN const char* blink_scopes_abandon_first(const char* msg, void** outcome, int64_t* first_ns, void* limit);
+BLINK_RT_FN void* blink_scopes_mark(void);
 BLINK_RT_FN void __blink_panic_dispatch(const char* msg);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN void blink_scopes_abandon(const char* msg);
 BLINK_RT_FN void __blink_panic_dispatch(const char* msg) {
     if (__builtin_expect(__blink_in_cleanup_drain, 0)) {
         __blink_cleanup_warn_push(msg);
         longjmp(__blink_cleanup_thunk_jmp, 1);
     }
+    __blink_test_note_fail_time();
     if (__builtin_expect(__blink_panic_armed, 0)) {
         snprintf(__blink_panic_msg, BLINK_PANIC_MSG_SIZE, "%s", msg ? msg : "");
         __blink_cleanup_run_to(__blink_panic_cleanup_mark);
         longjmp(__blink_panic_jmp, 1);
     }
     if (__builtin_expect(__blink_panic_test_hook != NULL, 0)) {
+        void* earlier = NULL;
+        int64_t first_ns = 0;
+        const char* first = blink_scopes_abandon_first(msg, &earlier, &first_ns, NULL);
+        if (first) {
+            if (earlier) __blink_test_task_outcome_raise(earlier, first);
+            msg = first;
+        }
         __blink_panic_test_hook(msg);   /* records failure + longjmps; never returns */
     }
     fprintf(stderr, "%s\n", msg ? msg : "panic");
+    if (__blink_task_site_file != NULL) {
+        fprintf(stderr, "  in the task spawned at %s:%lld:%lld\n", __blink_task_site_file,
+                (long long)__blink_task_site_line, (long long)__blink_task_site_col);
+    }
     exit(101);
 }
 #endif

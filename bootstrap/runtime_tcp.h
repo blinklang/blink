@@ -5,6 +5,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <netdb.h>
+#include <poll.h>
 
 /* TcpSocket, TcpListener and the std.net Unix sockets hold a pointer to one of these boxes,
  * never the bare fd. Close takes the fd out and leaves the GC-owned box alive, so every copy
@@ -111,6 +112,54 @@ BLINK_RT_FN void blink_socket_nosigpipe(int fd) {
    raise SIGPIPE and end the process. Returns 0 when all len bytes went out. */
 BLINK_RT_FN int blink_tcp_send_all(int64_t fd, const char* data, int64_t len);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
+
+/* The receive timeout of fd in ms, or -1 for none. */
+BLINK_UNUSED static int blink_sock_rcv_timeout_ms(int fd) {
+    struct timeval tv;
+    socklen_t tl = sizeof(tv);
+    if (getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, &tl) == 0 && (tv.tv_sec || tv.tv_usec)) {
+        return (int)(tv.tv_sec * 1000 + (tv.tv_usec + 999) / 1000);
+    }
+    return -1;
+}
+
+/* recv(2) that a stop of the scope can end while nothing has arrived. It always polls first, so a
+   signal never ends a receive timeout early. It polls in slices, then reads with MSG_DONTWAIT: a task that lost the
+   bytes to another reader goes back to the wait and never blocks in recv, where no stop reaches
+   it. The receive timeout counts once, across the waits. A stop sets *stopped and returns -1; the
+   timeout returns -1 with EAGAIN, as the blocking recv does. Once bytes are taken the caller does
+   not check the stop again, so no byte is taken and then dropped: such a read passes a NULL
+   `stopped` and its poll ignores the stop. */
+BLINK_UNUSED static ssize_t blink_sock_recv(int fd, void* buf, size_t n, int flags, int* stopped) {
+    if (n == 0) return 0;
+    int64_t limit = blink_sock_rcv_timeout_ms(fd);
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (;;) {
+        int64_t left = -1;
+        if (limit >= 0) {
+            struct timespec t1;
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            int64_t spent = blink_elapsed_ms(&t0, &t1);
+            left = limit - spent;
+            if (left < 0) left = 0;
+        }
+        struct pollfd p;
+        p.fd = fd;
+        p.events = POLLIN;
+        p.revents = 0;
+        int rc = stopped ? blink_stoppable_poll(&p, 1, (int)left)
+                         : poll(&p, 1, (int)left);
+        if (rc == -2) { *stopped = 1; return -1; }
+        if (rc == 0 && left == 0 && limit >= 0) { errno = EAGAIN; return -1; }
+        if (rc > 0) {
+            ssize_t r = recv(fd, buf, n, flags | MSG_DONTWAIT);
+            if (r >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) return r;
+        } else if (rc < 0 && errno != EINTR) {
+            return -1;
+        }
+    }
+}
 BLINK_UNUSED static int blink_tcp_send_all_blocking(int64_t fd, const char* data, int64_t len) {
 #ifdef MSG_NOSIGNAL
     int flags = MSG_NOSIGNAL;
@@ -169,6 +218,11 @@ BLINK_UNUSED static int64_t blink_tcp_listen_blocking(const char* host, int64_t 
         close(fd);
         return -1;
     }
+    int lfl = fcntl(fd, F_GETFL);
+    if (lfl < 0 || fcntl(fd, F_SETFL, lfl | O_NONBLOCK) < 0) {
+        close(fd);
+        return -1;
+    }
     return (int64_t)fd;
 }
 
@@ -182,26 +236,49 @@ BLINK_RT_FN int64_t blink_tcp_listen(const char* host, int64_t port) {
 
 BLINK_RT_FN int64_t blink_tcp_accept(int64_t listen_fd);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_UNUSED static int64_t blink_tcp_accept_blocking(int64_t listen_fd) {
-    int client = accept((int)listen_fd, NULL, NULL);
-    if (client >= 0) blink_socket_nosigpipe(client);
-    return (int64_t)client;
+BLINK_UNUSED static int64_t blink_tcp_accept_blocking(int64_t listen_fd, int* stopped) {
+    for (;;) {
+        struct pollfd p;
+        p.fd = (int)listen_fd;
+        p.events = POLLIN;
+        p.revents = 0;
+        int rc = blink_stoppable_poll(&p, 1, -1);
+        if (rc == -2) { *stopped = 1; return -1; }
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        /* The listener never blocks: a second task that woke for the same client goes back to the
+           wait, where a stop reaches it. The client fd blocks, whatever the listener is. */
+        int client = accept((int)listen_fd, NULL, NULL);
+        if (client < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED) continue;
+            return -1;
+        }
+        int fl = fcntl(client, F_GETFL);
+        if (fl >= 0 && (fl & O_NONBLOCK)) fcntl(client, F_SETFL, fl & ~O_NONBLOCK);
+        blink_socket_nosigpipe(client);
+        return (int64_t)client;
+    }
 }
 
 BLINK_RT_FN int64_t blink_tcp_accept(int64_t listen_fd) {
     int w = blink_foreign_wait_enter();
-    int64_t r = blink_tcp_accept_blocking(listen_fd);
+    int stopped = 0;
+    int64_t r = blink_tcp_accept_blocking(listen_fd, &stopped);
     blink_foreign_wait_exit(w);
+    if (stopped) blink_stop_unwind();
     return r;
 }
 #endif
 
 BLINK_RT_FN const char* blink_tcp_read(int64_t fd, int64_t max_bytes);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_UNUSED static const char* blink_tcp_read_blocking(int64_t fd, int64_t max_bytes) {
+BLINK_UNUSED static const char* blink_tcp_read_blocking(int64_t fd, int64_t max_bytes, int* stopped) {
     if (max_bytes < 0) max_bytes = 0;
     char* buf = blink_str_alloc(max_bytes);
-    ssize_t n = read((int)fd, buf, (size_t)max_bytes);
+    ssize_t n = blink_sock_recv((int)fd, buf, (size_t)max_bytes, 0, stopped);
+    if (*stopped) return "";
     if (n < 0) n = 0;
     const char* nul = n > 0 ? (const char*)memchr(buf, 0, (size_t)n) : NULL;
     blink_str_shrink(buf, nul ? (int64_t)(nul - buf) : (int64_t)n);
@@ -211,8 +288,10 @@ BLINK_UNUSED static const char* blink_tcp_read_blocking(int64_t fd, int64_t max_
 
 BLINK_RT_FN const char* blink_tcp_read(int64_t fd, int64_t max_bytes) {
     int w = blink_foreign_wait_enter();
-    const char* r = blink_tcp_read_blocking(fd, max_bytes);
+    int stopped = 0;
+    const char* r = blink_tcp_read_blocking(fd, max_bytes, &stopped);
     blink_foreign_wait_exit(w);
+    if (stopped) blink_stop_unwind();
     return r;
 }
 #endif
@@ -230,11 +309,12 @@ BLINK_RT_FN void blink_tcp_write(int64_t fd, const char* data) {
    so the Blink wrapper can distinguish error from EOF (len == 0). */
 BLINK_RT_FN blink_bytes* blink_tcp_read_bytes(int64_t fd, int64_t max_bytes);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_UNUSED static blink_bytes* blink_tcp_read_bytes_blocking(int64_t fd, int64_t max_bytes) {
+BLINK_UNUSED static blink_bytes* blink_tcp_read_bytes_blocking(int64_t fd, int64_t max_bytes, int* stopped) {
     blink_bytes* b = blink_bytes_new();
     if (max_bytes <= 0) return b;
     blinkrt_bytes_reserve(b, max_bytes);
-    ssize_t n = read((int)fd, b->data, (size_t)max_bytes);
+    ssize_t n = blink_sock_recv((int)fd, b->data, (size_t)max_bytes, 0, stopped);
+    if (*stopped) return b;
     if (n < 0) {
         b->len = -1;
     } else {
@@ -245,8 +325,10 @@ BLINK_UNUSED static blink_bytes* blink_tcp_read_bytes_blocking(int64_t fd, int64
 
 BLINK_RT_FN blink_bytes* blink_tcp_read_bytes(int64_t fd, int64_t max_bytes) {
     int w = blink_foreign_wait_enter();
-    blink_bytes* r = blink_tcp_read_bytes_blocking(fd, max_bytes);
+    int stopped = 0;
+    blink_bytes* r = blink_tcp_read_bytes_blocking(fd, max_bytes, &stopped);
     blink_foreign_wait_exit(w);
+    if (stopped) blink_stop_unwind();
     return r;
 }
 #endif
@@ -329,7 +411,7 @@ BLINK_RT_FN void blink_tcp_set_timeout(int64_t fd, int64_t ms) {
 
 BLINK_RT_FN const char* blink_tcp_read_all(int64_t fd);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_UNUSED static const char* blink_tcp_read_all_blocking(int64_t fd) {
+BLINK_UNUSED static const char* blink_tcp_read_all_blocking(int64_t fd, int* stopped) {
     int64_t cap = 4096;
     int64_t len = 0;
     char* buf = (char*)blink_alloc_atomic(cap);
@@ -338,7 +420,10 @@ BLINK_UNUSED static const char* blink_tcp_read_all_blocking(int64_t fd) {
             buf = (char*)blink_realloc(buf, cap, cap * 2);
             cap *= 2;
         }
-        ssize_t n = read((int)fd, buf + len, (size_t)(cap - len - 1));
+        /* Only the wait before the first byte may end on a stop: later bytes are taken already. */
+        ssize_t n = len == 0 ? blink_sock_recv((int)fd, buf, (size_t)(cap - 1), 0, stopped)
+                             : blink_sock_recv((int)fd, buf + len, (size_t)(cap - len - 1), 0, NULL);
+        if (*stopped) return "";
         if (n <= 0) break;
         len += n;
     }
@@ -347,8 +432,10 @@ BLINK_UNUSED static const char* blink_tcp_read_all_blocking(int64_t fd) {
 
 BLINK_RT_FN const char* blink_tcp_read_all(int64_t fd) {
     int w = blink_foreign_wait_enter();
-    const char* r = blink_tcp_read_all_blocking(fd);
+    int stopped = 0;
+    const char* r = blink_tcp_read_all_blocking(fd, &stopped);
     blink_foreign_wait_exit(w);
+    if (stopped) blink_stop_unwind();
     return r;
 }
 #endif

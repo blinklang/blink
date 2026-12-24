@@ -30,9 +30,12 @@ BLINK_ARGON2_RT_FN blink_bytes* blink_pwdrt_argon2id(blink_bytes* pwd, blink_byt
 BLINK_ARGON2_RT_FN blink_bytes* blink_pwdrt_argon2id(blink_bytes* pwd, blink_bytes* salt, int64_t t, int64_t m_kib, int64_t p, int64_t out_len) {
     blink_bytes* r = blink_bytes_new();
     if (out_len < 0) return r;
-    uint8_t* buf = (uint8_t*)malloc((size_t)(out_len > 0 ? out_len : 1));
-    if (buf == NULL) return r;
     int w = blink_foreign_wait_enter();
+    uint8_t* buf = (uint8_t*)malloc((size_t)(out_len > 0 ? out_len : 1));
+    if (buf == NULL) {
+        blink_foreign_wait_exit(w);
+        return r;
+    }
     int64_t rc = blink_argon2id_raw(pwd->data, pwd->len, salt->data, salt->len, t, m_kib, p, buf, out_len);
     blink_foreign_wait_exit(w);
     if (rc == 0) {

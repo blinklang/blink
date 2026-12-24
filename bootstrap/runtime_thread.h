@@ -2,6 +2,7 @@
 #define BLINK_RUNTIME_THREAD_H
 
 #include <pthread.h>
+#include <poll.h>
 #ifdef __linux__
 #include <sched.h>
 #endif
@@ -21,6 +22,10 @@ typedef struct blink_task {
     int framed;
     /* The async.scope that spawned the task, or NULL: a stop of that scope stops the task. */
     struct blink_scope* scope;
+    /* The async.spawn site, for the report of a panic: NULL file when the spawn names none. */
+    const char* site_file;
+    int64_t site_line;
+    int64_t site_col;
 } blink_task;
 BLINK_RT_FN void blink_task_body(struct blink_task* task);
 
@@ -125,6 +130,11 @@ typedef struct {
 typedef struct blink_handle {
     pthread_t thread;
     blink_task* task;
+    /* The spawn site again: `task` is cleared once the task starts, and an await of a stopped
+       task names the site. */
+    const char* site_file;
+    int64_t site_line;
+    int64_t site_col;
     void* result;
     int status;
     /* The panic of a task that was caught: its text, kept by the handle so it outlives the
@@ -217,10 +227,16 @@ typedef struct blink_scope {
     int drained;
     int framed;
     int unwind_at_open;
+    int skip_at_open;
     const char* cause;
+    int64_t cause_ns;
     blink_list* others;
+    blink_list* warnings;
     pthread_mutex_t mu;
     size_t mark;
+    blink_list* tasks;
+    void* outcome;
+    int outcome_kind;
     int saved_armed;
     size_t saved_mark;
     int saved_drain;
@@ -235,11 +251,15 @@ typedef struct blink_scope {
     __thread struct blink_scope* __blink_scope_own = NULL;
     __thread jmp_buf* __blink_task_stop = NULL;
     __thread size_t __blink_task_stop_mark = 0;
+    __thread void** __blink_task_ev_slot = NULL;
+    __thread void* __blink_task_ev_saved = NULL;
   #else
     extern __thread struct blink_scope* __blink_scope_cur;
     extern __thread struct blink_scope* __blink_scope_own;
     extern __thread jmp_buf* __blink_task_stop;
     extern __thread size_t __blink_task_stop_mark;
+    extern __thread void** __blink_task_ev_slot;
+    extern __thread void* __blink_task_ev_saved;
   #endif
 #else
 /* The innermost scope this thread runs in, and the innermost one this thread opened. */
@@ -248,6 +268,11 @@ static __thread struct blink_scope* __blink_scope_own = NULL;
 /* The stop frame of the task this thread runs, when it has one. */
 static __thread jmp_buf* __blink_task_stop = NULL;
 static __thread size_t __blink_task_stop_mark = 0;
+/* The thread's effect-vector pointer (a slot of the emitted program) and the value it had before
+   the task wrapper pointed it at the task's copy. A task that leaves by longjmp skips the
+   wrapper's own restore, so the runtime puts the value back. */
+static __thread void** __blink_task_ev_slot = NULL;
+static __thread void* __blink_task_ev_saved = NULL;
 #endif
 
 static inline int blink_scope_chain_stopped(struct blink_scope* s) {
@@ -510,9 +535,12 @@ BLINK_RT_FN blink_threadpool* blink_threadpool_init(int thread_count) {
 }
 #endif
 
+BLINK_RT_FN void blink_threadpool_submit_task_sited(blink_threadpool* pool, void (*fn)(void*), void* arg, blink_handle* handle,
+                                                    const char* file, int64_t line, int64_t col);
 BLINK_RT_FN void blink_threadpool_submit_task(blink_threadpool* pool, void (*fn)(void*), void* arg, blink_handle* handle);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN void blink_threadpool_submit_task(blink_threadpool* pool, void (*fn)(void*), void* arg, blink_handle* handle) {
+BLINK_RT_FN void blink_threadpool_submit_task_sited(blink_threadpool* pool, void (*fn)(void*), void* arg, blink_handle* handle,
+                                                    const char* file, int64_t line, int64_t col) {
     if (blink_stop_now()) blink_stop_unwind();
     blink_task* task = (blink_task*)blink_alloc_shared(sizeof(blink_task));
     task->fn = fn;
@@ -520,6 +548,14 @@ BLINK_RT_FN void blink_threadpool_submit_task(blink_threadpool* pool, void (*fn)
     task->next = NULL;
     task->handle = handle;
     task->scope = __blink_scope_cur;
+    task->site_file = file;
+    task->site_line = line;
+    task->site_col = col;
+    if (handle) {
+        handle->site_file = file;
+        handle->site_line = line;
+        handle->site_col = col;
+    }
     task->framed = __blink_scope_cur ? __blink_scope_cur->framed
                                      : (__blink_panic_armed > 0 || __blink_panic_test_hook != NULL || __blink_task_framed);
     pthread_mutex_lock(&pool->mutex);
@@ -537,6 +573,11 @@ BLINK_RT_FN void blink_threadpool_submit_task(blink_threadpool* pool, void (*fn)
     pthread_cond_signal(&pool->cond);
     pthread_mutex_unlock(&pool->mutex);
     if (!grown) blink_threadpool_grow_failed(n);
+}
+
+/* The entry a compiler built before spawn sites emits: the report names no site for it. */
+BLINK_RT_FN void blink_threadpool_submit_task(blink_threadpool* pool, void (*fn)(void*), void* arg, blink_handle* handle) {
+    blink_threadpool_submit_task_sited(pool, fn, arg, handle, NULL, 0, 0);
 }
 #endif
 
@@ -890,10 +931,18 @@ BLINK_RT_FN void blink_wait_exit(int entered) {
    call made under another foreign wait of the same thread. */
 BLINK_RT_FN int blink_foreign_wait_enter(void);
 BLINK_RT_FN void blink_foreign_wait_exit(int entered);
+
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN int blink_foreign_wait_enter(void) {
+BLINK_RT_FN void blink_stop_point(void) {
+    if (!__blink_in_foreign && blink_stop_now()) blink_stop_unwind();
+}
+
+/* The enter of a call that holds a resource its caller frees: no stop here, so the unwind cannot
+   skip the free. The call makes its own stop point before it takes the resource. */
+BLINK_RT_FN int blink_foreign_wait_enter_held(void) {
     blink_threadpool* pool = __blink_pool;
-    if (!pool || !__blink_holds_slot || __blink_in_foreign) return 0;
+    if (__blink_in_foreign) return 0;
+    if (!pool || !__blink_holds_slot) return 0;
     pthread_mutex_lock(&pool->mutex);
     blink_slot_give_locked(pool);
     pool->foreign_waiting++;
@@ -935,6 +984,12 @@ BLINK_RT_FN int blink_foreign_wait_enter(void) {
     return 1;
 }
 
+BLINK_RT_FN int blink_foreign_wait_enter(void) {
+    /* No resource is held at this point, so a stop here loses nothing. */
+    if (!__blink_in_foreign && blink_stop_now()) blink_stop_unwind();
+    return blink_foreign_wait_enter_held();
+}
+
 BLINK_RT_FN void blink_foreign_wait_exit(int entered) {
     if (!entered) return;
     blink_threadpool* pool = __blink_pool;
@@ -945,6 +1000,39 @@ BLINK_RT_FN void blink_foreign_wait_exit(int entered) {
     pthread_cond_broadcast(&pool->foreign_cond);
     blink_slot_take_locked(pool);
     pthread_mutex_unlock(&pool->mutex);
+}
+
+/* A wait on a socket ends early on a stop only while nothing has arrived: the poll reports
+   a ready fd first, and the stop is read only after a slice with nothing ready. The caller
+   takes the connection or the bytes after a ready answer and never checks the stop then. */
+BLINK_RT_FN int blink_scope_active(void) {
+    return __blink_scope_cur != NULL && !__blink_cleanup_inert;
+}
+
+/* poll(2) that answers -2 when the scope of this thread stopped and no fd is ready. */
+BLINK_RT_FN int blink_stoppable_poll(struct pollfd* fds, unsigned long n, int timeout_ms) {
+    /* One deadline for the call: a signal (the GC stops threads with one) ends a poll early, and
+       the time it took is counted from the clock, not from the slice that was asked for. */
+    int active = blink_scope_active();
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (;;) {
+        int64_t left = -1;
+        if (timeout_ms >= 0) {
+            struct timespec t1;
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            int64_t spent = blink_elapsed_ms(&t0, &t1);
+            left = timeout_ms - spent;
+            if (left < 0) left = 0;
+        }
+        int slice = (int)left;
+        if (active && (left < 0 || left > BLINK_STOP_SLICE_MS)) slice = BLINK_STOP_SLICE_MS;
+        int rc = poll(fds, (nfds_t)n, slice);
+        if (rc > 0) return rc;
+        if (rc < 0 && errno != EINTR) return -1;
+        if (active && blink_stop_now()) return -2;
+        if (timeout_ms >= 0 && rc == 0 && slice == left) return 0;
+    }
 }
 #endif
 
@@ -960,6 +1048,9 @@ BLINK_RT_FN blink_handle* blink_handle_new(void) {
     blink_handle* h = (blink_handle*)blink_alloc_shared(sizeof(blink_handle));
     memset(&h->thread, 0, sizeof(pthread_t));
     h->task = NULL;
+    h->site_file = NULL;
+    h->site_line = 0;
+    h->site_col = 0;
     h->result = NULL;
     h->status = BLINK_HANDLE_RUNNING;
     h->panic = NULL;
@@ -967,6 +1058,14 @@ BLINK_RT_FN blink_handle* blink_handle_new(void) {
     pthread_mutex_init(&h->mutex, NULL);
     pthread_cond_init(&h->cond, NULL);
     return h;
+}
+#endif
+
+BLINK_RT_FN void blink_task_ev_note(void** slot, void* saved);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN void blink_task_ev_note(void** slot, void* saved) {
+    __blink_task_ev_slot = slot;
+    __blink_task_ev_saved = saved;
 }
 #endif
 
@@ -1012,19 +1111,48 @@ BLINK_RT_FN void blink_handle_set_stopped(blink_handle* h, const char* cause) {
 /* Stops the scope: the first cause given is the one the opener raises. Every wait that holds a
    thread under the scope ends. The flag is set before the wake and each waiter tests it under the
    mutex of its object before it sleeps, so no wake is lost. */
-static void blink_scope_stop(blink_scope* s, const char* msg) {
+static int64_t blink_mono_ns(void) { return __blink_now_ns(); }
+
+/* A panic of a scope that is not its first outcome, with the time it began. */
+typedef struct blink_other { int64_t ns; const char* text; } blink_other;
+
+static void blink_scope_push_other(blink_scope* s, const char* text, int64_t ns) {
+    blink_other* o = (blink_other*)blink_alloc((int64_t)sizeof(blink_other));
+    o->ns = ns;
+    o->text = text;
+    if (!s->others) s->others = blink_list_new();
+    blink_list_push(s->others, o);
+}
+
+/* `ns` is when the failure began (0 is now). The failure that began first is the cause the
+   opener raises; a later one is another panic of the scope. */
+static void blink_scope_stop_outcome_at(blink_scope* s, const char* msg, void* outcome, int64_t ns) {
     pthread_mutex_lock(&s->mu);
+    int kind = outcome ? __blink_test_task_outcome_kind(outcome) : BLINK_TASK_OUTCOME_ASSERT;
     if (msg) {
         size_t n = strlen(msg) + 1;
         char* copy = (char*)blink_alloc_atomic((int64_t)n);
         memcpy(copy, msg, n);
-        if (!s->cause) {
+        if (ns == 0) ns = blink_mono_ns();
+        int replaces = !s->cause
+            || (s->outcome_kind == BLINK_TASK_OUTCOME_SKIP && kind == BLINK_TASK_OUTCOME_ASSERT)
+            || (s->outcome_kind != BLINK_TASK_OUTCOME_SKIP && kind != BLINK_TASK_OUTCOME_SKIP && ns < s->cause_ns);
+        if (replaces) {
+            /* A failure wins over a skip(), and the reason of the skip is dropped with it. */
+            if (s->cause && s->outcome_kind != BLINK_TASK_OUTCOME_SKIP) blink_scope_push_other(s, s->cause, s->cause_ns);
+            if (s->outcome) __blink_test_task_outcome_free(s->outcome);
             s->cause = copy;
+            s->cause_ns = ns;
+            s->outcome = outcome;
+            s->outcome_kind = kind;
+            outcome = NULL;
+        } else if (kind == BLINK_TASK_OUTCOME_SKIP) {
+            /* A skip() has no record and no entry in the other panics. */
         } else {
-            if (!s->others) s->others = blink_list_new();
-            blink_list_push(s->others, copy);
+            blink_scope_push_other(s, copy, ns);
         }
     }
+    if (outcome) __blink_test_task_outcome_free(outcome);
     __atomic_store_n(&s->stop, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&s->mu);
     blink_threadpool* pool = __blink_pool;
@@ -1055,22 +1183,68 @@ static void blink_scope_stop(blink_scope* s, const char* msg) {
     }
 }
 
+static void blink_scope_stop_outcome(blink_scope* s, const char* msg, void* outcome) {
+    blink_scope_stop_outcome_at(s, msg, outcome, 0);
+}
+
+static void blink_scope_stop(blink_scope* s, const char* msg) {
+    blink_scope_stop_outcome(s, msg, NULL);
+}
+
+/* A task that a stop ended failed in a cleanup. When only a skip() stopped the scope so far, the
+   failure is the outcome instead (a failure in a cleanup wins over a skip); after a failure it
+   stays a cleanup warning of the task. */
+static void blink_scope_cleanup_failure(blink_scope* s, const char* msg, void* outcome) {
+    pthread_mutex_lock(&s->mu);
+    int over_skip = s->cause != NULL && s->outcome_kind == BLINK_TASK_OUTCOME_SKIP;
+    pthread_mutex_unlock(&s->mu);
+    if (over_skip) blink_scope_stop_outcome(s, msg, outcome);
+    else if (outcome) __blink_test_task_outcome_free(outcome);
+}
+
 /* A panic that is not the first outcome of the scope: kept for the thread that raises the first. */
-static void blink_scope_add_other(blink_scope* s, const char* msg) {
+static void blink_scope_add_other(blink_scope* s, const char* msg, int64_t ns) {
     size_t n = strlen(msg) + 1;
     char* copy = (char*)blink_alloc_atomic((int64_t)n);
     memcpy(copy, msg, n);
     pthread_mutex_lock(&s->mu);
-    if (!s->others) s->others = blink_list_new();
-    blink_list_push(s->others, copy);
+    blink_scope_push_other(s, copy, ns);
     pthread_mutex_unlock(&s->mu);
+}
+
+/* Cleanup panics of a task thread belong to the test that opened the scope: the thread keeps
+   no record of them, and the scope hands them to the thread that closes it. */
+static void blink_scope_add_warning(blink_scope* s, const char* msg) {
+    size_t n = strlen(msg) + 1;
+    char* copy = (char*)blink_alloc_atomic((int64_t)n);
+    memcpy(copy, msg, n);
+    pthread_mutex_lock(&s->mu);
+    if (!s->warnings) s->warnings = blink_list_new();
+    blink_list_push(s->warnings, copy);
+    pthread_mutex_unlock(&s->mu);
+}
+
+/* What a cleanup assertion of a stopped task failed becomes the outcome of the scope when only a skip() has
+   stopped it so far. A cleanup panic stays a warning of the task and the skip stays. Runs before the handle of the task ends, so no joiner sees the scope first. */
+static void blink_task_cleanup_failure(blink_scope* scope, int how, int warnings_before) {
+    void* drain_failure = __blink_test_task_take_drain_failure();
+    if (scope && __blink_cleanup_warning_count > warnings_before) {
+        int shown = __blink_cleanup_warning_count < BLINK_CLEANUP_WARN_MAX ? __blink_cleanup_warning_count : BLINK_CLEANUP_WARN_MAX;
+        for (int i = warnings_before; i < shown; i++) blink_scope_add_warning(scope, __blink_cleanup_warnings[i]);
+        __blink_cleanup_warning_count = warnings_before;
+    }
+    int stopped = how == 2 || how == 3;
+    if (scope && stopped && drain_failure) {
+        blink_scope_cleanup_failure(scope, __blink_test_task_outcome_text(drain_failure), drain_failure);
+    } else if (drain_failure) {
+        __blink_test_task_outcome_free(drain_failure);
+    }
 }
 
 /* Runs a queued task under a catch frame when it has one, as a pool thread does. The frame
    is this thread's own: the task's cleanups run at ok=false before the panic lands here. A
    task of a scope has a stop frame too, and never starts once its scope has stopped. */
-BLINK_RT_FN void blink_task_body(blink_task* task);
-BLINK_RT_FN void blink_task_body(blink_task* task) {
+static void blink_task_body_run(blink_task* task) {
     blink_scope* scope = task->scope;
     if (!task->framed && !scope) {
         task->fn(task->arg);
@@ -1101,19 +1275,53 @@ BLINK_RT_FN void blink_task_body(blink_task* task) {
     __blink_panic_frame_enter(&frame);
     jmp_buf stop;
     volatile int how = 0;
+    void* volatile outcome = NULL;
+    volatile int returned = 0;
     __blink_task_stop = &stop;
     __blink_task_stop_mark = __blink_panic_cleanup_top;
     char panic_text[BLINK_PANIC_MSG_SIZE];
+    /* A task that runs inline shares the joiner's thread; the joiner's other panics wait here. */
+    const int joiner_other_count = __blink_other_panic_count;
+    char (*joiner_others)[BLINK_OTHER_PANIC_MSG_SIZE] = NULL;
+    int64_t* joiner_other_ns = NULL;
+    if (joiner_other_count > 0) {
+        int kept = joiner_other_count < BLINK_OTHER_PANIC_MAX ? joiner_other_count : BLINK_OTHER_PANIC_MAX;
+        joiner_others = malloc(sizeof(__blink_other_panics[0]) * (size_t)kept);
+        joiner_other_ns = malloc(sizeof(int64_t) * (size_t)kept);
+        memcpy(joiner_others, __blink_other_panics, sizeof(__blink_other_panics[0]) * (size_t)kept);
+        memcpy(joiner_other_ns, __blink_other_panic_ns, sizeof(int64_t) * (size_t)kept);
+    }
     __blink_other_panic_count = 0;
+    const int warnings_before = __blink_cleanup_warning_count;
+    __blink_test_task_outcome_free(__blink_test_task_take_drain_failure());
     if (setjmp(__blink_panic_jmp) == 0) {
-        if (setjmp(stop) == 0) {
+        switch (setjmp(stop)) {
+        case 0:
             task->fn(task->arg);
-        } else {
+            returned = 1;
+            outcome = __blink_test_task_skip_outcome();
+            break;
+        case 2:
+            /* A failed assertion, or an outcome that a scope of this task raised. */
+            outcome = __blink_test_task_take_outcome();
+            snprintf(panic_text, sizeof(panic_text), "%s", __blink_test_task_outcome_text(outcome));
+            how = __blink_test_task_outcome_kind(outcome) == BLINK_TASK_OUTCOME_SKIP ? 3 : 1;
+            break;
+        default:
             how = 2;
+            break;
         }
     } else {
         how = 1;
         memcpy(panic_text, __blink_panic_msg, BLINK_PANIC_MSG_SIZE);
+        /* After skip() only cleanups run, so a panic now is a cleanup fault: the skip stays the
+           result and the panic is a warning. */
+        outcome = __blink_test_task_skip_outcome();
+        if (outcome) {
+            __blink_cleanup_warn_push(panic_text);
+            how = 3;
+            snprintf(panic_text, sizeof(panic_text), "%s", __blink_test_task_outcome_text(outcome));
+        }
     }
     __blink_panic_frame_leave(&frame);
     __blink_task_framed = outer_framed;
@@ -1123,15 +1331,77 @@ BLINK_RT_FN void blink_task_body(blink_task* task) {
     __blink_task_stop_mark = outer_stop_mark;
     if (scope && __blink_other_panic_count > 0) {
         int shown = __blink_other_panic_count < BLINK_OTHER_PANIC_MAX ? __blink_other_panic_count : BLINK_OTHER_PANIC_MAX;
-        for (int i = 0; i < shown; i++) blink_scope_add_other(scope, __blink_other_panics[i]);
+        for (int i = 0; i < shown; i++) blink_scope_add_other(scope, __blink_other_panics[i], __blink_other_panic_ns[i]);
     }
     __blink_other_panic_count = 0;
-    if (how == 1) {
-        if (scope) blink_scope_stop(scope, panic_text);
-        if (task->handle) blink_handle_set_panic(task->handle, panic_text);
-    } else if (how == 2 && task->handle) {
-        blink_handle_set_stopped(task->handle, blink_scope_chain_cause(scope));
+    if (joiner_others) {
+        int kept = joiner_other_count < BLINK_OTHER_PANIC_MAX ? joiner_other_count : BLINK_OTHER_PANIC_MAX;
+        memcpy(__blink_other_panics, joiner_others, sizeof(__blink_other_panics[0]) * (size_t)kept);
+        memcpy(__blink_other_panic_ns, joiner_other_ns, sizeof(int64_t) * (size_t)kept);
+        __blink_other_panic_count = joiner_other_count;
+        free(joiner_others);
+        free(joiner_other_ns);
     }
+    if (how == 0 && outcome != NULL) how = 3;
+    if (how == 3) {
+        if (scope) {
+            blink_scope_stop_outcome(scope, __blink_test_task_outcome_text(outcome), outcome);
+            blink_task_cleanup_failure(scope, how, warnings_before);
+            if (task->handle && !returned) blink_handle_set_stopped(task->handle, blink_scope_chain_cause(scope));
+        } else {
+            /* No scope takes the skip. A task that has not returned ends its handle here, so an
+               await on it wakes. */
+            if (task->handle && !returned) {
+                const char* text = __blink_test_task_outcome_text(outcome);
+                size_t n = strlen(text) + 1;
+                char* copy = (char*)blink_alloc_atomic((int64_t)n);
+                memcpy(copy, text, n);
+                blink_handle_set_stopped(task->handle, copy);
+            }
+            __blink_test_task_outcome_free(outcome);
+            blink_task_cleanup_failure(NULL, how, warnings_before);
+        }
+    } else if (how == 1) {
+        blink_task_cleanup_failure(scope, how, warnings_before);
+        if (scope) blink_scope_stop_outcome(scope, panic_text, outcome);
+        else if (outcome) __blink_test_task_outcome_free(outcome);
+        if (task->handle) blink_handle_set_panic(task->handle, panic_text);
+    } else if (how == 2) {
+        blink_task_cleanup_failure(scope, how, warnings_before);
+        if (task->handle) blink_handle_set_stopped(task->handle, blink_scope_chain_cause(scope));
+    }
+}
+
+/* The site is thread state, so the default report of a panic that ends the process can name it. An
+   inline run on an awaiter puts the awaiter's own site back when the task ends. */
+BLINK_RT_FN void blink_task_body(blink_task* task);
+BLINK_RT_FN void blink_task_body(blink_task* task) {
+    const char* outer_file = __blink_task_site_file;
+    int64_t outer_line = __blink_task_site_line;
+    int64_t outer_col = __blink_task_site_col;
+    __blink_task_site_file = task->site_file;
+    __blink_task_site_line = task->site_line;
+    __blink_task_site_col = task->site_col;
+    /* A task body is no cleanup: a task that runs inline under the join of a scope exit starts
+       with its own stop state, and the joiner's comes back on every way out. */
+    int outer_inert = __blink_cleanup_inert;
+    __blink_cleanup_inert = 0;
+    blink_skip_state outer_skip;
+    __blink_test_skip_save(&outer_skip);
+    __blink_test_task_state_reset();
+    void** outer_ev_slot = __blink_task_ev_slot;
+    void* outer_ev_saved = __blink_task_ev_saved;
+    __blink_task_ev_slot = NULL;
+    blink_task_body_run(task);
+    if (__blink_task_ev_slot) *__blink_task_ev_slot = __blink_task_ev_saved;
+    __blink_task_ev_slot = outer_ev_slot;
+    __blink_task_ev_saved = outer_ev_saved;
+    __blink_test_task_state_reset();
+    __blink_test_skip_restore(&outer_skip);
+    __blink_cleanup_inert = outer_inert;
+    __blink_task_site_file = outer_file;
+    __blink_task_site_line = outer_line;
+    __blink_task_site_col = outer_col;
 }
 #endif
 
@@ -1211,10 +1481,18 @@ BLINK_RT_FN void* blink_handle_join_op(blink_handle* h, const char* op, const ch
 /* An await of a task its scope stopped: the task has no value and its scope ended by a panic. */
 static void blink_await_stopped_panic(blink_handle* h) {
     const char* cause = h->panic ? h->panic : "a panic";
-    const char* prefix = "await on a stopped task; its scope ended by a panic: ";
-    size_t n = strlen(prefix) + strlen(cause) + 1;
+    const char* kind = "panic";
+    if (strncmp(cause, "panic: ", 7) == 0) cause += 7;
+    else if (strncmp(cause, "skip: ", 6) == 0) { kind = "skip"; cause += 6; }
+    const char* file = h->site_file;
+    size_t n = strlen(cause) + (file ? strlen(file) : 0) + 128;
     char* text = (char*)blink_alloc_atomic((int64_t)n);
-    snprintf(text, n, "%s%s", prefix, cause);
+    if (file) {
+        snprintf(text, n, "await on a stopped task (spawned at %s:%lld:%lld); its scope ended by a %s: %s", file,
+                 (long long)h->site_line, (long long)h->site_col, kind, cause);
+    } else {
+        snprintf(text, n, "await on a stopped task; its scope ended by a %s: %s", kind, cause);
+    }
     __blink_panic_dispatch(text);
 }
 #endif
@@ -1338,11 +1616,13 @@ BLINK_RT_FN blink_list* blink_async_scope_open_framed(const char* file, int64_t 
     s->col = col;
     s->framed = __blink_panic_armed > 0 || __blink_panic_test_hook != NULL || __blink_task_framed;
     s->unwind_at_open = __blink_unwinding;
+    s->skip_at_open = __blink_test_skip_state();
     pthread_mutex_init(&s->mu, NULL);
     __blink_scope_cur = s;
     __blink_scope_own = s;
     blink_list* l = blink_list_new();
     blink_list_push(l, s);
+    s->tasks = l;
     return l;
 }
 
@@ -1360,11 +1640,43 @@ BLINK_RT_FN void* blink_async_scope_frame(blink_list* l) {
 }
 
 /* The panics that came after the first one go to the thread that raises the first. */
+static void blink_scope_hand_over_warnings(blink_scope* s) {
+    if (!s->warnings) return;
+    int64_t w = blink_list_len(s->warnings);
+    for (int64_t i = 0; i < w; i++) __blink_cleanup_warn_push((const char*)blink_list_get(s->warnings, i));
+    s->warnings = NULL;
+}
+
 static void blink_scope_hand_over_others(blink_scope* s) {
+    blink_scope_hand_over_warnings(s);
     if (!s->others) return;
     int64_t n = blink_list_len(s->others);
-    for (int64_t i = 0; i < n; i++) __blink_other_panic_push((const char*)blink_list_get(s->others, i));
+    for (int64_t i = 0; i < n; i++) {
+        blink_other* o = (blink_other*)blink_list_get(s->others, i);
+        __blink_other_panic_push_at(o->text, o->ns);
+    }
     s->others = NULL;
+}
+
+/* The scope that holds the stop the chain above `s` sees: the nearest one that stopped. */
+static blink_scope* blink_scope_stopped_above(blink_scope* s) {
+    for (; s; s = s->parent) {
+        if (__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) return s;
+    }
+    return NULL;
+}
+
+/* A scope that cannot raise its failure gives it, with the time it began and its record, to the
+   stopped scope above, which keeps the one that began first. Another failure of `s` goes to the
+   other panics of this thread. */
+static void blink_scope_forward_cause(blink_scope* s, blink_scope* to) {
+    const char* cause = s->cause;
+    void* outcome = s->outcome;
+    s->outcome = NULL;
+    s->cause = NULL;
+    if (cause) blink_scope_stop_outcome_at(to, cause, outcome, s->cause_ns);
+    else if (outcome) __blink_test_task_outcome_free(outcome);
+    blink_scope_hand_over_others(s);
 }
 
 static void blink_scope_join_all(blink_list* l) {
@@ -1380,6 +1692,18 @@ static void blink_scope_join_all(blink_list* l) {
     __blink_cleanup_inert--;
 }
 
+/* The opener of a scope raises what stopped it. A failed assertion or a skip() of a task is the
+   outcome of the test that opened the scope, not a panic. */
+static void blink_scope_raise(blink_scope* s, const char* cause) {
+    void* o = s->outcome;
+    s->outcome = NULL;
+    /* The failure keeps the time it began: an older failure of another scope may still win. */
+    if (cause == s->cause) __blink_test_hint_fail_time(s->cause_ns);
+    if (o != NULL && cause == s->cause) __blink_test_task_outcome_raise(o, cause);
+    else if (o != NULL) __blink_test_task_outcome_free(o);
+    __blink_panic_dispatch(cause);
+}
+
 /* A stop reached the body of the scope: the cleanups of the body have run. The catch state of
    the opener comes back, the scope joins its tasks, and then the scope raises its own cause or
    hands the stop to the scope around it. The body never resumes. */
@@ -1391,8 +1715,8 @@ BLINK_RT_FN void blink_async_scope_stop_landing(blink_list* l) {
     __blink_cleanup_inert = s->saved_inert;
     memcpy(__blink_panic_jmp, s->saved_jmp, sizeof(jmp_buf));
     __blink_scope_cur = s;
-    blink_scope_join_all(l);
     s->drained = 1;
+    blink_scope_join_all(l);
     __blink_scope_cur = s->parent;
     __blink_scope_own = s->own_prev;
     if (!blink_stop_now() && s->cause) {
@@ -1400,12 +1724,96 @@ BLINK_RT_FN void blink_async_scope_stop_landing(blink_list* l) {
         int64_t n = blink_list_len(l);
         for (int64_t i = 1; i < n; i++) ((blink_handle*)blink_list_get(l, i))->observed = 1;
         blink_scope_hand_over_others(s);
-        __blink_panic_dispatch(cause);
+        blink_scope_raise(s, cause);
     }
-    if (s->cause) __blink_other_panic_push(s->cause);
+    const char* held = s->cause;
+    blink_scope* to = (__blink_scope_own || __blink_task_stop) ? blink_scope_stopped_above(s->parent) : NULL;
+    if (to) {
+        /* The scope above raises what began first. */
+        blink_scope_forward_cause(s, to);
+        blink_stop_unwind();
+    }
+    if (s->outcome) { __blink_test_task_outcome_free(s->outcome); s->outcome = NULL; }
     blink_scope_hand_over_others(s);
     blink_stop_unwind();
-    __blink_panic_dispatch(s->cause ? s->cause : "a scope was stopped with no frame to take the stop");
+    __blink_panic_dispatch(held ? held : "a scope was stopped with no frame to take the stop");
+}
+
+/* A panic in a thread that has the test boundary and no armed frame jumps out of the scopes
+   it owns without running their exits. The scopes stop and join their tasks first, so no task
+   runs on into the next test. The cleanups of the body itself stay bypassed, as for any panic
+   that no frame takes. */
+BLINK_RT_FN void blink_scopes_abandon(const char* msg);
+static void blink_scopes_abandon_to(const char* msg, void* limit, blink_scope* keep) {
+    while (__blink_scope_own && (void*)__blink_scope_own != limit) {
+        blink_scope* s = __blink_scope_own;
+        if (!s->drained) {
+            pthread_mutex_lock(&s->mu);
+            int had_failure = s->cause != NULL && s->outcome_kind != BLINK_TASK_OUTCOME_SKIP;
+            pthread_mutex_unlock(&s->mu);
+            /* A stop with `msg` makes it the cause of a scope that had no failure: the caller
+               reports that text itself. */
+            int msg_is_cause = msg != NULL && !had_failure;
+            blink_scope_stop(s, msg);
+            __blink_scope_cur = s;
+            /* Marked before the join: a deadlock panic raised by the join must not bring the
+               same scope back here. */
+            s->drained = 1;
+            blink_scope_join_all(s->tasks);
+            if (s != keep) {
+                pthread_mutex_lock(&s->mu);
+                const char* c = s->cause;
+                void* o = s->outcome;
+                int skip = s->outcome_kind == BLINK_TASK_OUTCOME_SKIP;
+                s->outcome = NULL;
+                pthread_mutex_unlock(&s->mu);
+                if (c && !skip && !msg_is_cause) __blink_other_panic_push_at(c, s->cause_ns);
+                if (o) __blink_test_task_outcome_free(o);
+            }
+            blink_scope_hand_over_others(s);
+        }
+        __blink_scope_cur = s->parent;
+        __blink_scope_own = s->own_prev;
+    }
+}
+BLINK_RT_FN void blink_scopes_abandon(const char* msg) { blink_scopes_abandon_to(msg, NULL, NULL); }
+
+/* The innermost scope this thread has open, to bound a later abandon. */
+BLINK_RT_FN void* blink_scopes_mark(void);
+BLINK_RT_FN void* blink_scopes_mark(void) { return __blink_scope_own; }
+
+/* As blink_scopes_abandon, for a body that ends with a failure of its own (`msg`, may be NULL).
+   Returns the text of a failure that a task handed to a scope before, with its outcome when it
+   was a failed assertion: that earlier failure is the result and `msg` goes to the other panics
+   (spec 4.13, more than one outcome). Returns NULL when no task failed before. */
+BLINK_RT_FN const char* blink_scopes_abandon_first(const char* msg, void** outcome, int64_t* first_ns, void* limit);
+BLINK_RT_FN const char* blink_scopes_abandon_first(const char* msg, void** outcome, int64_t* first_ns, void* limit) {
+    blink_scope* best = NULL;
+    int64_t best_ns = 0;
+    *outcome = NULL;
+    *first_ns = 0;
+    /* The earliest failure in time wins, not the innermost scope's. */
+    for (blink_scope* s = __blink_scope_own; s && (void*)s != limit; s = s->own_prev) {
+        if (s->drained) continue;
+        pthread_mutex_lock(&s->mu);
+        int has = s->cause && s->outcome_kind != BLINK_TASK_OUTCOME_SKIP;
+        int64_t ns = s->cause_ns;
+        pthread_mutex_unlock(&s->mu);
+        int64_t fail_ns = __blink_test_fail_time_ns();
+        if (has && fail_ns != 0 && ns < fail_ns && (!best || ns < best_ns)) { best = s; best_ns = ns; }
+    }
+    const char* first = NULL;
+    if (best) {
+        pthread_mutex_lock(&best->mu);
+        first = best->cause;
+        *outcome = best->outcome;
+        best->outcome = NULL;
+        *first_ns = best->cause_ns;
+        pthread_mutex_unlock(&best->mu);
+    }
+    blink_scopes_abandon_to(first ? NULL : msg, limit, best);
+    if (first && msg) __blink_other_panic_push_at(msg, __blink_test_fail_time_ns());
+    return first;
 }
 
 /* The exit of a scope. After a normal body it joins every task, then raises the first panic of
@@ -1414,28 +1822,58 @@ BLINK_RT_FN void blink_async_scope_stop_landing(blink_list* l) {
 BLINK_RT_FN void blink_async_scope_exit_framed(blink_list* l) {
     blink_scope* s = (blink_scope*)blink_list_get(l, 0);
     if (s->drained) {
+        if (__blink_scope_own == s) {
+            __blink_scope_cur = s->parent;
+            __blink_scope_own = s->own_prev;
+        }
         blink_list_free(l);
         return;
     }
     int unwinding = __blink_unwinding > s->unwind_at_open;
+    /* A skip() that leaves the scope stops its tasks as an unwind does. A scope that a cleanup
+       opens after a skip() is not left by that skip: a stop does not stop a cleanup. The skip is the cause
+       until a task fails while it stops: that failure replaces it and the exit raises it. */
+    void* skip_outcome = (unwinding || s->skip_at_open) ? NULL : __blink_test_skip_pending_outcome();
     if (unwinding) blink_scope_stop(s, NULL);
-    blink_scope_join_all(l);
+    else if (skip_outcome) blink_scope_stop_outcome(s, __blink_test_task_outcome_text(skip_outcome), skip_outcome);
     s->drained = 1;
+    blink_scope_join_all(l);
     __blink_scope_cur = s->parent;
     __blink_scope_own = s->own_prev;
+    if (skip_outcome && s->outcome_kind == BLINK_TASK_OUTCOME_SKIP) {
+        /* The skip of this body is still on its way out, so a skip as the cause raises nothing. */
+        if (s->outcome) { __blink_test_task_outcome_free(s->outcome); s->outcome = NULL; }
+        s->cause = NULL;
+    }
     const char* cause = s->cause;
-    int stopped_above = blink_scope_chain_stopped(s->parent) && !__blink_cleanup_inert;
+    /* A failure of a task that came before this skip, or while it stopped the tasks, wins. */
+    if (skip_outcome && cause) __blink_test_skip_clear();
+    blink_scope* stopped_scope = __blink_cleanup_inert ? NULL : blink_scope_stopped_above(s->parent);
+    int stopped_above = stopped_scope != NULL;
     blink_list_free(l);
+    /* Before a stop above unwinds this thread: the cleanup entries of the tasks must reach it. */
+    blink_scope_hand_over_warnings(s);
     if (unwinding) {
-        if (cause) __blink_other_panic_push(cause);
+        void* eo = s->outcome;
+        s->outcome = NULL;
+        int64_t fail_ns = __blink_test_fail_time_ns();
+        int swapped = 0;
+        if (cause && s->outcome_kind != BLINK_TASK_OUTCOME_SKIP) {
+            if (fail_ns != 0 && s->cause_ns < fail_ns) swapped = __blink_test_swap_inflight(cause, eo, s->cause_ns);
+            if (swapped) eo = NULL;
+            else __blink_other_panic_push_at(cause, s->cause_ns);
+        }
+        if (eo) __blink_test_task_outcome_free(eo);
         blink_scope_hand_over_others(s);
         return;
     }
-    if (stopped_above) blink_stop_unwind();
-    if (cause) {
-        blink_scope_hand_over_others(s);
-        __blink_panic_dispatch(cause);
+    if (stopped_above && (__blink_scope_own || __blink_task_stop)) {
+        /* The scope above raises what began first. */
+        blink_scope_forward_cause(s, stopped_scope);
+        blink_stop_unwind();
     }
+    blink_scope_hand_over_others(s);
+    if (cause) blink_scope_raise(s, cause);
 }
 #endif
 

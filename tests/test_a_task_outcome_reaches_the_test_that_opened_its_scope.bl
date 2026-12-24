@@ -1,0 +1,150 @@
+// A failed assertion or a skip() on a task ends the test that opened the scope as failed or
+// skipped, never as panicked (spec §4.13). The fixture runs under `blink test --json`.
+
+import std.process.{ProcessResult, ChildEnd}
+import compile_test_helpers
+
+fn run_fixture() -> ProcessResult ! Process.Spawn, FS.Write, Env.Read {
+    let tag = "task_outcome_{env.pid()}"
+    let scratch = "{compile_test_helpers.scratch_root()}/_test_{tag}"
+    process.run("sh", ["-c", "rm -rf {scratch}"]).unwrap()
+    process.run("sh", ["-c", "mkdir -p {scratch}"]).unwrap()
+    let fixture = "{scratch}/{tag}.bl"
+    fs.write(fixture, [
+        #"import std.time.{Duration}"#,
+        #"fn boom() -> Int { panic("inner") }"#,
+        #"type Lease { held: Bool }"#,
+        #"impl Closeable for Lease {"#,
+        #"    fn close(self) { assert(!self.held, "lease still held") } }"#,
+        #"type Bad { x: Int }"#,
+        #"impl Closeable for Bad {"#,
+        #"    fn close(self) { panic("close failed") } }"#,
+        #"test "assert" { async.scope { async.spawn(fn() { time.sleep(Duration.ms(30))"#,
+        #"    assert(1 == 2, "m") })"#,
+        #"    time.sleep(Duration.ms(300)) } }"#,
+        #"test "assert_eq" { async.scope { async.spawn(fn() { time.sleep(Duration.ms(30))"#,
+        #"    assert_eq(1, 2) })"#,
+        #"    time.sleep(Duration.ms(300)) } }"#,
+        #"test "assert_ne" { async.scope { async.spawn(fn() { time.sleep(Duration.ms(30))"#,
+        #"    assert_ne(1, 1) })"#,
+        #"    time.sleep(Duration.ms(300)) } }"#,
+        #"test "assert_matches" { async.scope { async.spawn(fn() { time.sleep(Duration.ms(30))"#,
+        #"    assert_matches(Some(1), None) })"#,
+        #"    time.sleep(Duration.ms(300)) } }"#,
+        #"test "skip" { async.scope { async.spawn(fn() { time.sleep(Duration.ms(30))"#,
+        #"    skip("no db") })"#,
+        #"    time.sleep(Duration.ms(300)) } }"#,
+        #"test "mismatch" { async.scope { async.spawn(fn() { time.sleep(Duration.ms(30))"#,
+        #"    assert_panics(matching: "nope") { let _ = boom() } })"#,
+        #"    time.sleep(Duration.ms(300)) } }"#,
+        #"test "assert beats skip" { async.scope {"#,
+        #"    async.spawn(fn() { let mut i = 0"#,
+        #"        while i < 400000000 { i = i + 1 }"#,
+        #"        assert(i == 0, "late") })"#,
+        #"    time.sleep(Duration.ms(50))"#,
+        #"    async.spawn(fn() { skip("early") }) } }"#,
+        #"test "assert in a task inside assert_panics" { async.scope {"#,
+        #"    async.spawn(fn() { time.sleep(Duration.ms(30))"#,
+        #"        assert_panics(matching: "zzz") { assert(false, "own block") } })"#,
+        #"    time.sleep(Duration.ms(300)) } }"#,
+        #"test "assert in a scope inside assert_panics" {"#,
+        #"    assert_panics(matching: "zzz") { async.scope {"#,
+        #"        async.spawn(fn() { assert(false, "outer block") })"#,
+        #"        time.sleep(Duration.ms(300)) } } }"#,
+        #"test "assert in a nested scope of a task" { async.scope {"#,
+        #"    async.spawn(fn() { async.scope {"#,
+        #"        async.spawn(fn() { assert(false, "nested") })"#,
+        #"        time.sleep(Duration.ms(300)) } })"#,
+        #"    time.sleep(Duration.ms(500)) } }"#,
+        #"test "plain panic" { async.scope { async.spawn(fn() { time.sleep(Duration.ms(30))"#,
+        #"    panic("p") })"#,
+        #"    time.sleep(Duration.ms(300)) } }"#,
+        #"test "first failure wins over a failing close" { async.scope { async.spawn(fn() {"#,
+        #"    with Lease { held: true } as _l { assert_eq(1, 2) } })"#,
+        #"    time.sleep(Duration.ms(300)) } }"#,
+        #"test "a failing close in a task that returns" { async.scope { async.spawn(fn() {"#,
+        #"    with Lease { held: true } as _l { let _x = 1 } })"#,
+        #"    time.sleep(Duration.ms(300)) } }"#,
+        #"test "a panic stays the result over a failing close" { async.scope { async.spawn(fn() {"#,
+        #"    with Lease { held: true } as _l { panic("boom") } })"#,
+        #"    time.sleep(Duration.ms(300)) } }"#,
+        #"test "skip then a panicking close" { async.scope { async.spawn(fn() {"#,
+        #"    with Bad { x: 1 } as _b { skip("early") } })"#,
+        #"    time.sleep(Duration.ms(200)) } }"#,
+        #"test "later clean tasks are not skipped" { async.scope {"#,
+        #"    for _ in 0..24 { async.spawn(fn() { time.sleep(Duration.ms(5)) }) }"#,
+        #"    time.sleep(Duration.ms(300)) } }"#,
+        #"test "body skip, stopped task close fails" { async.scope {"#,
+        #"    async.spawn(fn() { with Lease { held: true } as _l { time.sleep(Duration.seconds(10)) } })"#,
+        #"    time.sleep(Duration.ms(30))"#,
+        #"    skip("no database") } }"#,
+        #"test "body skip, stopped task close is clean" { async.scope {"#,
+        #"    async.spawn(fn() { time.sleep(Duration.seconds(10)) })"#,
+        #"    time.sleep(Duration.ms(30))"#,
+        #"    skip("no database") } }"#,
+        #"test "body skip after a task asserted" { async.scope {"#,
+        #"    async.spawn(fn() { assert(false, "first") })"#,
+        #"    time.sleep(Duration.ms(100))"#,
+        #"    skip("late") } }"#,
+        #"test "body skip after a task panicked" { async.scope {"#,
+        #"    async.spawn(fn() { panic("bad row") })"#,
+        #"    let mut i = 0"#,
+        #"    while i < 400000000 { i = i + 1 }"#,
+        #"    skip("no database") } }"#,
+        #"test "body skip, a stopped task close panics" { async.scope {"#,
+        #"    async.spawn(fn() { with Bad { x: 1 } as _b { time.sleep(Duration.seconds(10)) } })"#,
+        #"    time.sleep(Duration.ms(30))"#,
+        #"    skip("no database") } }"#,
+        #"test "nested body skip, stopped task close fails" { async.scope { async.spawn(fn() {"#,
+        #"    async.scope {"#,
+        #"        async.spawn(fn() { with Lease { held: true } as _l { time.sleep(Duration.seconds(10)) } })"#,
+        #"        time.sleep(Duration.ms(30))"#,
+        #"        skip("inner body") } })"#,
+        #"    time.sleep(Duration.ms(400)) } }"#,
+        #"test "await on a scopeless task whose nested scope skips" {"#,
+        #"    let h = async.spawn(fn() { async.scope { async.spawn(fn() { skip("inner") }) } })"#,
+        #"    h.await }"#,
+        #"test "runs after" { assert(true) }"#,
+        #""#,
+    ].join("\n")).unwrap()
+    let r = process.run("build/blink", ["test", "--json", fixture]).unwrap()
+    process.run("sh", ["-c", "rm -rf {scratch} build/{tag} build/{tag}.c"]).unwrap()
+    r
+}
+
+fn has(r: ProcessResult, name: Str, status: Str) -> Bool {
+    r.out.contains("\"name\":\"{name}\",\"status\":\"{status}\"")
+}
+
+test "a failed assertion on a task fails the test that opened the scope, and a skip skips it" {
+    let r = run_fixture()
+    let diag = "{r.end}; captured:\n{r.out}{r.err_out}"
+    for name in ["assert", "assert_eq", "assert_ne", "assert_matches", "mismatch", "assert beats skip",
+                 "assert in a task inside assert_panics", "assert in a scope inside assert_panics",
+                 "assert in a nested scope of a task"] {
+        assert(has(r, name, "failed"), "{name} is not failed; {diag}")
+    }
+    assert(has(r, "a failing close in a task that returns", "failed"), "failing close; {diag}")
+    assert(has(r, "first failure wins over a failing close", "failed"), "first failure; {diag}")
+    assert(r.out.contains("1 != 2"), "the first assertion is not the payload; {diag}")
+    assert(has(r, "a panic stays the result over a failing close", "panicked"), "panic over close; {diag}")
+    assert(has(r, "skip then a panicking close", "skipped"), "panicking close after skip; {diag}")
+    assert(r.out.contains("\"reason\":\"early\""), "the skip reason stays; {diag}")
+    assert(has(r, "body skip, a stopped task close panics", "skipped"), "close panic under a body skip; {diag}")
+    assert(r.out.contains("\"code\":\"E0824\""), "a cleanup panic is an E0824 entry; {diag}")
+    assert(r.out.contains("close failed"), "the E0824 entry names the close panic; {diag}")
+    assert(has(r, "later clean tasks are not skipped", "passed"), "a stale skip reached a later task; {diag}")
+    assert(has(r, "await on a scopeless task whose nested scope skips", "panicked"), "scopeless await; {diag}")
+    assert(r.out.contains("await on a stopped task"), "await text; {diag}")
+    assert(r.out.contains("its scope ended by a skip: inner"), "skip cause text; {diag}")
+    assert(has(r, "body skip, stopped task close fails", "failed"), "body skip over a failing close; {diag}")
+    assert(r.out.contains("lease still held"), "the failing close is not the payload; {diag}")
+    assert(has(r, "body skip, stopped task close is clean", "skipped"), "clean body skip; {diag}")
+    assert(has(r, "body skip after a task asserted", "failed"), "body skip after assert; {diag}")
+    assert(has(r, "body skip after a task panicked", "panicked"), "body skip after panic; {diag}")
+    assert(r.out.contains("bad row"), "the panic is the payload; {diag}")
+    assert(has(r, "nested body skip, stopped task close fails", "failed"), "nested body skip; {diag}")
+    assert(has(r, "skip", "skipped"), "skip is not skipped; {diag}")
+    assert(has(r, "plain panic", "panicked"), "a plain panic is not panicked; {diag}")
+    assert(has(r, "runs after", "passed"), "the next test did not run; {diag}")
+}

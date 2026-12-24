@@ -1,0 +1,152 @@
+// §4.13 What the report says: the default report of a panic in a spawned task names the nearest
+// `async.spawn` site after the panic line. A panic in `main` has no such line. Each row compiles a
+// fixture program and runs it with stderr merged into stdout.
+//
+// A test that runs a body panic in a scope (§4.13 *A frame around*) shares this file: the test
+// boundary is the frame, so the scope stops its tasks and their cleanups run.
+//
+// Fixture basenames must be unique per worker: `build/blink` writes the compiled child binary to
+// `build/<basename>`.
+
+import compile_test_helpers
+import std.process.{ChildEnd}
+
+type Run { out: Str, end: ChildEnd }
+
+fn run_fixture(tag: Str, mode: Str, lines: List[Str]) -> Run ! Process.Spawn, FS.Write, Env.Read {
+    let name = "spawn_site_{tag}_{env.pid()}"
+    let scratch = "{compile_test_helpers.scratch_root()}/_test_spawn_site_{env.pid()}_{tag}"
+    process.run("sh", ["-c", "rm -rf {scratch}"]).unwrap()
+    process.run("sh", ["-c", "mkdir -p {scratch}"]).unwrap()
+    let fixture = "{scratch}/{name}.bl"
+    fs.write(fixture, lines.join("\n")).unwrap()
+    let r = process.run("sh", ["-c", "build/blink {mode} {fixture} 2>&1"]).unwrap()
+    process.run("sh", ["-c", "rm -rf {scratch}"]).unwrap()
+    Run { out: r.out, end: r.end }
+}
+
+fn show(r: Run) -> Str {
+    "end {r.end}:\n{r.out}"
+}
+
+test "the report of a task panic names the spawn site" {
+    let lines = [
+        #"fn main() {"#,
+        #"    async.scope {"#,
+        #"        async.spawn(fn() { panic("bad row") })"#,
+        #"    }"#,
+        #"}"#,
+        #""#,
+    ]
+    let r = run_fixture("plain", "run", lines)
+    assert(r.out.contains("panic: bad row at "), "no panic line; {show(r)}")
+    assert(r.out.contains("in the task spawned at "), "no spawn site; {show(r)}")
+    assert(r.out.contains(".bl:3:9"), "wrong spawn site; {show(r)}")
+}
+
+test "the report names the nearest spawn site of a nested task" {
+    let lines = [
+        #"fn main() {"#,
+        #"    async.scope {"#,
+        #"        async.spawn(fn() {"#,
+        #"            async.scope {"#,
+        #"                async.spawn(fn() { panic("deep row") })"#,
+        #"            }"#,
+        #"        })"#,
+        #"    }"#,
+        #"}"#,
+        #""#,
+    ]
+    let r = run_fixture("nested", "run", lines)
+    assert(r.out.contains("panic: deep row at "), "no panic line; {show(r)}")
+    assert(r.out.contains(".bl:5:17"), "not the nearest spawn site; {show(r)}")
+    assert(!r.out.contains(".bl:3:9"), "the outer spawn site shows; {show(r)}")
+}
+
+test "a task that the awaiter runs names its spawn site" {
+    let lines = [
+        #"fn main() {"#,
+        #"    let h = async.spawn(fn() { panic("late row") })"#,
+        #"    h.await"#,
+        #"}"#,
+        #""#,
+    ]
+    let r = run_fixture("inline", "run", lines)
+    assert(r.out.contains("panic: late row at "), "no panic line; {show(r)}")
+    assert(r.out.contains("in the task spawned at "), "no spawn site; {show(r)}")
+    assert(r.out.contains(".bl:2:13"), "wrong spawn site; {show(r)}")
+}
+
+test "a panic in main has no spawn site line" {
+    let lines = [
+        #"fn main() {"#,
+        #"    async.scope {"#,
+        #"        async.spawn(fn() { 1 })"#,
+        #"    }"#,
+        #"    panic("main row")"#,
+        #"}"#,
+        #""#,
+    ]
+    let r = run_fixture("main", "run", lines)
+    assert(r.out.contains("panic: main row at "), "no panic line; {show(r)}")
+    assert(!r.out.contains("spawned at"), "a spawn site shows; {show(r)}")
+}
+
+test "an await of a stopped task names the spawn site of that task" {
+    let lines = [
+        #"import std.time.{Duration}"#,
+        #""#,
+        #"test "await after a stop" {"#,
+        #"    let mut handles: List[Handle[Int]] = []"#,
+        #"    assert_panics(matching: "bad row") {"#,
+        #"        async.scope {"#,
+        #"            handles.push(async.spawn(fn() {"#,
+        #"                time.sleep(Duration.seconds(10))"#,
+        #"                43"#,
+        #"            }))"#,
+        #"            time.sleep(Duration.ms(20))"#,
+        #"            async.spawn(fn() { panic("bad row") })"#,
+        #"        }"#,
+        #"    }"#,
+        #"    handles.get(0).unwrap().await"#,
+        #"}"#,
+        #""#,
+    ]
+    let r = run_fixture("stopped", "test --verbose", lines)
+    assert(r.out.contains("await on a stopped task (spawned at "), "no spawn site in the await text; {show(r)}")
+    assert(r.out.contains(".bl:7:26)"), "wrong spawn site; {show(r)}")
+    assert(r.out.contains("; its scope ended by a panic: bad row at "), "wrong cause text; {show(r)}")
+    assert(!r.out.contains("a panic: panic: "), "the cause keeps its lead-in; {show(r)}")
+}
+
+test "a panic in the body of a test scope stops its tasks and runs their cleanups" {
+    let lines = [
+        #"import std.time.{Duration}"#,
+        #""#,
+        #"type Lease { id: Int }"#,
+        #""#,
+        #"impl Closeable for Lease {"#,
+        #"    fn close(self) ! IO.Print {"#,
+        #"        io.println("released {self.id}")"#,
+        #"    }"#,
+        #"}"#,
+        #""#,
+        #"test "body row" {"#,
+        #"    async.scope {"#,
+        #"        async.spawn(fn() {"#,
+        #"            with Lease { id: 1 } as _l {"#,
+        #"                time.sleep(Duration.seconds(3))"#,
+        #"                io.println("late")"#,
+        #"            }"#,
+        #"        })"#,
+        #"        time.sleep(Duration.ms(50))"#,
+        #"        panic("body row")"#,
+        #"    }"#,
+        #"}"#,
+        #""#,
+    ]
+    let r = run_fixture("body", "test --verbose", lines)
+    assert(r.out.contains("released 1"), "the cleanup of the stopped task did not run; {show(r)}")
+    assert(!r.out.contains("late"), "the task ran on after the panic; {show(r)}")
+    assert(r.out.contains("panic: body row"), "the panic is not the result; {show(r)}")
+}

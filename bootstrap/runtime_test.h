@@ -100,6 +100,15 @@ BLINK_TEST_STORAGE int __blink_test_case_skip_count;
  * so __attribute__((cleanup)) destructors fire for in-scope `with` blocks. */
 BLINK_TEST_STORAGE int __blink_test_skipped;
 BLINK_TEST_STORAGE char __blink_test_skip_reason[256];
+/* The failed assertion of a task that is on its way to the end of the task, for the scope
+ * that opened it. Set just before the jump and taken at the landing, so it is never stale. */
+BLINK_TEST_STORAGE void* __blink_test_task_pending;
+/* The first failed assertion of a cleanup that a stop runs on a task thread. */
+BLINK_TEST_STORAGE void* __blink_test_task_drain_failure;
+/* When the failure that now unwinds the test began; 0 when none unwinds. */
+BLINK_TEST_STORAGE int64_t __blink_test_fail_ns;
+/* The time a re-raised task failure began, for the failure time of the next dispatch; 0 when none. */
+BLINK_TEST_STORAGE int64_t __blink_test_fail_hint_ns;
 
 /* Units read only these declarations, and one unit holds the bodies, so an -O0 unit does
  * not compile a copy of each one. */
@@ -115,6 +124,7 @@ BLINK_RT_FN void __blink_assert_fail_intro(const char* assertion, const char* in
 BLINK_RT_FN void __blink_test_set_propagate(const char* message, const char* error_type, const char* file, int line, int col);
 BLINK_RT_FN void __blink_test_set_skipped(const char* reason);
 BLINK_RT_FN void __blink_assert_panics_returned(const char* file, int line, int col);
+BLINK_RT_FN void __blink_assert_panics_caught(void);
 BLINK_RT_FN void __blink_assert_panics_mismatch(const char* expected, const char* actual, const char* file, int line, int col);
 BLINK_RT_FN void blink_test_run_case(const char* label, const char* duplicate, blink_closure* body);
 BLINK_RT_FN void blink_test_run(const blink_test_entry* tests, int count, int argc, const char** argv);
@@ -148,6 +158,8 @@ BLINK_UNUSED static void __blink_test_set_user_msg(const char* text) {
     if (text == NULL || text[0] == '\0') return;
     __blink_test_fail_user_msg = __blink_test_malloc_copy(text);
 }
+
+BLINK_UNUSED static void __blink_test_task_assertion_unwind(const char* text);
 
 /* Spec §2.20: an assertion failure panics. Outside a test run there is no
  * per-test frame to longjmp to, so the failure is an uncaught panic. The
@@ -199,12 +211,28 @@ BLINK_UNUSED static void __blink_assert_fail_uncaught(const char* site_file) {
             snprintf(buf + n, cap - n, "\n    message: %s", __blink_test_fail_user_msg);
         }
     }
+    __blink_test_task_assertion_unwind(buf);
     __blink_panic_dispatch(buf);
 }
 
 /* Unwind an assertion failure to the frame __blink_test_jmp points to: the
  * per-test frame or a for_each case frame. */
+/* When the failure that is now unwinding the test began: a task failure that is older is the
+ * result of the test, and this one goes to the other panics. 0 when nothing is unwinding. */
+
+BLINK_RT_FN void __blink_test_hint_fail_time(int64_t ns) { __blink_test_fail_hint_ns = ns; }
+
+BLINK_RT_FN void __blink_test_note_fail_time(void) {
+    int64_t hint = __blink_test_fail_hint_ns;
+    __blink_test_fail_hint_ns = 0;
+    if (__blink_panic_test_hook == NULL || __blink_unwinding || __blink_in_cleanup_drain) return;
+    __blink_test_fail_ns = hint ? hint : __blink_now_ns();
+}
+
+BLINK_RT_FN int64_t __blink_test_fail_time_ns(void) { return __blink_test_fail_ns; }
+
 BLINK_UNUSED static void __blink_test_unwind(void) {
+    __blink_test_note_fail_time();
     __blink_cleanup_run_to(__blink_test_jmp_mark);
     longjmp(__blink_test_jmp, 1);
 }
@@ -392,6 +420,14 @@ BLINK_RT_FN void __blink_test_set_skipped(const char* reason) {
  * with zero new runner code, and longjmp to the per-test runner frame. */
 
 /* E0831 — the block returned normally instead of panicking. */
+/* The block caught a panic. A failure that began before it and is the result of the test ends
+ * the test now. */
+BLINK_RT_FN void __blink_assert_panics_caught(void) {
+    if (__blink_panic_test_hook == NULL || !__blink_test_failed) return;
+    __blink_test_hint_fail_time(__blink_test_fail_ns);
+    __blink_test_unwind();
+}
+
 BLINK_RT_FN void __blink_assert_panics_returned(const char* file, int line, int col) {
     __blink_assert_fail_intro(
         "assert_panics: expected the block to panic, but it returned normally",
@@ -504,6 +540,229 @@ BLINK_UNUSED static void __blink_test_fail_record_restore(blink_test_fail_record
     memcpy(__blink_test_case_label, r->case_label, sizeof(r->case_label));
 }
 
+/* What a task that ends in a failed assertion or a skip() hands to its scope (spec §4.13: a
+ * failed assertion or a skip() that leaves a scope stops the tasks, and the test that opened
+ * the scope takes the outcome, not a panic). */
+typedef struct {
+    int kind;
+    char text[BLINK_PANIC_MSG_SIZE];
+    char reason[sizeof(__blink_test_skip_reason)];
+    blink_test_fail_record rec;
+} blink_task_outcome;
+
+BLINK_UNUSED static void __blink_test_task_outcome_release(blink_task_outcome* o) {
+    if (o == NULL) return;
+    free(o->rec.user_msg);
+    free(o);
+}
+
+BLINK_UNUSED static blink_task_outcome* __blink_test_task_outcome_new(int kind, const char* text) {
+    blink_task_outcome* o = (blink_task_outcome*)calloc(1, sizeof(blink_task_outcome));
+    if (o == NULL) { fprintf(stderr, "blink: out of memory\n"); exit(1); }
+    o->kind = kind;
+    BLINK_COPY_OR_EMPTY(o->text, text);
+    return o;
+}
+
+/* An assertion that fails on a task thread, which has no test frame of its own, leaves the task
+ * at once, as a stop does, and does not enter panic dispatch: an assert_panics block in the task
+ * would take it there. Outside a task body there is no frame to leave and the caller panics. */
+BLINK_UNUSED static void __blink_test_task_assertion_unwind(const char* text) {
+    /* In a cleanup that runs during an unwind the failure is a secondary one: the caller goes to
+       panic dispatch, which keeps it as a cleanup warning. */
+    if (__blink_task_stop == NULL) return;
+    blink_task_outcome* o = __blink_test_task_outcome_new(BLINK_TASK_OUTCOME_ASSERT, text);
+    __blink_test_fail_record_save(&o->rec);
+    __blink_test_failed = 0;
+    if (__blink_in_cleanup_drain) {
+        /* Kept for the task body: it is the outcome only if a skip() alone stopped the scope. */
+        if (__blink_test_task_drain_failure == NULL) __blink_test_task_drain_failure = o;
+        else __blink_test_task_outcome_release(o);
+        return;
+    }
+    __blink_test_task_outcome_release((blink_task_outcome*)__blink_test_task_pending);
+    __blink_test_task_pending = o;
+    __blink_cleanup_run_to(__blink_task_stop_mark);
+    longjmp(*__blink_task_stop, 2);
+}
+
+/* The skip state of a pool thread belongs to one task: a skip that a panic or a stop cut short
+ * must not skip the next task of the thread. A thread that runs a test keeps its own state, so an
+ * inline run on an awaiter changes nothing. */
+BLINK_RT_FN void __blink_test_task_state_reset(void) {
+    if (__blink_panic_test_hook != NULL) return;
+    __blink_test_skipped = 0;
+    __blink_test_skip_reason[0] = '\0';
+}
+
+/* A task that runs inline on a thread keeps the skip of the code it interrupted: that skip is
+ * on its way out of the cleanup that waits for the task. */
+BLINK_RT_FN void __blink_test_skip_save(blink_skip_state* st) {
+    st->skipped = __blink_test_skipped;
+    memcpy(st->reason, __blink_test_skip_reason, sizeof(st->reason));
+}
+
+BLINK_RT_FN void __blink_test_skip_restore(const blink_skip_state* st) {
+    if (__blink_panic_test_hook != NULL) return;
+    __blink_test_skipped = st->skipped;
+    memcpy(__blink_test_skip_reason, st->reason, sizeof(st->reason));
+}
+
+/* The outcome of a skip() of this thread that is on its way out of the enclosing function, with
+ * the skip left in place; NULL when there is none. */
+BLINK_RT_FN void* __blink_test_skip_pending_outcome(void) {
+    if (!__blink_test_skipped) return NULL;
+    char text[BLINK_PANIC_MSG_SIZE];
+    snprintf(text, sizeof(text), "skip: %s", __blink_test_skip_reason);
+    blink_task_outcome* o = __blink_test_task_outcome_new(BLINK_TASK_OUTCOME_SKIP, text);
+    BLINK_COPY_OR_EMPTY(o->reason, __blink_test_skip_reason);
+    return o;
+}
+
+/* Whether a skip() of this thread is on its way out. */
+BLINK_RT_FN int __blink_test_skip_state(void) {
+    return __blink_test_skipped;
+}
+
+/* A failure that replaces the skip of this thread: the runner must report the failure. */
+BLINK_RT_FN void __blink_test_skip_clear(void) {
+    __blink_test_skipped = 0;
+    __blink_test_skip_reason[0] = '\0';
+}
+
+BLINK_RT_FN void* __blink_test_task_take_drain_failure(void) {
+    void* o = __blink_test_task_drain_failure;
+    __blink_test_task_drain_failure = NULL;
+    return o;
+}
+
+BLINK_RT_FN void* __blink_test_task_take_outcome(void) {
+    void* o = __blink_test_task_pending;
+    __blink_test_task_pending = NULL;
+    return o;
+}
+
+/* A task that returned after skip(): the flag is thread state of the task thread, and is read and
+ * cleared here whatever the outcome of the task was. */
+BLINK_RT_FN void* __blink_test_task_skip_outcome(void) {
+    int skipped = __blink_test_skipped;
+    __blink_test_skipped = 0;
+    if (!skipped || __blink_panic_test_hook != NULL) return NULL;
+    char text[BLINK_PANIC_MSG_SIZE];
+    snprintf(text, sizeof(text), "skip: %s", __blink_test_skip_reason);
+    blink_task_outcome* o = __blink_test_task_outcome_new(BLINK_TASK_OUTCOME_SKIP, text);
+    BLINK_COPY_OR_EMPTY(o->reason, __blink_test_skip_reason);
+    __blink_test_skip_reason[0] = '\0';
+    return o;
+}
+
+BLINK_RT_FN int __blink_test_task_outcome_kind(void* o) { return ((blink_task_outcome*)o)->kind; }
+BLINK_RT_FN const char* __blink_test_task_outcome_text(void* o) { return ((blink_task_outcome*)o)->text; }
+BLINK_RT_FN void __blink_test_task_outcome_free(void* o) { __blink_test_task_outcome_release((blink_task_outcome*)o); }
+
+/* The scope of a stopped task ends, and its opener raises the outcome. On the thread of the test
+ * the outcome is the result of the test, and an assert_panics block around the scope does not
+ * see it. On a task thread it goes on to the scope of that task. Returns only where the caller
+ * must raise a panic instead. */
+BLINK_RT_FN void __blink_test_task_outcome_raise(void* p, const char* cause) {
+    blink_task_outcome* o = (blink_task_outcome*)p;
+    if (__blink_panic_test_hook == NULL) {
+        if (__blink_task_stop == NULL || __blink_in_cleanup_drain) { __blink_test_task_outcome_release(o); return; }
+        __blink_test_task_outcome_release((blink_task_outcome*)__blink_test_task_pending);
+        __blink_test_task_pending = o;
+        __blink_cleanup_run_to(__blink_task_stop_mark);
+        longjmp(*__blink_task_stop, 2);
+    }
+    if (__blink_in_cleanup_drain) { __blink_test_task_outcome_release(o); return; }
+    blink_scopes_abandon(cause);
+    if (o->kind == BLINK_TASK_OUTCOME_SKIP) {
+        if (!__blink_test_failed) {
+            __blink_test_skipped = 1;
+            BLINK_COPY_OR_EMPTY(__blink_test_skip_reason, o->reason);
+        }
+    } else if (!__blink_test_failed) {
+        __blink_test_fail_record_restore(&o->rec);
+        __blink_test_failed = 1;
+        /* A failure wins over a skip() that is already on its way out; the reason is dropped. */
+        __blink_test_skipped = 0;
+        __blink_test_skip_reason[0] = '\0';
+    }
+    __blink_test_task_outcome_release(o);
+    __blink_test_unwind();
+}
+
+/* The text of the failure the test holds now, as it reads in the other panics; NULL when none. */
+static char* __blink_test_inflight_text(void) {
+    if (!__blink_test_failed) return NULL;
+    size_t cap = 256 + strlen(__blink_test_fail_msg) + strlen(__blink_test_fail_assertion)
+               + (__blink_test_fail_user_msg ? strlen(__blink_test_fail_user_msg) : 0);
+    char* text = (char*)blink_alloc_atomic((int64_t)cap);
+    if (__blink_test_fail_assertion[0] && __blink_test_fail_user_msg)
+        snprintf(text, cap, "assertion failed: %s: %s", __blink_test_fail_assertion, __blink_test_fail_user_msg);
+    else if (__blink_test_fail_assertion[0])
+        snprintf(text, cap, "assertion failed: %s", __blink_test_fail_assertion);
+    else if (__blink_test_fail_user_msg)
+        snprintf(text, cap, "%s: %s", __blink_test_fail_msg, __blink_test_fail_user_msg);
+    else
+        snprintf(text, cap, "%s", __blink_test_fail_msg);
+    return text;
+}
+
+/* The earlier failure `first` (began at `first_ns`) becomes the failure the test holds, with its
+ * record `outcome` when it was a failed assertion. */
+static void __blink_test_take_earlier(const char* first, void* outcome, int64_t first_ns) {
+    __blink_test_skip_clear();
+    if (outcome) {
+        blink_task_outcome* o = (blink_task_outcome*)outcome;
+        __blink_test_fail_record_restore(&o->rec);
+        __blink_test_failed = 1;
+        __blink_test_task_outcome_release(o);
+    } else {
+        __blink_test_failed = 0;
+        __blink_test_note_panic(first);
+    }
+    __blink_test_fail_ns = first_ns;
+}
+
+/* A scope that an unwind leaves holds a task failure that began before the failure that
+ * unwinds. That earlier failure becomes the in-flight one and the later one goes to the other
+ * panics. Returns 1 when it did, with `outcome` consumed. */
+BLINK_RT_FN int __blink_test_swap_inflight(const char* first, void* outcome, int64_t first_ns) {
+    if (__blink_panic_test_hook == NULL) return 0;
+    if (__blink_test_failed) {
+        if (__blink_test_is_panicked() && outcome != NULL) return 0;
+        __blink_other_panic_push_at(__blink_test_inflight_text(), __blink_test_fail_ns);
+        __blink_test_take_earlier(first, outcome, first_ns);
+        return 1;
+    }
+    if (!__blink_panic_armed) return 0;
+    if (outcome != NULL) {
+        /* A task assertion that began before the caught panic: the block takes the panic, the
+           assertion is the result of the test, and the block's landing ends the test. */
+        __blink_other_panic_push_at(__blink_panic_msg, __blink_test_fail_ns);
+        __blink_test_take_earlier(first, outcome, first_ns);
+        return 1;
+    }
+    __blink_other_panic_push_at(__blink_panic_msg, __blink_test_fail_ns);
+    snprintf(__blink_panic_msg, BLINK_PANIC_MSG_SIZE, "%s", first);
+    __blink_test_fail_ns = first_ns;
+    return 1;
+}
+
+/* A test body that a failed assertion left, with scopes still open: they are stopped and joined
+ * before the next test, and a task failure that came before the assertion is the result of the
+ * test (spec 4.13, more than one outcome). The assertion goes to the other panics. */
+BLINK_UNUSED static void __blink_test_settle_scopes(void* limit) {
+    void* earlier = NULL;
+    int64_t first_ns = 0;
+    const char* first = blink_scopes_abandon_first(__blink_test_inflight_text(), &earlier, &first_ns, limit);
+    if (!first || !__blink_test_failed) {
+        if (earlier) __blink_test_task_outcome_free(earlier);
+        return;
+    }
+    __blink_test_take_earlier(first, earlier, first_ns);
+}
+
 /* Run one for_each case in its own catch frame and record it (spec §8.10.2).
  * The frame is the one assert_panics opens, so `with` cleanups push while the
  * case runs and a panic drains them to the case's mark. A second frame on
@@ -540,6 +799,8 @@ BLINK_RT_FN void blink_test_run_case(const char* label, const char* duplicate, b
     __blink_test_skipped = 0;
     BLINK_COPY_OR_EMPTY(__blink_test_case_label, label);
     int status;
+    void* scopes_at_case = blink_scopes_mark();
+    __blink_test_fail_ns = 0;
     if (setjmp(__blink_panic_jmp) != 0) {
         __blink_test_note_panic(__blink_panic_msg);
         status = __blink_test_is_panicked() ? BLINK_TEST_CASE_PANICKED : BLINK_TEST_CASE_FAILED;
@@ -552,6 +813,11 @@ BLINK_RT_FN void blink_test_run_case(const char* label, const char* duplicate, b
                : __blink_test_failed ? BLINK_TEST_CASE_FAILED
                : __blink_test_skipped ? BLINK_TEST_CASE_SKIPPED
                : BLINK_TEST_CASE_PASSED;
+    }
+
+    if (status == BLINK_TEST_CASE_FAILED || status == BLINK_TEST_CASE_PANICKED) {
+        __blink_test_settle_scopes(scopes_at_case);
+        status = __blink_test_is_panicked() ? BLINK_TEST_CASE_PANICKED : BLINK_TEST_CASE_FAILED;
     }
 
     /* An assertion that fails inside a nested assert_panics unwinds past that
@@ -961,6 +1227,7 @@ BLINK_RT_FN void blink_test_run(const blink_test_entry* tests, int count, int ar
         __blink_unwinding = 0;
         __blink_cleanup_warning_count = 0;
         __blink_other_panic_count = 0;
+        __blink_test_fail_ns = 0;
         struct timespec __t0, __t1;
         clock_gettime(CLOCK_MONOTONIC, &__t0);
         __blink_test_rec_reset();
@@ -970,6 +1237,7 @@ BLINK_RT_FN void blink_test_run(const blink_test_entry* tests, int count, int ar
         if (setjmp(__blink_test_jmp) == 0) {
             tests[i].fn();
         }
+        __blink_test_settle_scopes(NULL);
         /* A test whose for_each cases all skipped, and that did not fail
          * itself, is skipped with the reason of the first case that skipped. */
         if (!__blink_test_failed && __blink_test_case_record_count > 0

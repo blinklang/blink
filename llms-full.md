@@ -252,7 +252,7 @@ A `t` before the quote (`t"..."`, `t#"..."#`) makes a `Template[C]`: each hole s
 `async.spawn(f)` starts `f` as a task and returns a `Handle`; `h.await` gives its result.
 `async.scope { ... }` waits for every task spawned in it before it ends.
 A panic in a task stops the other tasks of the scope at their next stop point (await, send, recv,
-spawn, `time.sleep`, scope exit). The scope joins them, then raises that panic where it opened, so
+spawn, `time.sleep`, scope exit, the start of a foreign wait). The scope joins them, then raises that panic where it opened, so
 `assert_panics` around the scope catches it. A stop is not a panic, and a cleanup is not stopped.
 
 The closure may not capture a mutable root, not even to read it (`E0650 MutableCaptureInSpawn`).

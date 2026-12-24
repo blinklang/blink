@@ -204,6 +204,8 @@ BLINK_TLS_RT_FN int64_t blink_tlsrt_upgrade(blink_tls_slot* slot, blink_tls_err*
                                         blink_bytes* cert, blink_bytes* key, int64_t has_identity, int64_t timeout_ms,
                                         int64_t has_fault, const char* fault_text) {
     int64_t io_timeout_ms = 0;
+    /* The upgrade takes the fd out of the handle, so the stop point comes before it. */
+    blink_stop_point();
     int64_t fd = blink_tcp_handle_upgrade(tcp, site, &io_timeout_ms);
     if (fd < 0) {
         memset(err, 0, sizeof *err);
@@ -217,7 +219,7 @@ BLINK_TLS_RT_FN int64_t blink_tlsrt_upgrade(blink_tls_slot* slot, blink_tls_err*
         snprintf(err->text, sizeof err->text, "%s", fault_text);
         return -1;
     }
-    int w = blink_foreign_wait_enter();
+    int w = blink_foreign_wait_enter_held();
     int64_t r = blink_tls_upgrade(slot, err, fd, host, verify, alpn,
                                   has_roots ? (const char*)roots->data : NULL, has_roots ? roots->len : 0,
                                   has_identity ? (const char*)cert->data : NULL, has_identity ? cert->len : 0,
@@ -312,7 +314,8 @@ BLINK_TLS_RT_FN const char* blink_tlsrt_alpn(blink_tls_slot* slot) {
     return blink_str_from_bytes(buf, n < 0 ? 0 : n);
 }
 BLINK_TLS_RT_FN void blink_tlsrt_close(blink_tls_slot* slot) {
-    int w = blink_foreign_wait_enter();
+    /* An explicit close frees the slot, so a stop must not unwind before it. */
+    int w = blink_foreign_wait_enter_held();
     blink_tls_close(slot);
     blink_foreign_wait_exit(w);
 }

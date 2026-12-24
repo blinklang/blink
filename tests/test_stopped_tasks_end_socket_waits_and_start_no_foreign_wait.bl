@@ -1,0 +1,135 @@
+// §4.13 stop points: the start of a foreign wait is a stop point, and a wait in accept or a
+// socket read ends early on a stop only while nothing has arrived. A stop never loses a
+// connection: it stays in the backlog or goes to the task that took it.
+import std.net.{unix_listen, unix_connect, UnixListener}
+import std.time.{Duration}
+import compile_test_helpers
+
+fn dir(name: Str) -> Str ! Env.Read, Process.Spawn {
+    let d = "{compile_test_helpers.scratch_root()}/stop_socket_waits/{name}"
+    let _ = process.run("sh", ["-c", "rm -rf {d}; mkdir -p {d}"]).unwrap()
+    d
+}
+
+fn open_fds() -> Int ! FS.Read {
+    fs.list_dir("/proc/self/fd").unwrap().len()
+}
+
+test "a stopped task starts no file write" {
+    let d = dir("write")
+    let marker = "{d}/marker"
+    assert_panics(matching: "bad row") {
+        async.scope {
+            async.spawn(fn() {
+                let _ = process.run("sleep", ["0.4"])
+                let _ = fs.write(marker, "late")
+            })
+            time.sleep(Duration.ms(50))
+            async.spawn(fn() { panic("bad row") })
+        }
+    }
+    assert(fs.read(marker).is_err())
+}
+
+test "a stop ends an accept that waits for a client" {
+    let path = "{dir("accept")}/s.sock"
+    let listener = unix_listen(path).unwrap()
+    let t0 = time.monotonic()
+    assert_panics(matching: "bad row") {
+        async.scope {
+            async.spawn(fn() {
+                let _ = listener.accept()
+            })
+            time.sleep(Duration.ms(50))
+            async.spawn(fn() { panic("bad row") })
+        }
+    }
+    assert(time.monotonic().since(t0).to_ms() < 5000)
+    let stream = unix_connect(path).unwrap()
+    let conn = listener.accept().unwrap()
+    conn.close()
+    stream.close()
+    listener.close()
+}
+
+test "a stop ends a read_line that waits for bytes" {
+    let path = "{dir("read")}/s.sock"
+    let listener = unix_listen(path).unwrap()
+    let stream = unix_connect(path).unwrap()
+    let conn = listener.accept().unwrap()
+    let t0 = time.monotonic()
+    assert_panics(matching: "bad row") {
+        async.scope {
+            async.spawn(fn() {
+                let _ = conn.read_line()
+            })
+            time.sleep(Duration.ms(50))
+            async.spawn(fn() { panic("bad row") })
+        }
+    }
+    assert(time.monotonic().since(t0).to_ms() < 5000)
+    assert(stream.write("after\n").is_ok())
+    assert_eq(conn.read_line().unwrap(), Some("after"))
+    conn.close()
+    stream.close()
+    listener.close()
+}
+
+test "a stopped task that starts an accept leaves the waiting client in the backlog" {
+    let path = "{dir("backlog")}/s.sock"
+    let listener = unix_listen(path).unwrap()
+    let stream = unix_connect(path).unwrap()
+    assert_panics(matching: "bad row") {
+        async.scope {
+            async.spawn(fn() {
+                let _ = process.run("sleep", ["0.4"])
+                let _ = listener.accept()
+            })
+            time.sleep(Duration.ms(50))
+            async.spawn(fn() { panic("bad row") })
+        }
+    }
+    let conn = listener.accept().unwrap()
+    assert(stream.write("kept\n").is_ok())
+    assert_eq(conn.read_line().unwrap(), Some("kept"))
+    conn.close()
+    stream.close()
+    listener.close()
+}
+
+test "a client that arrives as the scope stops is taken by the task or stays in the backlog" {
+    let path = "{dir("race")}/s.sock"
+    let listener = unix_listen(path).unwrap()
+    let before = open_fds()
+    for _ in 0..40 {
+        // The client runs in the outer scope, which the panic does not stop, so it can close its end.
+        async.scope {
+            let client = async.spawn(fn() {
+                time.sleep(Duration.ms(30))
+                let s = unix_connect(path).unwrap()
+                s.close()
+            })
+            assert_panics(matching: "bad row") {
+                async.scope {
+                    async.spawn(fn() {
+                        match listener.accept() {
+                            Ok(c) => c.close()
+                            Err(_) => {}
+                        }
+                    })
+                    async.spawn(fn() {
+                        time.sleep(Duration.ms(30))
+                        panic("bad row")
+                    })
+                }
+            }
+            client.await
+        }
+        match listener.accept_timeout(Duration.ms(0)) {
+            Ok(Some(c)) => c.close()
+            _ => {}
+        }
+    }
+    assert_eq(open_fds(), before)
+    listener.close()
+}

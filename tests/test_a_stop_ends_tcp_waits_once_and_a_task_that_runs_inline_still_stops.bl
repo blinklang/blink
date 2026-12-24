@@ -1,0 +1,228 @@
+// §4.13: a stop ends a wait only while nothing has arrived. Two tasks that wake for one client
+// or one byte leave no task stuck past the stop, the receive timeout counts once, a task that
+// runs inline under the join of a scope exit stops like any other, and a stopped task that
+// starts a connect loses no fd.
+import std.net.{tcp_listen, tcp_connect, unix_listen, unix_connect}
+import std.time.{Duration}
+import compile_test_helpers
+
+fn open_fds() -> Int ! FS.Read {
+    fs.list_dir("/proc/self/fd").unwrap().len()
+}
+
+test "two accepts that wake for one client end on a stop" {
+    let l = tcp_listen("127.0.0.1", 29870).unwrap()
+    let t0 = time.monotonic()
+    for _ in 0..10 {
+        assert_panics(matching: "bad row") {
+            async.scope {
+                for _ in 0..2 {
+                    async.spawn(fn() {
+                        match l.accept() {
+                            Ok(c) => c.close()
+                            Err(_) => {}
+                        }
+                    })
+                }
+                time.sleep(Duration.ms(50))
+                tcp_connect("127.0.0.1", 29870).unwrap().close()
+                time.sleep(Duration.ms(30))
+                async.spawn(fn() { panic("bad row") })
+            }
+        }
+    }
+    assert(time.monotonic().since(t0).to_ms() < 8000)
+    l.close()
+}
+
+test "two reads that wake for one byte end on a stop" {
+    let l = tcp_listen("127.0.0.1", 29871).unwrap()
+    let s = tcp_connect("127.0.0.1", 29871).unwrap()
+    let c = l.accept().unwrap()
+    let t0 = time.monotonic()
+    for _ in 0..10 {
+        assert_panics(matching: "bad row") {
+            async.scope {
+                for _ in 0..2 {
+                    async.spawn(fn() {
+                        let _ = c.read(1)
+                    })
+                }
+                time.sleep(Duration.ms(50))
+                let _ = s.write("x")
+                time.sleep(Duration.ms(30))
+                async.spawn(fn() { panic("bad row") })
+            }
+        }
+    }
+    assert(time.monotonic().since(t0).to_ms() < 8000)
+    c.close()
+    s.close()
+    l.close()
+}
+
+test "a receive timeout counts once in a scope that can stop" {
+    let l = tcp_listen("127.0.0.1", 29872).unwrap()
+    let s = tcp_connect("127.0.0.1", 29872).unwrap()
+    let c = l.accept().unwrap()
+    c.set_timeout(400)
+    let t0 = time.monotonic()
+    assert_panics(matching: "end") {
+        async.scope {
+            async.spawn(fn() {
+                let _ = c.read_all()
+            })
+            time.sleep(Duration.ms(1500))
+        }
+        panic("end")
+    }
+    let t1 = time.monotonic()
+    async.scope {
+        let h = async.spawn(fn() {
+            let t = time.monotonic()
+            let _ = c.read_all()
+            time.monotonic().since(t).to_ms()
+        })
+        let ms = h.await
+        assert(ms >= 380)
+        assert(ms < 700)
+    }
+    assert(time.monotonic().since(t0).to_ms() > 0)
+    assert(t1.since(t0).to_ms() > 0)
+    c.close()
+    s.close()
+    l.close()
+}
+
+test "a task that runs inline under the join of a scope exit stops on a panic" {
+    for _ in 0..5 {
+        let t0 = time.monotonic()
+        assert_panics(matching: "bad row") {
+            async.scope {
+                async.spawn(fn() { time.sleep(Duration.ms(3000)) })
+                async.spawn(fn() {
+                    time.sleep(Duration.ms(100))
+                    panic("bad row")
+                })
+            }
+        }
+        assert(time.monotonic().since(t0).to_ms() < 2000)
+    }
+}
+
+test "an accept that runs inline under the join of a scope exit stops on a panic" {
+    let l = tcp_listen("127.0.0.1", 29873).unwrap()
+    let t0 = time.monotonic()
+    for _ in 0..3 {
+        assert_panics(matching: "bad row") {
+            async.scope {
+                async.spawn(fn() {
+                    match l.accept() {
+                        Ok(c) => c.close()
+                        Err(_) => {}
+                    }
+                })
+                async.spawn(fn() {
+                    time.sleep(Duration.ms(100))
+                    panic("bad row")
+                })
+            }
+        }
+    }
+    assert(time.monotonic().since(t0).to_ms() < 5000)
+    l.close()
+}
+
+test "a stopped task that starts a unix connect leaks no fd" {
+    let path = "{compile_test_helpers.scratch_root()}/stop_connect_leak.sock"
+    let _ = process.run("rm", ["-f", path])
+    let l = unix_listen(path).unwrap()
+    let before = open_fds()
+    for _ in 0..5 {
+        assert_panics(matching: "bad row") {
+            async.scope {
+                async.spawn(fn() {
+                    let _ = process.run("sleep", ["0.3"])
+                    match unix_connect(path) {
+                        Ok(s) => s.close()
+                        Err(_) => {}
+                    }
+                })
+                time.sleep(Duration.ms(50))
+                async.spawn(fn() { panic("bad row") })
+            }
+        }
+    }
+    assert_eq(open_fds(), before)
+    l.close()
+}
+
+fn allocate_for(ms: Int) ! Time.Read {
+    let t0 = time.monotonic()
+    while time.monotonic().since(t0).to_ms() < ms {
+        let mut xs: List[Str] = []
+        for i in 0..20000 { xs.push("item {i}") }
+    }
+}
+
+test "a read of zero bytes returns at once, in a scope and outside one" {
+    let l = tcp_listen("127.0.0.1", 29874).unwrap()
+    let s = tcp_connect("127.0.0.1", 29874).unwrap()
+    let c = l.accept().unwrap()
+    c.set_timeout(2000)
+    let t1 = time.monotonic()
+    let _ = c.read(0)
+    assert(time.monotonic().since(t1).to_ms() < 500)
+    let t2 = time.monotonic()
+    async.scope {
+        let _ = c.read(0)
+    }
+    assert(time.monotonic().since(t2).to_ms() < 500)
+    c.close()
+    s.close()
+    l.close()
+}
+
+test "a receive timeout lasts its whole limit while other tasks allocate" {
+    let l = tcp_listen("127.0.0.1", 29875).unwrap()
+    let s = tcp_connect("127.0.0.1", 29875).unwrap()
+    let c = l.accept().unwrap()
+    c.set_timeout(800)
+    let mut waited = 0
+    async.scope {
+        let h = async.spawn(fn() -> Int {
+            let t0 = time.monotonic()
+            let _ = c.read(16)
+            time.monotonic().since(t0).to_ms()
+        })
+        allocate_for(1200)
+        waited = h.await
+    }
+    assert(waited >= 700, "the timeout ended after {waited} ms")
+    c.close()
+    s.close()
+    l.close()
+}
+
+test "read_all under allocation returns every byte" {
+    let l = tcp_listen("127.0.0.1", 29876).unwrap()
+    let s = tcp_connect("127.0.0.1", 29876).unwrap()
+    let c = l.accept().unwrap()
+    let mut got = 0
+    async.scope {
+        async.spawn(fn() {
+            let mut chunk = ""
+            for _ in 0..5000 { chunk = chunk.concat("a") }
+            for _ in 0..20 {
+                let _ = s.write(chunk)
+                time.sleep(Duration.ms(15))
+            }
+            s.close()
+        })
+        async.spawn(fn() { allocate_for(600) })
+        got = c.read_all().len()
+    }
+    assert_eq(got, 100000)
+    c.close()
+    l.close()
+}

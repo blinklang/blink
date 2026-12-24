@@ -1,0 +1,91 @@
+// A task that runs inline on the thread that joins its scope and leaves by a panic, a failed
+// assertion, a skip or a stop must give that thread its own handlers back. The task runs on a
+// copy of the effect vector of its spawn site; the joiner sees a handler of that copy when the
+// copy stays in use. Which thread runs a task is a race, so each row repeats the shape.
+
+import std.process.{ProcessResult}
+import std.testing.{stdin_from}
+import std.time.{Duration}
+import compile_test_helpers
+
+fn run_fixture(tag: Str, kind: Str) -> ProcessResult ! Process.Spawn, FS.Write, Env.Read {
+    let scratch = "{compile_test_helpers.scratch_root()}/_test_{tag}_{env.pid()}"
+    process.run("sh", ["-c", "rm -rf {scratch}"]).unwrap()
+    process.run("sh", ["-c", "mkdir -p {scratch}"]).unwrap()
+    let fixture = "{scratch}/{tag}.bl"
+    let body = if kind == "assert" { "assert(false, \"task\")" } else { "skip(\"task\")" }
+    let mut lines = ["import std.testing.\{stdin_from}"]
+    for i in 0..40 {
+        lines.push("test \"leave {i}\" \{")
+        lines.push("    async.scope \{")
+        lines.push("        with stdin_from(\"TASK\") \{")
+        lines.push("            async.spawn(fn() \{ {body} })")
+        lines.push("        }")
+        lines.push("    }")
+        lines.push("}")
+        lines.push("test \"probe {i}\" \{ assert(!io.read_all().contains(\"TASK\"), \"probe {i} read the handler of a task\") }")
+    }
+    fs.write(fixture, "{lines.join("\n")}\n").unwrap()
+    let r = process.run("sh", ["-c", "build/blink test --json {fixture} < /dev/null"]).unwrap()
+    process.run("sh", ["-c", "rm -rf {scratch} build/{tag}_{env.pid()}"]).unwrap()
+    r
+}
+
+fn probes_passed(r: ProcessResult) -> Int {
+    let mut n = 0
+    for line in r.out.split("\n") {
+        if line.contains("\"name\":\"probe ") && line.contains("\"status\":\"passed\"") { n += 1 }
+    }
+    n
+}
+
+test "a failed assertion in an inline task leaves the joiner its own handlers" {
+    let r = run_fixture("leave_assert", "assert")
+    assert_eq(probes_passed(r), 40, "{r.end}; {r.out}{r.err_out}")
+}
+
+test "a skip in an inline task leaves the joiner its own handlers" {
+    let r = run_fixture("leave_skip", "skip")
+    assert_eq(probes_passed(r), 40, "{r.end}; {r.out}{r.err_out}")
+}
+
+
+test "a panic in an inline task leaves the joiner its own handlers" {
+    let mut round = 0
+    while round < 300 {
+        with stdin_from("OUTER") {
+            assert_panics {
+                async.scope {
+                    with stdin_from("TASK") {
+                        async.spawn(fn() { panic("boom") })
+                    }
+                }
+            }
+            assert_eq(io.read_all(), "OUTER", "round {round}")
+        }
+        round += 1
+    }
+}
+
+test "a stop that ends an inline task leaves the joiner its own handlers" {
+    let mut round = 0
+    while round < 60 {
+        with stdin_from("OUTER") {
+            assert_panics {
+                async.scope {
+                    with stdin_from("TASK") {
+                        async.spawn(fn() {
+                            time.sleep(Duration.ms(3))
+                            panic("boom")
+                        })
+                        for _i in 0..6 {
+                            async.spawn(fn() { time.sleep(Duration.seconds(5)) })
+                        }
+                    }
+                }
+            }
+            assert_eq(io.read_all(), "OUTER", "round {round}")
+        }
+        round += 1
+    }
+}

@@ -53,6 +53,8 @@ int accept4(int sockfd, struct sockaddr* addr, socklen_t* addrlen, int flags);
 BLINK_RT_FN int64_t blink_unix_stream_socket(void);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN int64_t blink_unix_stream_socket(void) {
+    /* The connect that follows holds this fd across its wait, so the stop point is here. */
+    blink_stop_point();
 #if defined(__linux__)
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return -(int64_t)errno;
@@ -117,7 +119,7 @@ BLINK_UNUSED static int64_t blink_unix_connect_fd_blocking(int64_t fd, const cha
 }
 
 BLINK_RT_FN int64_t blink_unix_connect_fd(int64_t fd, const char* path) {
-    int w = blink_foreign_wait_enter();
+    int w = blink_foreign_wait_enter_held();
     int64_t r = blink_unix_connect_fd_blocking(fd, path);
     blink_foreign_wait_exit(w);
     return r;
@@ -176,7 +178,7 @@ BLINK_RT_FN int64_t blink_unix_monotonic_ns(void) {
    (EINTR) makes the poll wait again for the time left, not for all of it. */
 BLINK_RT_FN int64_t blink_unix_accept_wait(int64_t fd, int64_t wait_ns);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_UNUSED static int64_t blink_unix_accept_wait_blocking(int64_t fd, int64_t wait_ns) {
+BLINK_UNUSED static int64_t blink_unix_accept_wait_blocking(int64_t fd, int64_t wait_ns, int* stopped) {
     if (wait_ns < -1) return -(int64_t)EINVAL;
     int64_t start = blink_unix_monotonic_ns();
     int64_t deadline = INT64_MAX;
@@ -198,7 +200,8 @@ BLINK_UNUSED static int64_t blink_unix_accept_wait_blocking(int64_t fd, int64_t 
         pfd.fd = (int)fd;
         pfd.events = POLLIN;
         pfd.revents = 0;
-        int rc = poll(&pfd, 1, timeout_ms);
+        int rc = blink_stoppable_poll(&pfd, 1, timeout_ms);
+        if (rc == -2) { *stopped = 1; return -(int64_t)EAGAIN; }
         if (rc < 0) {
             if (errno == EINTR) continue;
             return -(int64_t)errno;
@@ -215,8 +218,10 @@ BLINK_UNUSED static int64_t blink_unix_accept_wait_blocking(int64_t fd, int64_t 
 
 BLINK_RT_FN int64_t blink_unix_accept_wait(int64_t fd, int64_t wait_ns) {
     int w = blink_foreign_wait_enter();
-    int64_t r = blink_unix_accept_wait_blocking(fd, wait_ns);
+    int stopped = 0;
+    int64_t r = blink_unix_accept_wait_blocking(fd, wait_ns, &stopped);
     blink_foreign_wait_exit(w);
+    if (stopped) blink_stop_unwind();
     return r;
 }
 #endif
@@ -231,7 +236,7 @@ BLINK_RT_FN int64_t blink_unix_accept_wait(int64_t fd, int64_t wait_ns) {
    a close in another thread during the poll does not wake it. */
 BLINK_RT_FN int64_t blink_unix_wait_any(blink_list* fds, int64_t wait_ns, blink_list* out);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_UNUSED static int64_t blink_unix_wait_any_blocking(blink_list* fds, int64_t wait_ns, blink_list* out) {
+BLINK_UNUSED static int64_t blink_unix_wait_any_blocking(blink_list* fds, int64_t wait_ns, blink_list* out, int* stopped) {
     if (wait_ns < 0) return -(int64_t)EINVAL;
     int64_t n = fds->len;
     struct pollfd* pfds = NULL;
@@ -255,7 +260,8 @@ BLINK_UNUSED static int64_t blink_unix_wait_any_blocking(blink_list* fds, int64_
         int64_t left = deadline - blink_unix_monotonic_ns();
         int64_t ms = left <= 0 ? 0 : left / 1000000 + (left % 1000000 != 0);
         int timeout_ms = ms > INT_MAX ? INT_MAX : (int)ms;
-        rc = poll(pfds, (nfds_t)n, timeout_ms);
+        rc = blink_stoppable_poll(pfds, (nfds_t)n, timeout_ms);
+        if (rc == -2) { free(pfds); *stopped = 1; return 0; }
         if (rc < 0) {
             if (errno == EINTR) continue;
             int err = errno;
@@ -278,8 +284,10 @@ BLINK_UNUSED static int64_t blink_unix_wait_any_blocking(blink_list* fds, int64_
 
 BLINK_RT_FN int64_t blink_unix_wait_any(blink_list* fds, int64_t wait_ns, blink_list* out) {
     int w = blink_foreign_wait_enter();
-    int64_t r = blink_unix_wait_any_blocking(fds, wait_ns, out);
+    int stopped = 0;
+    int64_t r = blink_unix_wait_any_blocking(fds, wait_ns, out, &stopped);
     blink_foreign_wait_exit(w);
+    if (stopped) blink_stop_unwind();
     return r;
 }
 #endif
@@ -341,7 +349,7 @@ BLINK_RT_FN void blink_unix_close_fd(int64_t fd) {
    the bytes already taken from the socket. */
 BLINK_RT_FN int64_t blink_unix_read_line(int64_t fd, blink_list* out);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_UNUSED static int64_t blink_unix_read_line_blocking(int64_t fd, blink_list* out) {
+BLINK_UNUSED static int64_t blink_unix_read_line_blocking(int64_t fd, blink_list* out, int* stopped) {
     size_t cap = 8192;
     size_t len = 0;
     char* buf = (char*)malloc(cap);
@@ -355,7 +363,10 @@ BLINK_UNUSED static int64_t blink_unix_read_line_blocking(int64_t fd, blink_list
             buf = grown;
             cap *= 2;
         }
-        ssize_t n = recv((int)fd, buf + len, cap - len - 1, MSG_PEEK);
+        /* Only the wait before the first byte may end on a stop: later bytes are taken already. */
+        ssize_t n = len == 0 ? blink_sock_recv((int)fd, buf, cap - 1, MSG_PEEK, stopped)
+                             : recv((int)fd, buf + len, cap - len - 1, MSG_PEEK);
+        if (*stopped) { free(buf); return 0; }
         if (n < 0 && errno == EINTR) continue;
         if (n < 0) { status = errno; break; }
         if (n == 0) break;
@@ -386,8 +397,10 @@ BLINK_UNUSED static int64_t blink_unix_read_line_blocking(int64_t fd, blink_list
 
 BLINK_RT_FN int64_t blink_unix_read_line(int64_t fd, blink_list* out) {
     int w = blink_foreign_wait_enter();
-    int64_t r = blink_unix_read_line_blocking(fd, out);
+    int stopped = 0;
+    int64_t r = blink_unix_read_line_blocking(fd, out, &stopped);
     blink_foreign_wait_exit(w);
+    if (stopped) blink_stop_unwind();
     return r;
 }
 #endif

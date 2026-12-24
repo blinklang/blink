@@ -1,0 +1,528 @@
+// A scope that a cleanup opens after skip() runs its tasks to the end. The first failure of a
+// scope is the result, and a cleanup that fails while a scope stops is an E0824 entry on the
+// test, also through a nested scope and when the body fails (spec §4.13). A panic text that
+// starts with "skip: " is still a panic. A clean test after each row proves no state is left.
+// The fixture runs under `blink test --json`.
+
+import std.process.{ProcessResult, ChildEnd}
+import compile_test_helpers
+
+fn run_fixture() -> ProcessResult ! Process.Spawn, FS.Write, Env.Read {
+    let tag = "scope_first_failure_{env.pid()}"
+    let scratch = "{compile_test_helpers.scratch_root()}/_test_{tag}"
+    process.run("sh", ["-c", "rm -rf {scratch}"]).unwrap()
+    process.run("sh", ["-c", "mkdir -p {scratch}"]).unwrap()
+    let fixture = "{scratch}/{tag}.bl"
+    fs.write(fixture, [
+        #"import std.time.{Duration}"#,
+        #"type Flush { id: Int }"#,
+        #"impl Closeable for Flush {"#,
+        #"    fn close(self) ! IO, Time.Sleep, Async {"#,
+        #"        async.scope {"#,
+        #"            async.spawn(fn() {"#,
+        #"                time.sleep(Duration.ms(40))"#,
+        #"                io.eprintln("FLUSHED {self.id}")"#,
+        #"            })"#,
+        #"        }"#,
+        #"    }"#,
+        #"}"#,
+        #"type Bad { x: Int }"#,
+        #"impl Closeable for Bad { fn close(self) { panic("close failed") } }"#,
+        #"type Lease { held: Bool }"#,
+        #"impl Closeable for Lease { fn close(self) { assert(!self.held, "lease still held") } }"#,
+        #"test "a1 body skip, close opens a scope" {"#,
+        #"    with Flush { id: 1 } as _f { skip("no db") }"#,
+        #"}"#,
+        #"test "a2 task skip, close opens a scope" {"#,
+        #"    async.scope {"#,
+        #"        async.spawn(fn() { with Flush { id: 2 } as _f { skip("no db") } })"#,
+        #"    }"#,
+        #"}"#,
+        #"test "a3 normal close opens a scope" {"#,
+        #"    with Flush { id: 3 } as _f { let _x = 1 }"#,
+        #"}"#,
+        #"test "e1 body assert, stopped close panics" {"#,
+        #"    async.scope {"#,
+        #"        async.spawn(fn() { with Bad { x: 1 } as _b { time.sleep(Duration.seconds(10)) } })"#,
+        #"        time.sleep(Duration.ms(20))"#,
+        #"        assert(false, "body first")"#,
+        #"    }"#,
+        #"}"#,
+        #"test "e2 body assert, stopped close asserts" {"#,
+        #"    async.scope {"#,
+        #"        async.spawn(fn() { with Lease { held: true } as _b { time.sleep(Duration.seconds(10)) } })"#,
+        #"        time.sleep(Duration.ms(20))"#,
+        #"        assert(false, "body first")"#,
+        #"    }"#,
+        #"}"#,
+        #"test "e3 body panic, stopped close panics" {"#,
+        #"    async.scope {"#,
+        #"        async.spawn(fn() { with Bad { x: 1 } as _b { time.sleep(Duration.seconds(10)) } })"#,
+        #"        time.sleep(Duration.ms(20))"#,
+        #"        panic("body first")"#,
+        #"    }"#,
+        #"}"#,
+        #"test "e4 task assert, sibling close panics" {"#,
+        #"    async.scope {"#,
+        #"        async.spawn(fn() { with Bad { x: 1 } as _b { time.sleep(Duration.seconds(10)) } })"#,
+        #"        time.sleep(Duration.ms(20))"#,
+        #"        async.spawn(fn() { assert(false, "task first") })"#,
+        #"    }"#,
+        #"}"#,
+        #"test "e5 nested scope in a stopped task, close panics" {"#,
+        #"    async.scope {"#,
+        #"        async.spawn(fn() {"#,
+        #"            async.scope {"#,
+        #"                async.spawn(fn() { with Bad { x: 1 } as _b { time.sleep(Duration.seconds(10)) } })"#,
+        #"            }"#,
+        #"        })"#,
+        #"        time.sleep(Duration.ms(20))"#,
+        #"        async.spawn(fn() { assert(false, "task first") })"#,
+        #"    }"#,
+        #"}"#,
+        #"test "e6 task assert, sibling close asserts" {"#,
+        #"    async.scope {"#,
+        #"        async.spawn(fn() { with Lease { held: true } as _b { time.sleep(Duration.seconds(10)) } })"#,
+        #"        time.sleep(Duration.ms(20))"#,
+        #"        async.spawn(fn() { assert(false, "task first") })"#,
+        #"    }"#,
+        #"}"#,
+        #"test "z1 clean" { assert(true) }"#,
+        #"test "n1 task panics first, body asserts later" {"#,
+        #"    async.scope {"#,
+        #"        async.spawn(fn() { panic("task first") })"#,
+        #"        let t = time.monotonic()"#,
+        #"        let mut n = 0"#,
+        #"        while time.monotonic().since(t).to_ms() < 60 { n = n + 1 }"#,
+        #"        assert(false, "body second")"#,
+        #"    }"#,
+        #"}"#,
+        #"test "n2 body asserts first, task panics while it stops" {"#,
+        #"    async.scope {"#,
+        #"        async.spawn(fn() {"#,
+        #"            let t = time.monotonic()"#,
+        #"            let mut n = 0"#,
+        #"            while time.monotonic().since(t).to_ms() < 80 { n = n + 1 }"#,
+        #"            panic("task second")"#,
+        #"        })"#,
+        #"        time.sleep(Duration.ms(20))"#,
+        #"        assert(false, "body first")"#,
+        #"    }"#,
+        #"}"#,
+        #"import std.testing.{for_each}"#,
+        #"fn spin(ms: Int) ! Time.Read {"#,
+        #"    let t = time.monotonic()"#,
+        #"    let mut n = 0"#,
+        #"    while time.monotonic().since(t).to_ms() < ms { n = n + 1 }"#,
+        #"}"#,
+        #"type Waits { ch: Channel[Int] }"#,
+        #"impl Closeable for Waits { fn close(self) ! Async { let _ = self.ch.recv() } }"#,
+        #"test "d1 deadlock in a stopped cleanup, then the body asserts" {"#,
+        #"    let never = channel.new[Int](buffer: 1)"#,
+        #"    let ready = channel.new[Int](buffer: 1)"#,
+        #"    assert_panics(matching: "deadlock") {"#,
+        #"        async.scope {"#,
+        #"            async.spawn(fn() {"#,
+        #"                with Waits { ch: never } as _w {"#,
+        #"                    ready.send(1)"#,
+        #"                    let _ = never.recv()"#,
+        #"                }"#,
+        #"            })"#,
+        #"            let _ = ready.recv()"#,
+        #"            async.spawn(fn() { panic("bad row") })"#,
+        #"        }"#,
+        #"    }"#,
+        #"    assert(false, "body after deadlock")"#,
+        #"}"#,
+        #"test "d2 clean after a deadlock" {"#,
+        #"    async.scope { async.spawn(fn() { time.sleep(Duration.ms(5)) }) }"#,
+        #"}"#,
+        #"test "f1 for_each case, task panics before the body asserts" {"#,
+        #"    for_each([("a", 1), ("b", 2), ("c", 3)], fn(x) {"#,
+        #"        async.scope {"#,
+        #"            async.spawn(fn() { if x < 3 { panic("task {x}") } })"#,
+        #"            spin(40)"#,
+        #"            assert(x > 2, "body {x}")"#,
+        #"        }"#,
+        #"    })"#,
+        #"}"#,
+        #"test "f2 clean after for_each" {"#,
+        #"    async.scope { async.spawn(fn() { time.sleep(Duration.ms(5)) }) }"#,
+        #"}"#,
+        #"test "m1 inner task fails first, outer task later, inner join lasts on" {"#,
+        #"    async.scope {"#,
+        #"        async.spawn(fn() {"#,
+        #"            spin(60)"#,
+        #"            panic("outer60")"#,
+        #"        })"#,
+        #"        async.scope {"#,
+        #"            async.spawn(fn() {"#,
+        #"                spin(20)"#,
+        #"                panic("inner20")"#,
+        #"            })"#,
+        #"            async.spawn(fn() { spin(120) })"#,
+        #"        }"#,
+        #"    }"#,
+        #"}"#,
+        #"test "m3 inner task, outer task, inner body panics" {"#,
+        #"    async.scope {"#,
+        #"        async.spawn(fn() {"#,
+        #"            spin(60)"#,
+        #"            panic("outer60")"#,
+        #"        })"#,
+        #"        async.scope {"#,
+        #"            async.spawn(fn() {"#,
+        #"                spin(20)"#,
+        #"                panic("inner20")"#,
+        #"            })"#,
+        #"            spin(100)"#,
+        #"            panic("body100")"#,
+        #"        }"#,
+        #"    }"#,
+        #"}"#,
+        #"test "m4 inner task, outer task, inner body asserts" {"#,
+        #"    async.scope {"#,
+        #"        async.spawn(fn() {"#,
+        #"            spin(60)"#,
+        #"            panic("outer60")"#,
+        #"        })"#,
+        #"        async.scope {"#,
+        #"            async.spawn(fn() {"#,
+        #"                spin(20)"#,
+        #"                panic("inner20")"#,
+        #"            })"#,
+        #"            spin(100)"#,
+        #"            assert(false, "body100")"#,
+        #"        }"#,
+        #"    }"#,
+        #"}"#,
+        #"test "m5 outer task first, inner task, inner body panics" {"#,
+        #"    async.scope {"#,
+        #"        async.spawn(fn() {"#,
+        #"            spin(20)"#,
+        #"            panic("outer20")"#,
+        #"        })"#,
+        #"        async.scope {"#,
+        #"            async.spawn(fn() {"#,
+        #"                spin(60)"#,
+        #"                panic("inner60")"#,
+        #"            })"#,
+        #"            spin(100)"#,
+        #"            panic("body100")"#,
+        #"        }"#,
+        #"    }"#,
+        #"}"#,
+        #"test "m6 assertions in tasks, inner first" {"#,
+        #"    async.scope {"#,
+        #"        async.spawn(fn() {"#,
+        #"            spin(60)"#,
+        #"            assert(false, "outer60")"#,
+        #"        })"#,
+        #"        async.scope {"#,
+        #"            async.spawn(fn() {"#,
+        #"                spin(20)"#,
+        #"                assert(false, "inner20")"#,
+        #"            })"#,
+        #"            async.spawn(fn() { spin(120) })"#,
+        #"        }"#,
+        #"    }"#,
+        #"}"#,
+        #"test "m7 assertions everywhere, inner first" {"#,
+        #"    async.scope {"#,
+        #"        async.spawn(fn() {"#,
+        #"            spin(60)"#,
+        #"            assert(false, "outer60")"#,
+        #"        })"#,
+        #"        async.scope {"#,
+        #"            async.spawn(fn() {"#,
+        #"                spin(20)"#,
+        #"                assert(false, "inner20")"#,
+        #"            })"#,
+        #"            spin(100)"#,
+        #"            assert(false, "body100")"#,
+        #"        }"#,
+        #"    }"#,
+        #"}"#,
+        #"test "m8 three scopes deep" {"#,
+        #"    async.scope {"#,
+        #"        async.spawn(fn() {"#,
+        #"            spin(80)"#,
+        #"            panic("top80")"#,
+        #"        })"#,
+        #"        async.scope {"#,
+        #"            async.spawn(fn() {"#,
+        #"                spin(50)"#,
+        #"                panic("mid50")"#,
+        #"            })"#,
+        #"            async.scope {"#,
+        #"                async.spawn(fn() {"#,
+        #"                    spin(20)"#,
+        #"                    panic("low20")"#,
+        #"                })"#,
+        #"                spin(120)"#,
+        #"                panic("body120")"#,
+        #"            }"#,
+        #"        }"#,
+        #"    }"#,
+        #"}"#,
+        #"test "m9 clean after nested failures" { assert(true) }"#,
+        #"test "q2 armed, task asserts first, body panics, block matches the body panic" {"#,
+        #"    assert_panics(matching: "body100") {"#,
+        #"        async.scope {"#,
+        #"            async.spawn(fn() {"#,
+        #"                spin(20)"#,
+        #"                assert(false, "task20")"#,
+        #"            })"#,
+        #"            spin(100)"#,
+        #"            panic("body100")"#,
+        #"        }"#,
+        #"    }"#,
+        #"}"#,
+        #"test "q3 clean after armed failure" { assert(true) }"#,
+        #"test "q5 other panics survive a later scope" {"#,
+        #"    assert_panics(matching: "first") {"#,
+        #"        async.scope {"#,
+        #"            async.spawn(fn() {"#,
+        #"                spin(20)"#,
+        #"                panic("first")"#,
+        #"            })"#,
+        #"            async.spawn(fn() {"#,
+        #"                spin(60)"#,
+        #"                panic("second")"#,
+        #"            })"#,
+        #"        }"#,
+        #"    }"#,
+        #"    async.scope {"#,
+        #"        async.spawn(fn() { spin(5) })"#,
+        #"        async.spawn(fn() { spin(5) })"#,
+        #"    }"#,
+        #"}"#,
+        #"test "q6 armed, task panics first, body asserts later, block matches the task panic" {"#,
+        #"    assert_panics(matching: "task20") {"#,
+        #"        async.scope {"#,
+        #"            async.spawn(fn() {"#,
+        #"                spin(20)"#,
+        #"                panic("task20")"#,
+        #"            })"#,
+        #"            spin(100)"#,
+        #"            assert(false, "body100")"#,
+        #"        }"#,
+        #"    }"#,
+        #"}"#,
+        #"test "q7 clean after armed panic" { assert(true) }"#,
+        #"test "q8 case, task asserts first, body panics, block matches" {"#,
+        #"    for_each([("a", 1)], fn(x) {"#,
+        #"        assert_panics(matching: "body100") {"#,
+        #"            async.scope {"#,
+        #"                async.spawn(fn() {"#,
+        #"                    spin(20)"#,
+        #"                    assert(false, "task20")"#,
+        #"                })"#,
+        #"                spin(100)"#,
+        #"                panic("body100")"#,
+        #"            }"#,
+        #"        }"#,
+        #"    })"#,
+        #"}"#,
+        #"test "q9 task asserts first, nested body panic caught outside the scope only" {"#,
+        #"    assert_panics(matching: "body100") {"#,
+        #"        async.scope {"#,
+        #"            async.scope {"#,
+        #"                async.spawn(fn() {"#,
+        #"                    spin(20)"#,
+        #"                    assert(false, "inner20")"#,
+        #"                })"#,
+        #"                spin(100)"#,
+        #"                panic("body100")"#,
+        #"            }"#,
+        #"        }"#,
+        #"    }"#,
+        #"}"#,
+        #"test "q10 inner assert 20, outer task 60, caught body panic 100" {"#,
+        #"    async.scope {"#,
+        #"        async.spawn(fn() {"#,
+        #"            spin(60)"#,
+        #"            panic("outer60")"#,
+        #"        })"#,
+        #"        assert_panics(matching: "body100") {"#,
+        #"            async.scope {"#,
+        #"                async.spawn(fn() {"#,
+        #"                    spin(20)"#,
+        #"                    assert(false, "task20")"#,
+        #"                })"#,
+        #"                spin(100)"#,
+        #"                panic("body100")"#,
+        #"            }"#,
+        #"        }"#,
+        #"    }"#,
+        #"}"#,
+        #"test "q11 clean after late catch" { assert(true) }"#,
+        #"test "s1 panic text that starts with skip" {"#,
+        #"    let h = async.spawn(fn() {"#,
+        #"        async.scope { async.spawn(fn() { panic("skip: not a skip") }) }"#,
+        #"    })"#,
+        #"    h.await"#,
+        #"}"#,
+        #"test "z2 clean" { assert(true) }"#,
+        #""#,
+    ].join("\n")).unwrap()
+    let r = process.run("build/blink", ["test", "--json", fixture]).unwrap()
+    process.run("sh", ["-c", "rm -rf {scratch} build/{tag} build/{tag}.c"]).unwrap()
+    r
+}
+
+fn rec(r: ProcessResult, name: Str) -> Str {
+    for line in r.out.split("\n") {
+        if line.contains("\"name\":\"{name}\"") { return line }
+    }
+    ""
+}
+
+fn status(r: ProcessResult, name: Str) -> Str {
+    let line = rec(r, name)
+    for s in ["panicked", "failed", "skipped", "passed"] {
+        if line.contains("\"status\":\"{s}\"") { return s }
+    }
+    "missing"
+}
+
+test "a cleanup that opens a scope after skip() still runs its tasks to the end" {
+    let r = run_fixture()
+    let diag = "{r.end}; captured:\n{r.out}{r.err_out}"
+    assert_eq(status(r, "a1 body skip, close opens a scope"), "skipped", diag)
+    assert_eq(status(r, "a2 task skip, close opens a scope"), "skipped", diag)
+    assert_eq(status(r, "a3 normal close opens a scope"), "passed", diag)
+    for id in ["1", "2", "3"] {
+        assert(r.err_out.contains("FLUSHED {id}"), "close {id} did not finish its task; {diag}")
+    }
+}
+
+test "a failing body or task keeps the E0824 entries of the cleanups it stopped" {
+    let r = run_fixture()
+    let diag = "{r.end}; captured:\n{r.out}{r.err_out}"
+    let rows = [
+        ("e1 body assert, stopped close panics", "failed", "close failed"),
+        ("e2 body assert, stopped close asserts", "failed", "lease still held"),
+        ("e3 body panic, stopped close panics", "panicked", "close failed"),
+        ("e4 task assert, sibling close panics", "failed", "close failed"),
+        ("e5 nested scope in a stopped task, close panics", "failed", "close failed"),
+        ("e6 task assert, sibling close asserts", "failed", "lease still held"),
+    ]
+    for row in rows {
+        let line = rec(r, row.0)
+        assert_eq(status(r, row.0), row.1, "{row.0}; {diag}")
+        assert(line.contains("\"code\":\"E0824\""), "{row.0} has no E0824 entry; {diag}")
+        assert(line.contains(row.2), "{row.0}: the entry lacks {row.2}; {diag}")
+    }
+    assert_eq(status(r, "z1 clean"), "passed", diag)
+}
+
+test "the first failure of a scope is the result and the later one is another panic" {
+    let r = run_fixture()
+    let diag = "{r.end}; captured:\n{r.out}{r.err_out}"
+    let n1 = rec(r, "n1 task panics first, body asserts later")
+    assert_eq(status(r, "n1 task panics first, body asserts later"), "panicked", diag)
+    assert(n1.contains("task first"), "the first panic is not the result; {diag}")
+    assert(n1.contains("\"other_panics\"") && n1.contains("body second"), "the later failure is lost; {diag}")
+    let n2 = rec(r, "n2 body asserts first, task panics while it stops")
+    assert_eq(status(r, "n2 body asserts first, task panics while it stops"), "failed", diag)
+    assert(n2.contains("body first"), "{diag}")
+    assert_eq(status(r, "z2 clean"), "passed", "the test after the failures did not run; {diag}")
+}
+
+test "a panic whose text starts with skip is reported as a panic" {
+    let r = run_fixture()
+    let diag = "{r.end}; captured:\n{r.out}{r.err_out}"
+    assert_eq(status(r, "s1 panic text that starts with skip"), "panicked", diag)
+    assert(rec(r, "s1 panic text that starts with skip").contains("skip: not a skip"), diag)
+}
+
+test "a failure inside a for_each case is also ordered by time, and a deadlock leaves no state" {
+    let r = run_fixture()
+    let diag = "{r.end}; captured:\n{r.out}{r.err_out}"
+    let f1 = rec(r, "f1 for_each case, task panics before the body asserts")
+    assert_eq(status(r, "f1 for_each case, task panics before the body asserts"), "panicked", diag)
+    assert(f1.contains("\"message\":\"panic: task 1"), "the earlier task panic is not the result; {diag}")
+    assert(f1.contains("body 1"), "the later assertion is lost; {diag}")
+    assert_eq(status(r, "f2 clean after for_each"), "passed", diag)
+    assert_eq(status(r, "d1 deadlock in a stopped cleanup, then the body asserts"), "failed", diag)
+    assert(rec(r, "d1 deadlock in a stopped cleanup, then the body asserts").contains("body after deadlock"), diag)
+    assert_eq(status(r, "d2 clean after a deadlock"), "passed", diag)
+}
+
+fn others_in_order(line: Str, names: List[Str]) -> Bool {
+    let parts = line.split("\"other_panics\"")
+    if parts.len() < 2 { return false }
+    let mut tail = parts.get(1).unwrap()
+    for n in names {
+        let pieces = tail.split(n)
+        if pieces.len() < 2 { return false }
+        tail = pieces.get(1).unwrap()
+    }
+    true
+}
+
+test "a failure of a nested scope reaches the test with its own place in time" {
+    let r = run_fixture()
+    let diag = "{r.end}; captured:\n{r.out}{r.err_out}"
+    let rows = [
+        ("m1 inner task fails first, outer task later, inner join lasts on", "panicked", "inner20", ["outer60"]),
+        ("m3 inner task, outer task, inner body panics", "panicked", "inner20", ["outer60", "body100"]),
+        ("m4 inner task, outer task, inner body asserts", "panicked", "inner20", ["outer60", "body100"]),
+        ("m5 outer task first, inner task, inner body panics", "panicked", "outer20", ["inner60", "body100"]),
+        ("m6 assertions in tasks, inner first", "failed", "inner20", ["outer60"]),
+        ("m7 assertions everywhere, inner first", "failed", "inner20", ["outer60", "body100"]),
+        ("m8 three scopes deep", "panicked", "low20", ["mid50", "top80", "body120"]),
+    ]
+    for row in rows {
+        let line = rec(r, row.0)
+        assert_eq(status(r, row.0), row.1, "{row.0}; {diag}")
+        assert(line.split("\"other_panics\"").get(0).unwrap().contains(row.2), "{row.0}: {row.2} is not the result; {diag}")
+        assert(others_in_order(line, row.3), "{row.0}: other panics are not in the order {row.3.debug()}; {diag}")
+    }
+    assert_eq(status(r, "m9 clean after nested failures"), "passed", diag)
+}
+
+test "assert_panics takes a panic, not the failed assertion of a task that began first" {
+    let r = run_fixture()
+    let diag = "{r.end}; captured:\n{r.out}{r.err_out}"
+    for name in ["q2 armed, task asserts first, body panics, block matches the body panic",
+                 "q8 case, task asserts first, body panics, block matches",
+                 "q9 task asserts first, nested body panic caught outside the scope only"] {
+        let line = rec(r, name)
+        assert_eq(status(r, name), "failed", "{name}; {diag}")
+        assert(line.split("\"other_panics\"").get(0).unwrap().contains("task20") || line.split("\"other_panics\"").get(0).unwrap().contains("inner20"), "{name}: the task assertion is not the result; {diag}")
+        assert(others_in_order(line, ["body100"]), "{name}: body100 is not in the other panics; {diag}")
+    }
+    assert_eq(status(r, "q3 clean after armed failure"), "passed", diag)
+}
+
+test.failing(
+    "assert_panics takes the panic of a task that began before the failed assertion of the body",
+    reason: "a failed assertion skips the assert_panics frame that would take the earlier panic",
+) {
+    let r = run_fixture()
+    let diag = "{r.end}; captured:\n{r.out}{r.err_out}"
+    let name = "q6 armed, task panics first, body asserts later, block matches the task panic"
+    assert_eq(status(r, name), "passed", "{name}; {diag}")
+    assert(others_in_order(rec(r, name), ["body100"]), "{name}: body100 is not in the other panics; {diag}")
+    assert_eq(status(r, "q7 clean after armed panic"), "passed", diag)
+}
+
+test "the other panics of a caught scope stay when a later scope runs tasks inline" {
+    let r = run_fixture()
+    let diag = "{r.end}; captured:\n{r.out}{r.err_out}"
+    let name = "q5 other panics survive a later scope"
+    assert_eq(status(r, name), "passed", "{name}; {diag}")
+    assert(others_in_order(rec(r, name), ["second"]), "{name}: second is lost; {diag}")
+}
+
+test "a caught panic keeps the place in time of the failure that began first" {
+    let r = run_fixture()
+    let diag = "{r.end}; captured:\n{r.out}{r.err_out}"
+    let name = "q10 inner assert 20, outer task 60, caught body panic 100"
+    assert_eq(status(r, name), "failed", "{name}; {diag}")
+    assert(rec(r, name).split("\"other_panics\"").get(0).unwrap().contains("task20"), "{name}: task20 is not the result; {diag}")
+    assert(others_in_order(rec(r, name), ["outer60", "body100"]), "{name}: other panics out of order; {diag}")
+    assert_eq(status(r, "q11 clean after late catch"), "passed", diag)
+}
