@@ -72563,6 +72563,8 @@ fn tc_er_supply_at(program: Int, v: Int, ann0: Int, names: List[Str], env0: List
     if ann == -1 || node_kind(ann) != NodeKind.TypeAnn || !tc_er_ann_hits(ann, names, env) { return out }
     if env.len() == 0 && names.contains(node_name(ann)) { return tc_er_held_row(program, v, owner, memo) }
     if depth > 24 { return [FR_ROW_UNKNOWN] }
+    // A fn written into a container that a callee holds takes the value the caller keeps.
+    if !is_fn_type_ann(ann) && tc_er_ann_supplies(ann, names, env, 0, true, true, false, 0) { out.push(FR_ROW_UNKNOWN) }
     let k = node_kind(v)
     let d = depth + 1
     if k == NodeKind.NamedArg { return tc_er_supply_at(program, node_value(v), ann, names, env, owner, memo, d) }
@@ -72717,36 +72719,70 @@ fn tc_er_supply_at(program: Int, v: Int, ann0: Int, names: List[Str], env0: List
     tc_er_supply_unread(program, v, ann, names, env, owner, memo)
 }
 
-// Whether annotation `ann0` has a place of the type parameters `names` that supplies a value
-// of it: a place of positive polarity. A fn param flips the polarity and a fn result keeps it.
-// With `containers`, a place inside a type that can be written to, such as a List, a Map, a Set or a struct, has both.
-fn tc_er_ann_supplies(ann0: Int, names: List[Str], env0: List[Map[Str, Int]], positive: Bool, containers: Bool, depth: Int) -> Bool ! State {
+// The polarity of a place of the type parameters `names` in annotation `ann0`: 0 positive, 1
+// negative, 2 both. A fn param flips it and a fn result keeps it. A struct or an enum is a value, so
+// its fields give the polarity, with the type args put in. With `containers`, a place inside a
+// List, a Map or a Set has both. A place supplies a value when it is positive or both. With
+// `cross_only`, only a place under a fn param counts.
+fn tc_er_ann_supplies(ann0: Int, names: List[Str], env0: List[Map[Str, Int]], st: Int, containers: Bool, cross_only: Bool, crossed: Bool, depth: Int) -> Bool ! State {
     let at = tc_er_ann_at(ann0, env0)
     let ann = at.ann
     if ann == -1 || node_kind(ann) != NodeKind.TypeAnn || !tc_er_ann_hits(ann, names, at.env) { return false }
     if depth > 24 { return true }
-    if at.env.len() == 0 && names.contains(node_name(ann)) { return positive }
+    if at.env.len() == 0 && names.contains(node_name(ann)) { return st != 1 && (!cross_only || crossed) }
     if is_fn_type_ann(ann) {
-        if tc_er_ann_supplies(node_type_ann(ann), names, at.env, positive, containers, depth + 1) { return true }
-        return tc_er_fn_ann_params_flip(ann, names, at.env, positive, containers, depth + 1)
+        if tc_er_ann_supplies(node_type_ann(ann), names, at.env, st, containers, cross_only, crossed, depth + 1) { return true }
+        return tc_er_fn_ann_params_flip(ann, names, at.env, st, containers, cross_only, depth + 1)
     }
-    let keeps = ["Option", "Result", "Tuple"].contains(node_name(ann))
-    let sign = positive || (containers && !keeps)
-    if tc_er_ann_supplies(node_type_ann(ann), names, at.env, sign, containers, depth + 1) { return true }
+    let name = node_name(ann)
+    let keeps = ["Option", "Result", "Tuple"].contains(name)
+    let mut sign = st
+    if containers && !keeps { sign = 2 }
+    if !tc_er_builtin_type_name(name) {
+        let tid = lookup_named_type(strip_module_qualifier(name))
+        let td = if tid >= 0 { tc_tid_decl_node(tid) } else { -1 }
+        if td >= 0 {
+            let tps = node_type_params(td)
+            let els0 = node_elements(ann)
+            let mut m: Map[Str, Int] = Map()
+            let mut ti = 0
+            while tps != -1 && els0 != -1 && ti < sublist_length(tps) && ti < sublist_length(els0) {
+                m.insert(node_name(sublist_get(tps, ti)), sublist_get(els0, ti))
+                ti = ti + 1
+            }
+            let inner = tc_er_env_with(at.env, m)
+            let flds = node_fields(td)
+            let mut i = 0
+            while flds != -1 && i < sublist_length(flds) {
+                let f = sublist_get(flds, i)
+                if tc_er_ann_supplies(node_value(f), names, inner, st, containers, cross_only, crossed, depth + 1) { return true }
+                let vf = node_fields(f)
+                let mut j = 0
+                while vf != -1 && j < sublist_length(vf) {
+                    if tc_er_ann_supplies(node_value(sublist_get(vf, j)), names, inner, st, containers, cross_only, crossed, depth + 1) { return true }
+                    j = j + 1
+                }
+                i = i + 1
+            }
+            return false
+        }
+    }
+    if tc_er_ann_supplies(node_type_ann(ann), names, at.env, sign, containers, cross_only, crossed, depth + 1) { return true }
     let els = node_elements(ann)
     let mut i = 0
     while els != -1 && i < sublist_length(els) {
-        if tc_er_ann_supplies(sublist_get(els, i), names, at.env, sign, containers, depth + 1) { return true }
+        if tc_er_ann_supplies(sublist_get(els, i), names, at.env, sign, containers, cross_only, crossed, depth + 1) { return true }
         i = i + 1
     }
     false
 }
 
-fn tc_er_fn_ann_params_flip(ann: Int, names: List[Str], env: List[Map[Str, Int]], positive: Bool, containers: Bool, depth: Int) -> Bool ! State {
+fn tc_er_fn_ann_params_flip(ann: Int, names: List[Str], env: List[Map[Str, Int]], st: Int, containers: Bool, cross_only: Bool, depth: Int) -> Bool ! State {
+    let flipped = if st == 2 { 2 } else { 1 - st }
     let els = node_elements(ann)
     let mut i = 0
     while els != -1 && i < sublist_length(els) {
-        if tc_er_ann_supplies(sublist_get(els, i), names, env, !positive, containers, depth) { return true }
+        if tc_er_ann_supplies(sublist_get(els, i), names, env, flipped, containers, cross_only, true, depth) { return true }
         i = i + 1
     }
     false
@@ -72756,7 +72792,7 @@ fn tc_er_fn_ann_params_flip(ann: Int, names: List[Str], env: List[Map[Str, Int]]
 // params, which it is given and which takes the value: `fn(fn(T) -> Int) -> Int` does, and
 // `fn(T) -> Int` does not.
 fn tc_er_fn_ann_params_supply(ann: Int, names: List[Str], env: List[Map[Str, Int]], containers: Bool) -> Bool ! State {
-    tc_er_fn_ann_params_flip(ann, names, env, true, containers, 0)
+    tc_er_fn_ann_params_flip(ann, names, env, 0, containers, false, 0)
 }
 
 fn tc_er_supply_rows(program: Int, v: Int, ann: Int, names: List[Str], owner: ErOwner, mut memo: Map[Str, List[Str]]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
@@ -72838,9 +72874,52 @@ fn tc_er_call_shares_container(call: Int, owner: ErOwner) -> Bool ! TypeCheck.Re
 // (`fn() -> T`) supplies what it returns, and any other arg supplies what it holds. The type of
 // the result cannot give this, since the result type takes the type its context expects.
 fn tc_er_generic_result_rows(program: Int, call: Int, owner: ErOwner, mut memo: Map[Str, List[Str]]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
-    let mut out: List[Str] = []
     let decl = tc_call_decl_node(call)
-    if decl < 0 || node_kind(decl) != NodeKind.FnDef { return out }
+    if decl >= 0 && node_kind(decl) == NodeKind.FnDef { return tc_er_generic_result_rows_of(program, call, decl, owner, memo) }
+    // A fn bound to a local, called by the name of the local.
+    let mut out: List[Str] = []
+    if node_kind(call) != NodeKind.Call { return out }
+    let callee = node_left(call)
+    let mut found = false
+    if node_kind(callee) == NodeKind.Ident {
+        for c in tc_tm_closures_of([callee], owner.assigns) {
+            if node_kind(c) == NodeKind.FnDef {
+                found = true
+                tc_er_push_all(out, tc_er_generic_result_rows_of(program, call, c, owner, memo))
+            }
+        }
+    }
+    // A fn value with no declaration in view, such as a field: its declared type is all there is.
+    if !found && node_kind(callee) != NodeKind.Closure && tc_er_value_call_supplies(call) { out.push(FR_ROW_UNKNOWN) }
+    out
+}
+
+// Whether a call of a fn value gives a result that holds a fn and takes a fn that takes a fn or
+// a container of fns, so that the callee may hand a fn to the callback that the result holds.
+fn tc_er_value_call_supplies(call: Int) -> Bool ! TypeCheck.Resolve {
+    let rt = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(call)))
+    if rt < 0 || !(tc_tid_kind(rt) == TyKind.Fn || tc_er_type_holds_callback(rt, 0)) { return false }
+    let args = node_args(call)
+    let mut i = 0
+    while args != -1 && i < sublist_length(args) {
+        let a = sublist_get(args, i)
+        i = i + 1
+        let v = if node_kind(a) == NodeKind.NamedArg { node_value(a) } else { a }
+        let t = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(v)))
+        if t < 0 || tc_tid_kind(t) != TyKind.Fn { continue }
+        let n = tc_tid_child_count(t)
+        let mut j = 1
+        while j < n {
+            let pt = resolve_alias_tid(tc_resolve(tc_tid_child(t, j)))
+            if pt >= 0 && (tc_tid_kind(pt) == TyKind.Fn || tc_er_may_be_shared_container(pt)) { return true }
+            j = j + 1
+        }
+    }
+    false
+}
+
+fn tc_er_generic_result_rows_of(program: Int, call: Int, decl: Int, owner: ErOwner, mut memo: Map[Str, List[Str]]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
+    let mut out: List[Str] = []
     let ps = node_params(decl)
     let args = node_args(call)
     if ps == -1 { return out }
@@ -72851,6 +72930,15 @@ fn tc_er_generic_result_rows(program: Int, call: Int, owner: ErOwner, mut memo: 
     while tps != -1 && ti < sublist_length(tps) {
         let nm = node_name(sublist_get(tps, ti))
         if tc_er_ann_mentions(ret, nm) { names.push(nm) }
+        ti = ti + 1
+    }
+    // The type parameters of the impl or trait a method is in are supplied by its args too.
+    let blk = tc_decl_owner(decl)
+    let btps = if blk >= 0 { node_type_params(blk) } else { -1 }
+    ti = 0
+    while btps != -1 && ti < sublist_length(btps) {
+        let nm = node_name(sublist_get(btps, ti))
+        if tc_er_ann_mentions(ret, nm) && !names.contains(nm) { names.push(nm) }
         ti = ti + 1
     }
     let lead = tc_er_self_lead(call, ps)
