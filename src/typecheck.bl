@@ -69085,14 +69085,14 @@ fn tc_er_nested_wild_fn_rows(t0: Int, mut out: List[Str]) -> Bool {
 }
 
 // The values a container literal or a variant constructor call puts together, at any depth.
-fn tc_er_container_parts(v: Int) -> List[Int] {
+fn tc_er_container_parts(v: Int) -> List[Int] ! TypeCheck.Resolve {
     let mut out: List[Int] = []
     let mut todo: List[Int] = [v]
     while todo.len() > 0 {
         let n = todo.pop().unwrap()
         if n < 0 { continue }
         let k = node_kind(n)
-        let items = if k == NodeKind.ListLit || k == NodeKind.TupleLit { node_elements(n) } else if k == NodeKind.Call && tc_call_decl_node(n) < 0 { node_args(n) } else { -2 }
+        let items = if k == NodeKind.ListLit || k == NodeKind.TupleLit { node_elements(n) } else if (k == NodeKind.Call && tc_call_decl_node(n) < 0) || (k == NodeKind.MethodCall && tc_call_facts(n).kind == CallReach.Variant) { node_args(n) } else { -2 }
         if items == -2 { out.push(n) continue }
         let mut i = 0
         while items != -1 && i < sublist_length(items) {
@@ -71453,7 +71453,7 @@ fn tc_er_derived_row(program: Int, v: Int, owner: ErOwner, mut memo: Map[Str, Li
         while args != -1 && i < sublist_length(args) {
             let a = sublist_get(args, i)
             let at = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(a)))
-            if k == NodeKind.Call || type_kind(at) != TyKind.Fn {
+            if k == NodeKind.Call || ck == CallReach.Variant || type_kind(at) != TyKind.Fn {
                 parts.push(a)
             } else if tc_er_fn_body_visible(a, owner) {
                 // A builtin method keeps what its fn argument returns, as `map` does; the value
@@ -71965,6 +71965,46 @@ fn tc_er_ann_mentions(ann: Int, name: Str) -> Bool {
     false
 }
 
+// The row of what value `v` supplies to the type parameters `names` that annotation `ann` names:
+// at the parameter, the row `v` holds; at a fn type, the rows of the values `v` returns, read
+// against the result annotation; at a container, the rows of its parts, read against the element
+// annotations. A part that is no literal holds what it is made from.
+fn tc_er_supply_rows(program: Int, v: Int, ann: Int, names: List[Str], owner: ErOwner, mut memo: Map[Str, List[Str]]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
+    let mut out: List[Str] = []
+    if v < 0 || ann == -1 || node_kind(ann) != NodeKind.TypeAnn { return out }
+    let mut hit = false
+    for nm in names { if tc_er_ann_mentions(ann, nm) { hit = true } }
+    if !hit { return out }
+    if names.contains(node_name(ann)) { return tc_er_held_row(program, v, owner, memo) }
+    if is_fn_type_ann(ann) {
+        let bodies = tc_er_fn_bodies(v, owner)
+        if bodies.len() == 0 { return tc_er_returned_rows(program, v, owner, memo) }
+        for c in bodies {
+            let mut vals: List[Int] = []
+            tc_er_closure_results(c, vals)
+            for x in vals {
+                tc_er_push_all(out, tc_er_supply_rows(program, x, node_type_ann(ann), names, owner, memo))
+                if !out.contains("State") && tc_state_value_notes(x, owner.assigns).len() > 0 { out.push("State") }
+            }
+        }
+        return out
+    }
+    let parts = tc_er_container_parts(v)
+    let els = node_elements(ann)
+    for part in parts {
+        if part == v {
+            tc_er_push_all(out, tc_er_held_row(program, v, owner, memo))
+            continue
+        }
+        let mut i = 0
+        while els != -1 && i < sublist_length(els) {
+            tc_er_push_all(out, tc_er_supply_rows(program, part, sublist_get(els, i), names, owner, memo))
+            i = i + 1
+        }
+    }
+    out
+}
+
 // The row of a call result whose type holds fn values that a type parameter of the callee gave
 // it: the args that supply the parameter. A fn given for a param that returns the parameter
 // (`fn() -> T`) supplies what it returns, and any other arg supplies what it holds. The type of
@@ -71998,17 +72038,7 @@ fn tc_er_generic_result_rows(program: Int, call: Int, owner: ErOwner, mut memo: 
         if pidx < 0 || pidx >= sublist_length(ps) { continue }
         let ann = node_type_ann(sublist_get(ps, pidx))
         let v = if named { node_value(arg) } else { arg }
-        for nm in names {
-            if ann != -1 && is_fn_type_ann(ann) {
-                if tc_er_ann_mentions(node_type_ann(ann), nm) {
-                    tc_er_push_all(out, tc_er_returned_rows(program, v, owner, memo))
-                    break
-                }
-            } else if tc_er_ann_mentions(ann, nm) {
-                tc_er_push_all(out, tc_er_held_row(program, v, owner, memo))
-                break
-            }
-        }
+        tc_er_push_all(out, tc_er_supply_rows(program, v, ann, names, owner, memo))
     }
     out
 }
