@@ -1,0 +1,110 @@
+// A `_` has one binder: the fn that takes the callback. A value made from a callback with a
+// fixed row may not hide that row, and a pure caller of such a value is charged for it
+// (sections/04_effects.md 4.15.2).
+
+import compile_test_helpers.{check_via_cli, e0574_sites_via_cli}
+
+fn has_error(src: Str, tag: Str, code: Str) -> Bool ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    check_via_cli(src, "{tag}_{env.pid()}").contains(code)
+}
+
+fn e0574_count(src: Str, tag: Str) -> Int ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    e0574_sites_via_cli(src, "{tag}_{env.pid()}").len()
+}
+
+let MW = #"fn noisy(n: Int) -> Int ! IO.Print {
+    io.println("noisy")
+    n
+}
+fn quiet(n: Int) -> Int { n }
+fn fallback(alt: fn(Int) -> Int ! _) -> (fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _)) {
+    fn(next: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _) {
+        fn(n: Int) -> Int {
+            if n < 0 { alt(n) } else { next(n) }
+        }
+    }
+}
+"#
+
+test "a pure caller of a middleware made from a noisy callback is charged for it" {
+    let src = MW.concat(#"fn pure_caller() -> Int { fallback(noisy)(quiet)(1) }
+"#)
+    assert(has_error(src, "mw_pure_bad", "IO.Print"))
+}
+
+test "a caller that declares the effect may call a middleware made from a noisy callback" {
+    let src = MW.concat(#"fn caller() -> Int ! IO.Print { fallback(noisy)(quiet)(1) }
+"#)
+    assert(!has_error(src, "mw_decl_ok", "\"severity\":\"error\""))
+}
+
+test "a pure caller of a middleware made from a pure callback is clean" {
+    let src = MW.concat(#"fn pure_caller() -> Int { fallback(quiet)(quiet)(1) }
+"#)
+    assert(!has_error(src, "mw_quiet_ok", "\"severity\":\"error\""))
+}
+
+test "a literal that does an effect its declared row only names as the row of its callback is refused" {
+    let src = #"fn hidden(next: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _) {
+    fn(n: Int) -> Int {
+        io.println("call {n}")
+        next(n)
+    }
+}
+"#
+    assert_eq(e0574_count(src, "hidden_bad"), 1)
+}
+
+test "the callback of a middleware literal may not leave the literal into a place outside it" {
+    let src = #"fn try_it(mw: fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _)) -> Int ! _ {
+    mw(fn(n: Int) -> Int { n })(1)
+}
+fn main() {
+    let mut keep = fn(n: Int) -> Int { n }
+    let mut stash: List[fn(Int) -> Int] = []
+    let _ = try_it(fn(next) {
+        keep = next
+        stash.push(next)
+        next
+    })
+}
+"#
+    assert_eq(e0574_count(src, "next_escape_bad"), 2)
+}
+
+test "a middleware with a fixed callback row may not be passed where any row is taken" {
+    let src = #"fn wrap(mw: fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _), f: fn(Int) -> Int ! _) -> Int ! _ { mw(f)(1) }
+fn pure_next(next: fn(Int) -> Int) -> (fn(Int) -> Int) { next }
+fn double(n: Int) -> Int { n * 2 }
+fn main() { let _ = wrap(pure_next, double) }
+"#
+    assert_eq(e0574_count(src, "wrap_fixed_bad"), 1)
+}
+
+test "a value made from a callback parameter by a fn with no `_` of its own does not give a false effect error" {
+    let src = #"fn id(x: Int) -> Int { x }
+fn twice(f: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _) { fn(n: Int) -> Int { f(f(n)) } }
+fn main() { let _ = twice(id)(1) }
+"#
+    assert(!has_error(src, "no_false_effect", "\"severity\":\"error\""))
+}
+
+let SRV = #"fn noisy(x: Int) -> Int ! IO { io.println("n")  x }
+type Srv[! _] { h: fn(Int) -> Int ! _ }
+fn quiet(x: Int) -> Int { x }
+fn call(s: Srv[! _]) -> Int ! _ { (s.h)(1) }
+fn wrap(m: fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _)) -> Srv[! _] { Srv { h: m(quiet) } }
+fn loud(next: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! (IO, _)) { fn(x: Int) -> Int { io.println("mw")  next(x) } }
+"#
+
+test "a pure caller of a slotted value built from a middleware with an effect is charged for it" {
+    let src = SRV.concat(#"fn pure_main() -> Int { call(wrap(loud)) }
+"#)
+    assert(has_error(src, "srv_mw_pure_bad", "`IO`"))
+}
+
+test "a caller that declares the effect may call a slotted value built from a middleware with an effect" {
+    let src = SRV.concat(#"fn main() ! IO { io.println("{call(wrap(loud))}") }
+"#)
+    assert(!has_error(src, "srv_mw_decl_ok", "\"severity\":\"error\""))
+}

@@ -10246,7 +10246,7 @@ fn bad_nightly() ! IO.Log {
 
 **Whose `_` it is.** A signature has one `_`, with one exception: a function type or a fn literal that has a `! _` parameter of its own has its own `_`. Middleware has such a type. Its `next` is a callback with a `_`:
 
-```blink pending
+```blink
 fn traced(next: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! (IO.Print, _)) {
     fn(n: Int) -> Int {
         io.println("call {n}")
@@ -10291,7 +10291,7 @@ In the type of `mw`:
 
 The `_` of `next` is the row of `next`, and only the fn type or the literal that declares `next` knows it. A value with that row fits no place outside. It is E0574 at an argument, a `let`, an assignment, a field, a list element and a `return`:
 
-```blink pending
+```blink
 fn try_it(mw: fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _)) -> Int ! _ {
     mw(fn(n: Int) -> Int { n })(1)
 }
@@ -10323,7 +10323,7 @@ error[EffectMismatchInFnType]: `next` cannot leave the literal that declares it
 
 A result type names each effect that the middleware adds. An effect that it does not name is E0574, because a `_` there is the row of `next` and nothing else:
 
-```blink pending
+```blink
 fn hidden(next: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _) {
     fn(n: Int) -> Int {                // error[EffectMismatchInFnType]
         io.println("call {n}")
@@ -10376,7 +10376,7 @@ fn run_pure() -> Int {
 
 The caller is charged the row of `alt` even when the middleware does not keep `alt`. This is rule 5 of *Handler parameters*: the charge can be too high, but no effect is hidden.
 
-```blink pending
+```blink
 fn tagged(make_tag: fn() -> Int ! _) -> (fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _)) ! _ {
     let tag = make_tag()                         // runs once, here
     fn(next) { fn(n: Int) -> Int { next(n) + tag } }
