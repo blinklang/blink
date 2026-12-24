@@ -69055,7 +69055,7 @@ fn tc_er_walk_fn(program: Int, fn_node: Int, msg_ran: Set[Int], assigns: Map[Int
         tc_er_check_hidden_effects(program, vals, rt, owner, kids)
     } else if rt >= 0 && tc_tid_is_no_info(rt) == 0 && tc_slot_decl(rt) < 0 {
         let mut named: List[Str] = []
-        if tc_er_nested_wild_fn_rows(rt, named, 0) {
+        if tc_er_nested_wild_fn_rows(rt, named) {
             let mut vals: List[Int] = []
             tc_er_closure_results(fn_node, vals)
             tc_er_check_hidden_in_container(program, vals, named, owner)
@@ -69065,9 +69065,9 @@ fn tc_er_walk_fn(program: Int, fn_node: Int, msg_ran: Set[Int], assigns: Map[Int
 
 // Whether type `t0` holds, inside a container, a fn type whose row has a `_`. `out` takes the
 // effects named beside each such `_`.
-fn tc_er_nested_wild_fn_rows(t0: Int, mut out: List[Str], depth: Int) -> Bool {
+fn tc_er_nested_wild_fn_rows(t0: Int, mut out: List[Str]) -> Bool {
     let t = resolve_alias_tid(tc_resolve(t0))
-    if t < 0 || t >= ty_pool.len() || depth > 8 || tc_tid_is_no_info(t) != 0 { return false }
+    if t < 0 || t >= ty_pool.len() || tc_tid_is_no_info(t) != 0 { return false }
     if tc_tid_kind(t) == TyKind.Fn {
         let row = tc_row_key_effects(t)
         if !row.contains("_") { return false }
@@ -69078,7 +69078,7 @@ fn tc_er_nested_wild_fn_rows(t0: Int, mut out: List[Str], depth: Int) -> Bool {
     let n = tc_tid_child_count(t)
     let mut i = 0
     while i < n {
-        if tc_er_nested_wild_fn_rows(tc_tid_child(t, i), out, depth + 1) { found = true }
+        if tc_er_nested_wild_fn_rows(tc_tid_child(t, i), out) { found = true }
         i = i + 1
     }
     found
@@ -69111,7 +69111,11 @@ fn tc_er_check_hidden_in_container(program: Int, vals: List[Int], declared: List
         if v < 0 { continue }
         let mut missing: List[Str] = []
         for e in tc_er_held_row(program, v, owner, Map()) {
-            if e == "_" || e == FR_ROW_UNKNOWN || declared.contains(e) || missing.contains(e) { continue }
+            if e == FR_ROW_UNKNOWN {
+                tc_fr_error(v, "the row of this value cannot be read, so it may hide an effect behind the `_` of the declared row", "write the result type with the effects named: `! (<effects>, _)`", [])
+                continue
+            }
+            if e == "_" || declared.contains(e) || missing.contains(e) { continue }
             missing.push(e)
         }
         if !declared.contains("State") && !missing.contains("State") {
@@ -71405,6 +71409,7 @@ fn tc_er_fn_result_row(program: Int, node: Int, decl: Int, named: List[Str], own
 fn tc_er_derived_row(program: Int, v: Int, owner: ErOwner, mut memo: Map[Str, List[Str]]) -> Option[List[Str]] ! TypeCheck.Resolve, Diag.Report {
     let k = node_kind(v)
     let mut parts: List[Int] = []
+    let mut given: List[Str] = []
     let mut wild = false
     if k == NodeKind.BinOp && node_op(v) == "??" {
         parts.push(node_left(v))
@@ -71450,9 +71455,12 @@ fn tc_er_derived_row(program: Int, v: Int, owner: ErOwner, mut memo: Map[Str, Li
             let at = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(a)))
             if k == NodeKind.Call || type_kind(at) != TyKind.Fn {
                 parts.push(a)
+            } else if tc_er_fn_body_visible(a, owner) {
+                // A builtin method keeps what its fn argument returns, as `map` does; the value
+                // holds the rows of the values that fn returns.
+                if tc_er_type_holds_callback(ty_pool.get(at).unwrap().inner1, 0) { tc_er_push_all(given, tc_er_returned_rows(program, a, owner, memo)) }
             } else if tc_er_type_holds_slot(ty_pool.get(at).unwrap().inner1) {
-                // A builtin method keeps what its fn argument returns, as `map` does; the walk
-                // does not follow the fn, so the slotted values it returns are charged `_`.
+                // The fn is not in view, so the slotted values it returns are charged `_`.
                 wild = true
             }
             i = i + 1
@@ -71462,6 +71470,7 @@ fn tc_er_derived_row(program: Int, v: Int, owner: ErOwner, mut memo: Map[Str, Li
     }
     let mut out: List[Str] = []
     if wild { out.push("_") }
+    tc_er_push_all(out, given)
     for x in parts { tc_er_push_all(out, tc_er_held_row(program, x, owner, memo)) }
     Some(out)
 }
@@ -71681,7 +71690,10 @@ fn tc_er_held_row(program: Int, v: Int, owner: ErOwner, mut memo: Map[Str, List[
         // A container a call returns holds fn values whose `_` is the same row.
         if (k == NodeKind.Call || k == NodeKind.MethodCall) && !own.contains("_") && (vt < 0 || tc_tid_kind(vt) != TyKind.Fn) {
             let mut named: List[Str] = []
-            if tc_er_nested_wild_fn_rows(vt, named, 0) { tc_er_push_all(out, tc_er_chain_wild_row(program, v, owner, memo)) }
+            if tc_er_nested_wild_fn_rows(vt, named) { tc_er_push_all(out, tc_er_chain_wild_row(program, v, owner, memo)) }
+        }
+        if (k == NodeKind.Call || k == NodeKind.MethodCall) && vt >= 0 && tc_er_type_holds_callback(vt, 0) {
+            tc_er_push_all(out, tc_er_generic_result_rows(program, v, owner, memo))
         }
     }
     if k == NodeKind.IfExpr || k == NodeKind.MatchExpr || k == NodeKind.Block {
@@ -71898,6 +71910,109 @@ fn tc_er_slot_arg_rows(program: Int, node: Int, decl: Int, owner: ErOwner, mut m
     out
 }
 
+// The fn literals and named fns that value `f` can be, when each one has a body in view.
+fn tc_er_fn_bodies(f: Int, owner: ErOwner) -> List[Int] {
+    let mut out: List[Int] = []
+    for c in tc_tm_closures_of([f], owner.assigns) {
+        let ck = node_kind(c)
+        if (ck == NodeKind.Closure || ck == NodeKind.FnDef) && node_body(c) >= 0 { out.push(c) }
+    }
+    out
+}
+
+fn tc_er_fn_body_visible(f: Int, owner: ErOwner) -> Bool {
+    tc_er_fn_bodies(f, owner).len() > 0
+}
+
+// The row of the values fn value `f` gives back when it runs: the values its literal or its
+// named body returns, else what the fn type of `f` states, which a fn that holds callbacks in
+// a form that states no row leaves unread.
+fn tc_er_returned_rows(program: Int, f: Int, owner: ErOwner, mut memo: Map[Str, List[Str]]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
+    let mut out: List[Str] = []
+    let mut seen = false
+    for c in tc_er_fn_bodies(f, owner) {
+        seen = true
+        let mut vals: List[Int] = []
+        tc_er_closure_results(c, vals)
+        for x in vals {
+            tc_er_push_all(out, tc_er_held_row(program, x, owner, memo))
+            if !out.contains("State") && tc_state_value_notes(x, owner.assigns).len() > 0 { out.push("State") }
+        }
+    }
+    if seen { return out }
+    let t = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(f)))
+    if t < 0 || tc_tid_kind(t) != TyKind.Fn { return out }
+    let r = resolve_alias_tid(tc_resolve(tc_fn_tid_ret(t)))
+    if r >= 0 && tc_tid_kind(r) == TyKind.Fn {
+        tc_er_push_all(out, tc_fr_type_row_read(program, r))
+    } else if r >= 0 && tc_er_type_holds_callback(r, 0) {
+        out.push(FR_ROW_UNKNOWN)
+    }
+    out
+}
+
+// Whether annotation `ann` names type `name` anywhere, in a type argument, a param or a result.
+fn tc_er_ann_mentions(ann: Int, name: Str) -> Bool {
+    if ann == -1 || node_kind(ann) != NodeKind.TypeAnn { return false }
+    if node_name(ann) == name { return true }
+    if tc_er_ann_mentions(node_type_ann(ann), name) { return true }
+    let els = node_elements(ann)
+    let mut i = 0
+    while els != -1 && i < sublist_length(els) {
+        if tc_er_ann_mentions(sublist_get(els, i), name) { return true }
+        i = i + 1
+    }
+    false
+}
+
+// The row of a call result whose type holds fn values that a type parameter of the callee gave
+// it: the args that supply the parameter. A fn given for a param that returns the parameter
+// (`fn() -> T`) supplies what it returns, and any other arg supplies what it holds. The type of
+// the result cannot give this, since the result type takes the type its context expects.
+fn tc_er_generic_result_rows(program: Int, call: Int, owner: ErOwner, mut memo: Map[Str, List[Str]]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
+    let mut out: List[Str] = []
+    let decl = tc_call_decl_node(call)
+    if decl < 0 || node_kind(decl) != NodeKind.FnDef { return out }
+    let ps = node_params(decl)
+    let args = node_args(call)
+    if ps == -1 { return out }
+    let ret = node_type_ann(decl)
+    let tps = node_type_params(decl)
+    let mut names: List[Str] = []
+    let mut ti = 0
+    while tps != -1 && ti < sublist_length(tps) {
+        let nm = node_name(sublist_get(tps, ti))
+        if tc_er_ann_mentions(ret, nm) { names.push(nm) }
+        ti = ti + 1
+    }
+    let lead = tc_er_self_lead(call, ps)
+    // The receiver of a method gives the type parameters of its impl.
+    if lead == 1 && node_obj(call) >= 0 { tc_er_push_all(out, tc_er_held_row(program, node_obj(call), owner, memo)) }
+    if names.len() == 0 { return out }
+    let mut i = 0
+    while args != -1 && i < sublist_length(args) {
+        let arg = sublist_get(args, i)
+        let named = node_kind(arg) == NodeKind.NamedArg
+        let pidx = if named { tc_er_param_index(ps, node_name(arg)) } else { i + lead }
+        i = i + 1
+        if pidx < 0 || pidx >= sublist_length(ps) { continue }
+        let ann = node_type_ann(sublist_get(ps, pidx))
+        let v = if named { node_value(arg) } else { arg }
+        for nm in names {
+            if ann != -1 && is_fn_type_ann(ann) {
+                if tc_er_ann_mentions(node_type_ann(ann), nm) {
+                    tc_er_push_all(out, tc_er_returned_rows(program, v, owner, memo))
+                    break
+                }
+            } else if tc_er_ann_mentions(ann, nm) {
+                tc_er_push_all(out, tc_er_held_row(program, v, owner, memo))
+                break
+            }
+        }
+    }
+    out
+}
+
 // A fn given as a middleware, one that takes a callback and returns a fn, adds the effects its
 // result names to the `_` of the call that takes it, as `(IO, _)` adds `IO` (§4.15.2).
 fn tc_er_middleware_row(program: Int, v: Int, owner: ErOwner, mut memo: Map[Str, List[Str]]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
@@ -71989,7 +72104,7 @@ fn tc_er_slot_write_method(name: Str) -> Bool {
 // Whether type `t0` is or holds a fn type or a slotted type, so a value of it carries a row.
 fn tc_er_type_holds_callback(t0: Int, depth: Int) -> Bool {
     let t = resolve_alias_tid(tc_resolve(t0))
-    if t < 0 || t >= ty_pool.len() || depth > 8 || tc_tid_is_no_info(t) != 0 { return false }
+    if t < 0 || t >= ty_pool.len() || tc_tid_is_no_info(t) != 0 { return false }
     if tc_tid_kind(t) == TyKind.Fn || tc_slot_decl(t) >= 0 { return true }
     let n = tc_tid_child_count(t)
     let mut i = 0
