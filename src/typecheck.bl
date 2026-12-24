@@ -68096,6 +68096,10 @@ fn tc_er_chain_wild_row(program: Int, call: Int, owner: ErOwner, mut memo: Map[S
             }
         }
         let callee = node_left(c)
+        // A closure that is called gives back the values its body returns.
+        if d < 0 && callee >= 0 && node_kind(callee) == NodeKind.Ident && tc_er_fn_body_visible(callee, owner) {
+            tc_er_push_all(out, tc_er_returned_rows(program, callee, owner, memo))
+        }
         let fb = if callee >= 0 && node_kind(callee) == NodeKind.Ident { tc_ident_binder_node(callee) } else { -1 }
         if d < 0 && fb >= 0 && node_kind(fb) == NodeKind.ForIn && tc_er_local_container(node_iterable(fb)) {
             out.push(FR_ROW_UNKNOWN)
@@ -71805,6 +71809,36 @@ fn tc_er_held_row(program: Int, v: Int, owner: ErOwner, mut memo: Map[Str, List[
         memo.insert(key, out)
         return out
     }
+    // A param of a closure that an enclosing call gives the type of, and that is read anywhere but
+    // as a result of the closure, may be written to a place the row does not follow.
+    let callee0 = if k == NodeKind.Call { node_left(v) } else { v }
+    if callee0 >= 0 && node_kind(callee0) == NodeKind.Ident && !owner.sources && (k == NodeKind.Ident || k == NodeKind.Call) {
+        let mut pb0 = tc_ident_binder_node(callee0)
+        let mut hops = 0
+        while pb0 >= 0 && node_kind(pb0) == NodeKind.LetBinding && node_is_mut(pb0) != 1 && hops < 8 {
+            let lv = node_value(pb0)
+            if lv < 0 || node_kind(lv) != NodeKind.Ident { break }
+            pb0 = tc_ident_binder_node(lv)
+            hops = hops + 1
+        }
+        let c0 = if pb0 >= 0 && node_kind(pb0) == NodeKind.Param { tc_param_owner(pb0) } else { -1 }
+        if c0 >= 0 && node_kind(c0) == NodeKind.Closure && node_type_ann(pb0) == -1 && tc_er_closure_is_call_arg(c0, owner) {
+            let mut res: List[Int] = []
+            tc_er_closure_results(c0, res)
+            // A result that is a local bound once to a param gives that param's value out.
+            let mut ri = 0
+            while ri < res.len() {
+                let rx = res.get(ri).unwrap()
+                ri = ri + 1
+                if node_kind(rx) != NodeKind.Ident { continue }
+                let rb = tc_ident_binder_node(rx)
+                if rb < 0 || node_kind(rb) != NodeKind.LetBinding || node_is_mut(rb) == 1 { continue }
+                let rv = node_value(rb)
+                if rv >= 0 && node_kind(rv) == NodeKind.Ident && !res.contains(rv) { res.push(rv) }
+            }
+            if !res.contains(v) && (vt < 0 || tc_tid_kind(vt) == TyKind.Fn || tc_er_type_holds_callback(vt, 0)) { return [FR_ROW_UNKNOWN] }
+        }
+    }
     // A param of a closure holds what each call of the closure gives it: its `_` is the closure's.
     // An unwritten type of a closure that is an arg of a call is the one the fn that takes it gives.
     let pb = if k == NodeKind.Ident && !owner.sources { tc_ident_binder_node(v) } else { -1 }
@@ -72683,6 +72717,76 @@ fn tc_er_supply_rows(program: Int, v: Int, ann: Int, names: List[Str], owner: Er
     tc_er_supply_at(program, v, ann, names, [], owner, memo, 0)
 }
 
+// Whether a type may be a container that holds a fn: one that holds a callback and is not a fn,
+// or a type that is not known.
+fn tc_er_may_be_shared_container(t0: Int) -> Bool {
+    let t = resolve_alias_tid(tc_resolve(t0))
+    if t < 0 { return true }
+    let k = tc_tid_kind(t)
+    if k == TyKind.Typevar || k == TyKind.Unknown { return true }
+    k != TyKind.Fn && tc_er_type_holds_callback(t, 0)
+}
+
+// Whether every fn that value `f` can be only reads each param that may be a container with a
+// fn in it: no put, no pass to another fn, no use outside the whitelist. A fn with no body in view
+// does not.
+fn tc_er_fn_value_only_reads(f: Int, owner: ErOwner) -> Bool ! TypeCheck.Resolve {
+    let bodies = tc_er_fn_bodies(f, owner)
+    if bodies.len() == 0 { return false }
+    for c in bodies {
+        let ps = node_params(c)
+        let mut j = 0
+        while ps != -1 && j < sublist_length(ps) {
+            let p = sublist_get(ps, j)
+            if tc_er_may_be_shared_container(tc_lookup_node_tid(p)) {
+                if node_is_mut(p) == 1 { return false }
+                let mut stack: List[Int] = []
+                let mut puts: List[Int] = []
+                let mut calls: List[Int] = []
+                tc_er_let_uses(node_body(c), p, stack, puts, calls)
+                if puts.len() > 0 || calls.len() > 0 { return false }
+            }
+            j = j + 1
+        }
+    }
+    true
+}
+
+// Whether call `call` of a fn with a type parameter in its result is given a container with a fn
+// in it and also a fn that can receive that container and does more than read it, so that the
+// fn may put a fn into the container that the result is read from.
+fn tc_er_call_shares_container(call: Int, owner: ErOwner) -> Bool ! TypeCheck.Resolve {
+    let args = node_args(call)
+    if args == -1 { return false }
+    let mut has_container = false
+    let mut i = 0
+    while i < sublist_length(args) {
+        let a = sublist_get(args, i)
+        let v = if node_kind(a) == NodeKind.NamedArg { node_value(a) } else { a }
+        let t = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(v)))
+        if t >= 0 && tc_tid_kind(t) != TyKind.Fn && tc_er_type_holds_callback(t, 0) { has_container = true }
+        i = i + 1
+    }
+    if !has_container { return false }
+    i = 0
+    while i < sublist_length(args) {
+        let a = sublist_get(args, i)
+        let v = if node_kind(a) == NodeKind.NamedArg { node_value(a) } else { a }
+        let t = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(v)))
+        i = i + 1
+        if t < 0 || tc_tid_kind(t) != TyKind.Fn { continue }
+        let n = tc_tid_child_count(t)
+        let mut takes = false
+        let mut j = 1
+        while j < n {
+            if tc_er_may_be_shared_container(tc_tid_child(t, j)) { takes = true }
+            j = j + 1
+        }
+        if takes && !tc_er_fn_value_only_reads(v, owner) { return true }
+    }
+    false
+}
+
 // The row of a call result whose type holds fn values that a type parameter of the callee gave
 // it: the args that supply the parameter. A fn given for a param that returns the parameter
 // (`fn() -> T`) supplies what it returns, and any other arg supplies what it holds. The type of
@@ -72707,6 +72811,7 @@ fn tc_er_generic_result_rows(program: Int, call: Int, owner: ErOwner, mut memo: 
     // The receiver of a method gives the type parameters of its impl.
     if lead == 1 && node_obj(call) >= 0 { tc_er_push_all(out, tc_er_held_row(program, node_obj(call), owner, memo)) }
     if names.len() == 0 { return out }
+    if tc_er_call_shares_container(call, owner) { out.push(FR_ROW_UNKNOWN) }
     let mut i = 0
     while args != -1 && i < sublist_length(args) {
         let arg = sublist_get(args, i)
