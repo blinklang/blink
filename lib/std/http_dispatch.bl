@@ -1,6 +1,6 @@
 // Reading a request and answering it on one connection. The std.http facade does not re-export
 // this module, so what is public here and not named in http_server is not std API.
-import std.http_types.{Request, Response, Headers, HeadersOps}
+import std.http_types.{Request, Response, ServerError, Headers, HeadersOps}
 import std.http_wire.{percent_decode, url_path, find_head_end}
 import std.http_send.{format_response_for, settle_response, request_rejection}
 import std.net_tcp.{TcpConn, TcpListener}
@@ -19,6 +19,8 @@ pub type Route[! _] {
     pattern: Str
     segments: List[RouteSegment]
     callback: fn(Request) -> Response ! _
+    /// Answers the route's errors in place of the server's handler
+    error_handler: Option[fn(Request, ServerError) -> Response ! _] = None
 }
 
 @derive(Clone)
@@ -175,7 +177,7 @@ pub fn read_http_request(conn: TcpConn) -> Bytes ! Net.Listen {
     raw
 }
 
-pub fn dispatch_connection(routes: List[Route[! _]], hooks: List[Hook[! _]], err_fn: fn(Request, Str) -> Response ! _, conn: TcpConn) -> Int ! Net.Listen, IO, _ {
+pub fn dispatch_connection(routes: List[Route[! _]], hooks: List[Hook[! _]], err_fn: fn(Request, ServerError) -> Response ! _, conn: TcpConn) -> Int ! Net.Listen, IO, _ {
     let raw = read_http_request(conn)
     if raw.len() > 0 {
         let mut req = parse_request(raw)
@@ -198,17 +200,22 @@ pub fn dispatch_connection(routes: List[Route[! _]], hooks: List[Hook[! _]], err
 
         let result = match_route_with(routes, req.method, url_path(req.url))
         let mut resp = Response.not_found("Not Found")
+        let mut handler_err = err_fn
         if result.index >= 0 {
             let matched_req = Request { params: result.params, ..req }
             let matched_route = routes.get(result.index).unwrap()
+            match matched_route.error_handler {
+                Some(h) => { handler_err = h }
+                None => {}
+            }
             resp = (matched_route.callback)(matched_req)
         }
 
         if resp.status <= 0 {
-            resp = err_fn(req, "handler returned invalid response")
+            resp = handler_err(req, ServerError.Internal("handler returned invalid response"))
         }
 
-        let settled = settle_response(resp, req, err_fn)
+        let settled = settle_response(resp, req, handler_err)
         let _ = conn.write_bytes(format_response_for(settled, req.method))
     }
     conn.close()
@@ -249,7 +256,7 @@ pub fn split_path(path: Str) -> List[Str] {
 }
 
 /// Accept one connection from `listener` and answer it.
-pub fn dispatch_one(routes: List[Route[! _]], hooks: List[Hook[! _]], err_fn: fn(Request, Str) -> Response ! _, listener: TcpListener) -> Int ! Net.Listen, IO, _ {
+pub fn dispatch_one(routes: List[Route[! _]], hooks: List[Hook[! _]], err_fn: fn(Request, ServerError) -> Response ! _, listener: TcpListener) -> Int ! Net.Listen, IO, _ {
     match listener.accept() {
         Ok(conn) => dispatch_connection(routes, hooks, err_fn, conn)
         Err(_) => -1
