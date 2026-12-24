@@ -46,10 +46,10 @@ if [ -n "$failing" ]; then
     fail=1
 fi
 
-unreadable=$(jq -r '.files[] | select(.status == "pass" and (.known_failures | type) != "number") | "  \(.file)"' "$json")
+unreadable=$(jq -r '.files[] | select(.status == "pass" and (.known_failures | type) != "number") | "  \(.file)" + (if (.first_error_line // "") != "" then ": \(.first_error_line)" else "" end)' "$json")
 if [ -n "$unreadable" ]; then
     echo "corpus-check: FAIL passing files whose known-failure report did not read"
-    echo "  (most often a test printed to stdout, which lands inside the --test-json report):"
+    echo "  (a named test failed in the --test-json run, or a test printed to stdout, which lands inside the report):"
     printf '%s\n' "$unreadable"
     fail=1
 fi

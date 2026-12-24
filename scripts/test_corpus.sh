@@ -61,6 +61,9 @@ elif grep -q SELFTEST_RUN_HANGS "$src"; then
 elif grep -q SELFTEST_RUN_HOG "$src"; then
     # A command substitution holds its whole output in memory.
     printf '#!/bin/bash\nx=$(head -c 512M /dev/zero | tr "\\0" a)\necho "${#x}"\n' > "$out"
+elif grep -q SELFTEST_FAILED_TEST "$src"; then
+    # A test run that fails exits 1 and still writes a whole report.
+    printf '#!/bin/sh\ncase " $* " in *" --test-json "*) echo "{\\"results\\":[{\\"name\\":\\"ok row\\",\\"status\\":\\"passed\\"},{\\"name\\":\\"the flaky row\\",\\"status\\":\\"failed\\"},{\\"name\\":\\"known\\",\\"status\\":\\"passed\\",\\"expected_fail\\":true}]}"; exit 1;; esac\nexit 0\n' > "$out"
 elif grep -q SELFTEST_BAD_REPORT "$src"; then
     printf '#!/bin/sh\ncase " $* " in *" --test-json "*) echo "{\\"results\\":[{\\"name\\":\\"a\\"b\\"}]}";; esac\nexit 0\n' > "$out"
 elif n=$(grep -o 'SELFTEST_XFAIL=[0-9]*' "$src" | cut -d= -f2) && [ -n "$n" ]; then
@@ -295,11 +298,12 @@ xfail_src() { printf '// SELFTEST_XFAIL=%s\ntest.failing("r") "row" {\n}\n' "$1"
 xfail_src 2 > "$R/tests/test_selftest_xfail.bl"
 { echo '// SELFTEST_NOISY'; xfail_src 3; } > "$R/tests/test_selftest_xfail_noisy.bl"
 printf '// SELFTEST_BAD_REPORT\ntest.failing("r") "row" {\n}\n' > "$R/tests/test_selftest_bad_report.bl"
-printf 'tests/test_selftest_ok.bl\ntests/test_selftest_xfail.bl\ntests/test_selftest_xfail_noisy.bl\ntests/test_selftest_bad_report.bl\n' > "$WORK/xfail.txt"
+printf '// SELFTEST_FAILED_TEST\ntest.failing("r") "row" {\n}\n' > "$R/tests/test_selftest_failed_test.bl"
+printf 'tests/test_selftest_ok.bl\ntests/test_selftest_xfail.bl\ntests/test_selftest_xfail_noisy.bl\ntests/test_selftest_bad_report.bl\ntests/test_selftest_failed_test.bl\n' > "$WORK/xfail.txt"
 run_corpus --only "$WORK/xfail.txt" --no-lint
 expect "only-xfail" 0 $?
 kf() { jq -r --arg f "$1" '.files[] | select(.file == $f) | .known_failures' "$R/build/corpus_subset.json" 2>/dev/null; }
-for row in "tests/test_selftest_ok.bl 0" "tests/test_selftest_xfail.bl 2" "tests/test_selftest_xfail_noisy.bl null" "tests/test_selftest_bad_report.bl null"; do
+for row in "tests/test_selftest_ok.bl 0" "tests/test_selftest_xfail.bl 2" "tests/test_selftest_xfail_noisy.bl null" "tests/test_selftest_bad_report.bl null" "tests/test_selftest_failed_test.bl null"; do
     set -- $row
     if [ "$(kf "$1")" = "$2" ]; then
         echo "PASS known-failures $1: $2"
@@ -308,7 +312,14 @@ for row in "tests/test_selftest_ok.bl 0" "tests/test_selftest_xfail.bl 2" "tests
         fail=1
     fi
 done
-if grep -q '^corpus: known failures 2 in 1 file(s), 2 unreadable report(s)$' "$WORK/out.log"; then
+fe=$(jq -r '.files[] | select(.file == "tests/test_selftest_failed_test.bl") | .first_error_line' "$R/build/corpus_subset.json" 2>/dev/null)
+if [ "$fe" = "the --test-json run failed: the flaky row" ]; then
+    echo "PASS known-failures-names-the-failed-test"
+else
+    echo "FAIL known-failures-names-the-failed-test: got '$fe'"
+    fail=1
+fi
+if grep -q '^corpus: known failures 2 in 1 file(s), 3 unreadable report(s)$' "$WORK/out.log"; then
     echo "PASS known-failures-summary"
 else
     echo "FAIL known-failures-summary: no summary line with the count"
@@ -616,6 +627,9 @@ corpus_file "$WORK/now.json" "$(rec tests/test_check_1.bl pass null)" "$(rec tes
 run_check; expect "check-known-unreadable" 1 $?
 names "check-known-unreadable-names-file" "tests/test_check_1.bl$"
 grep -q 'printed to stdout' "$WORK/out.log" || { echo "FAIL check-known-unreadable-cause: no cause given"; fail=1; }
+corpus_file "$WORK/now.json" '{"file":"tests/test_check_1.bl","status":"pass","known_failures":null,"compiler_archive":false,"first_error_line":"the --test-json run failed: the flaky row"}' "$(rec tests/test_check_2.bl pass 0)"
+run_check; expect "check-failed-test-in-report" 1 $?
+grep -q 'tests/test_check_1.bl: the --test-json run failed: the flaky row' "$WORK/out.log" || { echo "FAIL check-failed-test-names-the-test: the gate did not name the test"; sed 's/^/    /' "$WORK/out.log"; fail=1; }
 echo '{"total":' > "$WORK/now.json"
 run_check; expect "check-malformed" 2 $?
 

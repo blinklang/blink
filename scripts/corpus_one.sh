@@ -309,6 +309,12 @@ if [ "$status" = pass ]; then
         else
             known=null
         fi
+        # A report that reads but holds a failed test is a failure of that
+        # test, and the record says which one.
+        if [ "$known" = null ]; then
+            failed_names=$(jq -r '[.results[] | select(.expected_fail != true and (.status == "failed" or .status == "panicked")) | .name] | .[0:3] | join("; ")' "$report" 2>/dev/null || true)
+            [ -n "$failed_names" ] && first_error="the --test-json run failed: $failed_names"
+        fi
     fi
 fi
 end=$(date +%s.%N)
