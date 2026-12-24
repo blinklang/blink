@@ -68013,7 +68013,7 @@ fn tc_er_run_misses(program: Int, exprs: List[Int], owner: ErOwner, call: Int) -
             if slot_bound && e == "_" {
                 for h in held { out.push(ErRunMiss { eff: h, site: -1, what: "", holder: "" }) }
             } else if e == "_" && (node_kind(leaf) == NodeKind.Call || node_kind(leaf) == NodeKind.MethodCall) {
-                for h in tc_er_chain_wild_row(program, leaf, owner) { out.push(ErRunMiss { eff: h, site: -1, what: "", holder: "" }) }
+                for h in tc_er_chain_wild_row(program, leaf, owner, Map()) { out.push(ErRunMiss { eff: h, site: -1, what: "", holder: "" }) }
             } else {
                 out.push(ErRunMiss { eff: e, site: -1, what: "", holder: "" })
             }
@@ -68037,7 +68037,7 @@ fn tc_er_run_misses(program: Int, exprs: List[Int], owner: ErOwner, call: Int) -
 // The `_` in the type of a call result is the row of the args the calls that made it were given:
 // `fallback(noisy)(quiet)` holds the rows of `noisy` and of `quiet`. A fn value that a call is
 // made through gives its `! _` params their args.
-fn tc_er_chain_wild_row(program: Int, call: Int, owner: ErOwner) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
+fn tc_er_chain_wild_row(program: Int, call: Int, owner: ErOwner, mut memo: Map[Str, List[Str]]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
     let mut out: List[Str] = []
     let mut c = call
     while c >= 0 && (node_kind(c) == NodeKind.Call || node_kind(c) == NodeKind.MethodCall) {
@@ -68046,7 +68046,7 @@ fn tc_er_chain_wild_row(program: Int, call: Int, owner: ErOwner) -> List[Str] ! 
             // The chain starts at a method call: its own args give the `_`, and nothing is left of it.
             // A method the trait declares may run any impl, so its `_` stays open.
             if d >= 0 && node_kind(d) == NodeKind.FnDef && !tc_decl_is_trait_method(d) {
-                tc_er_push_all(out, tc_er_call_wild_row(program, c, d, owner, Map()))
+                tc_er_push_all(out, tc_er_call_wild_row(program, c, d, owner, memo))
                 break
             }
             // A built-in method (`unwrap`, `get`) hands back what its receiver holds.
@@ -68059,7 +68059,7 @@ fn tc_er_chain_wild_row(program: Int, call: Int, owner: ErOwner) -> List[Str] ! 
             break
         }
         if d >= 0 && node_kind(d) == NodeKind.FnDef {
-            tc_er_push_all(out, tc_er_call_wild_row(program, c, d, owner, Map()))
+            tc_er_push_all(out, tc_er_call_wild_row(program, c, d, owner, memo))
         } else {
             let ft = tc_fr_callee_tid(c)
             let args = node_args(c)
@@ -68069,7 +68069,7 @@ fn tc_er_chain_wild_row(program: Int, call: Int, owner: ErOwner) -> List[Str] ! 
                 let v = if node_kind(a) == NodeKind.NamedArg { node_value(a) } else { a }
                 let pt = tc_tid_child(resolve_alias_tid(tc_resolve(ft)), i + 1)
                 if pt >= 0 && tc_tid_kind(resolve_alias_tid(tc_resolve(pt))) == TyKind.Fn && tc_row_key_has_wild(ty_pool.get(resolve_alias_tid(tc_resolve(pt))).unwrap().row) {
-                    tc_er_push_all(out, tc_er_held_row(program, v, owner, Map()))
+                    tc_er_push_all(out, tc_er_held_row(program, v, owner, memo))
                 }
                 i = i + 1
             }
@@ -69053,6 +69053,78 @@ fn tc_er_walk_fn(program: Int, fn_node: Int, msg_ran: Set[Int], assigns: Map[Int
         let mut vals: List[Int] = []
         tc_er_closure_results(fn_node, vals)
         tc_er_check_hidden_effects(program, vals, rt, owner, kids)
+    } else if rt >= 0 && tc_tid_is_no_info(rt) == 0 && tc_slot_decl(rt) < 0 {
+        let mut named: List[Str] = []
+        if tc_er_nested_wild_fn_rows(rt, named, 0) {
+            let mut vals: List[Int] = []
+            tc_er_closure_results(fn_node, vals)
+            tc_er_check_hidden_in_container(program, vals, named, owner)
+        }
+    }
+}
+
+// Whether type `t0` holds, inside a container, a fn type whose row has a `_`. `out` takes the
+// effects named beside each such `_`.
+fn tc_er_nested_wild_fn_rows(t0: Int, mut out: List[Str], depth: Int) -> Bool {
+    let t = resolve_alias_tid(tc_resolve(t0))
+    if t < 0 || t >= ty_pool.len() || depth > 8 || tc_tid_is_no_info(t) != 0 { return false }
+    if tc_tid_kind(t) == TyKind.Fn {
+        let row = tc_row_key_effects(t)
+        if !row.contains("_") { return false }
+        for e in row { if e != "_" && !out.contains(e) { out.push(e) } }
+        return true
+    }
+    let mut found = false
+    let n = tc_tid_child_count(t)
+    let mut i = 0
+    while i < n {
+        if tc_er_nested_wild_fn_rows(tc_tid_child(t, i), out, depth + 1) { found = true }
+        i = i + 1
+    }
+    found
+}
+
+// The values a container literal or a variant constructor call puts together, at any depth.
+fn tc_er_container_parts(v: Int) -> List[Int] {
+    let mut out: List[Int] = []
+    let mut todo: List[Int] = [v]
+    while todo.len() > 0 {
+        let n = todo.pop().unwrap()
+        if n < 0 { continue }
+        let k = node_kind(n)
+        let items = if k == NodeKind.ListLit || k == NodeKind.TupleLit { node_elements(n) } else if k == NodeKind.Call && tc_call_decl_node(n) < 0 { node_args(n) } else { -2 }
+        if items == -2 { out.push(n) continue }
+        let mut i = 0
+        while items != -1 && i < sublist_length(items) {
+            todo.push(sublist_get(items, i))
+            i = i + 1
+        }
+    }
+    out
+}
+
+// A value returned inside a container holds the effects its `_` brings and those the result
+// type names beside it; any other effect it holds is hidden from the caller that reads the
+// container (§4.15.2).
+fn tc_er_check_hidden_in_container(program: Int, vals: List[Int], declared: List[Str], owner: ErOwner) ! TypeCheck.Resolve, Diag.Report {
+    for v in vals {
+        if v < 0 { continue }
+        let mut missing: List[Str] = []
+        for e in tc_er_held_row(program, v, owner, Map()) {
+            if e == "_" || e == FR_ROW_UNKNOWN || declared.contains(e) || missing.contains(e) { continue }
+            missing.push(e)
+        }
+        if !declared.contains("State") && !missing.contains("State") {
+            for part in tc_er_container_parts(v) {
+                if tc_state_value_notes(part, owner.assigns).len() > 0 { missing.push("State") break }
+            }
+        }
+        if missing.len() > 0 {
+            let mut shown: List[Str] = []
+            for e in declared { shown.push(e) }
+            shown.push("_")
+            tc_er_report_hidden(v, shown, missing, -1, "", owner)
+        }
     }
 }
 
@@ -70590,6 +70662,14 @@ fn tc_fr_check_flow(program: Int, v: Int, msg_ran: Set[Int], assigns: Map[Int, L
         if wrow.is_some() {
             let admits = wrow.unwrap()
             let mut owner = tc_fr_value_row(program, v, msg_ran, assigns, hook, kids)
+            // The `_` of a call result is the row of the args of the call (§4.15.2).
+            if (node_kind(v) == NodeKind.Call || node_kind(v) == NodeKind.MethodCall) && owner.missed.contains("_") {
+                let mut resolved: List[Str] = []
+                for e in owner.missed {
+                    if e == "_" { tc_er_push_all(resolved, tc_er_chain_wild_row(program, v, owner, Map())) } else if !resolved.contains(e) { resolved.push(e) }
+                }
+                owner.missed = resolved
+            }
             let mut missing: List[Str] = []
             for e in owner.missed {
                 if !tc_er_satisfied(program, admits, e) && !missing.contains(e) { missing.push(e) }
@@ -71593,10 +71673,15 @@ fn tc_er_held_row(program: Int, v: Int, owner: ErOwner, mut memo: Map[Str, List[
             if slot_bound && e == "_" { continue }
             // The `_` of a call result is the row of the args the call was given.
             if e == "_" && (k == NodeKind.Call || k == NodeKind.MethodCall) {
-                tc_er_push_all(out, tc_er_chain_wild_row(program, v, owner))
+                tc_er_push_all(out, tc_er_chain_wild_row(program, v, owner, memo))
             } else {
                 out.push(e)
             }
+        }
+        // A container a call returns holds fn values whose `_` is the same row.
+        if (k == NodeKind.Call || k == NodeKind.MethodCall) && !own.contains("_") && (vt < 0 || tc_tid_kind(vt) != TyKind.Fn) {
+            let mut named: List[Str] = []
+            if tc_er_nested_wild_fn_rows(vt, named, 0) { tc_er_push_all(out, tc_er_chain_wild_row(program, v, owner, memo)) }
         }
     }
     if k == NodeKind.IfExpr || k == NodeKind.MatchExpr || k == NodeKind.Block {
@@ -71805,7 +71890,7 @@ fn tc_er_slot_arg_rows(program: Int, node: Int, decl: Int, owner: ErOwner, mut m
             } else if tc_er_bound_runs_slot(p, tparams, binds) {
                 tc_er_push_all(out, tc_er_held_row(program, v, owner, memo))
             } else if node_type_ann(p) != -1 && tc_ann_row_wild_site(node_type_ann(p)) != -1 {
-                tc_er_push_all(out, tc_er_middleware_row(program, v, owner))
+                tc_er_push_all(out, tc_er_middleware_row(program, v, owner, memo))
             }
         }
         i = i + 1
@@ -71815,7 +71900,7 @@ fn tc_er_slot_arg_rows(program: Int, node: Int, decl: Int, owner: ErOwner, mut m
 
 // A fn given as a middleware, one that takes a callback and returns a fn, adds the effects its
 // result names to the `_` of the call that takes it, as `(IO, _)` adds `IO` (§4.15.2).
-fn tc_er_middleware_row(program: Int, v: Int, owner: ErOwner) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
+fn tc_er_middleware_row(program: Int, v: Int, owner: ErOwner, mut memo: Map[Str, List[Str]]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
     let mut out: List[Str] = []
     let t = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(v)))
     if t < 0 || tc_tid_kind(t) != TyKind.Fn { return out }
@@ -71832,7 +71917,7 @@ fn tc_er_middleware_row(program: Int, v: Int, owner: ErOwner) -> List[Str] ! Typ
         let mut vals: List[Int] = []
         tc_er_closure_results(c, vals)
         for x in vals {
-            for e in tc_er_held_row(program, x, owner, Map()) {
+            for e in tc_er_held_row(program, x, owner, memo) {
                 if e != "_" && !out.contains(e) { out.push(e) }
             }
             if !out.contains("State") && tc_state_value_notes(x, owner.assigns).len() > 0 { out.push("State") }

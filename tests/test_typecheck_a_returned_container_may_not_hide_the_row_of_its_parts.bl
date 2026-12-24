@@ -1,0 +1,169 @@
+// A fn whose result type holds a fn type with a `_` inside a container may return only values
+// that hold the effects that `_` brings and the effects named beside it, as it may for a bare
+// fn type, because a caller that reads the container trusts the type (sections/04_effects.md
+// 4.15.2).
+
+import compile_test_helpers.{check_via_cli}
+
+fn check(src: Str, tag: Str) -> Str ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    check_via_cli(src, "{tag}_{env.pid()}")
+}
+
+fn passes(src: Str, tag: Str) -> Bool ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    check(src, tag).contains("\"status\":\"ok\"")
+}
+
+fn refused(src: Str, tag: Str) -> Bool ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    check(src, tag).contains("\"status\":\"error\"")
+}
+
+let PRE = #"fn quiet(x: Int) -> Int { x }
+fn noisy(x: Int) -> Int ! IO.Print {
+    io.println("noisy")
+    x
+}
+fn try_it(mw: fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _)) -> Int ! _ {
+    mw(quiet)(1)
+}
+fn wrap(mw: fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _), f: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _) {
+    mw(f)
+}
+fn loud(next: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! (IO.Print, _)) {
+    fn(x: Int) -> Int {
+        io.println("loud")
+        next(x)
+    }
+}
+fn id(next: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _) { next }
+"#
+
+
+
+fn has_error(src: Str, tag: Str) -> Bool ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    check(src, tag).contains("\"status\":\"error\"")
+}
+
+test "an option that holds a noisy fn is refused under a `_` result type" {
+    assert(has_error(PRE.concat(#"fn hidden(next: fn(Int) -> Int ! _) -> Option[fn(Int) -> Int ! _] { Some(noisy) }
+"#), "bad_option"))
+}
+
+test "a list that holds a noisy fn is refused under a `_` result type" {
+    assert(has_error(PRE.concat(#"fn hidden(next: fn(Int) -> Int ! _) -> List[fn(Int) -> Int ! _] { [next, noisy] }
+"#), "bad_list"))
+}
+
+test "a result that holds a noisy fn is refused under a `_` result type" {
+    assert(has_error(PRE.concat(#"fn hidden(next: fn(Int) -> Int ! _) -> Result[fn(Int) -> Int ! _, Str] { Ok(noisy) }
+"#), "bad_result"))
+}
+
+test "a tuple that holds a noisy fn is refused under a `_` result type" {
+    assert(has_error(PRE.concat(#"fn hidden(next: fn(Int) -> Int ! _) -> (Int, fn(Int) -> Int ! _) { (1, noisy) }
+"#), "bad_tuple"))
+}
+
+test "a nested container that holds a noisy fn is refused under a `_` result type" {
+    assert(has_error(PRE.concat(#"fn hidden(next: fn(Int) -> Int ! _) -> Option[List[fn(Int) -> Int ! _]] { Some([noisy]) }
+"#), "bad_nested"))
+}
+
+test "a fn literal that holds a noisy effect is refused under a `_` result type" {
+    assert(has_error(PRE.concat(#"fn hidden(next: fn(Int) -> Int ! _) -> Option[fn(Int) -> Int ! _] { Some(fn(x: Int) -> Int { io.println("x")  x }) }
+"#), "bad_literal"))
+}
+
+test "an option made from the callback is accepted under a `_` result type" {
+    assert(passes(PRE.concat(#"fn hidden(next: fn(Int) -> Int ! _) -> Option[fn(Int) -> Int ! _] { Some(next) }
+"#), "ok_option"))
+}
+
+test "a list made from the callback is accepted under a `_` result type" {
+    assert(passes(PRE.concat(#"fn hidden(next: fn(Int) -> Int ! _) -> List[fn(Int) -> Int ! _] { [next, next] }
+"#), "ok_list"))
+}
+
+test "a result made from the callback is accepted under a `_` result type" {
+    assert(passes(PRE.concat(#"fn hidden(next: fn(Int) -> Int ! _) -> Result[fn(Int) -> Int ! _, Str] { Ok(next) }
+"#), "ok_result"))
+}
+
+test "a tuple made from the callback is accepted under a `_` result type" {
+    assert(passes(PRE.concat(#"fn hidden(next: fn(Int) -> Int ! _) -> (Int, fn(Int) -> Int ! _) { (1, next) }
+"#), "ok_tuple"))
+}
+
+test "a nested container made from the callback is accepted under a `_` result type" {
+    assert(passes(PRE.concat(#"fn hidden(next: fn(Int) -> Int ! _) -> Option[List[fn(Int) -> Int ! _]] { Some([next]) }
+"#), "ok_nested"))
+}
+
+test "a named made from the callback is accepted under a `_` result type" {
+    assert(passes(PRE.concat(#"fn hidden(next: fn(Int) -> Int ! _) -> Option[fn(Int) -> Int ! (IO.Print, _)] { Some(noisy) }
+"#), "ok_named"))
+}
+
+test "a closure that writes module state is refused in an option under a `_` result type" {
+    assert(has_error(PRE.concat(#"let mut CNT = 0
+fn hidden(next: fn(Int) -> Int ! _) -> Option[fn(Int) -> Int ! _] {
+    Some(fn(n: Int) -> Int {
+        CNT = CNT + 1
+        next(n)
+    })
+}
+"#), "bad_state"))
+}
+
+test "a pure caller that loops over the list of a `_` result type with a noisy callback is refused" {
+    assert(has_error(PRE.concat(#"fn two(next: fn(Int) -> Int ! _) -> List[fn(Int) -> Int ! _] { [next, next] }
+fn pure_run() -> Int {
+    let mut t = 0
+    for f in two(noisy) { t = t + f(1) }
+    t
+}
+"#), "for_noisy"))
+}
+
+test "a pure caller that matches the option of a `_` result type with a noisy callback is refused" {
+    assert(has_error(PRE.concat(#"fn some(next: fn(Int) -> Int ! _) -> Option[fn(Int) -> Int ! _] { Some(next) }
+fn pure_run() -> Int {
+    match some(noisy) {
+        Some(f) => f(1)
+        None => 0
+    }
+}
+"#), "match_noisy"))
+}
+
+test "a pure caller that reads a nested container of a `_` result type with a noisy callback is refused" {
+    assert(has_error(PRE.concat(#"fn deep(next: fn(Int) -> Int ! _) -> Option[List[fn(Int) -> Int ! _]] { Some([next]) }
+fn pure_run() -> Int { deep(noisy).unwrap().get(0).unwrap()(1) }
+"#), "deep_noisy"))
+}
+
+test "a pure caller that loops over the list of a `_` result type with a quiet callback is accepted" {
+    assert(passes(PRE.concat(#"fn two(next: fn(Int) -> Int ! _) -> List[fn(Int) -> Int ! _] { [next, next] }
+fn pure_run() -> Int {
+    let mut t = 0
+    for f in two(quiet) { t = t + f(1) }
+    t
+}
+"#), "for_quiet"))
+}
+
+test "a pure caller that matches the option of a `_` result type with a quiet callback is accepted" {
+    assert(passes(PRE.concat(#"fn some(next: fn(Int) -> Int ! _) -> Option[fn(Int) -> Int ! _] { Some(next) }
+fn pure_run() -> Int {
+    match some(quiet) {
+        Some(f) => f(1)
+        None => 0
+    }
+}
+"#), "match_quiet"))
+}
+
+test "a pure caller that reads a nested container of a `_` result type with a quiet callback is accepted" {
+    assert(passes(PRE.concat(#"fn deep(next: fn(Int) -> Int ! _) -> Option[List[fn(Int) -> Int ! _]] { Some([next]) }
+fn pure_run() -> Int { deep(quiet).unwrap().get(0).unwrap()(1) }
+"#), "deep_quiet"))
+}
