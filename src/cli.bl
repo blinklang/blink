@@ -14,8 +14,7 @@ import std.json.{JsonValue}
 import json_fields.{parse_or_null, field_str, field_int, object_at, with_field, without_field}
 import std.path.{path_join, path_dirname, path_basename}
 import std.fs.{FileKind}
-import std.errno.{Errno}
-import std.process.{ChildEnd, ChildLimits, LimitKind, ProcessError, ProcessOp}
+import std.process.{ChildEnd, ChildLimits, LimitKind, ProcessError, ProcessOp, ProcessResult}
 import std.time.{Duration}
 import std.net.{UnixStream, unix_connect}
 import audit_pin_cmd.{audit_pin_run, audit_orphan_lines}
@@ -6424,6 +6423,14 @@ fn test_tally_sum(a: TestReportTally, b: TestReportTally) -> TestReportTally {
 @trusted(audit: "BLINKC-SIGNAL-CHILD-FORWARDING")
 fn install_child_signal_forwarding() ! Process.Spawn {}
 
+
+// The forced "wait" fault. Its errno comes from a spawn that does fail.
+fn forced_wait_error(program: Str, ran: ProcessResult) -> Result[ProcessResult, ProcessError] ! Process.Spawn {
+    match process.spawn("{program}.no-such-program", []) {
+        Err(e) => Err(ProcessError { op: ProcessOp.Wait, cmd: program, ..e })
+        Ok(_) => Ok(ran)
+    }
+}
 fn cmd_test(_p: ArgParser, a: Args) ! Lex.Tokenize, Parse, Parse.Build, Diag.Report, TypeCheck, Format.Emit, Codegen, IO, FS.Read, FS.Write, Process.Spawn, FS.Delete, Env.Exit, Time, Env.Read, Async, Rand, Net.Connect, Net.Listen {
     let started_ms = time.read().to_unix_ms()
     let bad_format = build_format_usage_error(a)
@@ -6746,7 +6753,7 @@ fn cmd_test(_p: ArgParser, a: Args) ! Lex.Tokenize, Parse, Parse.Build, Diag.Rep
                     match process.spawn(program, targv, limits: limits) {
                         Ok(child) => {
                             let waited = match process.wait(child) {
-                                Ok(rr) => if forced == "wait" { Err(ProcessError { op: ProcessOp.Wait, cmd: program, code: Errno.Errno(10) }) } else { Ok(rr) }
+                                Ok(rr) => if forced == "wait" { forced_wait_error(program, rr) } else { Ok(rr) }
                                 Err(e) => Err(e)
                             }
                             match waited {
@@ -6982,7 +6989,7 @@ fn cmd_fix(p: ArgParser, a: Args) ! Lex.Tokenize, Parse, Parse.Build, Diag.Repor
     let wrote = fix_write_all(gathered.texts, plan, fn(file: Str, text: Str) -> Str ! FS.Write {
         match fs.write(loaded_inputs.source_paths.get(editable.get(file).unwrap()).unwrap(), text) {
             Ok(_) => ""
-            Err(e) => "{FsError { op: e.op, path: file, code: e.code }}"
+            Err(e) => "{FsError { path: file, ..e }}"
         }
     })
     for e in wrote.errors { io.eprintln("error: {e}") }
@@ -7126,7 +7133,7 @@ fn fix_source_unusable(editable: Map[Str, Int], file: Str) -> Str ! FS.Read, IO 
     }
     let err = build_fs.write_access_errno(path)
     if err != 0 {
-        io.eprintln("error: {FsError { op: FsOp.Write, path: file, code: Errno.Errno(err) }}")
+        io.eprintln("error: write {file}: {build_fs.errno_text(err)}")
         return "{file}, which `blink fix` cannot write"
     }
     ""
