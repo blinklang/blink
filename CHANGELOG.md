@@ -4,6 +4,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 ## Breaking Changes (unreleased)
 
+- **Text that is not a clause in a `handler` body, or not an operation in a sub-effect body, is an error.** The compiler dropped such text in a handler body, so `op(x) => resume(x)` compiled and the operation was never handled. It is now E1100. This covers a comma between clauses. An annotation on a handler clause was also dropped, and is now E1110. Write each clause as `fn op(x: Int) -> Int { ... }` on its own line.
+
 - **`net.listen` and `net.serve` are operations of `Net.Listen`, and `server_new`, `server_serve` and `server_serve_async` are removed (section 4.4.2).** `net.listen(host, port)` makes a `Server` and binds nothing; its Int form is gone. `net.serve(server)` binds, serves each connection on its own task and returns `Result[(), ServerError]`; a bind failure is `Err(ServerError.Bind("host:port: reason"))`. A `handler Net.Listen { .. }` can answer either one. A caller of `net.serve` is charged `Net.Listen` plus the row slot of `server`, and no other effect. `Server` has a default `error_handler` and `max_connections`, so a literal needs only `host`, `port`, `routes` and `middleware`. `server_max_connections` stays.
 
   Before:

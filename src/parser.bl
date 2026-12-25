@@ -2942,20 +2942,46 @@ fn at_final_fn() -> Bool ! State {
     at(TokenKind.Ident) && peek_value() == "final" && peek_kind_at(pos + 1) == TokenKind.Fn
 }
 
-// Skipping only up to the next item keeps one bad line to one error, and lets a method
-// that follows the stray token on the same line (`pub fn m`) still register.
-fn reject_body_token(owner: Str, in_trait: Int) ! Parse.Advance, Diag.Report {
-    let v = peek_value()
-    let text = if v != "" { v } else { token_kind_name(peek_kind()) }
-    let line = peek_line()
-    let col = peek_col()
-    let end_col = peek_end_col()
-    let body = if in_trait == 1 { "a trait" } else { "an impl" }
-    diag_error_range("UnexpectedToken", UNEXPECTED_TOKEN, "unexpected `{text}` in {owner}: {body} body holds only methods, associated types and annotations", line, col, end_col, "remove it, or move it out of the {owner} body")
-    advance()
-    while !at(TokenKind.Newline) && !at(TokenKind.RBrace) && !at(TokenKind.Fn) && !at(TokenKind.Type) && !at(TokenKind.At) && !at(TokenKind.EOF) {
+// Skips the text of one stray item. It counts brackets so that the `}` of a block inside that
+// text does not close the body, and it always takes at least one token. A `fn` with a name ends
+// the skip even inside a `{`, so that an unmatched `{` does not take the items after it. A
+// keyword after `.` is a member name and starts nothing. `by_line` also ends the skip at a line
+// break, for a body whose next item can start with something other than `fn` or `@`; without it
+// a clause written over several lines is still one error.
+fn skip_stray_body_text(by_line: Bool) ! Parse.Advance {
+    let mut braces = 0
+    let mut groups = 0
+    let mut first = true
+    while !at(TokenKind.EOF) {
+        if !first && peek_kind_at(pos - 1) != TokenKind.Dot {
+            // `fn(` is a closure or a fn type, not the start of an item.
+            if at(TokenKind.Fn) && peek_kind_at(pos + 1) != TokenKind.LParen { return }
+            let outside = braces == 0 && groups == 0
+            if (at(TokenKind.At) || at(TokenKind.Type)) && (outside || peek_kind_at(pos - 1) == TokenKind.Newline) { return }
+            if braces == 0 && at(TokenKind.RBrace) { return }
+            if outside && by_line && (at(TokenKind.Newline) || at(TokenKind.Comment) || at(TokenKind.DocComment)) { return }
+        }
+        if at(TokenKind.LBrace) || at(TokenKind.InterpStart) {
+            braces = braces + 1
+        } else if (at(TokenKind.RBrace) || at(TokenKind.InterpEnd)) && braces > 0 {
+            braces = braces - 1
+        } else if at(TokenKind.LParen) || at(TokenKind.LBracket) {
+            groups = groups + 1
+        } else if (at(TokenKind.RParen) || at(TokenKind.RBracket)) && groups > 0 {
+            groups = groups - 1
+        }
+        first = false
         advance()
     }
+}
+
+// One error for text in `owner`'s body that starts no item, so that the text never compiles as
+// if it were not written.
+fn reject_body_token(owner: Str, holds: Str, by_line: Bool) ! Parse.Advance, Diag.Report {
+    let v = peek_value()
+    let text = if v != "" { v } else { token_kind_name(peek_kind()) }
+    diag_error_range("UnexpectedToken", UNEXPECTED_TOKEN, "unexpected `{text}` in {owner}: {holds}", peek_line(), peek_col(), peek_end_col(), "remove it, or move it out of the {owner} body")
+    skip_stray_body_text(by_line)
 }
 
 // First InterpString argument of an annotation, positional or `matching:`-named
@@ -4679,6 +4705,11 @@ fn parse_effect_decl() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
                         skip_newlines_and_comments()
                         continue
                     }
+                    if !at(TokenKind.Fn) {
+                        reject_body_token("sub-effect `{child_name}`", "a sub-effect body holds only operations, each a `fn` signature", false)
+                        skip_newlines_and_comments()
+                        continue
+                    }
                     sublist_push(child_methods_sl, parse_effect_op_sig())
                     skip_newlines_and_comments()
                 }
@@ -5449,7 +5480,7 @@ fn parse_trait_def() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
             node_push(AstNode { kind: NodeKind.AssocType, name: atype_name, line: peek_line(), col: peek_col() })
             sublist_push(assoc_types, at_node)
         } else {
-            reject_body_token("trait `{name}`", 1)
+            reject_body_token("trait `{name}`", "a trait body holds only methods, associated types and annotations", true)
         }
         skip_newlines_and_comments()
     }
@@ -5584,7 +5615,7 @@ fn parse_impl_block() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
             })
             sublist_push(assoc_types, at_node)
         } else {
-            reject_body_token("impl `{trait_name} for {type_name}`", 0)
+            reject_body_token("impl `{trait_name} for {type_name}`", "an impl body holds only methods, associated types and annotations", true)
         }
         skip_newlines_and_comments()
     }
@@ -5628,16 +5659,33 @@ fn parse_handler_expr() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
     // as (end << 24) | start, because a report about the name points at it and not at the keyword.
     let name_end_col = tokens.end_cols.get(pos - 1).unwrap()
     skip_newlines_and_comments()
+    // With no `{`, what follows was not written as a body, and the report is the one above.
+    let opened = at(TokenKind.LBrace)
     expect(TokenKind.LBrace)
     skip_newlines_and_comments()
     let methods = new_sublist()
+    let mut body_broken = 0
     while !at(TokenKind.RBrace) && !at(TokenKind.EOF) {
-        if at(TokenKind.Fn) {
+        if at(TokenKind.At) {
+            let ann = parse_annotation()
+            diag_error("UnexpectedAnnotation", UNEXPECTED_ANNOTATION, "@{node_name(ann)} is not allowed on a handler clause", node_line(ann), node_col(ann), "remove the annotation")
+        } else if at(TokenKind.Fn) {
             let diags_before = diag_entry_count()
             let m = parse_fn_def(false, false)
             let sig_failed = diag_any_errors_since(diags_before) != 0
             require_fn_body(m, sig_failed)
             sublist_push(methods, m)
+            // A missing body is reported, and what is left of the clause is that same mistake.
+            if node_body(m) == -1 {
+                body_broken = 1
+                skip_newlines_and_comments()
+                if !at(TokenKind.Fn) && !at(TokenKind.At) && !at(TokenKind.RBrace) && !at(TokenKind.EOF) {
+                    skip_stray_body_text(false)
+                }
+            }
+        } else if opened {
+            reject_body_token("handler `{full_name}`", "a handler body holds only `fn` clauses", false)
+            body_broken = 1
         } else {
             advance()
         }
@@ -5650,7 +5698,7 @@ fn parse_handler_expr() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
     let nd = node_count()
     node_push(AstNode {
         kind: NodeKind.HandlerExpr, name: full_name, methods: methods,
-        binder_col: (name_end_col << 24) | name_col,
+        binder_col: (name_end_col << 24) | name_col, int_val: body_broken,
         line: start_line, col: start_col, end_line: end_line, end_col: end_col,
     })
     nd
