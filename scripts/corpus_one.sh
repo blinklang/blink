@@ -72,6 +72,9 @@
 #   CORPUS_BUILD_TIMEOUT  seconds per compile (default 900)
 #   CORPUS_RUN_TIMEOUT    seconds per run (default 600)
 #   CORPUS_DIR            the sweep's working dir (default build/corpus)
+#   CORPUS_PRIVATE_NET    1 runs the test binary in a network of its own
+#                         (private_net.sh). corpus.sh sets it when the machine
+#                         allows that; a row run by hand defaults to 0.
 #   CORPUS_PRELUDE_LIB    lib/ root the sandbox exposes as the prelude
 #                         (default: the compiler's own lib/)
 #   BLINK_COMPILER_ARCHIVE  the compiler archive corpus.sh built for the run;
@@ -107,6 +110,9 @@ case "$mode" in
 esac
 build_timeout="${CORPUS_BUILD_TIMEOUT:-900}"
 run_timeout="${CORPUS_RUN_TIMEOUT:-600}"
+# The build stays on the machine's network: it binds no port.
+net=()
+[ "${CORPUS_PRIVATE_NET:-0}" = 1 ] && net=("$root/scripts/private_net.sh")
 
 work="$corpdir/work/$key"
 log_dir="$corpdir/logs"
@@ -265,7 +271,7 @@ else
         cd "$work" || exit 2
         unset BLINK_ROOT BLINK_BIN
         export BLINK_CACHE_DIR=""
-        child "$run_timeout" "$run_log.limit" "./build/$base"
+        child "$run_timeout" "$run_log.limit" "${net[@]}" "./build/$base"
     ) > "$run_log" 2>&1
     run_rc=$?
     run_limit=$(limit_line "$run_log.limit")
@@ -302,7 +308,7 @@ if [ "$status" = pass ]; then
             cd "$work" || exit 2
             unset BLINK_ROOT BLINK_BIN
             export BLINK_CACHE_DIR=""
-            child "$run_timeout" "$report.limit" "./build/$base" --test-json
+            child "$run_timeout" "$report.limit" "${net[@]}" "./build/$base" --test-json
         ) > "$report" 2>/dev/null
         json_rc=$?
         rm -f "$report.limit"

@@ -21,7 +21,7 @@ fail=0
 
 R="$WORK/root"
 mkdir -p "$R/scripts" "$R/tests" "$R/build" "$R/fakec/lib/std" "$R/src"
-cp scripts/capped.sh scripts/corpus.sh scripts/corpus_one.sh scripts/default_jobs.sh scripts/inner_jobs.sh scripts/corpus_std_pch_key.sh scripts/corpus_sample.sh scripts/corpus_sample_floor.sh scripts/corpus_check.sh scripts/corpus_per_module_check.sh scripts/corpus_per_module_slice_entries.sh "$R/scripts/"
+cp scripts/capped.sh scripts/corpus.sh scripts/corpus_one.sh scripts/default_jobs.sh scripts/inner_jobs.sh scripts/corpus_std_pch_key.sh scripts/private_net.sh scripts/corpus_sample.sh scripts/corpus_sample_floor.sh scripts/corpus_check.sh scripts/corpus_per_module_check.sh scripts/corpus_per_module_slice_entries.sh "$R/scripts/"
 : > "$R/build/gc_unity.c"
 # corpus.sh takes the compiler archive roots from the compiler binary's imports.
 printf 'import std.fs\nimport lexer.{Lex}\nimport cg\n\nfn main() {}\n' > "$R/src/blinkc_main.bl"
@@ -125,6 +125,8 @@ elif grep -q SELFTEST_DEBUG_INFO "$src"; then
     printf 'int main(void) { return 0; }\n' > "$out.c"
     cc -pipe -g -O0 -DBLINK_DEBUG -o "$out" "$out.c" || exit 1
     readelf -S "$out" > "$out.sections"
+elif grep -q SELFTEST_FIXED_PORT "$src"; then
+    cc -o "$out" "$(dirname "$0")/fixed_port.c" || exit 1
 elif grep -q SELFTEST_ENV "$src"; then
     printf '#!/bin/sh\necho "${BLINK_JOBS:-unset} ${GC_MARKERS:-unset}" >> "$SELFTEST_ENV_OUT"\nexit 0\n' > "$out"
 else
@@ -147,6 +149,54 @@ cat > "$R/fakec/libblink_std.h" <<'EOF'
 static inline int std_marker(void) { return STD_MARKER + RT_ZERO; }
 EOF
 printf '#define RT_ZERO 0\n' > "$R/fakec/runtime.h"
+# Binds one fixed port, then stays until two such runs have tried, so the runs overlap.
+# It also proves that loopback works, and that the row has the user's own rights.
+cat > "$R/fakec/fixed_port.c" <<'EOF'
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <glob.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+int main(void) {
+    char path[4096];
+    int bad = 0;
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(29997)};
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (bind(s, (struct sockaddr *)&a, sizeof a) != 0 || listen(s, 1) != 0) {
+        printf("FAIL: bind: %s\n", strerror(errno));
+        bad = 1;
+    } else if (connect(socket(AF_INET, SOCK_STREAM, 0), (struct sockaddr *)&a, sizeof a) != 0) {
+        printf("FAIL: connect: %s\n", strerror(errno));
+        bad = 1;
+    }
+    snprintf(path, sizeof path, "%s/%d", getenv("SELFTEST_UID_DIR"), (int)getuid());
+    close(open(path, O_CREAT | O_WRONLY, 0600));
+    snprintf(path, sizeof path, "%s/unreadable", getenv("TMPDIR"));
+    close(open(path, O_CREAT | O_WRONLY, 0600));
+    chmod(path, 0);
+    if (getuid() != 0 && open(path, O_RDONLY) >= 0) {
+        printf("FAIL: the row reads a file with no read permission\n");
+        bad = 1;
+    }
+    snprintf(path, sizeof path, "%s/XXXXXX", getenv("SELFTEST_MEET_DIR"));
+    close(mkstemp(path));
+    snprintf(path, sizeof path, "%s/*", getenv("SELFTEST_MEET_DIR"));
+    for (int i = 0; i < 1000; i++) {
+        glob_t g;
+        int n = glob(path, 0, NULL, &g) == 0 ? (int)g.gl_pathc : 0;
+        if (n >= 2) return bad;
+        usleep(20000);
+    }
+    printf("FAIL: the other run did not start\n");
+    return 1;
+}
+EOF
 chmod +x "$R/fakec/blink" "$R/fakec/blinkc"
 
 echo '// passes' > "$R/tests/test_selftest_ok.bl"
@@ -862,6 +912,68 @@ case "$row" in
     *) echo "FAIL run-time-limit-row: got [$row]"; sed 's/^/    /' "$WORK/out.log"; fail=1 ;;
 esac
 rm -f "$R/tests/test_selftest_run_hangs.bl"
+
+# Each row has a network of its own, so two sweeps that run the same fixed-port
+# row at the same time both pass, and so do two files of one sweep that bind the
+# same port. Two roots, as in two worktrees.
+echo '// SELFTEST_FIXED_PORT' > "$R/tests/test_selftest_fixed_port.bl"
+echo '// SELFTEST_FIXED_PORT' > "$R/tests/test_selftest_same_port.bl"
+printf 'tests/test_selftest_fixed_port.bl\n' > "$WORK/fixed_port.txt"
+printf 'tests/test_selftest_fixed_port.bl\ntests/test_selftest_same_port.bl\n' > "$WORK/same_port.txt"
+if ./scripts/private_net.sh true 2>/dev/null; then
+    cp -r "$R" "$WORK/root2"
+    mkdir -p "$WORK/meet" "$WORK/uid"
+    port_pids=()
+    for r in "$R" "$WORK/root2"; do
+        (cd "$r" && SELFTEST_MEET_DIR="$WORK/meet" SELFTEST_UID_DIR="$WORK/uid" CORPUS_COMPILER=fakec CORPUS_JOBS=2 \
+            ./scripts/corpus.sh --only "$WORK/fixed_port.txt" --no-lint) > "$WORK/port_$(basename "$r").log" 2>&1 &
+        port_pids+=($!)
+    done
+    for i in 0 1; do
+        wait "${port_pids[$i]}"
+        got=$?
+        cat "$WORK"/port_root*.log > "$WORK/out.log"
+        jq -r '.files[0].first_error_line' "$R/build/corpus_subset.json" "$WORK/root2/build/corpus_subset.json" >> "$WORK/out.log" 2>&1
+        expect "fixed-port-in-two-sweeps-$i" 0 "$got"
+    done
+    if [ "$(ls "$WORK/uid")" = "$(id -u)" ]; then
+        echo "PASS row-keeps-the-uid: $(id -u)"
+    else
+        echo "FAIL row-keeps-the-uid: want $(id -u), got [$(ls "$WORK/uid")]"
+        fail=1
+    fi
+    rm -rf "$WORK/root2" "$WORK/meet"
+    mkdir -p "$WORK/meet"
+    SELFTEST_MEET_DIR="$WORK/meet" SELFTEST_UID_DIR="$WORK/uid" run_corpus --only "$WORK/same_port.txt" --no-lint
+    expect "same-port-in-two-files-of-one-sweep" 0 $?
+else
+    echo "SKIP fixed-port-in-two-sweeps: this machine gives no private network"
+fi
+rm -f "$R/tests/test_selftest_fixed_port.bl" "$R/tests/test_selftest_same_port.bl"
+
+# A machine that refuses namespaces runs the rows on its own network, and the sweep
+# says so in one line. CORPUS_PRIVATE_NET=0 asks for that, so it prints no line.
+mkdir -p "$WORK/no_ns"
+printf '#!/bin/sh\necho "unshare: unshare failed: Operation not permitted" >&2\nexit 1\n' > "$WORK/no_ns/unshare"
+chmod +x "$WORK/no_ns/unshare"
+net_case() {
+    name="$1"; setting="$2"; notices="$3"
+    (cd "$R" && PATH="$WORK/no_ns:$PATH" CORPUS_PRIVATE_NET="$setting" CORPUS_COMPILER=fakec CORPUS_JOBS=2 \
+        ./scripts/corpus.sh --only "$WORK/run_fail.txt" --no-lint) > "$WORK/out.log" 2>&1
+    expect "$name" 1 $?
+    got="$(jq -r '"\(.passed)/\(.total)"' "$R/build/corpus_subset.json" 2>/dev/null) $(grep -c 'no private network' "$WORK/out.log")"
+    if [ "$got" = "1/2 $notices" ]; then
+        echo "PASS $name-result: $got"
+    else
+        echo "FAIL $name-result: want passed/total and notices [1/2 $notices], got [$got]"
+        sed 's/^/    /' "$WORK/out.log"
+        fail=1
+    fi
+}
+net_case private-net-refused "" 1
+net_case private-net-off 0 0
+(cd "$R" && CORPUS_PRIVATE_NET=yes CORPUS_COMPILER=fakec ./scripts/corpus.sh --only "$WORK/all_pass.txt" --no-lint) > "$WORK/out.log" 2>&1
+expect "private-net-bad-value" 2 $?
 
 # The memory case needs a cgroup per child, so it starts a gate run of its own.
 if command -v systemd-run >/dev/null 2>&1 &&

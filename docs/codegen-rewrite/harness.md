@@ -145,6 +145,13 @@ variable, `scratch_root()` uses `$TMPDIR/blink-test-<pid>`, unique for each
 test process. `corpus_one.sh` removes its private `TMPDIR` when the file ends.
 A binary that you run by hand leaves its dir; delete it yourself.
 
+Each test binary runs in a network of its own (`scripts/private_net.sh`): loopback is up,
+no other host is there, and a fixed port cannot clash with another program or another
+sweep. The binary keeps your uid and has no more rights than you. On a machine that
+refuses user namespaces the rows run on the machine's network, and `corpus.sh` prints one
+line that says so. `CORPUS_PRIVATE_NET=0` turns the private network off. `blink test` does
+not use it.
+
 The pass rule is the same as `blink test`: make a `--debug` test build
 (`blink __test-build`), then run the binary. It runs the tests and never
 main. A file with a `fn main(` and no `test` blocks gets a plain build and

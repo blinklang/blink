@@ -16,6 +16,11 @@
 #   CORPUS_OUT       output JSON (default build/corpus.json)
 #   CORPUS_PRELUDE_LIB  lib/ root each sandbox exposes as the prelude, passed
 #                    through to corpus_one.sh (default: the compiler's own)
+#   CORPUS_PRIVATE_NET  0 runs each test binary on this machine's network
+#                    (default 1: each gets a network of its own, so a fixed
+#                    port in a test cannot clash with another program). A
+#                    machine that refuses the namespace also gets 0, and the
+#                    run prints one line that says so.
 #   CORPUS_COMPILER_ARCHIVE  0 builds every file in one unit, with no compiler
 #                    archive (default 1). For a compiler that predates the
 #                    archive, such as the pinned gen0.
@@ -90,6 +95,11 @@ per_module="${CORPUS_PER_MODULE:-0}"
 case "$per_module" in
     0|1) ;;
     *) echo "corpus: CORPUS_PER_MODULE must be 0 or 1, got '$per_module'" >&2; exit 2 ;;
+esac
+private_net="${CORPUS_PRIVATE_NET:-1}"
+case "$private_net" in
+    0|1) ;;
+    *) echo "corpus: CORPUS_PRIVATE_NET must be 0 or 1, got '$private_net'" >&2; exit 2 ;;
 esac
 jobs="${CORPUS_JOBS:-$(./scripts/default_jobs.sh)}"
 
@@ -388,6 +398,12 @@ fi
 # its own per-module build would otherwise start one cc per CPU.
 BLINK_JOBS=$(./scripts/inner_jobs.sh "$jobs") || exit 2
 export BLINK_JOBS
+
+if [ "$private_net" = 1 ] && ! net_error=$(./scripts/private_net.sh true 2>&1); then
+    private_net=0
+    echo "corpus: no private network for the rows, so a fixed port can clash with another program: $(printf '%s' "$net_error" | head -1)" >&2
+fi
+export CORPUS_PRIVATE_NET="$private_net"
 
 mode_note=""
 [ "$per_module" = 1 ] && mode_note=", per-module"
