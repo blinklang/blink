@@ -1,0 +1,123 @@
+// §5.2.1: a callee with no `! Arena` that sends a value it made on a channel makes no
+// escape, so each program here is valid. A channel and its slots live on the GC heap, so
+// each box inside the value must live there too: a wide `Some` payload, a child of a
+// recursive enum, a field that holds a box. `clobber` fills a fresh arena that takes the
+// freed chunks, so a box left in the closed arena reads garbage.
+
+type Wide { a: Int, b: Int, c: Int }
+
+type Tree {
+    Leaf(v: Int)
+    Node(t: Tree)
+}
+
+type Holder { id: Int, w: Option[Wide] }
+
+fn some_wide(v: Int) -> Option[Wide] { Some(Wide { a: v, b: v, c: v }) }
+
+fn wide_of(o: Option[Wide]) -> Int {
+    match o {
+        Some(w) => if w.a == w.b && w.b == w.c { w.a } else { -1 }
+        None => -2
+    }
+}
+
+fn leaf_of(t: Tree) -> Int {
+    match t {
+        Tree.Leaf(v) => v
+        Tree.Node(inner) => leaf_of(inner)
+    }
+}
+
+fn clobber() {
+    with arena {
+        let mut l = [some_wide(0)]
+        for i in 0..2000 { l.push(some_wide(70 + i)) }
+        assert_eq(l.len(), 2001)
+    }
+}
+
+fn send_option(c: Channel[Option[Wide]], v: Int) ! Async { c.send(some_wide(v)) }
+fn send_tree(c: Channel[Tree], v: Int) ! Async { c.send(Tree.Node(Tree.Node(Tree.Leaf(v)))) }
+fn send_holder(c: Channel[Holder], v: Int) ! Async { c.send(Holder { id: v, w: some_wide(v) }) }
+fn send_tuple(c: Channel[(Int, Option[Wide])], v: Int) ! Async { c.send((v, some_wide(v))) }
+fn send_given(c: Channel[Option[Wide]], w: Option[Wide]) ! Async { c.send(w) }
+
+test "a sent Option of a wide struct outlives the arena of the sender" {
+    let c = channel.new[Option[Wide]](buffer: 4)
+    with arena { for i in 0..4 { send_option(c, i + 5) } }
+    clobber()
+    for i in 0..4 { assert_eq(wide_of(c.recv().unwrap()), i + 5) }
+}
+
+test "a sent recursive enum outlives the arena of the sender" {
+    let c = channel.new[Tree](buffer: 1)
+    with arena { send_tree(c, 5) }
+    clobber()
+    assert_eq(leaf_of(c.recv().unwrap()), 5)
+}
+
+test "a sent struct that holds a box outlives the arena of the sender" {
+    let c = channel.new[Holder](buffer: 1)
+    with arena { send_holder(c, 5) }
+    clobber()
+    let h = c.recv().unwrap()
+    assert_eq((h.id, wide_of(h.w)), (5, 5))
+}
+
+test "a sent tuple that holds a box outlives the arena of the sender" {
+    let c = channel.new[(Int, Option[Wide])](buffer: 1)
+    with arena { send_tuple(c, 5) }
+    clobber()
+    let p = c.recv().unwrap()
+    assert_eq((p.0, wide_of(p.1)), (5, 5))
+}
+
+test "a value sent from a nested arena outlives both arenas" {
+    let c = channel.new[Option[Wide]](buffer: 2)
+    with arena {
+        send_option(c, 5)
+        with arena { send_option(c, 6) }
+        clobber()
+    }
+    clobber()
+    assert_eq((wide_of(c.recv().unwrap()), wide_of(c.recv().unwrap())), (5, 6))
+}
+
+// The receiver holds the value while the arena of the sending task is still open, then
+// that arena closes.
+fn sender(c: Channel[Option[Wide]], go: Channel[Int], ended: Channel[Int]) ! Async {
+    with arena {
+        send_given(c, some_wide(5))
+        let _ = go.recv()
+    }
+    clobber()
+    ended.send(1)
+}
+
+test "a value received from a live arena of another task stays right after that arena closes" {
+    let c = channel.new[Option[Wide]](buffer: 1)
+    let go = channel.new[Int](buffer: 1)
+    let ended = channel.new[Int](buffer: 1)
+    async.scope {
+        async.spawn(fn() { sender(c, go, ended) })
+        let v = c.recv().unwrap()
+        let kept = [v]
+        assert_eq(wide_of(v), 5)
+        go.send(1)
+        let _ = ended.recv()
+        assert_eq((wide_of(v), wide_of(kept.get(0).unwrap())), (5, 5))
+    }
+}
+
+test "the value a send copies is made once and the receiver runs once" {
+    let c = channel.new[Option[Wide]](buffer: 2)
+    let mut made = 0
+    let mut asked = 0
+    let make = fn() { made = made + 1
+        some_wide(made) }
+    let chan = fn() { asked = asked + 1
+        c }
+    chan().send(make())
+    assert_eq((made, asked, wide_of(c.recv().unwrap())), (1, 1, 1))
+}
