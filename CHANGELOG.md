@@ -100,6 +100,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **A trait method or an associated fn named as a value carries its effect row (section 3.4).** `let g = Loud.loud; g(a)` and `[A.make]` dropped the row, so the effect ran undeclared. The value now has the row of the impl for its type, and the call is E0500, or E0552 for `State`, and the value in a place whose fn type lacks the effect is E0574. Declare the effect on the caller, or write the row in the fn type.
 
+- **The default of a fn-typed field meets the effect row of the field (section 4.15.1).** `type D { f: fn() -> Int = say }`, where `say` has the row `! IO`, passed the check and ran `say` undeclared. It is now E0574 at the default. Write the row on the field: `f: fn() -> Int ! IO = say`.
+
 - **A comparison of two types is `error[E0300]` (section 3.4).** `blink check` accepted these, and the build then failed or gave a bad program: a payload enum with `Int`, a fieldless enum with a sized integer such as `U8`, two instances of one generic type such as `Gen[Int]` and `Gen[Str]`, and a type parameter with any type but itself. Match on a payload enum, and use `.to_int()` to compare a sized integer with an `Int`. A comparison with a `Never` value now checks.
 
 - **A fetched git dependency must match the hash in `blink.lock` (section 8.9.6).** `blink check`, `build`, `run`, `test` and `fix` now fetch a locked revision that the cache does not hold, and change neither `blink.toml` nor `blink.lock`. A tree with a different hash is an error and does not stay in the cache; run `blink update` to lock it again. A dependency with a space or a quote in a `.bl` file name has a wrong hash in an old lock: run `blink update`.
