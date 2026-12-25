@@ -79,7 +79,7 @@ import diagnostics.{
     UNQUALIFIED_VARIANT, RESERVED_TYPE_NAME, RESERVED_EFFECT_NAME, EFFECT_NOT_HANDLEABLE, HANDLER_CLAUSE_MISMATCH, UNKNOWN_HANDLER_OP, DUPLICATE_HANDLER_CLAUSE, NOT_DERIVABLE, WRITTEN_CLONE_IMPL,
     NO_SUCH_FIELD, MISSING_FIELD, DUPLICATE_FIELD, VARIANT_SPREAD, PATTERN_MISSING_REST, MIXED_VARIANT_FIELDS, VARIANT_ARGUMENT_COUNT, diag_set_last_assist_at,
     INT_LITERAL_OUT_OF_RANGE, diag_has_error_at,
-    OVERLAPPING_IMPLS, DUPLICATE_EFFECT_OP,
+    OVERLAPPING_IMPLS, ORPHAN_IMPL, DUPLICATE_EFFECT_OP,
     POSITIONAL_AFTER_KEYWORD, DUPLICATE_KEYWORD_ARG, UNLABELED_KEYWORD_ARG,
 }
 
@@ -28545,6 +28545,7 @@ fn tc_report_written_clone(im: Int) ! TypeCheck.Register, TypeCheck.Resolve, Dia
 fn validate_trait_impls_in_own_modules(program: Int) ! TypeCheck.Register, TypeCheck.Resolve, Diag.Report {
     let impls_sl = node_methods(program)
     if impls_sl == -1 { return }
+    let mut orphans: Set[Int] = Set()
     let mut ii = 0
     while ii < sublist_length(impls_sl) {
         let im = sublist_get(impls_sl, ii)
@@ -28578,6 +28579,11 @@ fn validate_trait_impls_in_own_modules(program: Int) ! TypeCheck.Register, TypeC
         if tc_trait_key_poisoned(trait_name) {
             ii = ii + 1
             continue
+        }
+        // The parser's BlockHandler copy of a Closeable impl repeats no error of its own.
+        if !impl_provided_by_closeable(im) && tc_impl_is_orphan(im) {
+            tc_report_orphan_impl(im)
+            orphans.insert(im)
         }
         let binders_sl = node_impl_binders(im)
         let recv_args_sl = node_recv_type_args(im)
@@ -28808,7 +28814,96 @@ fn validate_trait_impls_in_own_modules(program: Int) ! TypeCheck.Register, TypeC
         }
         ii = ii + 1
     }
-    tc_check_impl_overlap(impls_sl)
+    tc_check_impl_overlap(impls_sl, orphans)
+}
+
+// sections/03_types.md "Orphan Rule": the package of an impl defines its trait or its type.
+fn tc_impl_is_orphan(im: Int) -> Bool ! State {
+    let here = tc_module_package(node_module(im))
+    let trait_package = tc_trait_package(tc_impl_trait_id(im))
+    let type_package = tc_impl_recv_package(im)
+    // A receiver that names no type is its own error already.
+    if type_package == "" || here == trait_package || here == type_package { return false }
+    // The spec does not say whether an own type as a type argument makes the impl legal.
+    !tc_type_args_name_package(node_type_params(im), im, here) && !tc_type_args_name_package(node_recv_type_args(im), im, here)
+}
+
+// The compiler's own traits and types belong to "std", the package of the prelude.
+fn tc_trait_package(key: Str) -> Str ! State {
+    if tc_trait_is_compiler_known(key) { return "std" }
+    let decl = tc_trait_node_idx.get(key) ?? -1
+    if decl == -1 { "std" } else { tc_module_package(tc_decl_module(decl)) }
+}
+
+// The package that defines the receiver of `im`, "" when the header names no type. An alias
+// is not a defining declaration, so it stands for its target.
+fn tc_impl_recv_package(im: Int) -> Str ! State {
+    let name = node_name(im)
+    if impl_binder_declared(node_impl_binders(im), name) != 0 { return "std" }
+    let alias_decl = tc_impl_header_alias_decl(im)
+    if alias_decl != -1 {
+        // The header's target when a header can write it, else what the alias stands for.
+        let target = tc_impl_alias_target(im)
+        let tid = if target != -1 { target } else { tc_alias_underlying(alias_decl) }
+        if tid < 0 { return "" }
+        let decl = tc_tid_decl_node(tid)
+        return if decl >= 0 { tc_module_package(tc_decl_module(decl)) } else { "std" }
+    }
+    let decl = tc_impl_owner_decl(im)
+    if decl >= 0 { return tc_module_package(tc_decl_module(decl)) }
+    let saved = tc_enter_body_module(im)
+    let builtin = tc_compiler_known_type_meant(name, -1) != "" || lookup_named_type(name) >= 0
+    tc_leave_body_module(saved)
+    if builtin { "std" } else { "" }
+}
+
+fn tc_alias_underlying(decl: Int) -> Int ! State {
+    resolve_alias_tid(tc_aliases.underlying.get(tc_nominal_type_name(decl)) ?? -1)
+}
+
+// Whether a type in the tree of `tid` is one that `package` declares.
+fn tc_tid_names_package(tid: Int, package: Str) -> Bool ! State {
+    let decl = tc_tid_decl_node(tid)
+    if decl >= 0 && tc_module_package(tc_decl_module(decl)) == package { return true }
+    let mut i = 0
+    while i < tc_tid_child_count(tid) {
+        if tc_tid_names_package(tc_tid_child(tid, i), package) { return true }
+        i = i + 1
+    }
+    false
+}
+
+// Whether a type argument in `args` of the header of `im`, at any depth, names a type that
+// `package` declares. An alias declares none, so its target answers for it.
+fn tc_type_args_name_package(args: Int, im: Int, package: Str) -> Bool ! State {
+    if args == -1 { return false }
+    let mut i = 0
+    while i < sublist_length(args) {
+        if tc_type_ann_names_package(sublist_get(args, i), im, package) { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn tc_type_ann_names_package(ann: Int, im: Int, package: Str) -> Bool ! State {
+    let name = node_name(ann)
+    if name != "" && impl_binder_declared(node_impl_binders(im), name) == 0 {
+        let saved = tc_enter_body_module(im)
+        let alias_decl = tc_alias_decl_of_written(name)
+        let tid = if alias_decl != -1 { tc_alias_underlying(alias_decl) } else { lookup_named_type(name) }
+        tc_leave_body_module(saved)
+        if tc_tid_names_package(tid, package) { return true }
+    }
+    // The return type of a function type is not among its elements.
+    let ret = node_type_ann(ann)
+    if ret != -1 && tc_type_ann_names_package(ret, im, package) { return true }
+    tc_type_args_name_package(node_elements(ann), im, package)
+}
+
+fn tc_report_orphan_impl(im: Int) ! TypeCheck.Resolve, Diag.Report {
+    let trait_shown = tc_trait_shown(tc_impl_trait_id(im))
+    let type_shown = tc_type_name_shown(tc_impl_target_name(im))
+    diag_error_at("OrphanImpl", ORPHAN_IMPL, "orphan impl: neither `{trait_shown}` nor `{type_shown}` is defined in this package", im, "define a newtype wrapper or a trait of your own, or move this impl to the package that defines `{trait_shown}` or `{type_shown}`")
 }
 
 // The trait a pair of impls must share before either could answer for the other's
@@ -28976,7 +29071,7 @@ fn tc_impl_overlaps_identity(im: Int) -> Bool ! TypeCheck.Resolve, Diag.Report {
 // sections/03_types.md "No Impl Overlap": if two impls could both match a given type the
 // compiler rejects the program, because there is no specialization to choose between them.
 // Reported on the later impl, which is the one the author can delete.
-fn tc_check_impl_overlap(impls_sl: Int) ! TypeCheck.Resolve, Diag.Report {
+fn tc_check_impl_overlap(impls_sl: Int, orphans: Set[Int]) ! TypeCheck.Resolve, Diag.Report {
     let n = sublist_length(impls_sl)
     let mut heads: Map[Int, List[Int]] = Map()
     // The impls before `later`, by trait key and in source order.
@@ -28984,6 +29079,11 @@ fn tc_check_impl_overlap(impls_sl: Int) ! TypeCheck.Resolve, Diag.Report {
     let mut i = 0
     while i < n {
         let later = sublist_get(impls_sl, i)
+        // An orphan impl has its error, and the impl it overlaps is not the one to delete.
+        if orphans.contains(later) {
+            i = i + 1
+            continue
+        }
         let key = tc_impl_trait_key(later)
         let mut same_trait = before.get(key) ?? []
         if tc_impl_overlaps_identity(later) {

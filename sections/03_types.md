@@ -8969,8 +8969,12 @@ The impls in `T`'s package are fixed by the contents of that package, at the ver
 A polymorphic impl is parameterized over one or more type variables and may apply to a generic builtin type or to a user-defined generic type. The canonical form:
 
 ```blink
-impl[T] Display for List[T] where T: Display {
-    fn fmt(self, mut sb: StringBuilder) {
+trait Render {
+    fn render(self, mut sb: StringBuilder)
+}
+
+impl[T] Render for List[T] where T: Display {
+    fn render(self, mut sb: StringBuilder) {
         sb.write("[")
         let mut first = true
         for item in self {

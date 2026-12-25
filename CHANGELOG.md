@@ -4,6 +4,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 ## Breaking Changes (unreleased)
 
+- **An orphan impl is now `E0577 OrphanImpl` (section 3.6).** The package of `impl Trait for Type` must define the trait or the type. Before, the compiler took `impl Closeable for Str`, `impl Hash for Duration`, `impl[T] Closeable for List[T]`, and an impl of a dependency's trait for a dependency's type. Compiler-known traits and built-in types belong to no user package. Wrap the type in a type of your own, or declare a trait of your own.
+
 - **A closure that gives a type parameter its type may not end in a value when another closure needs `()` (section 3.3).** With `fn two[U](z: List[U], g: fn(U) -> Int, f: fn() -> U) -> Int` and `fn unit(x: ()) -> Int`, the call `two([], fn(s) { unit(s) }, fn() { 3 })` is now `TypeError`. Before, it dropped the `3` and ran, but the same call with `f` before `g` was `TypeError`. End the closure with `()`. A parameter declared `fn() -> ()` still takes `fn() { 3 }`.
 
 - **`()` compares only with `()` (section 3.6).** `f() == 1`, where `f` returns `()`, and `() < 1` are now E0300 "incompatible types () and Int", for each comparison operator and in both orders. Before, `blink check` passed them, and then the build failed in C or the comparison gave a wrong answer. A fn with no `->` returns `()`: write the return type if the body gives a value. Two units still compare, and a call that returns `()` now builds as an operand of a comparison, of `assert_eq`, `assert_ne` and `assert_matches`, as the default of `??`, as the argument of `List.contains`, as a `Map` or `Set` key, as the value of a `match`, as the value of a module-level `let`, and as the receiver of `.debug()`, which dropped the call.

@@ -1,0 +1,263 @@
+// `impl Trait for Type` is OrphanImpl unless the package of the impl defines Trait or Type
+// (sections/03_types.md "Orphan Rule"). Compiler-known traits and built-in types belong to no
+// user package.
+
+import compile_test_helpers.{scratch_root}
+import std.process.{ProcessResult}
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn project(tag: Str, files: List[(Str, Str)]) -> Str ! Env.Read, FS.Write, Process.Spawn {
+    let dir = "{scratch_root()}/orphan_{tag}_{env.pid()}"
+    let _ = sh("rm -rf {dir}; mkdir -p {dir}")
+    for (path, text) in files {
+        let _ = sh("mkdir -p $(dirname {dir}/{path})")
+        fs.write("{dir}/{path}", text).unwrap()
+    }
+    dir
+}
+
+fn manifest(name: Str, deps: Str) -> Str {
+    "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{deps}"
+}
+
+// The `code line: message` of each error of `blink check` on `entry`, in report order.
+fn errors_of(dir: Str, entry: Str) -> List[Str] ! Process.Spawn {
+    let r = sh("B=$(pwd)/build/blink; cd {dir} && timeout 120 $B check {entry} --format json < /dev/null 2>&1")
+    let mut out: List[Str] = []
+    for line in r.out.split("\n") {
+        if !line.contains("\"severity\":\"error\"") { continue }
+        out.push("{field(line, "name")} {number(line, "line")}: {field(line, "message")}")
+    }
+    out
+}
+
+fn field(line: Str, key: Str) -> Str {
+    let at = (line.byte_index_of("\"{key}\":\"", 0) ?? 0) + key.byte_len() + 4
+    let end = line.byte_index_of("\"", at) ?? at
+    line.byte_slice(at, end)
+}
+
+fn number(line: Str, key: Str) -> Str {
+    let at = (line.byte_index_of("\"{key}\":", 0) ?? 0) + key.byte_len() + 3
+    let mut end = at
+    while end < line.byte_len() && line.byte_at(end) >= 48 && line.byte_at(end) <= 57 { end = end + 1 }
+    line.byte_slice(at, end)
+}
+
+fn expect(dir: Str, entry: Str, want: List[Str]) ! IO.Eprint, Process.Spawn {
+    let got = errors_of(dir, entry)
+    let shown = got.join("\n")
+    if shown != want.join("\n") { io.eprintln("{dir}\n{shown}") }
+    assert_eq(shown, want.join("\n"))
+    let _ = sh("rm -rf {dir}")
+}
+
+fn orphan(line: Int, trait_name: Str, type_name: Str) -> Str {
+    "OrphanImpl {line}: orphan impl: neither `{trait_name}` nor `{type_name}` is defined in this package"
+}
+
+fn single(tag: Str, src: Str) -> Str ! Env.Read, FS.Write, Process.Spawn {
+    project(tag, [("blink.toml", manifest("app", "")), ("src/main.bl", src)])
+}
+
+test "a compiler-known trait for a built-in type is an orphan impl" {
+    let dir = single("closeable_str", #"impl Closeable for Str {
+    fn close(self) { }
+}
+fn main() { }
+"#)
+    expect(dir, "src/main.bl", [orphan(1, "Closeable", "Str")])
+}
+
+test "a Display impl for a built-in type is an orphan impl" {
+    let dir = single("display_str", #"impl Display for Str {
+    fn fmt(self, mut sb: StringBuilder) { sb.write("x") }
+}
+fn main() { }
+"#)
+    expect(dir, "src/main.bl", [orphan(1, "Display", "Str")])
+}
+
+test "a compiler-known trait for a std type is an orphan impl" {
+    let dir = single("hash_duration", #"import std.time.{Duration}
+
+impl Hash for Duration {
+    fn hash(self) -> U64 { 1 }
+}
+fn main() { }
+"#)
+    expect(dir, "src/main.bl", [orphan(3, "Hash", "Duration")])
+}
+
+test "a generic impl over a built-in type is an orphan impl" {
+    let dir = single("closeable_list", #"impl[T] Closeable for List[T] {
+    fn close(self) { }
+}
+fn main() { }
+"#)
+    expect(dir, "src/main.bl", [orphan(1, "Closeable", "List")])
+}
+
+test "a compiler-known trait for a bare type parameter is an orphan impl" {
+    let dir = single("closeable_blanket", #"impl[T] Closeable for T {
+    fn close(self) { }
+}
+fn main() { }
+"#)
+    expect(dir, "src/main.bl", [
+        orphan(1, "Closeable", "T"),
+        "ImplBinderUnused 1: impl binder `T` is not used in the impl header",
+        "PolyImplUnsupported 1: polymorphic impls are not yet compiled",
+    ])
+}
+
+const LIB: Str = #"pub trait Greet {
+    fn greet(self) -> Str
+}
+
+pub type Guest {
+    name: Str
+}
+"#
+
+fn with_dependency(tag: Str, app: Str) -> Str ! Env.Read, FS.Write, Process.Spawn {
+    project(tag, [
+        ("lib/blink.toml", manifest("acme/lib", "")),
+        ("lib/src/lib.bl", LIB),
+        ("app/blink.toml", manifest("app", "\n[dependencies]\n\"acme/lib\" = \{ path = \"../lib\" }\n")),
+        ("app/src/main.bl", app),
+    ])
+}
+
+test "a dependency's trait for a dependency's type is an orphan impl" {
+    let dir = with_dependency("dep_both", #"import acme.lib.{Greet, Guest}
+
+impl Greet for Guest {
+    fn greet(self) -> Str { self.name }
+}
+fn main() { }
+"#)
+    let want = [orphan(3, "Greet", "Guest")]
+    let got = errors_of("{dir}/app", "src/main.bl")
+    assert_eq(got.join("\n"), want.join("\n"))
+    let _ = sh("rm -rf {dir}")
+}
+
+test "a package may implement its own trait for a type it does not define, and a foreign trait for its own type" {
+    let dir = with_dependency("legal", #"import acme.lib.{Greet, Guest}
+
+trait Shout {
+    fn shout(self) -> Str
+}
+
+impl Shout for Str {
+    fn shout(self) -> Str { self.to_upper() }
+}
+
+impl Shout for Guest {
+    fn shout(self) -> Str { self.name.to_upper() }
+}
+
+type Host {
+    name: Str
+}
+
+impl Greet for Host {
+    fn greet(self) -> Str { self.name }
+}
+
+impl Display for Host {
+    fn fmt(self, mut sb: StringBuilder) { sb.write(self.name) }
+}
+
+fn main() { }
+"#)
+    let got = errors_of("{dir}/app", "src/main.bl")
+    assert_eq(got.join("\n"), "")
+    let _ = sh("rm -rf {dir}")
+}
+
+test "the impl may sit in any module of the package, and under tests of it" {
+    let impl_src = "import shape.\{Area}\nimport square.\{Square}\n\nimpl Area for Square \{\n    fn area(self) -> Int \{ self.side * self.side }\n}\n"
+    let dir = project("modules", [
+        ("blink.toml", manifest("app", "")),
+        ("src/shape.bl", "pub trait Area \{\n    fn area(self) -> Int\n}\n"),
+        ("src/square.bl", "pub type Square \{ side: Int }\n"),
+        ("tests/area_impl.bl", "{impl_src}fn main() \{ }\n"),
+    ])
+    expect(dir, "tests/area_impl.bl", [])
+}
+
+// The spec text does not settle this shape, so it stays accepted.
+test "an own type as a type argument of the trait keeps the impl legal" {
+    let dir = single("own_argument", #"type Meters { v: Int }
+
+impl From[Meters] for Int {
+    fn from(m: Meters) -> Int { m.v }
+}
+fn main() { }
+"#)
+    expect(dir, "src/main.bl", [])
+}
+
+test "a file that no blink.toml holds may implement its own trait for its own type" {
+    let dir = project("loose", [("main.bl", "trait Area \{\n    fn area(self) -> Int\n}\ntype Square \{ side: Int }\nimpl Area for Square \{\n    fn area(self) -> Int \{ self.side }\n}\nfn main() \{ }\n")])
+    expect(dir, "main.bl", [])
+}
+
+test "a file that no blink.toml holds may not implement a std trait for a built-in type" {
+    let dir = project("loose_std", [("main.bl", "impl Closeable for Str \{\n    fn close(self) \{ }\n}\nfn main() \{ }\n")])
+    expect(dir, "main.bl", [orphan(1, "Closeable", "Str")])
+}
+
+test "an alias is not a defining declaration, as a receiver or as a type argument" {
+    let dir = single("alias_argument", #"type Text = Str
+type Texts = (Str, Str)
+
+impl From[Text] for Int {
+    fn from(t: Text) -> Int { 1 }
+}
+
+impl From[Texts] for Float {
+    fn from(t: Texts) -> Float { 1.0 }
+}
+fn main() { }
+"#)
+    expect(dir, "src/main.bl", [orphan(4, "From", "Int"), orphan(8, "From", "Float")])
+}
+
+test "a generic alias of an own type keeps the one error of its shape" {
+    let dir = single("generic_alias", #"type Pair[A, B] { a: A, b: B }
+type IntPair[T] = Pair[T, Int]
+
+impl[T] Display for IntPair[T] {
+    fn fmt(self, mut sb: StringBuilder) { sb.write("x") }
+}
+fn main() { }
+"#)
+    let got = errors_of(dir, "src/main.bl")
+    assert_eq(got.filter(fn(e) { !e.starts_with("PolyImplUnsupported") }).join("\n"), "")
+    let _ = sh("rm -rf {dir}")
+}
+
+test "an own type in the return or a parameter of a function type argument keeps the impl legal" {
+    let dir = single("fn_argument", #"type Meters { v: Int }
+
+impl From[fn() -> Meters] for Int {
+    fn from(m: fn() -> Meters) -> Int { 1 }
+}
+
+impl From[fn(Meters) -> Int] for Float {
+    fn from(m: fn(Meters) -> Int) -> Float { 1.0 }
+}
+fn main() { }
+"#)
+    expect(dir, "src/main.bl", [])
+}
+
+test "a file of the std library keeps its own impls when it is the entry file" {
+    assert_eq(errors_of(".", "lib/std/char.bl").join("\n"), "")
+}
