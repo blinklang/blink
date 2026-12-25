@@ -1,7 +1,8 @@
 #!/bin/bash
 # Input stamp for the corpus sweep in `task ci`. The sweep takes minutes and
 # its result is a pure function of the tree, the pinned compiler, the C
-# compiler and the CORPUS_* settings, so `check` lets ci skip it when none of
+# compiler, the CORPUS_* settings and whether the machine gives a test binary
+# a network of its own, so `check` lets ci skip it when none of
 # them changed since a sweep that passed through ci's own begin/commit pair.
 # Run from the repo root.
 #
@@ -44,6 +45,15 @@ key() {
         cc --version 2>&1
         echo "BLINK_GEN0_SEED=${BLINK_GEN0_SEED-}"
         env | grep '^CORPUS_' | LC_ALL=C sort
+        # corpus.sh drops the private network when the machine refuses it, and
+        # the rows then run on the machine's own.
+        if [ "${CORPUS_PRIVATE_NET:-1}" = 0 ]; then
+            echo "private network: off"
+        elif ./scripts/private_net.sh true >/dev/null 2>&1; then
+            echo "private network: on"
+        else
+            echo "private network: refused"
+        fi
         # A row's caps decide whether it passes. The cgroup path and the mode
         # capped.sh exports change each run, so only the knobs count; a row's
         # time limit is its CORPUS_*_TIMEOUT, not BLINK_CHILD_TIMEOUT.

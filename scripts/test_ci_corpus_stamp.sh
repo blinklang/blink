@@ -31,7 +31,13 @@ cat > "$R/scripts/corpus_per_module_check.sh" <<'EOF'
 [ "$*" = "--slice scripts/corpus_per_module_slice.txt" ] || exit 2
 cd "$(dirname "$0")/.." && jq -e '.total > 0 and .passed == .total' build/corpus_per_module_slice.json
 EOF
-chmod +x "$R/scripts/corpus_check.sh" "$R/scripts/corpus_per_module_check.sh"
+# The machine refuses the private network while $WORK/refuse is there. The file is
+# outside the repo, as the machine's answer is.
+cat > "$R/scripts/private_net.sh" <<EOF
+#!/bin/bash
+[ ! -e "$WORK/refuse" ] && exec "\$@"
+EOF
+chmod +x "$R"/scripts/*.sh
 cd "$R" || exit 2
 git init -q .
 git config user.email t@t
@@ -242,6 +248,22 @@ for f in bin/blinkc bin/blink share/blink/libblink_std.a; do
     expect fail "$f of gen1 changed during the sweep -> no stamp"
     echo whole > "build/gen1/$f"
 done
+
+# 14: corpus.sh runs the rows on the machine's own network when it refuses a private
+# one, and a row can pass in one of the two only.
+fresh
+touch "$WORK/refuse"
+expect fail "private network refused since the sweep -> fails"
+fresh
+expect pass "private network refused before and after the sweep -> passes"
+rm "$WORK/refuse"
+expect fail "private network allowed since the sweep -> fails"
+export CORPUS_PRIVATE_NET=0
+fresh
+touch "$WORK/refuse"
+expect pass "private network off, so the machine's answer does not count -> passes"
+rm "$WORK/refuse"
+unset CORPUS_PRIVATE_NET
 
 # override outputs
 fresh
