@@ -22,7 +22,7 @@ The sweep is the largest part, and it keeps all 12 cores busy. A cut in the swee
 CPU work: 12 CPU-seconds give one second of wall. Before the sweep, one core did the work and the
 others were idle, so the cuts went there:
 
-1. gen1 links with link-time optimization at the same `-O1` (scripts/gen1.sh). cc splits the
+1. gen1 links with link-time optimization at the same `-O1` (scripts/gen1_whole_unit.sh). cc splits the
    one C unit into partitions and optimizes them at the same time. The cli.c link took 10.7 s
    alone and now takes about 3.9 s. The corpus CPU time did not go up, so gen1 is not slower. A
    cc that does not accept the flag links as before.
@@ -56,12 +56,30 @@ together peak at 640 MiB (memory.peak of their scope); one cc process peaks at 3
 In ci the gate self-tests run on the same cores, so a split count gives the links a smaller
 share. The 12 + 12 links make byte-equal binaries to the 4 + 8 links.
 
-Only scripts/gen1.sh links this way, so only build/gen1 changes: the gate compiler of `task ci`,
+Only scripts/gen1_whole_unit.sh links this way, so only build/gen1 changes: the gate compiler of `task ci`,
 `task corpus`, `task corpus-per-module` (and so `task ci-release`), the rewrite suite, and the
 default binary of scripts/bench_edit_loop.sh. `task regen`, `task build-cli`, `task
 build-binaries` and `task release` link with bootstrap/bootstrap.sh and scripts/link_opt.sh, and
 do not change. gen1 with and without it emits byte-equal C for src/cli.bl, src/blinkc_main.bl
 and 20 corpus files.
+
+### gen1 in the edit loop: one C file per module
+
+`task gen1`, `task ci-impact` and `task ci-fast` build gen1 per unit (scripts/gen1_per_unit.sh).
+gen0's `blink build` emits one C file per module and takes each unchanged object from the object
+cache. `task ci` and `task ci-release` keep the whole-unit form above, so no land depends on a
+cached object. After an edit of one function in src/typecheck.bl, median of 3 alternating runs on
+a shared machine, the gen1 stdlib archive included:
+
+| gen1 | Instructions | CPU | Wall |
+|---|---|---|---|
+| whole unit | 802 G | 135 s | 60 s |
+| per unit | 286 G | 36 s | 32 s |
+| per unit, no cached object | 1081 G | 193 s | 77 s |
+
+An empty cache makes the per-unit form a third dearer, so a run with `CI` set takes the whole
+unit: a runner starts with an empty cache. The per-unit gen1 is as fast as the whole-unit one: `blink
+check src/cli.bl` takes 24.4 G instructions in place of 24.3 G.
 
 ## Median of 3, alternating runs
 

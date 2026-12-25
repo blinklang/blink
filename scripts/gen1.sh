@@ -1,9 +1,8 @@
 #!/bin/bash
 # Gate (a) of `task ci`, and the compiler the corpus measures: the pinned
-# gen0 must compile the current compiler sources. Emits C for
-# src/blinkc_main.bl and src/cli.bl with build/gen0/blinkc, then links both
-# binaries against gen0's stdlib archive into build/gen1/ in the installed
-# layout:
+# gen0 must compile the current compiler sources. Builds src/blinkc_main.bl and
+# src/cli.bl with gen0, links both binaries against gen0's stdlib archive, and
+# puts them into build/gen1/ in the installed layout:
 #
 #   build/gen1/bin/{blinkc,blink}
 #   build/gen1/lib -> <repo>/lib        stdlib SOURCES of the current tree
@@ -21,7 +20,7 @@
 # compile mixes a gen1-emitted user C with a gen1-built archive. This link to
 # gen0's archive is cut; see docs/codegen-rewrite/harness.md.
 #
-# blinkc exits 0 even when it reports errors, so a run passes only when the
+# gen0 can exit 0 when it reports errors, so a run passes only when the
 # exit code is 0 AND no `error[` line appears in its output.
 #
 #   scripts/gen1.sh          (env GEN0_DIR, default build/gen0)
@@ -56,58 +55,23 @@ if [ ! -f "$archive_h" ] || [ ! -f "$archive_a" ]; then
     exit 2
 fi
 
-# compile_src <source> <c output>; returns 1 when gen0 does not compile it.
-compile_src() {
-    src="$1"; cfile="$2"
-    log="$out/$(basename "$cfile" .c).log"
-    (unset BLINK_ROOT; "$gen0/blinkc" --link-archive "$archive_h" "$src" "$cfile") > "$log" 2>&1
-    rc=$?
-    errs=$(grep -c 'error\[' "$log" || true)
-    if [ "$rc" -ne 0 ] || [ "$errs" -ne 0 ] || [ ! -s "$cfile" ]; then
-        echo "gen1: FAIL gen0 does not compile $src (exit $rc, $errs error line(s)); see $log"
-        grep -m5 'error\[' "$log" | sed 's/^/  /'
-        return 1
-    fi
-    echo "gen1: ok gen0 compiles $src"
-}
-# The two compiles share nothing but their inputs, so they run side by side. Each
-# PID is waited on by itself: a bare `wait` returns 0 and would hide a failure.
-compile_src src/blinkc_main.bl "$out/blinkc.c" & blinkc_pid=$!
-compile_src src/cli.bl "$out/cli.c" & cli_pid=$!
-fail=0
-wait "$blinkc_pid" || fail=1
-wait "$cli_pid" || fail=1
-[ "$fail" -eq 0 ] || exit 1
-
-. scripts/link_opt.sh
-# Each binary is one C unit, and cc spends about 10 s on cli.c on one core while the
-# gate waits on it. Link-time optimization splits the unit into partitions that cc
-# optimizes at once, at the same -O level; a cc that does not take the flag links
-# as before. Each link takes default_jobs, the slice CPU cap under a gate. The two
-# run at once, and the cgroup holds their CPU to the cap; splitting the count
-# between them instead made gen1 1.7 s slower in ci, where the gate self-tests take
-# a share of the same cores. Both links together peak at about 640 MiB.
-lto=""
-lto_probe=$(mktemp -d)
-lto_jobs=$(./scripts/default_jobs.sh)
-printf 'int main(void) { return 0; }\n' > "$lto_probe/p.c"
-cc -flto="$lto_jobs" -o "$lto_probe/p" "$lto_probe/p.c" > /dev/null 2>&1 && lto="-flto=$lto_jobs"
-rm -rf "$lto_probe"
-# link_bin <binary> <c file>
-link_bin() {
-    if ! scripts/cc_unit.sh "$gen0/blinkc" cc $BLINK_GEN1_LINK_OPT $lto -I"$out/share/blink" -- "$out/$2" -- \
-            -o "$out/bin/$1" "$archive_a" -lm -lgc -pthread -Wl,--gc-sections > "$out/link-$1.log" 2>&1; then
-        echo "gen1: FAIL cc could not link $out/bin/$1; see $out/link-$1.log"
-        head -20 "$out/link-$1.log"
-        exit 1
-    fi
-}
-link_bin blinkc blinkc.c & blinkc_pid=$!
-link_bin blink cli.c & cli_pid=$!
-fail=0
-wait "$blinkc_pid" || fail=1
-wait "$cli_pid" || fail=1
-[ "$fail" -eq 0 ] || exit 1
+# Two ways to build the pair, from the same sources with the same gen0 and at the same -O1:
+#
+#   whole unit (default)    gen0's blinkc emits each binary as one C file, the form a release
+#                           ships. The land and release gates build this one, so no land
+#                           depends on a cached object.
+#   BLINK_GEN1_PER_UNIT=1   gen0's `blink build` emits one C file per module and takes each
+#                           unchanged object from the object cache, so an edit to one module
+#                           compiles that module and not 50 MB of C. The Taskfile sets it for
+#                           the edit loop. BLINK_CACHE_DIR= turns the cache off.
+#
+# With an empty object cache the per-unit form costs a third more, and a CI runner always
+# starts with an empty one, so a run with CI set takes the whole unit.
+if [ "${BLINK_GEN1_PER_UNIT:-}" = 1 ] && [ -z "${CI:-}" ]; then
+    . scripts/gen1_per_unit.sh
+else
+    . scripts/gen1_whole_unit.sh
+fi
 
 # Compat links for callers that still look for the tools beside the compiler rather
 # than under share/blink. Guarded so a sidecar gen0 does not ship never becomes a

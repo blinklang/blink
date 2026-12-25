@@ -126,7 +126,8 @@ or the worker count when a caller sets more workers than B.
 | `BLINK_JOBS` for each fmt worker | Taskfile `__fmt-goldens`, `__ci-profile` | `inner_jobs.sh JOBS`: 1 |
 | `GC_MARKERS` | `corpus.sh`, `check_clean.sh`, `__fmt-goldens`, `__test`, `__ci-monolith`, `__ci-profile` | 1 (the CLI alone does not set it, so Boehm starts one marker per CPU) |
 | check-clean workers | `scripts/check_clean.sh` | 4, or B when B is smaller, each at `BLINK_JOBS=1` |
-| `cc -flto` jobs for each gen1 link | `scripts/gen1.sh` | B; the two links run at once, 2B for about 10 s |
+| `cc -flto` jobs for each gen1 link | `scripts/gen1_whole_unit.sh` | B; the two links run at once, 2B for about 10 s |
+| `BLINK_JOBS` for each per-unit gen1 build | `scripts/gen1_per_unit.sh` | B; the two builds run at once, 2B at most |
 | ratchet commit walk | `scripts/lint_codegen.sh` | B subshells |
 
 A caller's `JOBS`, `CORPUS_JOBS` or `GC_MARKERS` wins over the default. A caller's
