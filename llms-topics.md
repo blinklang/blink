@@ -814,6 +814,7 @@ A type parameter used as a key needs a `Hash` bound: `fn count[K: Hash](xs: List
 | `Bytes.new()` | Bytes | Create empty byte buffer |
 | `Bytes.zeroed(n)` | Bytes | Create zero-filled buffer of length `n` |
 | `Bytes.from_str(s)` | Bytes | Create from string |
+| `Bytes.from_list(xs)` | Bytes | Copy of a `List[U8]`: `Bytes.from_list([0, 255, 10])` |
 | `.push(byte)` | () | Append byte (mutates) |
 | `.get(idx)` | Option[U8] | Byte at index |
 | `.set(idx, byte)` | () | Set byte (mutates) |
@@ -822,6 +823,7 @@ A type parameter used as a key needs a `Hash` bound: `fn count[K: Hash](xs: List
 | `.slice(start, end)` | Bytes | Sub-buffer |
 | `.concat(other)` | Bytes | Concatenate |
 | `.to_str()` | Result[Str, Str] | Convert to UTF-8 string; Err on bad UTF-8 or a NUL byte |
+| `.to_list()` | List[U8] | Copy of the bytes |
 | `.to_hex()` | Str | Hex encoding |
 | `.debug()` | Str | `"Bytes(" + b.to_hex() + ")"`, never cut |
 | `.read_u16_be(offset)` | Result[U16, Str] | Read unsigned 16-bit big-endian at offset; Err only for an offset out of bounds |

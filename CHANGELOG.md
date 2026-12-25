@@ -300,6 +300,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 ## What's New (unreleased)
 
+- **`Bytes.from_list(xs)` and `b.to_list()` are built (section 3.2).** `Bytes.from_list([0, 255, 10])` makes a `Bytes` from a `List[U8]`, and `b.to_list()` gives the bytes back as a `List[U8]`. Each one copies: a later write to one value does not change the other. A literal element outside 0 to 255 is `E0318` at the element.
+
 - **`server.stop_on(ch)` stops an HTTP server from the program (section 4.4.2).** It returns a new `Server`. A value on `ch`, or its close, starts the same drain as SIGTERM. `ch` is a `Channel[T]` of any `T`, so `server.stop_on(trap.channel())` gives a server the signals of a trap. The server writes a line to stderr when a drain starts, at its deadline, and when it ends, with the counts of 408, 413 and 431 answers.
 
 - **`process.trap(sigs)` takes signals from their default action (section 4.4.8).** `with process.trap([SIGINT, SIGTERM])? as trap { .. }` gives each listed signal as its number on `trap.channel()`, and the end of the `with` gives back the action from before. The effect is `Process.Trap`. `Err` has `op: ProcessOp.Trap` and the name of the signal in `cmd`: `EINVAL` for a signal that nothing can trap, `EBUSY` for one that another trap or the garbage collector holds. `SignalTrap.mock(ch)` makes a trap for a handler in a test.

@@ -3195,6 +3195,16 @@ BLINK_RT_FN blink_bytes* blink_bytes_from_str(const char* s) {
 }
 #endif
 
+/* `l` is a List[U8]: each slot holds the byte as an integer word. */
+BLINK_RT_FN blink_bytes* blink_bytes_from_list(const blink_list* l);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN blink_bytes* blink_bytes_from_list(const blink_list* l) {
+    blink_bytes* b = blink_bytes_zeroed(l->len);
+    for (int64_t i = 0; i < l->len; i++) b->data[i] = (uint8_t)(intptr_t)l->items[i];
+    return b;
+}
+#endif
+
 BLINK_RT_FN void blink_bytes_free(blink_bytes* b);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN void blink_bytes_free(blink_bytes* b) {

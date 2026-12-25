@@ -1129,7 +1129,7 @@ test "cookie" {
 
 **The body.** `body` holds bytes on both messages. A body that is not UTF-8 is not a transport failure and not a 400: the client gets `Ok(resp)`, and a route handler runs. For the body as text, call `body.to_str()` (§3.2); it gives `Err` for bytes that are not UTF-8. `json()` gives `Err(JsonError)` for such a body, as for text that is not JSON. `with_body(Str)` sets a text body, and `with_body_bytes(Bytes)` sets any body:
 
-```blink pending
+```blink
 import std.http.{Request}
 
 test "a body that is not UTF-8" {
@@ -3896,7 +3896,7 @@ fn proto(host: Str) -> Result[Str, NetError] ! Net.Connect {
 
 After the call, the `TcpStream` is used up, whether the call succeeds or fails. Each method on it then panics with a message that names the upgrade site, except `close`, which does nothing. When the upgrade fails, the call closes the TCP connection.
 
-```blink pending
+```blink
 import std.net.{NetError, TlsStream, tcp_connect, tls_upgrade}
 
 fn pg_connect(host: Str) -> Result[TlsStream, NetError] ! Net.Connect {
