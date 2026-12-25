@@ -220,6 +220,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **`blink check` ends for a variable assigned from a branch that reads it (section 4.15.5).** `v = Some(1) ?? if c { v } else { 2 }` stopped the compiler with a segmentation fault when a closure reads `v`. The same happened with `match` or a block in place of `if`, and with a call such as `.unwrap()` in place of `??`. The row of such a variable is now the union of the rows of its other parts, so an effect that one of them has is still reported.
 
+- **`assert` takes a condition that holds an `if`, a `match`, a block or an `.await` (section 2.20).** `assert(1 == (if c { 1 } else { 2 }))` stopped the compiler with an internal error, because a failure prints the condition and these forms had no text. They now print as written, on one line. The arms of a `match` and a block of more than one statement print as `...`. `assert_matches` prints an `if` in the same way; before, it printed `...` for the whole value.
+
 ## What's New (unreleased)
 
 - **`server.stop_on(ch)` stops an HTTP server from the program (section 4.4.2).** It returns a new `Server`. A value on `ch`, or its close, starts the same drain as SIGTERM. `ch` is a `Channel[T]` of any `T`, so `server.stop_on(trap.channel())` gives a server the signals of a trap. The server writes a line to stderr when a drain starts, at its deadline, and when it ends, with the counts of 408, 413 and 431 answers.

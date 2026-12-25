@@ -10,9 +10,10 @@
 // keeps no grouping node. A pair the precedence already implies is therefore not written
 // back: `1 + (2 * 3)` reads out as `1 + 2 * 3`, which is what a released build prints.
 //
-// A kind with no rendering refuses. Text invented for a failure message would read as
-// though the programmer had written it, and there is nothing in the message to say
-// otherwise.
+// Every expression has a rendering, because an assert takes any expression. The text is one
+// line, so the part of an expression that has no one-line form -- the arms of a match, a
+// block of more than one statement -- reads `...`. A node that is not an expression refuses:
+// text invented for a failure message would read as though the programmer had written it.
 
 import ast.{NodeKind, node_kind_name}
 import parser.{
@@ -23,6 +24,7 @@ import parser.{
     node_type_name, node_value, sublist_get, sublist_length, node_type_ann, node_type_params,
     int_op_group, int_operand_needs_parens, type_ann_is_unit, node_inclusive, node_start, node_end,
     node_effects, node_type_marks, TYPE_MARK_GROUPED, TYPE_MARK_ROW_PARENS,
+    node_condition, node_then_body, node_else_body, node_scrutinee,
 }
 import diagnostics.{Diag, diag_ice_at, ICE_SEG_NO_SOURCE_TEXT, NO_SOURCE_TEXT_FOR_EXPR}
 
@@ -30,6 +32,9 @@ import diagnostics.{Diag, diag_ice_at, ICE_SEG_NO_SOURCE_TEXT, NO_SOURCE_TEXT_FO
 // whose own strength is below what its position requires gets a pair of parentheses. The
 // integer operators of §2.19 share one level, with `* / %` above `+ -`, and
 // int_operand_needs_parens adds the pairs their groups need.
+// PREC_BRACED is below them all: a form that ends in a block takes a pair as any operand,
+// since at the start of a statement an operator after its `}` would begin a new one.
+const PREC_BRACED = 0
 const PREC_COALESCE = 1
 const PREC_OR = 2
 const PREC_AND = 3
@@ -44,6 +49,11 @@ const PREC_ATOM = 11
 
 pub fn unparse_expr(node: Int) -> Str ! State, Diag.Report {
     unparse_at(node, 0)
+}
+
+// The text of `node` as the receiver a help writes a `.` after.
+pub fn unparse_receiver(node: Int) -> Str ! State, Diag.Report {
+    unparse_at(node, PREC_POSTFIX)
 }
 
 fn unparse_at(node: Int, min_prec: Int) -> Str ! Diag.Report {
@@ -74,6 +84,12 @@ fn prec_of(node: Int) -> Int {
         NodeKind.FieldAccess => PREC_POSTFIX
         NodeKind.IndexExpr => PREC_POSTFIX
         NodeKind.RangeLit => PREC_RANGE
+        NodeKind.AwaitExpr => PREC_POSTFIX
+        NodeKind.IfExpr => PREC_BRACED
+        NodeKind.MatchExpr => PREC_BRACED
+        NodeKind.Block => PREC_BRACED
+        NodeKind.WithBlock => PREC_BRACED
+        NodeKind.HandlerExpr => PREC_BRACED
         _ => PREC_ATOM
     }
 }
@@ -99,12 +115,21 @@ fn unparse_bare(node: Int) -> Str ! Diag.Report {
         NodeKind.SpreadExpr => "..{unparse_expr(node_value(node))}"
         NodeKind.NamedArg => "{node_name(node)}: {unparse_expr(node_value(node))}"
         NodeKind.RangeLit => range_text(node)
+        NodeKind.AwaitExpr => "{unparse_at(node_obj(node), PREC_POSTFIX)}.await"
+        NodeKind.IfExpr => if_text(node)
+        NodeKind.MatchExpr => "match {unparse_expr(node_scrutinee(node))} {ELIDED_BLOCK}"
+        NodeKind.Block => block_text(node)
+        NodeKind.WithBlock => "with ... {ELIDED_BLOCK}"
+        NodeKind.HandlerExpr => "handler {node_name(node)} {ELIDED_BLOCK}"
+        NodeKind.AsyncScope => "async.scope {block_text(node_body(node))}"
+        NodeKind.ChannelNew => "channel.new{call_type_args_text(node)}({arg_text(node_args(node))})"
+        NodeKind.EmbedExpr => "#embed(\"{escape_string_part(node_str_val(node))}\")"
         _ => refuse(node)
     }
 }
 
-// Whether unparse_expr renders `node` and every expression under it, for a caller that has
-// something true to print in place of a refusal.
+// Whether unparse_expr writes all of `node`, with no part left out as `...`, for a caller
+// that offers the text as code to write.
 pub fn unparse_covers(node: Int) -> Bool ! State {
     if node == -1 { return true }
     match node_kind(node) {
@@ -128,6 +153,12 @@ pub fn unparse_covers(node: Int) -> Bool ! State {
         NodeKind.SpreadExpr => unparse_covers(node_value(node))
         NodeKind.NamedArg => unparse_covers(node_value(node))
         NodeKind.RangeLit => unparse_covers(node_start(node)) && unparse_covers(node_end(node))
+        NodeKind.AwaitExpr => unparse_covers(node_obj(node))
+        NodeKind.IfExpr => unparse_covers(node_condition(node)) && block_covers(node_then_body(node)) && block_covers(node_else_body(node))
+        NodeKind.Block => block_covers(node)
+        NodeKind.AsyncScope => block_covers(node_body(node))
+        NodeKind.ChannelNew => covers_all(node_args(node))
+        NodeKind.EmbedExpr => true
         _ => false
     }
 }
@@ -143,7 +174,6 @@ fn covers_all(sl: Int) -> Bool {
     true
 }
 
-// The closures closure_body_text rebuilds: no statement, or one expression or return.
 fn closure_covers(node: Int) -> Bool {
     let params = node_params(node)
     let mut i = 0
@@ -151,12 +181,20 @@ fn closure_covers(node: Int) -> Bool {
         if !unparse_covers(node_value(sublist_get(params, i))) { return false }
         i = i + 1
     }
-    let stmts = node_stmts(node_body(node))
+    block_covers(node_body(node))
+}
+
+// The blocks block_text writes out. The absent `else` of an `if` is one: there is no text to
+// leave out.
+fn block_covers(block: Int) -> Bool {
+    if block == -1 { return true }
+    let stmts = node_stmts(block)
     if stmts == -1 || sublist_length(stmts) == 0 { return true }
     if sublist_length(stmts) > 1 { return false }
     let stmt = sublist_get(stmts, 0)
-    let sk = node_kind(stmt)
-    (sk == NodeKind.ExprStmt || sk == NodeKind.Return) && unparse_covers(node_value(stmt))
+    if node_kind(stmt) == NodeKind.Return { return unparse_covers(node_value(stmt)) }
+    let tail = stmt_expr(stmt)
+    tail != -1 && unparse_covers(tail)
 }
 
 // The lexer keeps a character literal as its code point, so the character itself is put
@@ -305,7 +343,7 @@ fn closure_text(node: Int) -> Str ! Diag.Report {
         }
         out = if names.is_empty() { "{out} ! ()" } else { "{out} ! {names.join(", ")}" }
     }
-    "{out} {closure_body_text(node, node_body(node))}"
+    "{out} {block_text(node_body(node))}"
 }
 
 fn param_text(node: Int) -> Str ! Diag.Report {
@@ -319,25 +357,46 @@ fn param_text(node: Int) -> Str ! Diag.Report {
     out
 }
 
-// Only a single-statement body is rebuilt: a bare tail expression or an explicit
-// return, the two shapes a one-line closure actually has. Anything more refuses
-// rather than inventing a multi-line rendering the closure was never written as.
-fn closure_body_text(closure: Int, body: Int) -> Str ! Diag.Report {
-    let stmts = node_stmts(body)
+// A block that a line of source holds is one expression or one return. Statements are
+// separated by newlines, so a longer block has no one-line form.
+const ELIDED_BLOCK = "\{ ... }"
+
+fn block_text(block: Int) -> Str ! Diag.Report {
+    let stmts = node_stmts(block)
     if stmts == -1 || sublist_length(stmts) == 0 { return "\{}" }
-    if sublist_length(stmts) == 1 {
-        let stmt = sublist_get(stmts, 0)
-        let sk = node_kind(stmt)
-        if sk == NodeKind.ExprStmt {
-            return "\{ {unparse_expr(node_value(stmt))} }"
-        }
-        if sk == NodeKind.Return {
-            let val = node_value(stmt)
-            if val != -1 { return "\{ return {unparse_expr(val)} }" }
-            return "\{ return }"
-        }
+    if sublist_length(stmts) > 1 { return ELIDED_BLOCK }
+    let stmt = sublist_get(stmts, 0)
+    if node_kind(stmt) == NodeKind.Return {
+        let val = node_value(stmt)
+        if val != -1 { return "\{ return {unparse_expr(val)} }" }
+        return "\{ return }"
     }
-    refuse(closure)
+    let tail = stmt_expr(stmt)
+    if tail == -1 { ELIDED_BLOCK } else { "\{ {unparse_expr(tail)} }" }
+}
+
+// The expression a statement is, or -1. The parser puts an `if`, a `match` or a `with` in a
+// block with no ExprStmt around it.
+fn stmt_expr(stmt: Int) -> Int {
+    match node_kind(stmt) {
+        NodeKind.ExprStmt => node_value(stmt)
+        NodeKind.IfExpr => stmt
+        NodeKind.MatchExpr => stmt
+        NodeKind.WithBlock => stmt
+        _ => -1
+    }
+}
+
+fn if_text(node: Int) -> Str ! Diag.Report {
+    let head = "if {unparse_expr(node_condition(node))} {block_text(node_then_body(node))}"
+    let else_b = node_else_body(node)
+    if else_b == -1 { return head }
+    // The parser wraps the `if` of an `else if` in a block of its own.
+    let stmts = node_stmts(else_b)
+    if stmts != -1 && sublist_length(stmts) == 1 && node_kind(sublist_get(stmts, 0)) == NodeKind.IfExpr {
+        return "{head} else {if_text(sublist_get(stmts, 0))}"
+    }
+    "{head} else {block_text(else_b)}"
 }
 
 // The lexer hands back a decoded string part, so what it decoded is put back before the
@@ -352,7 +411,10 @@ fn interp_text(node: Int) -> Str ! Diag.Report {
             if is_literal_string_part(part) != 0 {
                 out = "{out}{escape_string_part(node_str_val(part))}"
             } else {
-                out = "{out}\{{unparse_expr(part)}}"
+                // A hole that starts with `{` is an error (E1130), so a block keeps the pair
+                // that made it legal.
+                let hole = unparse_expr(part)
+                out = if hole.starts_with("\{") { "{out}\{({hole})}" } else { "{out}\{{hole}}" }
             }
             i = i + 1
         }
@@ -533,6 +595,6 @@ pub fn call_type_args_text(node: Int) -> Str ! State {
 fn refuse(node: Int) -> Str ! Diag.Report {
     diag_ice_at("NoSourceTextForExpression", NO_SOURCE_TEXT_FOR_EXPR,
         "a {node_kind_name(node_kind(node))} expression has no source text here", node,
-        "a failing assert reports its condition as written; this kind needs a rendering in unparse.bl")
+        "a message quotes only expressions; an expression kind needs a rendering in unparse.bl")
     ICE_SEG_NO_SOURCE_TEXT
 }
