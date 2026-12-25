@@ -129,7 +129,8 @@ The gap has a ticket against `ir.bl`.
 
 `ClosureNew` passes its descriptor table and promoter, or `NULL` for an empty slot.
 `PromoteCtx` at an arena boundary prints `BLINK_PROMOTE_CTX(target)`, a stack context
-for one promotion; in a walker it prints the parameter it names.
+for one promotion; in a walker it prints the parameter it names. `RehomeWork` prints the
+parameter it names, and `ir_rehome_home` prints the arena of that work list, `work->home`.
 
 `StructNew` prints a positional compound literal, because the IR carries no field
 names. The driver must pass the kids in declaration order.

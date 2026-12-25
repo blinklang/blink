@@ -1,0 +1,388 @@
+// §5.2.1: a callee with no `! Arena` may store a value that the arena holds, and the store
+// moves each box in the value to where the store keeps it. A value may be a million boxes
+// deep, so that move must not use the C stack for each box. A walk that nests one C call for
+// each box overflows the 8 MB stack well before DEEP on every shape here.
+// `clobber` fills a fresh arena that takes the freed chunks, so a box left in the closed
+// arena reads garbage.
+
+let DEEP = 400000
+
+fn clobber() {
+    with arena {
+        let mut t: List[Str] = []
+        let mut i = 0
+        while i < 20000 {
+            t.push("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx{i}")
+            i = i + 1
+        }
+        assert_eq(t.len(), 20000)
+    }
+}
+
+type Last {
+    LastEnd
+    LastLink(v: Int, next: Last)
+}
+
+fn push_last(mut l: List[Last], n: Int) {
+    let mut c = Last.LastEnd
+    let mut i = 0
+    while i < n {
+        c = Last.LastLink(i, c)
+        i = i + 1
+    }
+    l.push(c)
+}
+
+// Each walk below counts down from the last value linked, and stops at the first wrong one,
+// so the answer is the depth only when every link is right.
+fn last_depth(c: Last, n: Int) -> Int {
+    let mut cur = c
+    let mut k = 0
+    let mut go = true
+    while go {
+        match cur {
+            LastLink(v, next) => {
+                if v != n - 1 - k { return -1 }
+                k = k + 1
+                cur = next
+            }
+            LastEnd => { go = false }
+        }
+    }
+    k
+}
+
+test "a chain of a million links on the last member outlives the block" {
+    let mut l: List[Last] = []
+    with arena { push_last(l, 1000000) }
+    clobber()
+    assert_eq(last_depth(l.get(0).unwrap(), 1000000), 1000000)
+}
+
+type Middle {
+    MidEnd
+    MidLink(v: Int, next: Middle, w: Int)
+}
+
+fn push_middle(mut l: List[Middle], n: Int) {
+    let mut c = Middle.MidEnd
+    let mut i = 0
+    while i < n {
+        c = Middle.MidLink(i, c, i + 7)
+        i = i + 1
+    }
+    l.push(c)
+}
+
+fn middle_depth(c: Middle, n: Int) -> Int {
+    let mut cur = c
+    let mut k = 0
+    let mut go = true
+    while go {
+        match cur {
+            MidLink(v, next, w) => {
+                if v != n - 1 - k || w != v + 7 { return -1 }
+                k = k + 1
+                cur = next
+            }
+            MidEnd => { go = false }
+        }
+    }
+    k
+}
+
+test "a deep chain on a middle member outlives the block" {
+    let mut l: List[Middle] = []
+    with arena { push_middle(l, DEEP) }
+    clobber()
+    assert_eq(middle_depth(l.get(0).unwrap(), DEEP), DEEP)
+}
+
+type Tree {
+    Leaf(v: Int)
+    Node(l: Tree, r: Tree)
+}
+
+// The deep child is on the left of each even node and on the right of each odd one.
+fn push_zigzag(mut l: List[Tree], n: Int) {
+    let mut c = Tree.Leaf(-5)
+    let mut i = 0
+    while i < n {
+        c = if i % 2 == 0 { Tree.Node(c, Tree.Leaf(i)) } else { Tree.Node(Tree.Leaf(i), c) }
+        i = i + 1
+    }
+    l.push(c)
+}
+
+fn leaf_of(t: Tree) -> Int {
+    match t {
+        Leaf(v) => v
+        _ => -1
+    }
+}
+
+fn zigzag_depth(c: Tree, n: Int) -> Int {
+    let mut cur = c
+    let mut k = 0
+    let mut go = true
+    while go {
+        match cur {
+            Node(l, r) => {
+                let i = n - 1 - k
+                let side = if i % 2 == 0 { r } else { l }
+                if leaf_of(side) != i { return -1 }
+                k = k + 1
+                cur = if i % 2 == 0 { l } else { r }
+            }
+            Leaf(v) => {
+                if v != -5 { return -1 }
+                go = false
+            }
+        }
+    }
+    k
+}
+
+test "a tree that is deep on both sides outlives the block" {
+    let mut l: List[Tree] = []
+    with arena { push_zigzag(l, DEEP) }
+    clobber()
+    assert_eq(zigzag_depth(l.get(0).unwrap(), DEEP), DEEP)
+}
+
+fn full(depth: Int, at: Int) -> Tree {
+    if depth == 0 { return Tree.Leaf(at) }
+    Tree.Node(full(depth - 1, at * 2), full(depth - 1, at * 2 + 1))
+}
+
+fn push_full(mut l: List[Tree], depth: Int) { l.push(full(depth, 1)) }
+
+fn wrong_leaves(t: Tree, depth: Int, at: Int) -> Int {
+    match t {
+        Leaf(v) => if depth == 0 && v == at { 0 } else { 1 }
+        Node(l, r) => if depth == 0 { 1 } else { wrong_leaves(l, depth - 1, at * 2) + wrong_leaves(r, depth - 1, at * 2 + 1) }
+    }
+}
+
+test "a full tree keeps each leaf in its place" {
+    let mut l: List[Tree] = []
+    with arena { push_full(l, 16) }
+    clobber()
+    assert_eq(wrong_leaves(l.get(0).unwrap(), 16, 1), 0)
+}
+
+type Even {
+    EvenEnd
+    EvenLink(v: Int, next: Odd)
+}
+
+type Odd {
+    OddEnd
+    OddLink(next: Even, v: Int)
+}
+
+fn push_mutual(mut l: List[Even], pairs: Int) {
+    let mut c = Even.EvenEnd
+    let mut i = 0
+    while i < pairs {
+        c = Even.EvenLink(i, Odd.OddLink(c, i + 3))
+        i = i + 1
+    }
+    l.push(c)
+}
+
+fn mutual_depth(c: Even, n: Int) -> Int {
+    let mut cur = c
+    let mut k = 0
+    let mut go = true
+    while go {
+        match cur {
+            EvenLink(v, odd) => match odd {
+                OddLink(next, w) => {
+                    if v != n - 1 - k || w != v + 3 { return -1 }
+                    k = k + 1
+                    cur = next
+                }
+                OddEnd => { return -1 }
+            }
+            EvenEnd => { go = false }
+        }
+    }
+    k
+}
+
+test "a deep chain through two types that hold each other outlives the block" {
+    let mut l: List[Even] = []
+    with arena { push_mutual(l, DEEP) }
+    clobber()
+    assert_eq(mutual_depth(l.get(0).unwrap(), DEEP), DEEP)
+}
+
+type OptChain { v: Int, next: Option[OptChain] }
+
+fn push_opt(mut l: List[OptChain], n: Int) {
+    let mut c = OptChain { v: 0, next: None }
+    let mut i = 1
+    while i < n {
+        c = OptChain { v: i, next: Some(c) }
+        i = i + 1
+    }
+    l.push(c)
+}
+
+fn opt_depth(c: OptChain, n: Int) -> Int {
+    let mut cur = c
+    let mut k = 0
+    let mut go = true
+    while go {
+        if cur.v != n - 1 - k { return -1 }
+        k = k + 1
+        match cur.next {
+            Some(next) => { cur = next }
+            None => { go = false }
+        }
+    }
+    k
+}
+
+test "a deep chain through an Option outlives the block" {
+    let mut l: List[OptChain] = []
+    with arena { push_opt(l, DEEP) }
+    clobber()
+    assert_eq(opt_depth(l.get(0).unwrap(), DEEP), DEEP)
+}
+
+type ResChain { v: Int, next: Result[ResChain, Str] }
+
+fn push_res(mut l: List[ResChain], n: Int) {
+    let mut c = ResChain { v: 0, next: Err("end") }
+    let mut i = 1
+    while i < n {
+        c = ResChain { v: i, next: Ok(c) }
+        i = i + 1
+    }
+    l.push(c)
+}
+
+fn res_depth(c: ResChain, n: Int) -> Int {
+    let mut cur = c
+    let mut k = 0
+    let mut go = true
+    while go {
+        if cur.v != n - 1 - k { return -1 }
+        k = k + 1
+        match cur.next {
+            Ok(next) => { cur = next }
+            Err(_) => { go = false }
+        }
+    }
+    k
+}
+
+test "a deep chain through a Result outlives the block" {
+    let mut l: List[ResChain] = []
+    with arena { push_res(l, DEEP) }
+    clobber()
+    assert_eq(res_depth(l.get(0).unwrap(), DEEP), DEEP)
+}
+
+type TupChain {
+    TupEnd
+    TupLink(p: (Int, Option[TupChain], Int))
+}
+
+fn push_tup(mut l: List[TupChain], n: Int) {
+    let mut c = TupChain.TupEnd
+    let mut i = 0
+    while i < n {
+        c = TupChain.TupLink((i, Some(c), i + 9))
+        i = i + 1
+    }
+    l.push(c)
+}
+
+fn tup_depth(c: TupChain, n: Int) -> Int {
+    let mut cur = c
+    let mut k = 0
+    let mut go = true
+    while go {
+        match cur {
+            TupLink(p) => {
+                let (v, next, w) = p
+                if v != n - 1 - k || w != v + 9 { return -1 }
+                k = k + 1
+                match next {
+                    Some(inner) => { cur = inner }
+                    None => { return -1 }
+                }
+            }
+            TupEnd => { go = false }
+        }
+    }
+    k
+}
+
+test "a deep chain through a tuple outlives the block" {
+    let mut l: List[TupChain] = []
+    with arena { push_tup(l, DEEP) }
+    clobber()
+    assert_eq(tup_depth(l.get(0).unwrap(), DEEP), DEEP)
+}
+
+fn put_last(mut m: Map[Str, Last], n: Int) {
+    let mut c = Last.LastEnd
+    let mut i = 0
+    while i < n {
+        c = Last.LastLink(i, c)
+        i = i + 1
+    }
+    m.insert("k", c)
+}
+
+test "a deep Map value outlives the block" {
+    let mut m: Map[Str, Last] = Map.new()
+    with arena { put_last(m, DEEP) }
+    clobber()
+    assert_eq(last_depth(m.get("k").unwrap(), DEEP), DEEP)
+}
+
+let mut kept = Last.LastEnd
+
+fn keep_last(n: Int) {
+    let mut c = Last.LastEnd
+    let mut i = 0
+    while i < n {
+        c = Last.LastLink(i, c)
+        i = i + 1
+    }
+    kept = c
+}
+
+test "a deep value assigned to a module variable outlives the block" {
+    with arena { keep_last(DEEP) }
+    clobber()
+    assert_eq(last_depth(kept, DEEP), DEEP)
+}
+
+test "a deep value stored from an inner arena lives in the outer one" {
+    let depth = with arena {
+        let mut l: List[Last] = []
+        with arena { push_last(l, DEEP) }
+        clobber()
+        let mut cur = l.get(0).unwrap()
+        let mut k = 0
+        let mut go = true
+        while go {
+            match cur {
+                LastLink(v, next) => {
+                    if v != DEEP - 1 - k { go = false } else { k = k + 1 }
+                    cur = next
+                }
+                LastEnd => { go = false }
+            }
+        }
+        k
+    }
+    assert_eq(depth, DEEP)
+}

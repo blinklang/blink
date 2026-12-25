@@ -49,10 +49,10 @@ prints inline into its parent unless `must_materialize` is set.
 
 A **statement** node produces C statements. Its tid is -1 (tid 0 is the first
 interned type, `Int`) and its c_spelling is
-empty, except `Let`, which holds the declared type. A statement has one owner:
+empty, except `Let`, `VolatileLet` and `CellLet`, which hold the declared type. A statement has one owner:
 the verifier rejects a statement reached twice even when it is flagged.
 
-25 kinds are values. 15 kinds are statements.
+33 kinds are values. 21 kinds are statements.
 
 ## Inline rule
 
@@ -88,12 +88,12 @@ lowered as written and bound before the node puts them in slot order.
 `match` lowers to `Let` with no initialiser, followed by `Assign` inside each
 arm, followed by a `VarRef`.
 
-## The 41 kinds
+## The 54 kinds
 
 The tables list kids in order. `n` is the kid count. A kid marked *value* must be
 a value node; *stmt* any statement; *Block* the `Block` kind; *Const* the
-`Const` kind; *lvalue* one of `VarRef`, `GlobalRef`, `FieldGet`, `Unbox`,
-`CarrierUnwrap`.
+`Const` kind; *lvalue* one of `VarRef`, `GlobalRef`, `CellRef`, `FieldGet`,
+`Unbox`, `CarrierUnwrap`.
 
 ### Values
 
@@ -102,16 +102,21 @@ a value node; *stmt* any statement; *Block* the `Block` kind; *Const* the
 | `Const` | `ir_const(tid, span, c_spelling, literal)` | none | the C literal text | `InlineWord` |
 | `VarRef` | `ir_var_ref(tid, span, c_spelling, c_name, slot_form)` | none | the local's C identifier | caller |
 | `GlobalRef` | `ir_global_ref(tid, span, c_spelling, c_name, slot_form)` | none | the global's C identifier | caller |
+| `CellRef` | `ir_cell_ref(tid, span, value_spelling, c_local, slot_form)` | none | the cell's C identifier, `c_cell_name(c_local)` | caller |
 | `Unary` | `ir_unary(tid, span, c_spelling, op, operand)` | `[operand: value]` | the C operator; for `&` the spelling is `address_layout_of(...).c_spelling`, the operand's spelling plus `*` | `InlineWord` |
 | `Binary` | `ir_binary(tid, span, c_spelling, op, lhs, rhs)` | `[lhs: value, rhs: value]` | the C operator | `InlineWord` |
 | `Cast` | `ir_cast(tid, span, c_spelling, expr)` | `[expr: value]` | empty; c_spelling is the target type | `InlineWord` |
+| `Select` | `ir_select(tid, span, c_spelling, slot_form, cond, when_true, when_false)` | `[cond: value, when_true: value, when_false: value]` | empty | caller |
 | `FieldGet` | `ir_field_get(tid, span, c_spelling, field, slot_form, obj)` | `[obj: value]` | the C field name | caller |
 | `StructNew` | `ir_struct_new(tid, span, c_spelling, fields)` | `[field_0 .. field_n-1: value]` in declaration order | empty | `Inline` |
 | `TupleNew` | `ir_tuple_new(tid, span, c_spelling, elems)` | `[elem_0 .. : value]` | empty | `Inline` |
+| `EnumNew` | `ir_enum_new(tid, span, c_spelling, variant, member, tag, payload)` | `[tag: Const, payload_0 .. : value]` in declaration order | the union member the payload fills; empty for a variant with no payload | `Inline` |
 | `ContainerNew` | `ir_container_new(tid, span, c_spelling, ctor_symbol, elems)` | `[elem_0 .. : value]` (Map: key, value, key, value ...); an element may be a `ContainerSpread` | the runtime constructor symbol | `InlineWord` |
 | `ContainerSpread` | `ir_container_spread(tid, span, c_spelling, extend_symbol, source)` | `[source: value]` | the runtime copy symbol (`blink_list_extend`) | `InlineWord` |
 | `Box` | `ir_box(tid, span, c_spelling, pointee_spelling, value)` or `ir_box_into(..., value, ctx)` | `[value: value]`, plus `[ctx: PromoteCtx]` in a walker, whose box lands in the target | the pointee C type, the `sizeof` operand | `PointerBoxed` |
 | `Unbox` | `ir_unbox(tid, span, c_spelling, slot_form, ptr)` | `[ptr: value]` | empty | caller |
+| `SizedAlloc` | `ir_sized_alloc(tid, span, c_spelling, elem_spelling, scope, count)` | `[scope: value, count: value]` | the element C type, the `sizeof` operand | `PointerBoxed` |
+| `HeapAlloc` | `ir_heap_alloc(tid, span, c_spelling, elem_spelling)` | none | the element C type, the `sizeof` operand | `PointerBoxed` |
 | `CarrierWrap` | `ir_carrier_wrap(tid, span, c_spelling, member, tag, payload)` | `[tag: Const]` or `[tag: Const, payload: value]` | the payload member: `value`, `ok`, `err`; empty for None | `Inline` |
 | `CarrierUnwrap` | `ir_carrier_unwrap(tid, span, c_spelling, member, slot_form, carrier)` | `[carrier: value]` | the member read | caller |
 | `CarrierTag` | `ir_carrier_tag(tid, span, c_spelling, carrier)` | `[carrier: value]` | empty | `InlineWord` |
@@ -123,7 +128,9 @@ a value node; *stmt* any statement; *Block* the `Block` kind; *Const* the
 | `ClosureNew` | `ir_closure_new(tid, span, c_spelling, fn_symbol, capture_descs, promoter, captures)` | `[capture_0 .. : value]` | the lifted function's C symbol; the descriptor table and promoter are two more slots, empty when absent | `InlineWord` |
 | `EvidenceVector` | `ir_evidence_vector(span, c_spelling, c_name, slot_form)` | none | `__ev` (PointerBoxed param) or `(*__blink_ev_cur)` (Inline: the running task's vector) | caller |
 | `EvidenceAddress` | `ir_evidence_address(span, vector)` | `[vector: EvidenceVector held inline]` | empty; the vector owns the name | `InlineWord` |
+| `ArenaTarget` | `ir_arena_target(span, c_name)`, `ir_container_owner(span, container)` or `ir_rehome_home(span, work)` | none for a named arena, `[holder: value]` for an arena read off a container or a work list | the arena's C identifier, or the member read: `owner`, `home` | `InlineWord` |
 | `PromoteCtx` | `ir_promote_ctx(span, target)` or `ir_promote_ctx_param(span, c_name)` | `[target: ArenaTarget]` for a boundary, none for a walker's parameter | empty at a boundary; the parameter name in a walker | `InlineWord` |
+| `RehomeWork` | `ir_rehome_work(span, c_name)` | none | the work list parameter of a rehome fixer | `InlineWord` |
 | `EffectPerform` | `ir_effect_perform(tid, span, c_spelling, slot, slot_form, slot_read, args)` | `[slot_read: FieldGet over an EvidenceVector, held by pointer; arg_0 .. : value]` | the handler vtable slot | caller |
 
 `ContainerSpread` is `[..xs, y]`: it copies every element of its source into the
@@ -171,6 +178,8 @@ spelling `void`. Its parent is an `ExprStmt`.
 | `HandlerInstall` | `ir_handler_install(span, ev_field, handler_value, body)` | `[handler: value, body: Block]` | the `__ev` field the handler is stored in |
 | `PanicHook` | `ir_panic_hook(span, adapter, hook, body)` | `[hook: value, body: Block]` | the C fn that builds the PanicInfo and calls the hook |
 | `Let` | `ir_let(tid, span, c_spelling, c_name, slot_form, init)` | `[]` or `[init: value]` | the local's C identifier |
+| `VolatileLet` | `ir_volatile_let(tid, span, c_spelling, c_name, slot_form, init)` | `[]` or `[init: value]` | the local's C identifier |
+| `CellLet` | `ir_cell_let(tid, span, value_spelling, c_local, slot_form, init)` | `[]` or `[init: value]` | the cell's C identifier, `c_cell_name(c_local)` |
 | `Assign` | `ir_assign(span, target, value)` | `[target: lvalue, value: value]` | empty |
 | `ExprStmt` | `ir_expr_stmt(span, expr)` | `[expr: value]` | empty |
 | `Return` | `ir_return(span, value)` | `[]` or `[value: value]` | empty |
@@ -183,6 +192,9 @@ spelling `void`. Its parent is an `ExprStmt`.
 | `WithScope` | `ir_with_scope(span, cleanup_symbol, resource, body)` | `[body: Block]` or `[resource: value, body: Block]` | the resource's exit symbol (close, exit or blink_ffi_scope_cleanup), from which the printer spells the guard family; empty for a plain arena scope |
 | `Panic` | `ir_panic(span, message)` | `[message: value]` | empty |
 | `Unreachable` | `ir_unreachable(span)` | none | empty |
+| `PanicCatch` | `ir_panic_catch(span, frame, file, line, col, matcher, body)` | `[file, line, col: value, body: Block]` or `[file, line, col, matcher: value, body: Block]` | the C name of the frame record |
+| `PanicCatchExit` | `ir_panic_catch_exit(span, frame)` | none | the C name of the frame it leaves |
+| `TraceFrame` | `ir_trace_frame(span)` | none | empty |
 
 `Let` is the one statement that takes a tid and a c_spelling: it declares the
 local's type. `init < 0` declares without initialising.

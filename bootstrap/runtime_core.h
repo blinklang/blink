@@ -1125,6 +1125,63 @@ BLINK_RT_FN void* blink_promote_alloc_atomic(blink_arena_t* target, int64_t size
 }
 #endif
 
+/* One store that moves a value's boxes to where the store keeps them. The compiler writes
+   one fixer per type: it reads the copy at `place`, gives each box in it a fresh copy in
+   `home`, and hands that copy to blink_rehome_later instead of fixing it in a nested call,
+   so the C stack does not grow with the depth of the value. A waiting box needs no GC root:
+   its parent, reached from the value being stored, already points at it. */
+typedef struct blink_rehome_work blink_rehome_work;
+typedef void (*blink_rehome_fixer)(void* place, blink_rehome_work* work);
+typedef struct { blink_rehome_fixer fix; void* place; } blink_rehome_item;
+#define BLINK_REHOME_INLINE_ITEMS 16
+struct blink_rehome_work {
+    blink_arena_t* home;
+    blink_rehome_item* items;
+    int64_t len;
+    int64_t cap;
+    blink_rehome_item first[BLINK_REHOME_INLINE_ITEMS];
+};
+
+BLINK_RT_FN void blink_rehome_later(blink_rehome_work* work, blink_rehome_fixer fix, void* place);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN void blink_rehome_later(blink_rehome_work* work, blink_rehome_fixer fix, void* place) {
+    if (work->len == work->cap) {
+        int64_t cap = work->cap * 2;
+        size_t bytes = (size_t)cap * sizeof(blink_rehome_item);
+        int on_stack = work->items == work->first;
+        blink_rehome_item* grown = (blink_rehome_item*)realloc(on_stack ? NULL : work->items, bytes);
+        if (!grown) {
+            fprintf(stderr, "blink: out of memory\n");
+            exit(1);
+        }
+        if (on_stack) memcpy(grown, work->first, sizeof(work->first));
+        work->items = grown;
+        work->cap = cap;
+    }
+    work->items[work->len].fix = fix;
+    work->items[work->len].place = place;
+    work->len++;
+}
+#endif
+
+/* The last box added is fixed first, so a chain keeps one box waiting, not all of them. */
+BLINK_RT_FN void blink_rehome_run(blink_arena_t* home, blink_rehome_fixer fix, void* place);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN void blink_rehome_run(blink_arena_t* home, blink_rehome_fixer fix, void* place) {
+    blink_rehome_work work;
+    work.home = home;
+    work.items = work.first;
+    work.len = 0;
+    work.cap = BLINK_REHOME_INLINE_ITEMS;
+    fix(place, &work);
+    while (work.len > 0) {
+        blink_rehome_item next = work.items[--work.len];
+        next.fix(next.place, &work);
+    }
+    if (work.items != work.first) free(work.items);
+}
+#endif
+
 /* One promotion: the value crossing one boundary and everything it reaches.
    target is where copies go (NULL: the GC heap). dying is the innermost arena
    open at the boundary; it and its parents up to target all close there, so a
