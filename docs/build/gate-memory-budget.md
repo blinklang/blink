@@ -129,8 +129,14 @@ or the worker count when a caller sets more workers than B.
 | `cc -flto` jobs for each gen1 link | `scripts/gen1_whole_unit.sh` | B; the two links run at once, 2B for about 10 s |
 | `BLINK_JOBS` for each per-unit gen1 build | `scripts/gen1_per_unit.sh` | B; the two builds run at once, 2B at most |
 | ratchet commit walk | `scripts/lint_codegen.sh` | B subshells |
+| `CI_IMPACT_JOBS` | `scripts/ci_impact.sh` | B at 2G for each worker: 6 `blink __module-deps` processes |
 
-A caller's `JOBS`, `CORPUS_JOBS` or `GC_MARKERS` wins over the default. A caller's
+A `blink __module-deps` process of the impact gate peaks at 0.60 GB (2026-12-24, all 3146
+files in batches of 150). Six of them use at most 3.6 GB. They take 2G each from the budget
+because the gate's other rows run at the same time. One process alone would need all of the
+CPU time, about 140 s, so the gate keeps more than one.
+
+A caller's `JOBS`, `CORPUS_JOBS`, `CI_IMPACT_JOBS` or `GC_MARKERS` wins over the default. A caller's
 `BLINK_JOBS` can make each worker's share smaller but not larger, as a `BLINK_JOBS` left
 in a login shell would otherwise multiply every fan-out again. To give each worker more
 cc, run fewer workers.

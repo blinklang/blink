@@ -94,6 +94,29 @@ no_line() { printf '%s\n' "$out" | grep -q -- "$1"; [ $? -ne 0 ]; check "$2" $?;
 
 ALWAYS=tests/test_a_builtin_decl_names_its_table.bl
 
+# The rows beside the plan and the other gates share its memory, so the closure processes
+# must not take the full worker count of a machine with many CPUs. The stubs give the CPU
+# count and record how many processes xargs may run.
+mkdir -p "$WORK/shim"
+printf '#!/bin/sh\necho 64\n' > "$WORK/shim/nproc"
+cat > "$WORK/shim/xargs" <<STUB
+#!/bin/bash
+while [ "\$1" != -P ]; do set -- "\${@:2}" "\$1"; done
+echo "\$2" >> "$WORK/procs"
+STUB
+chmod +x "$WORK/shim/nproc" "$WORK/shim/xargs"
+procs() { # procs <env...>: how many closure processes a plan may run at once
+    : > "$WORK/procs"
+    echo lib/std/path.bl > "$WORK/changed.txt"
+    (cd "$R" && env -u CI_IMPACT_JOBS -u BLINK_GATE_MEMORY_MAX -u BLINK_GATE_WORKER_MEMORY PATH="$WORK/shim:$PATH" \
+        CI_IMPACT_BLINK="$R/bin/blink" "$@" ./scripts/ci_impact.sh --plan --changed "$WORK/changed.txt" > /dev/null 2>&1)
+    cat "$WORK/procs"
+}
+out=$(procs A=1); [ "$out" = 6 ]; check "a 12G gate runs 6 closure processes" $?
+out=$(procs BLINK_GATE_MEMORY_MAX=4G); [ "$out" = 2 ]; check "a 4G gate runs 2 closure processes" $?
+out=$(procs BLINK_GATE_WORKER_MEMORY=4G); [ "$out" = 3 ]; check "a caller's worker size sets the closure processes" $?
+out=$(procs CI_IMPACT_JOBS=3); [ "$out" = 3 ]; check "CI_IMPACT_JOBS sets the closure processes" $?
+
 out=$(plan lib/std/path.bl)
 yes_row tests/test_reads_path.bl "path diff selects a direct user"
 yes_row tests/test_reads_fs_which_reads_path.bl "path diff selects a user through another module"

@@ -38,7 +38,7 @@
 #   CI_IMPACT_BLINK    compiler that prints the closures (default build/gen1/bin/blink)
 #   CI_IMPACT_DIR      output dir (default build/ci-impact). The sweep runs in its corpus/
 #                      dir, which `task ci` neither clears nor reads.
-#   CI_IMPACT_JOBS     parallel __module-deps processes (default scripts/default_jobs.sh)
+#   CI_IMPACT_JOBS     parallel __module-deps processes (default scripts/default_jobs.sh at 2G each)
 # Exit: 0 pass, 1 a row failed, 2 the run cannot be trusted.
 set -u
 cd "$(dirname "$0")/.." || exit 2
@@ -116,7 +116,9 @@ if [ -s "$tmp/modules" ]; then
         echo "ci-impact: no compiler at $blink (run 'task gen1' or set CI_IMPACT_BLINK)" >&2
         exit 2
     fi
-    jobs="${CI_IMPACT_JOBS:-$(./scripts/default_jobs.sh)}"
+    # A process peaks at about 0.6 GB, and the gate's other rows run beside these, so 2G
+    # each holds them to about a third of the gate's memory cap.
+    jobs="${CI_IMPACT_JOBS:-$(BLINK_GATE_WORKER_MEMORY="${BLINK_GATE_WORKER_MEMORY:-2G}" ./scripts/default_jobs.sh)}"
     mkdir -p "$tmp/deps"
     # One process per batch of files; each batch writes a file of its own, as parallel
     # batches must not interleave lines.
