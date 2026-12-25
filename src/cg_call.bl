@@ -52,7 +52,7 @@ import layout.{
     tid_of_binder, current_binder_scope, current_inst, decl_has_derive,
     container_slot_spelling, field_layout_of, address_layout_of, fn_pointer_spelling_of,
     binder_scope_push, binder_scope_pop, bind_binder_mut, binder_c_name_of, pointer_spelling, handle_pointee_spelling,
-    tid_holds_tag_member, spawn_pair_spelling, task_entry_spelling, pool_spelling,
+    tid_holds_tag_member, spawn_pair_spelling, arena_type_spelling, task_entry_spelling, pool_spelling,
     async_scope_handles_spelling, list_slots_hold_no_pointer, SPAWN_SCOPE_BINDER,
 }
 import mono.{has_own_binders, instances, instance_for_call, instance_of_poly_method, tid_in_instance, mark_instance_named}
@@ -2741,6 +2741,33 @@ pub fn cc_is_trace_log_call(node: Int) -> Bool ! State {
     tc_call_is_trace_log(node) && cc_is_free_name(node_obj(node))
 }
 
+// A spawned value bound to a local, so that the program code in it runs ahead of the spawn.
+fn spawn_bind_value(node: Int, arg: Int) -> Int ! Diag.Report {
+    let value = lower_expr(arg)
+    if value < 0 { return -1 }
+    let tid = tid_of_node(arg)
+    let rec = layout_of(tid, Position.Local)
+    let held = c_mint_local("spawned")
+    cg_expr_push_pending(node, ir_let(tid, node, rec.c_spelling, held, rec.slot_form, value))
+    ir_var_ref(tid, node, rec.c_spelling, held, rec.slot_form)
+}
+
+// Returns the local that holds the arena set aside, which spawn_resume_arena takes back.
+fn spawn_suspend_arena(node: Int) -> Str ! Diag.Report {
+    let name = c_mint_local("arena")
+    let spelling = pointer_spelling(arena_type_spelling())
+    cg_expr_push_pending(node, ir_let(TYPE_INT, node, spelling, name, SlotForm.PointerBoxed,
+        ir_call_runtime(TYPE_INT, node, spelling, c_runtime_helper("arena_suspend"), SlotForm.PointerBoxed, [])))
+    name
+}
+
+fn spawn_resume_arena(node: Int, void_rec: LayoutRecord, name: Str) ! Diag.Report {
+    let spelling = pointer_spelling(arena_type_spelling())
+    cg_expr_push_pending(node, ir_expr_stmt(node, ir_call_runtime(TYPE_VOID, node, void_rec.c_spelling,
+        c_runtime_helper("arena_resume"), void_rec.slot_form,
+        [ir_var_ref(TYPE_INT, node, spelling, name, SlotForm.PointerBoxed)])))
+}
+
 // `async.spawn(f)` runs f on the pool thread and hands the caller a Handle right away. A
 // submission is one pair -- the closure and the runtime handle -- heap-allocated because
 // the pool thread reads it after this call returns; the task wrapper that actually calls f
@@ -2769,6 +2796,10 @@ fn lower_async_call(node: Int) -> Int ! Diag.Report {
         return -1
     }
 
+    // A handle is shared memory, so the task can run after a `with arena` around the spawn has
+    // ended: the closure record, its captures and the pair are built with the arena set aside.
+    // Only those. An argument that is not a literal runs program code, so it is bound first.
+    //
     // For a closure literal, the index its thunk will land at is read before it is queued, because the queue is
     // the only place the task wrapper's own symbol lives once cg_eff_lower_spawn_closure
     // returns -- the closure value it hands back is the runtime closure, not the wrapper.
@@ -2776,15 +2807,11 @@ fn lower_async_call(node: Int) -> Int ! Diag.Report {
     // Any other argument is already a closure value, so it lowers as one, and the wrapper
     // that calls it is the one shared by every value spawn of its result type.
     let arg = sublist_get(node_args(node), 0)
+    let is_literal = node_kind(arg) == NodeKind.Closure
     let mut closure_val = -1
     let mut task_symbol = ""
-    if node_kind(arg) == NodeKind.Closure {
-        let idx = cg_eff_pending_thunks()
-        closure_val = cg_eff_lower_spawn_closure(arg)
-        if closure_val < 0 { return -1 }
-        task_symbol = cg_eff_thunk_task_symbol(idx)
-    } else {
-        closure_val = lower_expr(arg)
+    if !is_literal {
+        closure_val = spawn_bind_value(node, arg)
         if closure_val < 0 { return -1 }
         task_symbol = cg_eff_spawn_value_task(arg)
         if task_symbol == "" { return -1 }
@@ -2797,6 +2824,14 @@ fn lower_async_call(node: Int) -> Int ! Diag.Report {
     cg_expr_push_pending(node, ir_let(tid, node, handle_rec.c_spelling, handle_name, handle_rec.slot_form,
         ir_call_runtime(tid, node, handle_rec.c_spelling, c_runtime_helper("handle_new"), handle_rec.slot_form, [])))
 
+    let arena_name = spawn_suspend_arena(node)
+    if is_literal {
+        let idx = cg_eff_pending_thunks()
+        closure_val = cg_eff_lower_spawn_closure(arg)
+        if closure_val < 0 { return -1 }
+        task_symbol = cg_eff_thunk_task_symbol(idx)
+    }
+
     // The pair holds the spawned value and a copy of the spawning task's vector (the task uses
     // the handlers in force here), so it is bound before the call that queues it: the pool and
     // the task entry read ahead of it in that call are not the program's operands.
@@ -2806,6 +2841,7 @@ fn lower_async_call(node: Int) -> Int ! Diag.Report {
             ir_struct_new(TYPE_INT, node, spawn_pair_spelling(),
                 [closure_val, ir_var_ref(tid, node, handle_rec.c_spelling, handle_name, handle_rec.slot_form), cg_eff_ev_value(node)]))))
     let pair = ir_var_ref(TYPE_INT, node, pointer_spelling(spawn_pair_spelling()), pair_name, SlotForm.PointerBoxed)
+    spawn_resume_arena(node, void_rec, arena_name)
 
     cg_expr_push_pending(node, ir_expr_stmt(node, ir_call_runtime(TYPE_VOID, node, void_rec.c_spelling,
         c_runtime_helper("threadpool_submit_task_sited"), void_rec.slot_form,

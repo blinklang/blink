@@ -754,6 +754,22 @@ BLINK_RT_FN void* blink_alloc_shared(int64_t size) {
 }
 #endif
 
+/* Sets the current arena aside for blocks that outlive it, such as what `async.spawn` hands
+   a task. Each suspend pairs with a resume of its result. */
+BLINK_RT_FN blink_arena_t* blink_arena_suspend(void);
+BLINK_RT_FN void blink_arena_resume(blink_arena_t* a);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN blink_arena_t* blink_arena_suspend(void) {
+    blink_arena_t* a = __blink_current_arena;
+    __blink_current_arena = NULL;
+    return a;
+}
+
+BLINK_RT_FN void blink_arena_resume(blink_arena_t* a) {
+    __blink_current_arena = a;
+}
+#endif
+
 /* Arena-aware realloc. ptr must be owned by owner: an arena, or the GC heap
    when owner is NULL. GC_REALLOC on an interior pointer into an arena chunk
    would free the whole chunk out from under us and crash on arena destroy.
