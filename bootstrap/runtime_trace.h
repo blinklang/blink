@@ -1053,6 +1053,7 @@ typedef struct {
     int64_t frame_cap;
     int64_t frame_top;
     int64_t mute;
+    void* own_handle;
 } blink_inline_saved;
 static __thread blink_inline_saved* blink_inline_outer = NULL;
 
@@ -1060,7 +1061,7 @@ BLINK_RT_FN void blink_task_run_inline(blink_task* task) {
     blink_inline_saved saved = {
         __blink_panic_armed, __blink_in_cleanup_drain, __blink_panic_test_hook,
         __blink_current_arena, __blink_trace_frames, __blink_trace_frame_cap,
-        __blink_trace_frame_top, __blink_trace_mute_count,
+        __blink_trace_frame_top, __blink_trace_mute_count, __blink_task_own_handle,
     };
     blink_inline_saved* prev_outer = blink_inline_outer;
     if (!prev_outer) blink_inline_outer = &saved;
@@ -1099,6 +1100,7 @@ BLINK_RT_FN void blink_task_inline_unwind(void) {
     __blink_in_cleanup_drain = o->draining;
     __blink_panic_test_hook = o->hook;
     __blink_current_arena = o->arena;
+    __blink_task_own_handle = o->own_handle;
     blink_inline_outer = NULL;
 }
 #endif

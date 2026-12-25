@@ -203,6 +203,17 @@ static __thread int64_t __blink_task_id = 0;
 static __thread int __blink_task_framed = 0;
 #endif
 
+/* The handle of the framed task this thread runs. Its result waits for the end of the task body. */
+#ifdef BLINK_USE_EXTERN_RUNTIME_STORAGE
+  #ifdef BLINK_RUNTIME_STORAGE_DEFINE
+    __thread void* __blink_task_own_handle = NULL;
+  #else
+    extern __thread void* __blink_task_own_handle;
+  #endif
+#else
+static __thread void* __blink_task_own_handle = NULL;
+#endif
+
 /* The innermost wait rec this thread holds for a task it runs inline (see blink_handle_await_op);
    a panic that leaves those runs takes the recs out of the pool's list first. */
 #ifdef BLINK_USE_EXTERN_RUNTIME_STORAGE
@@ -1111,6 +1122,14 @@ BLINK_RT_FN void blink_task_ev_note(void** slot, void* saved) {
 BLINK_RT_FN void blink_handle_set_result(blink_handle* h, void* result);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN void blink_handle_set_result(blink_handle* h, void* result) {
+    if (h == __blink_task_own_handle) {
+        /* The task wrapper calls this before the body reads a skip(). A joiner that saw the task
+           done now could close the scope before the skip is on it, and lose the skip. */
+        pthread_mutex_lock(&h->mutex);
+        h->result = result;
+        pthread_mutex_unlock(&h->mutex);
+        return;
+    }
     pthread_mutex_lock(&h->mutex);
     h->result = result;
     __atomic_store_n(&h->status, BLINK_HANDLE_DONE, __ATOMIC_RELEASE);
@@ -1342,12 +1361,13 @@ static void blink_task_body_run(blink_task* task) {
     }
     int outer_framed = __blink_task_framed;
     __blink_task_framed = 1;
+    void* outer_own_handle = __blink_task_own_handle;
+    __blink_task_own_handle = task->handle;
     __blink_panic_frame frame;
     __blink_panic_frame_enter(&frame);
     jmp_buf stop;
     volatile int how = 0;
     void* volatile outcome = NULL;
-    volatile int returned = 0;
     volatile int reraised = 0;
     __blink_task_stop = &stop;
     __blink_task_stop_mark = __blink_panic_cleanup_top;
@@ -1370,7 +1390,6 @@ static void blink_task_body_run(blink_task* task) {
         switch (setjmp(stop)) {
         case 0:
             task->fn(task->arg);
-            returned = 1;
             outcome = __blink_test_task_skip_outcome();
             break;
         case 2:
@@ -1399,6 +1418,7 @@ static void blink_task_body_run(blink_task* task) {
     }
     __blink_panic_frame_leave(&frame);
     __blink_task_framed = outer_framed;
+    __blink_task_own_handle = outer_own_handle;
     __blink_scope_cur = outer_cur;
     __blink_scope_own = outer_own;
     __blink_task_stop = outer_stop;
@@ -1421,11 +1441,10 @@ static void blink_task_body_run(blink_task* task) {
         if (scope) {
             blink_scope_stop_outcome(scope, __blink_test_task_outcome_text(outcome), outcome);
             blink_task_cleanup_failure(scope, how, warnings_before);
-            if (task->handle && !returned) blink_handle_set_stopped(task->handle, blink_scope_chain_cause(scope));
+            if (task->handle) blink_handle_set_stopped(task->handle, blink_scope_chain_cause(scope));
         } else {
-            /* No scope takes the skip. A task that has not returned ends its handle here, so an
-               await on it wakes. */
-            if (task->handle && !returned) {
+            /* No scope takes the skip. The task has no value, and an await on it wakes. */
+            if (task->handle) {
                 const char* text = __blink_test_task_outcome_text(outcome);
                 size_t n = strlen(text) + 1;
                 char* copy = (char*)blink_alloc_atomic((int64_t)n);
@@ -1444,6 +1463,8 @@ static void blink_task_body_run(blink_task* task) {
     } else if (how == 2) {
         blink_task_cleanup_failure(scope, how, warnings_before);
         if (task->handle) blink_handle_set_stopped(task->handle, blink_scope_chain_cause(scope));
+    } else if (task->handle) {
+        blink_handle_set_result(task->handle, task->handle->result);
     }
 }
 
