@@ -39,6 +39,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **Method syntax no longer calls a function that takes no `self` (section 2.12.3).** `b.mk()` called an associated function such as `fn mk(s: Self) -> Int` with `b` as its first argument. It is now E0505, on a concrete type, a builtin type and a type parameter. Write the call on the type: `Bx.mk(b)`, or `T.mk(b)` for a type parameter. A function with no `self` also no longer makes a method of the same name in another trait ambiguous. `Bx.mk(b)` is likewise no longer ambiguous when another trait gives `Bx` a method `mk`. A trait function with no `self` no longer replaces a built-in method of its name: `e.to_int()` on an enum is the built-in one. A method that writes the type of its receiver (`fn same(self: Self, ..)`) is a method in every call form: `Same.same(x, y)` compiles, and `Box.same(x, y)` is E0567.
 
+- **An expression in `"{ }"` does not take the type expected of the string (section 3.4).** `let s: Str = "{m.into()}"` converted `m` to `Str`. The part has no expected type, so this is now E0301. Write `let s: Str = m.into()`.
+
 - **Text that is not a clause in a `handler` body, or not an operation in a sub-effect body, is an error.** The compiler dropped such text in a handler body, so `op(x) => resume(x)` compiled and the operation was never handled. It is now E1100. This covers a comma between clauses. An annotation on a handler clause was also dropped, and is now E1110. Write each clause as `fn op(x: Int) -> Int { ... }` on its own line.
 
 - **A `Bytes.with_ptr` closure parameter must be a `Ptr[U8]` (section 3.2.3).** A written parameter type that is not `Ptr[U8]` or an alias of it, such as `fn(p: Int)` or `fn(p: Ptr[Int])`, is E0300 at the parameter. Before, it built bad C or stopped at run time. Remove the annotation or write `Ptr[U8]`.
@@ -187,6 +189,12 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 - **A clone of a new struct keeps the row of the callbacks in it (section 4.15.5).** With `let h = hold(fn() { })` and `let g = h.clone()`, the call `(g.f)()` was E0500 for the effect `_`; it is now charged the row of the closure in `h`. This works when the struct is new in the same fn, its fields are scalars, `Str` and `_` callbacks that take and give scalars, and the fn only reads the clone and its source. A clone that a closure makes or calls, and any other clone, is checked as before. So is a list read after `Clone.clone(xs)`: it can still give E0500.
 
 - **`Self` in an impl is a Map key or Set element when the impl's type is.** `fn f(self, m: Map[Self, Int])` in an impl for a type with Hash and Eq was E1400, "Self has no Hash implementation". It now compiles. For a type with no Hash, the error names that type.
+
+- **An `.into()` or `.try_into()` takes its target from a later use (section 3.4).** `let v = a.into()` with no annotation, and `xs.map(fn(x) { x.into() })`, stopped the compiler with an internal error or named the wrong target. A later use, a later assignment, the declared return or the element type now gives the target. If nothing gives it, the one `From` impl that the source type matches does, and more than one match is E0301. Each type has `impl From[T] for T`, so a type with one more impl matches two.
+
+- **A later assignment fixes the type of a binding that is still open.** `let mut xs = []`, then `xs = [1.5]`, then `let ys: List[Int] = xs` compiled and read the `Float` as an `Int`. It is now E0300.
+
+- **`.await` reads a handle that a closure made (section 4.13).** An `.await` of a handle from `xs.map(fn(x) { async.spawn(..) })` stopped the compiler with an internal error or gave `()`.
 
 - **A read or write that `set_timeout` ends gives `NetError.Timeout` on `TcpStream` and `TcpConn`.** `read_bytes` and `write_bytes` gave `NetError.IoError`, so a program could not tell a timeout from a broken connection. `std.http` client calls get the same result.
 

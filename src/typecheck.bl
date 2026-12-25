@@ -4955,7 +4955,7 @@ fn tc_ud_judge_binder(vname: Str, tid: Int, decl_node: Int) ! Diag.Report {
     if decl_node == -1 { return }
     if vname == "self" { return }
     for root in tc_ud_metavar_roots(tid) { if tc_calls.lost_to_error.contains(root) { return } }
-    if node_kind(decl_node) == NodeKind.LetBinding && !tc_ud_conversion_may_settle(tid) && !tc_ud_param_may_settle(tid) && !tc_ud_late_call_may_settle(tid) {
+    if node_kind(decl_node) == NodeKind.LetBinding && !tc_ud_conversion_may_settle(tid) && !tc_ud_param_may_settle(tid) && !tc_ud_late_call_may_settle(tid) && !tc_ud_await_of_open_binding(tid, decl_node) {
         tc_report_under_determined(vname, tid, decl_node)
         return
     }
@@ -5004,6 +5004,21 @@ fn tc_ud_late_call_may_settle(tid: Int) -> Bool {
 
 fn tc_ud_shares_root(roots: List[Int], tid: Int) -> Bool {
     for r in tc_ud_metavar_roots(tid) { if roots.contains(r) { return true } }
+    false
+}
+
+// Whether `decl` binds the `.await` of a handle whose own binding holds the open type. That
+// binding is where the type is missing, so it takes the report.
+fn tc_ud_await_of_open_binding(tid: Int, decl: Int) -> Bool {
+    let val = node_value(decl)
+    if val == -1 || node_kind(val) != NodeKind.AwaitExpr { return false }
+    let roots = tc_ud_metavar_roots(tid)
+    let mut i = 0
+    while i < nr_scope_types.len() {
+        let nd = nr_scope_nodes.get(i).unwrap()
+        if nd != -1 && nd != decl && node_kind(nd) == NodeKind.LetBinding && tc_ud_shares_root(roots, nr_scope_types.get(i).unwrap()) { return true }
+        i = i + 1
+    }
     false
 }
 
@@ -6204,6 +6219,20 @@ fn tc_refuse_deferred_conversions() ! Diag.Report {
     for call_node in tc_deferred_conversion_calls() { tc_refuse_deferred_conversion(call_node) }
 }
 
+// A conversion whose source is still open has an open target for that reason, so the report at
+// the source answers for both.
+fn tc_give_up_open_conversions() ! State {
+    for call_node in tc_deferred_conversion_calls() {
+        let (source, target) = tc_deferred_conversion_sides(call_node)
+        if source < 0 || target < 0 { continue }
+        let held = tc_ud_metavar_roots(source)
+        if held.len() == 0 { continue }
+        for root in tc_ud_metavar_roots(target) {
+            if !held.contains(root) { tc_ud_mark_blamed(root) }
+        }
+    }
+}
+
 // The calls whose last record is a deferred conversion that no report has claimed.
 fn tc_deferred_conversion_calls() -> List[Int] {
     let mut out: List[Int] = []
@@ -6317,7 +6346,7 @@ fn tc_refuse_deferred_conversion(call_node: Int) ! Diag.Report {
     }
     if d.found.len() > 1 {
         tc_calls.reported.insert(call_node, 1)
-        let call = if d.into { "`.into()`" } else { "`{node_name(node_obj(call_node))}.{node_method(call_node)}`" }
+        let call = if d.into { "`.{node_method(call_node)}()`" } else { "`{node_name(node_obj(call_node))}.{node_method(call_node)}`" }
         tc_report_conversion_tie(call_node, call, "", d.source, d.found)
     } else if d.found.len() == 0 && tc_conversion_side_judgeable(d.source) && tc_conversion_side_judgeable(d.target) {
         tc_calls.reported.insert(call_node, 1)
@@ -15638,7 +15667,9 @@ fn tc_bind_hof_result(node: Int, cls: Int, method: Str, recv_kind: TyKind, diag_
     }
     if types_compatible(tc_resolve(slot), produced) == 0 {
         tc_error_at("`{method}` is used here as producing {type_to_str(slot)}, but its closure returns {type_to_str(produced)}", cls)
+        return
     }
+    tc_join_closure_ret(slot, produced)
 }
 
 // `flat_map` keeps the receiver's own carrier: the signature names it in the callback's return
@@ -15761,7 +15792,11 @@ fn tc_check_closure_body_against_own_ret(cls: Int, ret: Int, held_by: Str) -> Li
     // the closure value flows.
     tc_calls.ret_key = cls
     let mark = tc_returns_mark()
+    // The type expected where the closure stands is the closure's or the call's that takes it,
+    // so no value in the body has it. The tail and each `return` take `ret`.
+    let outer_hint = tc_hint_enter(-1, tc_link_none())
     tc_check_body(body)
+    tc_hint_leave(outer_hint)
     let returns = tc_returns_since(mark)
     tc_calls.ret_ann = prev_ret_ann
     tc_calls.ret_site = prev_ret_site
@@ -16722,6 +16757,11 @@ fn tc_check_closure_tail(cls: Int, ret: Int, tail_t: Int) ! TypeCheck.Resolve, T
 // from the other. A function value is joined too, unlike two sibling values: the context's
 // `fn() -> U` is solved by the closure the body returns (sections/03_types.md §3.3).
 fn tc_join_closure_ret(ret: Int, v: Int) {
+    if tc_boundary_check_active != 0 && tc_resolve(ret) != TYPE_NEVER && tc_resolve(v) != TYPE_NEVER {
+        if tc_is_unbound_metavar(tc_resolve(v)) != 0 { return tc_pin_tail_ret_generic(ret, v) }
+        // A tail that is still open takes the type of the first `return` that has one.
+        if tc_is_unbound_metavar(tc_resolve(ret)) != 0 { return tc_pin_tail_ret_generic(v, ret) }
+    }
     let fn_ret = tc_tid_kind(tc_tid_resolved(ret)) == TyKind.Fn
     if !fn_ret || tc_tid_kind(tc_tid_resolved(v)) != TyKind.Fn { return tc_join_agreeing_values(ret, v) }
     if tc_boundary_check_active == 0 { return }
@@ -16736,7 +16776,10 @@ fn tc_check_closure_returns(ret: Int, returns: List[Int]) ! TypeCheck.Resolve, T
         if node_value(r) == -1 {
             if tc_resolve(ret) != TYPE_VOID {
                 tc_calls.reported.insert(r, 1)
-                tc_error_at("function `closure` returns {type_to_str(ret)} but bare `return` has no value", r)
+                let open_ret = tc_tid_has_unbound_metavar(ret) != 0
+                let gives = if open_ret { "a value" } else { type_to_str(ret) }
+                tc_error_at("function `closure` returns {gives} but bare `return` has no value", r)
+                if open_ret { tc_ud_mark_blamed(ret) }
             }
             continue
         }
@@ -51546,7 +51589,8 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             while pi < sublist_length(parts_sl) {
                 let part = sublist_get(parts_sl, pi)
                 if is_interp_literal_part(part) == 0 {
-                    let ptid = infer_type(part)
+                    // The Str expected of the literal is not expected of a part.
+                    let ptid = tc_infer_unhinted(part)
                     // Every interpolated expression must be Display, with no Debug
                     // fallback (§3.6), the same bound as every other Display sink.
                     // A `Raw[T]` implements no Display and is not meant to: it is waiting for
@@ -52054,7 +52098,8 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         if obj_node != -1 && node_kind(obj_node) == NodeKind.Ident && nr_has_binding(node_name(obj_node)) != 0 {
             tc_mc_obj_value_marks.set(node, 1)
         }
-        if obj_node != -1 && (node_kind(obj_node) != NodeKind.Ident || nr_has_binding(node_name(obj_node)) != 0) {
+        // The prelude's `None` is a value that no scope binds.
+        if obj_node != -1 && (node_kind(obj_node) != NodeKind.Ident || nr_has_binding(node_name(obj_node)) != 0 || node_name(obj_node) == "None") {
             tc_note_head_role(node, Receiver.Value)
         }
 
@@ -53525,7 +53570,8 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         // `.into()` is TARGET-directed: the conversion is chosen by the type the result flows
         // into, never by the receiver (sections/03_types.md From/Into). Codegen reads the
         // assignment target for it; the same answer is available here as the construction hint
-        // the annotated binding installs. With no hint there is nothing to name, so decline.
+        // the annotated binding installs. With no hint the target is open, and a later use in
+        // the definition settles it (sections/03_types.md 3.4).
         //
         // BELOW every impl lookup, because a declared `into` is an ordinary method: a receiver
         // that has one answers with the method's own return type, and only a receiver with none
@@ -53534,13 +53580,17 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         // elsewhere and is not this arm's to widen.
         let mirror = tc_call_mirror_method(node, method)
         if mirror != "" {
-            if tc_construct_hint < 0 { return -1 }
             let conv = tc_mirror_conversion_trait(mirror)
             let call = "`.{mirror}()`"
             // A generic callee's parameter (`take[U](b: Box[U])`) is filled by this call, so
             // its binders are metavariables the chosen impl solves. `.try_into()` answers the
             // Result its target rides in.
-            let target = tc_conversion_target_of(conv, tc_with_foreign_typevars_fresh(tc_construct_hint))
+            // A hint `.try_into()` can not answer, such as the payload type over a `?`, names no
+            // target either.
+            let hinted = if tc_construct_hint < 0 { -1 } else { tc_conversion_target_of(conv, tc_with_foreign_typevars_fresh(tc_construct_hint)) }
+            // An error in the receiver is already reported, and an open target would add a second.
+            if hinted < 0 && (tc_tid_is_no_info(obj_t) != 0 || tc_tid_has_unknown(obj_t) != 0) { return -1 }
+            let target = if hinted < 0 { tc_open_conversion_target(node, conv) } else { hinted }
             if target < 0 { return -1 }
             nr_note_call_decl(node, tc_trait_method_decl(tc_conversion_mirror_of(conv), mirror))
             let answer = tc_static_conversion_answer(conv, target)
@@ -54697,7 +54747,13 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
     // expressible only because TyKind.Handle is constructible — a bare typevar named
     // "Handle" would have no inner to read.
     if kind == NodeKind.AwaitExpr {
-        let awaited = infer_type(node_obj(node))
+        let mut awaited = tc_resolve(infer_type(node_obj(node)))
+        // Only a handle can be awaited, so an open operand is one. An operand that a closure's
+        // walk has yet to type is inferred again after that walk (tc_value_awaits_closure_ret).
+        if tc_boundary_check_active != 0 && tc_is_unbound_metavar(awaited) != 0 && !tc_value_awaits_closure_ret(node_obj(node)) {
+            let _ = tc_unify(awaited, make_handle_type(make_metavar()))
+            awaited = tc_resolve(awaited)
+        }
         if tc_tid_kind(awaited) == TyKind.Handle && tc_tid_child_count(awaited) >= 1 {
             return tc_tid_child(awaited, 0)
         }
@@ -54840,13 +54896,19 @@ fn tc_conversion_tie_msg(call: Str, at: Str, source: Int, found: List[Int]) -> S
 }
 
 fn tc_report_no_conversion(node: Int, at: Str, trait_name: Str, source: Int, target: Int) ! Diag.Report {
-    tc_report_no_conversion_to(node, at, trait_name, source, tc_type_str(target))
+    tc_report_no_conversion_to(node, at, trait_name, source, tc_conversion_side_str(target))
+}
+
+// A side of a conversion as the program could write it: a slot nothing settled reads as a
+// type parameter.
+fn tc_conversion_side_str(t: Int) -> Str {
+    if tc_tid_has_unbound_metavar(t) != 0 { tc_hint_slot_str(t, Map()) } else { tc_type_str(t) }
 }
 
 // `t` is the target as the program would write it, which a bare generic head says by its
 // name alone.
 fn tc_report_no_conversion_to(node: Int, at: Str, trait_name: Str, source: Int, t: Str) ! Diag.Report {
-    let s = tc_type_str(source)
+    let s = tc_conversion_side_str(source)
     // Float to F32 can lose the magnitude, so it is TryFrom only (sections/03c_protocols.md §3c.3).
     if trait_name == "From" && s == "Float" && t == "F32" {
         diag_error_at("NoConversionImpl", NO_CONVERSION_IMPL,
@@ -56470,6 +56532,14 @@ fn tc_collect_typevars(tid0: Int, all: Bool, mut fresh: Map[Str, Int]) {
         tc_collect_typevars(tc_tid_child(tid, i), all, fresh)
         i = i + 1
     }
+}
+
+// The target of a mirror call that no expected type reaches. A later walk of the call keeps the
+// target of the first: a binding holds that one, and a use may have settled it.
+fn tc_open_conversion_target(node: Int, trait_name: Str) -> Int ! State {
+    let memo = tc_lookup_node_tid(node)
+    let kept = if tc_tid_is_no_info(memo) != 0 { -1 } else { tc_conversion_target_of(trait_name, memo) }
+    if tc_tid_is_no_info(kept) != 0 { make_metavar() } else { kept }
 }
 
 // What `Type.from(x)` answers before its impl is known: the target, or the Result
@@ -62254,6 +62324,13 @@ fn tc_assigned_type_fits(node: Int, val: Int, target_t: Int, val_t: Int) -> Bool
     false
 }
 
+// A place holds one type, so an assigned value fixes what is still open in the type of its
+// place, as `v = 0.5` does after `let mut v = zero(1)`.
+fn tc_pin_open_place(place_t: Int, val_t: Int) {
+    if tc_boundary_check_active == 0 || tc_resolve(val_t) == TYPE_NEVER || tc_tid_has_unknown(val_t) != 0 { return }
+    tc_pin_tail_ret_generic(val_t, place_t)
+}
+
 fn tc_check_assignment(node: Int, block: Int, at: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     let kind = node_kind(node)
     let target = node_target(node)
@@ -62317,6 +62394,7 @@ fn tc_check_assignment(node: Int, block: Int, at: Int) ! TypeCheck.Resolve, Type
                 // (`x = Err("boom")` pins the mut carrier's other slot).
                 if kind == NodeKind.Assignment {
                     tc_pin_declared_into_value(target_t, val, val_t)
+                    tc_pin_open_place(target_t, val_t)
                 } else {
                     tc_literal_takes(val, target_t)
                 }
@@ -64856,6 +64934,7 @@ fn tc_flush_program_deferrals(program: Bool) ! TypeCheck.Resolve, TypeCheck.Repo
     // binding that holds it, and the operators re-walked next read that result.
     tc_flush_deferred_conversions()
     tc_give_up_late_uses()
+    tc_give_up_open_conversions()
     if program { tc_recheck_operators() }
     tc_flush_assoc_fn_refs()
     tc_flush_method_values()
