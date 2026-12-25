@@ -1,6 +1,8 @@
 # A cache of checked imported modules across builds
 
-Status: design only. No code exists. Line numbers are at commit 1b0dc998.
+Status: decided on 2026-12-25: do not build step 2. The new measurement and the reason are in
+[Decision](#decision). No code exists. The sections before it are the design as first written,
+with line numbers and counts at commit 1b0dc998.
 
 Each claim has a tag:
 - **[measured]**: a number from a run that this note names.
@@ -336,6 +338,43 @@ a seventh of that cut.
 4. Skip step 1 for ci alone (3-5 s). Build it later only if a user-build need appears.
 5. Weigh the test layout change beside step 2. It needs no compiler change, and its gain
    grows with each group of probe tests.
+
+## Decision
+
+Do not build step 2 (or 2b, which needs it). This replaces points 2 and 3 of the recommendation
+and closes the open questions below. The gain left is too small for 3 to 4 weeks of work and a
+proof that the user's main module can break.
+
+The runs count user instructions, because the machine was shared:
+
+- 243 of 3147 test files at 619ed6bf3 have `src/typecheck.bl` in their import closure (a static
+  walk of `import` lines). Section 0 found 627 **[measured]**.
+- `blink check` on 25 of them takes 14.5 to 20.4 G instructions, about 17 G each **[measured]**.
+- So the front ends of all heavy rows cost about 4200 G of the 51391 G of a full
+  corpus run (at e7e5a1a9a): 8%. Step 2 skips about half of a front end, so it can save about 4% **[estimate]**.
+- One heavy file, `tests/test_cg_call_builtins_intrinsics_and_ffi.bl`: `blink test` takes 341 G
+  and its check takes 20.4 G of that, 6%. Step 2 would save about 3% of the file **[estimate]**.
+- Users get little too: `blink check` takes 50 ms on a hello program and 116 ms on one that
+  imports `std.http` **[measured]**.
+
+**The rule for any skip of a body check.** A build may skip the bodies of an archived module only
+when the archive build ran the full check on that module, with no error and no warning. The key
+must hold the module's source, the sources of its import closure and the compiler's identity. A
+clean check of a user program is no proof for the modules it imports.
+
+`lib/std/num.bl` shows why. With a scratch switch that skipped the prelude bodies, a type error
+put into `lib/std/num.bl` gave no diagnostic: `blink check` on a hello program printed ok
+**[measured]**. Without the switch the same check reports the error.
+
+That key is still not enough. The user's program can change the verdict on an imported body: an
+`impl` in the main module, whose trait or target type the archived module declares, adds a method
+that the body can resolve to. The guard in section 3 must send such a program to the full check.
+
+The prelude skip itself was also dropped. At f598473b2, for `blink check` only, it took a hello
+program from 413 M to 267 M instructions and 48 corpus rows from 996 G to 979 G, 1.7%
+**[measured]**. For the full corpus that is 1.7% to 3.9% **[estimate]**.
+
+Before anybody opens this again, count the heavy rows first.
 
 ## Open questions for the owner
 
