@@ -31,6 +31,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
   Not checked yet: the result of `fold`, an element of a container that a method made, an element of a container that also holds a value from outside or that only a branch fills, and a method result that is pushed, captured or passed.
 
+- **`Clone.clone(xs)` on a list literal of structs is charged the row of the closures in `xs` (section 4.15.5).** With `let xs = [Hold { f: fn() { } }, Hold { f: leak }]`, where `leak` performs `IO.Print`, a call of any item of `Clone.clone(xs)`, the pure one too, is now E0500 in a fn that does not declare `IO.Print`, as the same call on `xs` already is.
+
 - **Text that is not a clause in a `handler` body, or not an operation in a sub-effect body, is an error.** The compiler dropped such text in a handler body, so `op(x) => resume(x)` compiled and the operation was never handled. It is now E1100. This covers a comma between clauses. An annotation on a handler clause was also dropped, and is now E1110. Write each clause as `fn op(x: Int) -> Int { ... }` on its own line.
 
 - **A `Bytes.with_ptr` closure parameter must be a `Ptr[U8]` (section 3.2.3).** A written parameter type that is not `Ptr[U8]` or an alias of it, such as `fn(p: Int)` or `fn(p: Ptr[Int])`, is E0300 at the parameter. Before, it built bad C or stopped at run time. Remove the annotation or write `Ptr[U8]`.
