@@ -2,6 +2,8 @@
 # Proves the link lines of build/blink and build/blinkc get the opt level that
 # scripts/link_opt.sh names, and stop when it is empty. The Taskfile expands an
 # undefined name to nothing, and cc with no -O links a compiler that works but is slow.
+# A Linux release link must also ask for a build-id: with none, blink works but hashes its
+# whole binary in each process.
 set -u
 cd "$(dirname "$0")/.."
 unset BLINK_LINK_OPT BLINK_GEN1_LINK_OPT
@@ -43,6 +45,30 @@ done <<< "$lines"
 line=$(grep 'cc_unit\.sh.* cc .*blinkc_gen1\.c' bootstrap/bootstrap.sh | sed 's/ *\\$//; s/"//g')
 check -O2 bootstrap/bootstrap.sh "$line"
 refuses bootstrap/bootstrap.sh "$line"
+
+# Each of these lines runs in a shell of its own, so it must source link_opt.sh itself: the
+# line runs as it stands here, with an echo of the link in place of the link.
+cross=$(grep -n 'cc_unit\.sh .*zig cc .*-target [a-z0-9_]*-\(linux-gnu\|macos\) -- [^ ]*/cli\.c' Taskfile.yml | tr -d '"' | sed 's/: *- */:/; s/: */:/; s/scripts\/cc_unit\.sh/echo &/')
+linux=0
+while IFS=: read -r at line; do
+    [ -n "$at" ] || continue
+    target="${line#*-target }"; target="${target%% *}"
+    got=$(bash -c "$line" 2>&1)
+    case "$target" in
+        *-linux-gnu)
+            linux=$((linux + 1))
+            case "$got " in
+                *" -Wl,--build-id=sha1 "*) echo "ok: Taskfile.yml:$at gives $target a sha1 build-id" ;;
+                *) echo "FAIL: Taskfile.yml:$at gives $target no sha1 build-id: $got"; fail=1 ;;
+            esac ;;
+        *)
+            case "$got" in
+                *--build-id*) echo "FAIL: Taskfile.yml:$at passes --build-id, which the $target linker does not take: $got"; fail=1 ;;
+                *) echo "ok: Taskfile.yml:$at passes no --build-id for $target" ;;
+            esac ;;
+    esac
+done <<< "$cross"
+[ "$linux" -ge 3 ] || { echo "FAIL: found $linux zig link(s) of a Linux blink in Taskfile.yml, not 3 or more"; fail=1; }
 
 # gen1 is linked in every gate run, where the longer -O2 link costs more than it gives.
 line=$(grep 'cc_unit\.sh.* cc ' scripts/gen1_whole_unit.sh | sed 's/.*\(scripts\/cc_unit\)/\1/; s/ *\\$//; s/"//g')
