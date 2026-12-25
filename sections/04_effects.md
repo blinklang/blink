@@ -986,7 +986,9 @@ pub trait ResponseOps {
 
 `Headers {}` is the empty value. Only `std.http` can write that literal, because the type is opaque; a program writes `Headers.new()`. Because `headers` has a default, a literal can leave it out. `body` has no default, so a `Request` literal writes it, and `Request.new` gives an empty body:
 
-```blink pending
+```blink
+import std.http.{Response}
+
 fn png(data: Bytes) -> Response {
     Response { status: 200, body: data }.with_header("Content-Type", "image/png")
 }
@@ -1449,7 +1451,7 @@ HTTP error status codes (4xx, 5xx) are **not** `NetError` variants — they are 
 
 The `Net.Listen` effect provides HTTP server capabilities. It has two operations: `listen` makes a `Server`, and `serve` starts it. Methods of `Server` register the routes:
 
-```blink pending
+```blink fragment
 effect Net {
     effect Listen {
         // Runs the server: the caller is charged Net.Listen and the slot of `server`
@@ -1463,7 +1465,7 @@ effect Net {
 
 **The `Server` type** is a value. It has a row slot (§4.15.5), which holds the effects of the callbacks that the server stores:
 
-```blink pending
+```blink fragment
 import std.http.{Request, Response, Route, ServerError, ServerLimits}
 
 type Server[! _] {

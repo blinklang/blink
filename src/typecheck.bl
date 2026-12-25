@@ -8894,7 +8894,8 @@ fn tc_check_one_bound(on: Str, bounds: Str, concrete: Int, node: Int, sink: Str,
             let json = leaf >= 0 && (tr == "Serialize" || tr == "Deserialize") && tc_json_leaf_has_help(leaf)
             // `at` is the call itself when no argument holds the type, as for a fn value.
             let held = if at >= 0 && at != node && node_kind(at) == NodeKind.Ident { node_name(at) } else { "" }
-            let help = if tk_is_valueless_context(tc_tid_kind(tc_resolve(concrete))) { tc_context_bound_help(concrete, tr) } else if json { tc_json_refusal_help(leaf, tr, concrete, held) } else if fixes.len() > 0 { fixes.join("\n") } else {
+            let same_type = tc_same_type_call_help(node, concrete)
+            let help = if same_type != "" { same_type } else if tk_is_valueless_context(tc_tid_kind(tc_resolve(concrete))) { tc_context_bound_help(concrete, tr) } else if json { tc_json_refusal_help(leaf, tr, concrete, held) } else if fixes.len() > 0 { fixes.join("\n") } else {
                 "pass an argument whose type implements {tr}, or derive/implement {tr} for it; the arithmetic traits (Add/Sub/Mul/Div/Rem/Neg) are sealed to the built-in numeric types"
             }
             let shown = tc_core_trait_shown(tr)
@@ -16778,7 +16779,18 @@ fn tc_builtin_clause_header(eff: Str, root: Str, op: Str, m: Int) -> Option[Clau
         i = i + 1
     }
     let ret = if sig.ret == TYPE_VOID { "" } else { " -> {type_to_str(sig.ret)}" }
-    Some(ClauseHeader { eff: eff, sig: sig_idx, params: texts, text: "fn {op}({written.join(", ")}){ret}" })
+    let mut text = "fn {op}({written.join(", ")}){ret}"
+    if sig.decl != -1 {
+        // A type with a row slot and a row `! _` do not show in a type's own text, so the
+        // header comes from the std fn that the operation takes its signature from.
+        let from_decl = effect_op_sig_text(sig.decl, Map(), [], false)
+        if from_decl.contains("[!") || tc_sig_row_has_wild(sig) {
+            let bare = from_decl.split(" ! ").get(0) ?? from_decl
+            let row = if tc_sig_row_has_wild(sig) { " ! _" } else { "" }
+            text = "fn {op}(".concat(bare.byte_slice(bare.byte_index_of("(", 0).unwrap() + 1, bare.byte_len())).concat(row)
+        }
+    }
+    Some(ClauseHeader { eff: eff, sig: sig_idx, params: texts, text: text })
 }
 
 // The header of the operation `op` of the effect that the handler expression `he` handles,
@@ -17779,6 +17791,10 @@ fn tc_value_help(val: Int, want: Int, got: Int) -> Str {
     }
     let sized_help = tc_sized_int_value_help(val, want, got)
     if sized_help != "" { return sized_help }
+    if tc_tid_kind(resolve_alias_tid(tc_resolve(want))) == TyKind.Bytes && resolve_alias_tid(tc_resolve(got)) == TYPE_STR && val >= 0 {
+        let text = tc_written_operand(val).text
+        return "a `Str` is not `Bytes`: write `Bytes.from_str({if text == "" || text.contains("\n") { "text" } else { text }})`"
+    }
     tc_fn_value_call_help(val, want, got)
 }
 
@@ -39874,7 +39890,8 @@ fn tc_report_unresolved_method(node: Int, recv: Int, tname: Str, method: Str, fi
     }
     if tc_report_removed_method(node, recv, tname, method, k, first_arg_t) { return }
     let field_call = tc_fn_field_call_help(node, recv, method)
-    let mut help = if field_call != "" { field_call } else { tc_unresolved_method_help(k, tname, tc_method_lookup_name(recv, tname), method, node) }
+    let message_read = tc_message_read_help(recv, method, node)
+    let mut help = if field_call != "" { field_call } else if message_read != "" { message_read } else { tc_unresolved_method_help(k, tname, tc_method_lookup_name(recv, tname), method, node) }
     if help == "" { help = tc_taker_method_help(recv, tname, method, node) }
     if k == TyKind.Bytes && method == "ct_eq" && node_kind(node) == NodeKind.MethodCall {
         help = "compare secrets with `mac.equal(a, b)` from `std.mac`"
@@ -39915,7 +39932,96 @@ fn tc_taking_method(rk: Int, taker: Str) -> Str {
     ""
 }
 
-// The call text of an expression, or `..` when it has none.
+// Whether the type named `tname` has a method `name` that takes `self` and nothing else, so
+// `x.name()` is a whole call.
+fn tc_self_only_method(tname: Str, name: Str) -> Bool ! State {
+    let rk = tc_impl_recv_key(tname)
+    if rk < 0 || !tc_impl_method_visible(tname, name) { return false }
+    for row in fnsig_decls.methods.get(rk) ?? [] {
+        if row.trait_key != "" {
+            for tm in tc_tmsig_pool {
+                if tm.trait_name != row.trait_key || tm.method != name { continue }
+                let ps = node_params(fnsig_pool.get(tm.sig).unwrap().decl)
+                if ps != -1 && sublist_length(ps) == 1 && node_name(sublist_get(ps, 0)) == "self" { return true }
+            }
+        }
+        let ms = node_methods(row.im)
+        let mut j = 0
+        while ms != -1 && j < sublist_length(ms) {
+            let m = sublist_get(ms, j)
+            j = j + 1
+            if node_name(m) != name { continue }
+            let ps = node_params(m)
+            if ps != -1 && sublist_length(ps) == 1 && node_name(sublist_get(ps, 0)) == "self" { return true }
+        }
+    }
+    false
+}
+
+// The receiver as the source writes it, ready to take a `.`, or "" when its text is not known.
+fn tc_receiver_written(obj: Int) -> Str ! Diag.Report {
+    if obj < 0 { return "" }
+    let mut text = tc_written_operand(obj).text
+    if text == "" && unparse_covers(obj) { text = unparse_expr(obj) }
+    if text == "" || text.contains("\n") { return "" }
+    tc_receiver_text(obj, text)
+}
+
+// A read of a name that is a method of the type and takes no argument: `req.path` for
+// `req.path()`.
+fn tc_field_is_method_help(obj_t: Int, node: Int, fname: Str) -> Str ! State, Diag.Report {
+    let tname = tc_method_lookup_name(obj_t, type_to_str(obj_t))
+    if !tc_self_only_method(tname, fname) { return "" }
+    let recv = tc_receiver_written(node_obj(node))
+    if recv == "" { return "`{fname}` is a method: call it with `.{fname}()`" }
+    "`{fname}` is a method: `{recv}.{fname}()`"
+}
+
+// A message type read with a name from another language: `text` for the body, and `header_all`
+// for every line of a header. The help names the part of the value that answers, when the type
+// has it.
+fn tc_message_read_help(recv: Int, method: Str, node: Int) -> Str ! Diag.Report {
+    if node_kind(node) != NodeKind.MethodCall || type_kind(recv) != TyKind.Struct { return "" }
+    let r = tc_receiver_written(node_obj(node))
+    let shown = if r == "" { "value" } else { r }
+    if method == "text" {
+        let body = get_struct_field_tid(recv, "body")
+        if body == -1 || type_kind(resolve_alias_tid(tc_resolve(body))) != TyKind.Bytes { return "" }
+        return "the body is `Bytes`; read it as text with `{shown}.body.to_str()`"
+    }
+    if method == "header_all" {
+        let hs = get_struct_field_tid(recv, "headers")
+        if hs == -1 || type_kind(resolve_alias_tid(tc_resolve(hs))) != TyKind.Struct { return "" }
+        let hname = tc_method_lookup_name(hs, type_to_str(hs))
+        if nr_has_impl_method(hname, "get_all") == 0 { return "" }
+        return "write `{shown}.headers.get_all({tc_call_args_text(node)})`"
+    }
+    ""
+}
+
+// `T.m(x)` where `x` is a `T` and `T` has a method `m` that takes only `self`: the static form
+// was written for the method.
+fn tc_same_type_call_help(node: Int, concrete: Int) -> Str ! State, Diag.Report {
+    if node_kind(node) != NodeKind.MethodCall { return "" }
+    let obj = node_obj(node)
+    let args = node_args(node)
+    if obj < 0 || node_kind(obj) != NodeKind.Ident || args == -1 || sublist_length(args) != 1 { return "" }
+    let a = sublist_get(args, 0)
+    let at = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(a)))
+    let ct = resolve_alias_tid(tc_resolve(concrete))
+    let k = type_kind(ct)
+    if k != TyKind.Struct && k != TyKind.Enum || type_kind(at) != k { return "" }
+    let head = strip_module_qualifier(tc_type_name(ct))
+    if strip_module_qualifier(tc_type_name(at)) != head || node_name(obj) != head { return "" }
+    let m = node_method(node)
+    if !tc_self_only_method(head, m) { return "" }
+    let recv = tc_receiver_written(a)
+    if recv == "" { return "" }
+    "`{recv}` is a `{head}`, which has a method `{m}`: write `{recv}.{m}()`"
+}
+
+// The text of a call's arguments, joined by commas, or `..` when one of them has no source
+// text to copy.
 fn tc_call_args_text(call: Int) -> Str ! Diag.Report {
     let args = node_args(call)
     let mut parts: List[Str] = []
@@ -50688,6 +50794,28 @@ fn tc_check_lit_field_values(node: Int, lit_t: Int) ! TypeCheck.Resolve, TypeChe
         let (ws, gs) = tc_type_pair_strs(want, got)
         let msg = "field `{fname}` of `{owner}`: declared type {ws} but got {gs}{tc_fn_mismatch_suffix(want, got)}"
         if joins { tc_type_error_naming(msg, v, "", [want, got]) } else { tc_report_declared_mismatch(msg, v, v, want, got) }
+        if !joins && k == TyKind.Struct { tc_add_constructor_help(r, fname, want, got, v) }
+    }
+}
+
+// A literal of a type that has `T.new` taking the field as a `Str` where the field is `Bytes`:
+// the constructor does the conversion.
+fn tc_add_constructor_help(r: Int, fname: Str, want: Int, got: Int, v: Int) ! State, Diag.Report {
+    if tc_tid_kind(resolve_alias_tid(tc_resolve(want))) != TyKind.Bytes || resolve_alias_tid(tc_resolve(got)) != TYPE_STR { return }
+    let entry = tc_reports.mismatch_value_entry.get(v) ?? -1
+    if entry < 0 { return }
+    let td = tc_tid_decl_node(r)
+    if td < 0 { return }
+    let ctor = tc_type_scoped_fn(td, "new")
+    let ps = if ctor < 0 { -1 } else { node_params(ctor) }
+    let mut i = 0
+    while ps != -1 && i < sublist_length(ps) {
+        let p = sublist_get(ps, i)
+        i = i + 1
+        if node_name(p) == fname && node_type_name(p) == "Str" {
+            diag_add_help_line(entry, "or call `{node_name(td)}.new`, which takes `{fname}` as a `Str`")
+            return
+        }
     }
 }
 
@@ -53708,7 +53836,10 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             if tc_struct_field_provably_absent(obj_t, fname) != 0 {
                 let msg = "`{type_to_str(obj_t)}` has no field `{fname}`"
                 let removed = tc_removed_process_result_field_help(obj_t, fname)
-                if removed == "" {
+                let as_method = tc_field_is_method_help(obj_t, node, fname)
+                if removed == "" && as_method != "" {
+                    tc_error_naming_types("NoSuchField", NO_SUCH_FIELD, msg, node, as_method, [obj_t])
+                } else if removed == "" {
                     tc_error_naming_types("NoSuchField", NO_SUCH_FIELD, msg, node, "use a declared field, or add the field to the type", [obj_t])
                 } else {
                     tc_error_naming_types("NoSuchField", NO_SUCH_FIELD, msg, node, removed, [obj_t])

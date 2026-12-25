@@ -1,7 +1,7 @@
 // A real client talks to a real server over loopback: one connection per request. The ports sit
 // below the ephemeral range and apart from the ports of the other TCP tests.
 import std.http_client.{http_do_request}
-import std.http_dispatch.{dispatch_one}
+import std.http_dispatch.{dispatch_one, dispatch_connection}
 import std.http_server.{Server}
 import std.http_types.{Request, Response, RequestOps, HeadersOps}
 import std.net_tcp.{tcp_listen, tcp_connect}
@@ -20,6 +20,9 @@ fn echo_server(port: Int) -> Server[! _] ! Net.Listen {
     })
     srv = srv.get("/trace", fn(req: Request) -> Response {
         Response.new(200, "").with_header("X-Trace", req.header("X-Trace") ?? "")
+    })
+    srv = srv.route("POST", "/len", fn(req: Request) -> Response {
+        Response.ok("{req.body.len()}")
     })
     srv = srv.get("/ran", fn(_r: Request) -> Response { Response.ok("handler ran") })
     srv
@@ -78,6 +81,32 @@ test "a received header with 0x01 that the handler copies gets a 500 and not the
     let answer = stream.read_all()
     assert(answer.starts_with("HTTP/1.1 500"), answer)
     assert(!answer.contains("X-Trace: "), answer)
+    stream.close()
+    listener.close()
+}
+
+test "a request body with a NUL byte keeps its length while an idle client holds a connection" {
+    let srv = echo_server(29847)
+    let listener = tcp_listen("127.0.0.1", 29847).unwrap()
+    let idle = tcp_connect("127.0.0.1", 29847).unwrap()
+    let stream = tcp_connect("127.0.0.1", 29847).unwrap()
+    let mut raw = Bytes.from_str("POST /len HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nab")
+    raw.push(0)
+    raw = raw.concat(Bytes.from_str("cd"))
+    assert(stream.write_bytes(raw).is_ok())
+    let routes = srv.routes
+    let err_fn = srv.error_handler
+    async.scope {
+        let first = listener.accept().unwrap()
+        let a = async.spawn(fn() -> Int { dispatch_connection(routes, err_fn, first) })
+        let second = listener.accept().unwrap()
+        let _ = dispatch_connection(routes, err_fn, second)
+        idle.close()
+        let _ = a.await
+    }
+    let answer = stream.read_all()
+    assert(answer.starts_with("HTTP/1.1 200"), answer)
+    assert(answer.ends_with("\r\n\r\n5"), answer)
     stream.close()
     listener.close()
 }

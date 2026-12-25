@@ -1,0 +1,65 @@
+import std.http_send.{settle_response, request_rejection}
+import std.http_server.{parse_request}
+import std.http_types.{Request, Response, ServerError, HeadersOps}
+
+fn json_response(status: Int, body: Str) -> Response {
+    Response.new(status, body).with_header("Content-Type", "application/json")
+}
+
+fn json_error_handler(_req: Request, err: ServerError) -> Response {
+    match err {
+        ServerError.Internal(msg) => json_response(500, "\{\"error\":\"{msg}\"}")
+        _ => json_response(500, "\{\"error\":\"internal\"}")
+    }
+}
+
+fn proxied(value: Str) -> Response {
+    Response.new(200, "ok").with_header("X-Trace", value)
+}
+
+test "a JSON error handler keeps its own Content-Type, not text/plain" {
+    let req = Request.new("GET", "http://h/")
+    let out = settle_response(proxied("a\u{1}b"), req, json_error_handler)
+    assert_eq(out.status, 500)
+    assert_eq(out.header("Content-Type"), Some("application/json"))
+}
+
+test "a proxied X-Trace value with 0x01 names the header and the character in the error" {
+    let req = Request.new("GET", "http://h/")
+    let out = settle_response(proxied("a\u{1}b"), req, json_error_handler)
+    let body = out.body.to_str().unwrap()
+    assert(body.contains("header `X-Trace`"), body)
+    assert(body.contains("0x01"), body)
+}
+
+test "the error that names the header never shows its value" {
+    let req = Request.new("GET", "http://h/")
+    let out = settle_response(proxied("secret\u{1}"), req, json_error_handler)
+    assert(!out.body.to_str().unwrap().contains("secret"))
+}
+
+test "a clean response passes the send check untouched" {
+    let req = Request.new("GET", "http://h/")
+    let out = settle_response(proxied("fine"), req, json_error_handler)
+    assert_eq(out.status, 200)
+    assert_eq(out.header("X-Trace"), Some("fine"))
+}
+
+fn rejection_for(raw: Bytes) -> Option[Str] {
+    request_rejection(raw, parse_request(raw).url)
+}
+
+test "a .. in the query is not a 400" {
+    let raw = Bytes.from_str("GET /x?next=../y HTTP/1.1\r\nHost: h\r\n\r\n")
+    assert_eq(rejection_for(raw), None)
+}
+
+test "a .. in the body is not a 400" {
+    let raw = Bytes.from_str("POST /x HTTP/1.1\r\nHost: h\r\nContent-Length: 6\r\n\r\n../../")
+    assert_eq(rejection_for(raw), None)
+}
+
+test "a .. piece in the path is still a 400" {
+    let raw = Bytes.from_str("GET /a/../b HTTP/1.1\r\nHost: h\r\n\r\n")
+    assert(rejection_for(raw).is_some())
+}

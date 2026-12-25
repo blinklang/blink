@@ -1998,6 +1998,8 @@ headers.entries()         // -> List[(Str, Str)]: each line, in order, name as w
 
 Header names compare without ASCII case: only A-Z fold.
 
+`path` is a method: `req.path()`, not a field. `body` is `Bytes` on both messages: read text with `body.to_str()`, which is `Err` for bytes that are not UTF-8, and JSON with `.json()`. `headers` is an opaque `Headers`: read it with `get`, `get_all` and `entries`. A header line that fails the send check (a control character in a value, or a name that is not a token) fails the send with `NetError.InvalidRequest`, and the message names the header, not its value. The server answers 400 to a bad escape in the path or the query, and to a `..` piece in the path; a `..` in the query or the body is not a 400.
+
 `std.http_server` builds a server with methods; each returns a new `Server`, and the old value keeps its routes:
 
 ```blink fragment
