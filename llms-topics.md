@@ -815,7 +815,7 @@ A type parameter used as a key needs a `Hash` bound: `fn count[K: Hash](xs: List
 | `Bytes.zeroed(n)` | Bytes | Create zero-filled buffer of length `n` |
 | `Bytes.from_str(s)` | Bytes | Create from string |
 | `.push(byte)` | () | Append byte (mutates) |
-| `.get(idx)` | Option[Int] | Byte at index |
+| `.get(idx)` | Option[U8] | Byte at index |
 | `.set(idx, byte)` | () | Set byte (mutates) |
 | `.len()` | Int | Length |
 | `.is_empty()` | Bool | Check if empty |
