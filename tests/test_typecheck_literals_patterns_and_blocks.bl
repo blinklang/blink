@@ -1277,6 +1277,22 @@ fn expect_inconsistent(label: Str, line: Int, col: Int, notes: List[Str]) ! IO.P
     assert(ok)
 }
 
+// Exactly one error, InconsistentPatternBindings at line:col, for a name bound at two effect rows.
+// Each alternative binds the name, so the help is a separate arm for each.
+fn expect_row_mismatch(label: Str, line: Int, col: Int, note: Str) ! IO.Print {
+    let mut ok = errors() == 1 && count("error", "InconsistentPatternBindings") == 1
+    for d in diag_entries {
+        if d.severity == "error" && d.name == "InconsistentPatternBindings" {
+            if d.code != "E0005" || d.message != "inconsistent bindings in OR-pattern" { ok = false }
+            if d.line != line || d.col != col { ok = false }
+            if d.help != "write a separate arm for each alternative" { ok = false }
+            if d.notes.len() != 1 || !d.notes.contains(note) { ok = false }
+        }
+    }
+    if !ok { show_all(label) }
+    assert(ok)
+}
+
 test "an alternative that does not bind a name is InconsistentPatternBindings" {
     typecheck_source("build/orb_missing.bl", #"
 fn use_it(n: Int) -> Int { n }
@@ -2262,4 +2278,159 @@ test "a fn-tail with-block that wraps a block-local keeps the wrapped type" {
     assert_tid("with node", t, "Option[Str]")
     assert(tc_tid_child_count(t) == 1)
     assert_tid("some slot", tc_tid_child(t, 0), "Str")
+}
+
+// The effect row of a fn type is part of the type (§4.15.1), and each alternative binds a name
+// at the same type (§3.5).
+test "an OR-pattern that binds a name at two effect rows is InconsistentPatternBindings" {
+    typecheck_source("build/orb_rows.bl", #"
+fn pick(k: Int, a: fn() -> Int, b: fn() -> Int ! IO) -> Int ! IO {
+    match (a, b, k) {
+        (f, _, 1) | (_, f, _) => f()
+    }
+}
+
+fn main() ! IO { let _ = pick(2, fn() { 1 }, fn() { 2 }) }
+"#)
+    expect_row_mismatch("rows", 4, 9,
+        "`f` is `fn() -> Int` in `(f, _, 1)` but `fn() -> Int ! IO` in `(_, f, _)`")
+}
+
+test "an OR-pattern that binds a list of fns at two effect rows is InconsistentPatternBindings" {
+    typecheck_source("build/orb_rows_list.bl", #"
+fn pick(k: Int, a: List[fn() -> Int ! State], b: List[fn() -> Int ! IO]) -> Int {
+    match (a, b, k) {
+        (f, _, 1) | (_, f, _) => f.len()
+    }
+}
+
+fn main() { let _ = pick(2, [], []) }
+"#)
+    expect_row_mismatch("rows in a list", 4, 9,
+        "`f` is `List[fn() -> Int ! State]` in `(f, _, 1)` but `List[fn() -> Int ! IO]` in `(_, f, _)`")
+}
+
+// `mk(say)` has the row that `say` gives its `_` (§4.15.2), and the note shows that row.
+test "an OR-pattern that binds the result of a fn over any row at two solved rows is InconsistentPatternBindings" {
+    typecheck_source("build/orb_rows_solved.bl", #"
+fn mk(f: fn() -> Int ! _) -> (fn() -> Int ! _) { f }
+fn one() -> Int { 1 }
+fn say() -> Int ! IO {
+    io.println("say")
+    1
+}
+fn pick() -> Int ! IO {
+    match (mk(one), mk(say)) {
+        (f, _) | (_, f) => f()
+    }
+}
+
+fn main() ! IO { let _ = pick() }
+"#)
+    expect_row_mismatch("solved rows", 10, 9,
+        "`f` is `fn() -> Int` in `(f, _)` but `fn() -> Int ! IO` in `(_, f)`")
+}
+
+test "an OR-pattern that binds an open-row param and a pure fn is InconsistentPatternBindings" {
+    typecheck_source("build/orb_rows_open.bl", #"
+fn one() -> Int { 1 }
+fn pick(g: fn() -> Int ! _) -> Int ! _ {
+    match (g, one) {
+        (f, _) | (_, f) => f()
+    }
+}
+
+fn main() { let _ = pick(one) }
+"#)
+    expect_row_mismatch("open row", 5, 9,
+        "`f` is `fn() -> Int ! _` in `(f, _)` but `fn() -> Int` in `(_, f)`")
+    // A fn may take a value of any row and never call it, so it has no `_` of its own.
+    typecheck_source("build/orb_rows_open_uncalled.bl", #"
+fn one() -> Int { 1 }
+fn keep(g: fn() -> Int ! _) -> Int {
+    match (g, one) {
+        (f, _) | (_, f) => 1
+    }
+}
+
+fn main() { let _ = keep(one) }
+"#)
+    expect_row_mismatch("open row of an uncalled param", 5, 9,
+        "`f` is `fn() -> Int ! _` in `(f, _)` but `fn() -> Int` in `(_, f)`")
+}
+
+test "an OR-pattern that binds a fn and the result of a fn over any row at one solved row is clean" {
+    typecheck_source("build/orb_rows_solved_same.bl", #"
+fn mk(f: fn() -> Int ! _) -> (fn() -> Int ! _) { f }
+fn id[T](t: T) -> T { t }
+fn one() -> Int { 1 }
+fn two() -> Int { 2 }
+fn say() -> Int ! IO {
+    io.println("say")
+    1
+}
+fn a() -> Int { match (mk(one), two) { (f, _) | (_, f) => f() } }
+fn b() -> Int ! IO { match (mk(say), say) { (f, _) | (_, f) => f() } }
+fn c() -> Int { match (id(one), id(mk(two))) { (f, _) | (_, f) => f() } }
+fn d(k: Bool) -> Int { match (if k { mk(one) } else { two }, one) { (f, _) | (_, f) => f() } }
+fn e() -> Int {
+    let pick = fn() { match (mk(one), two) { (f, _) | (_, f) => f() } }
+    pick()
+}
+fn g(o: Option[fn() -> Int]) -> Int {
+    match (o, Some(mk(one))) {
+        (Some(x), _) | (_, Some(x)) => x()
+        _ => 0
+    }
+}
+fn h() -> Int {
+    let l = [mk(one)]
+    match (l.get(0), Some(one)) {
+        (Some(x), _) | (_, Some(x)) => x()
+        _ => 0
+    }
+}
+fn main() ! IO { let _ = a() + b() + c() + d(true) + e() + g(None) + h() }
+"#)
+    let ok = errors() == 0
+    if !ok { show_all("one solved row") }
+    assert(ok)
+}
+
+test "an OR-pattern that binds a fn at one effect row is clean" {
+    typecheck_source("build/orb_rows_same.bl", #"
+type Cb { A { f: fn() -> Int ! IO, n: Int }, B { f: fn() -> Int ! IO } }
+
+fn pure_pick(k: Int, a: fn() -> Int, b: fn() -> Int) -> Int {
+    match (a, b, k) {
+        (f, _, 1) | (_, f, _) => f()
+    }
+}
+
+fn order(k: Int, a: fn() -> Int ! (IO, State), b: fn() -> Int ! (State, IO)) -> Int ! IO, State {
+    match (a, b, k) {
+        (f, _, 1) | (_, f, _) => f()
+    }
+}
+
+fn field(c: Cb) -> Int ! IO {
+    match c {
+        Cb.A { f, .. } | Cb.B { f } => f()
+    }
+}
+
+fn wild(k: Int, a: fn() -> Int ! _, b: fn() -> Int ! _) -> Int ! _ {
+    match (a, b, k) {
+        (f, _, 1) | (_, f, _) => f()
+    }
+}
+
+fn main() {
+    let one = fn() -> Int { 1 }
+    let _ = pure_pick(2, one, one) + wild(1, one, one)
+}
+"#)
+    let ok = errors() == 0
+    if !ok { show_all("one row") }
+    assert(ok)
 }
