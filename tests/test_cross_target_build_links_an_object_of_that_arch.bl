@@ -4,7 +4,8 @@
 // build runs in a fresh temporary directory, since a cross build caches its objects in the
 // `build/native-cache` of its working directory. The binaries are only inspected with `file`, never run.
 // An installed tree (bin/ + share/blink/) cross-builds from the monolith.c it ships, and the
-// archive stamp's fifth field, the sha of that monolith.c, rejects a torn install.
+// archive stamp's fifth field, the sha of that monolith.c, rejects a torn install. A host
+// build links the archive and never compiles monolith.c, so it does not read it.
 
 import std.process.{ProcessResult, ChildEnd}
 
@@ -34,7 +35,7 @@ fn cross_build(blink: Str, target: Str, arch: Str) -> Str ! FS.Write, Process.Sp
 // archive files. The stamp is the dev archive's, with its monolith.c field swapped for
 // mono_field when that is not "", or cut off when it is "-".
 fn installed_tree(mono_field: Str, with_monolith: Bool) -> Str ! FS.Write, Process.Spawn {
-    let p = sh("mktemp -d /tmp/blink_cross_installed.XXXXXX").out.trim()
+    let p = sh("cd $(mktemp -d /tmp/blink_cross_installed.XXXXXX) && pwd -P").out.trim()
     let _ = sh("R=$(pwd); mkdir -p {p}/bin {p}/share/blink && cp $R/build/blink {p}/bin/ && cp -L $R/build/libblink_std.a $R/build/libblink_std.h $R/build/runtime.h {p}/share/blink/")
     if with_monolith {
         let _ = sh("R=$(pwd); cp -L $R/build/monolith.c {p}/share/blink/")
@@ -82,6 +83,27 @@ test "a stamp whose monolith.c sha does not match share/blink/monolith.c is a to
     assert(!built)
 }
 
+test "a host build does not hash monolith.c, so a torn one does not stop it" {
+    let p = installed_tree("0000000000000000000000000000000000000000000000000000000000000000", true)
+    let dir = scratch()
+    let r = sh("cd {dir} && BLINK_TRACE_CHANNELS=blink.build.sha256 timeout 300 env -u BLINK_ROOT {p}/bin/blink build ok.bl -o out")
+    let ran = sh("{dir}/out").out.trim()
+    let _ = sh("rm -rf {p} {dir}")
+    assert(r.success(), "a host build ended with {r.end}:\n{r.err_out}")
+    assert_eq(ran, "hi")
+    assert(r.err_out.contains("[trace:blink.build.sha256] read "), "no hash was traced:\n{r.err_out}")
+    assert(!r.err_out.contains("monolith.c"), "a host build hashed monolith.c:\n{r.err_out}")
+}
+
+test "a cross build hashes monolith.c once for its check and its cache key" {
+    let p = installed_tree("", true)
+    let dir = scratch()
+    let r = sh("cd {dir} && BLINK_TRACE_CHANNELS=blink.build.sha256 timeout 300 env -u BLINK_ROOT {p}/bin/blink build -T linux-arm64 ok.bl -o out")
+    let _ = sh("rm -rf {p} {dir}")
+    assert(r.success(), "the cross build ended with {r.end}:\n{r.err_out}")
+    assert_eq(r.err_out.split("read {p}/share/blink/monolith.c\n").len() - 1, 1)
+}
+
 test "an older install with no monolith.c is told to reinstall, not handed a linker error" {
     let p = installed_tree("-", false)
     let dir = scratch()
@@ -90,4 +112,26 @@ test "an older install with no monolith.c is told to reinstall, not handed a lin
     assert_eq(r.end, ChildEnd.Exited(1))
     assert(r.err_out.contains("reinstall"))
     assert(!r.err_out.contains("ld.lld"))
+}
+
+// A zig, first on PATH in {dir}, that runs edit before the first command that names monolith.c.
+fn zig_that_edits(dir: Str, edit: Str) ! FS.Write, Process.Spawn {
+    let zig = sh("command -v zig").out.trim()
+    fs.write("{dir}/zig", "#!/bin/sh\ncase \"$*\" in *monolith.c*) if mkdir {dir}/edited 2>/dev/null; then {edit}; fi ;; esac\nexec {zig} \"$@\"\n").unwrap()
+    let _ = sh("chmod +x {dir}/zig")
+}
+
+test "a cross build compiles the monolith.c it checked, not one put there since" {
+    let p = installed_tree("", true)
+    let dir = scratch()
+    zig_that_edits(dir, "echo 'int blink_put_there_since;' >> {p}/share/blink/monolith.c")
+    let r = sh("cd {dir} && PATH={dir}:$PATH timeout 300 env -u BLINK_ROOT {p}/bin/blink build -T linux-arm64 ok.bl -o out")
+    let edited = sh("test -d {dir}/edited").success()
+    let archives = sh("ls {dir}/build/native-cache/std-*/libblink_std.a | wc -l").out.trim()
+    let holds_edit = sh("grep -q blink_put_there_since {dir}/build/native-cache/std-*/libblink_std.a").success()
+    let _ = sh("rm -rf {p} {dir}")
+    assert(edited, "the build ran no zig on monolith.c:\n{r.err_out}")
+    assert(r.success(), "the cross build ended with {r.end}:\n{r.err_out}")
+    assert_eq(archives, "1")
+    assert(!holds_edit, "the cached archive holds the later monolith.c")
 }

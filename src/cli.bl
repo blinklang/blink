@@ -1633,9 +1633,10 @@ fn dev_archive_runtime_h_current(arc_dir: Str, stamp_rt_sha: Str) -> Bool ! IO, 
 // The headers do not cover the archive's function bodies, which another
 // compiler's codegen may have emitted under the same headers, so the stamp's
 // compiler identity must name the running compiler. Every installer stamps the
-// binary it ships. The version is shown in the diagnostic only. A cross build
-// compiles the shipped monolith.c in place of the archive, so a monolith.c that
-// is there must match the fifth field; a stamp from before that field has four.
+// binary it ships. The version is shown in the diagnostic only.
+//
+// Only a cross build compiles the shipped monolith.c, in place of the archive, so
+// ensure_target_archive checks the fifth field and a host build does not read the file.
 //
 // Returns 0 when the link may proceed (dev archive, or matching installed
 // stamp), 1 when an installed archive is incompatible or unstamped (a
@@ -1660,24 +1661,31 @@ fn verify_installed_archive(arc_dir: Str) -> Int ! Diag.Report, IO, FS.Read, Env
     let arc_ver = if parts.len() > 3 { parts.get(3).unwrap() } else { "?" }
     let cur_bc_id = process_compiler_id()
     if arc_rt_sha == cur_rt_sha && arc_hdr_sha == cur_hdr_sha && cur_bc_id != "" && arc_bc_id == cur_bc_id {
-        // A stamp from before the fifth field names no monolith.c to check. A missing
-        // monolith.c leaves the host link whole; ensure_target_archive refuses a cross one.
-        let mono_path = path_join(arc_dir, "monolith.c")
-        if parts.len() <= 4 || !build_fs.path_exists(mono_path) {
-            return 0
-        }
-        let arc_mono_sha = parts.get(4).unwrap()
-        let cur_mono_sha = sha256_of_file_first(mono_path)
-        if arc_mono_sha == cur_mono_sha {
-            return 0
-        }
-        diag_error_no_loc("IncompatibleStdlibArchive", INCOMPATIBLE_STDLIB_ARCHIVE, "installed stdlib archive is torn: its stamp names monolith.c {sha8(arc_mono_sha)}, but {mono_path} is {sha8(cur_mono_sha)}", "reinstall: task install   (or rebuild against the current toolchain)")
-        diag_flush()
-        return 1
+        return 0
     }
     diag_error_no_loc("IncompatibleStdlibArchive", INCOMPATIBLE_STDLIB_ARCHIVE, "installed stdlib archive is incompatible with this compiler\n  archive built by blink {arc_ver} (compiler {short_compiler_id(arc_bc_id)}, runtime {sha8(arc_rt_sha)}, header {sha8(arc_hdr_sha)}), current blink is {blink_cli_version} (compiler {short_compiler_id(cur_bc_id)}, runtime {sha8(cur_rt_sha)}, header {sha8(cur_hdr_sha)})", "reinstall: task install   (or rebuild against the current toolchain)")
     diag_flush()
     1
+}
+
+// Whether monolith.c in arc_dir, whose sha is mono_sha, is the one the archive was built
+// from; false after E0840 is printed. A dev archive is rebuilt when it is stale, and a stamp
+// from before the fifth field names no monolith.c, so neither has anything to check.
+fn installed_monolith_matches(arc_dir: Str, mono: Str, mono_sha: Str) -> Bool ! Diag.Report, IO, FS.Read {
+    if !arc_dir.ends_with("share/blink") {
+        return true
+    }
+    let parts = build_fs.read_or_empty(path_join(arc_dir, ".archive-id")).trim().split("|")
+    if parts.len() <= 4 {
+        return true
+    }
+    let want = parts.get(4).unwrap()
+    if want == mono_sha {
+        return true
+    }
+    diag_error_no_loc("IncompatibleStdlibArchive", INCOMPATIBLE_STDLIB_ARCHIVE, "installed stdlib archive is torn: its stamp names monolith.c {sha8(want)}, but {mono} is {sha8(mono_sha)}", "reinstall: task install   (or rebuild against the current toolchain)")
+    diag_flush()
+    false
 }
 
 // The stdlib archive a link for target takes. A host link takes the one in arc_dir. A
@@ -1685,7 +1693,7 @@ fn verify_installed_archive(arc_dir: Str) -> Int ! Diag.Report, IO, FS.Read, Env
 // arc_dir holds host-arch objects, built against the host's libc, whose symbols zig's libc
 // for the same arch can lack. It is cached under build/ beside the cross-built gc, since
 // share/blink may be read-only. "" after an error is printed.
-fn ensure_target_archive(arc_dir: Str, target: Str) -> Str ! IO, FS.Write, FS.Read, FS.Delete, Process.Spawn, Env.Exit, Env.Read, Net.Connect, Net.Listen, Rand {
+fn ensure_target_archive(arc_dir: Str, target: Str) -> Str ! Diag.Report, IO, FS.Write, FS.Read, FS.Delete, Process.Spawn, Env.Exit, Env.Read, Net.Connect, Net.Listen, Rand {
     if target == "" {
         return "{arc_dir}/libblink_std.a"
     }
@@ -1704,9 +1712,14 @@ fn ensure_target_archive(arc_dir: Str, target: Str) -> Str ! IO, FS.Write, FS.Re
         Some(i) => i
         None => return ""
     }
+    // The check and the cache key below name one read of the file.
+    let mono_sha = sha256_of_file_first(mono)
+    if !installed_monolith_matches(arc_dir, mono, mono_sha) {
+        return ""
+    }
     let flags = "-c -w -ffunction-sections -fdata-sections {gc_includes.join(" ")} -I{arc_dir}"
     let mut id = StringBuilder.new()
-    id.write("monolith:{sha256_of_file_first(mono)}\n")
+    id.write("monolith:{mono_sha}\n")
     id.write("header:{sha256_of_file_first(path_join(arc_dir, "libblink_std.h"))}\n")
     id.write("runtime:{sha256_of_file_first(path_join(arc_dir, "runtime.h"))}\n")
     id.write("cc:{cc_id}\n")
@@ -1729,17 +1742,25 @@ fn ensure_target_archive(arc_dir: Str, target: Str) -> Str ! IO, FS.Write, FS.Re
     }
     // -w: monolith.c compiles clean under the host's cc, but clang warns on it by the
     // thousand. Errors still print.
-    // The probe writes its files beside the C file it reads, and arc_dir may be read-only or
-    // shared by a cross build for another target, so it reads a copy in the private stage.
-    let probe_c = "{stage}/monolith.c"
-    if !build_fs.copy_file(mono, probe_c) {
+    // The compile reads a private copy, which must hold the bytes the key names: an install
+    // can replace mono at any time. The probe writes its files beside the C file it reads,
+    // and arc_dir may be read-only or shared by a cross build for another target.
+    let staged_c = "{stage}/monolith.c"
+    if !build_fs.copy_file(mono, staged_c) {
         let _ = build_fs.remove_tree(stage)
         io.eprintln("error: cannot copy {mono} into {stage}")
         return ""
     }
-    let declared = declared_guard_flags(probe_c, target, "{gc_includes.join(" ")} -I{arc_dir}", 0, 1)
-    let _ = fs.delete(probe_c)
-    let rc = run_cc("{flags}{declared} -o {stage}/monolith.o {mono}", 0, 1, target)
+    let staged_sha = sha256_of_file_first(staged_c)
+    if staged_sha != mono_sha {
+        let _ = build_fs.remove_tree(stage)
+        diag_error_no_loc("IncompatibleStdlibArchive", INCOMPATIBLE_STDLIB_ARCHIVE, "installed stdlib archive changed during this build: {mono} was {sha8(mono_sha)}, and is now {sha8(staged_sha)}", "build again when the install is complete; if the error stays, reinstall: task install")
+        diag_flush()
+        return ""
+    }
+    let declared = declared_guard_flags(staged_c, target, "{gc_includes.join(" ")} -I{arc_dir}", 0, 1)
+    let rc = run_cc("{flags}{declared} -ffile-prefix-map={stage}={arc_dir} -o {stage}/monolith.o {staged_c}", 0, 1, target)
+    let _ = fs.delete(staged_c)
     if rc != 0 {
         let _ = build_fs.remove_tree(stage)
         io.eprintln("error: zig cc failed building the stdlib archive for {target} (rc={rc})")

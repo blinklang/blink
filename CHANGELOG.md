@@ -208,6 +208,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **A `skip()` in a task is no longer lost (section 4.13).** The test that opened the scope could pass, about 1 time in 40, because the scope could see that the task was done before it saw the skip. A task that calls `skip()` has no value, so an `await` on it from outside its scope panics as for any stopped task. A failed assertion and a panic were not lost.
 
+- **Only a `-T` build checks the installed `monolith.c` (E0840).** A build for the host does not use this file, but it hashed all of it at each link and stopped when it did not match the archive's stamp. A `-T` build of a program with a `fn main` compiles it, and still stops with E0840. Each build still checks the headers and the compiler.
+
 ## What's New (unreleased)
 
 - **`server.stop_on(ch)` stops an HTTP server from the program (section 4.4.2).** It returns a new `Server`. A value on `ch`, or its close, starts the same drain as SIGTERM. `ch` is a `Channel[T]` of any `T`, so `server.stop_on(trap.channel())` gives a server the signals of a trap. The server writes a line to stderr when a drain starts, at its deadline, and when it ends, with the counts of 408, 413 and 431 answers.
