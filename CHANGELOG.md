@@ -210,6 +210,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **Only a `-T` build checks the installed `monolith.c` (E0840).** A build for the host does not use this file, but it hashed all of it at each link and stopped when it did not match the archive's stamp. A `-T` build of a program with a `fn main` compiles it, and still stops with E0840. Each build checks the installed headers and the compiler once before it compiles, and a build that compiles a unit or `monolith.c` checks the headers again after. A header that changes during the build stops it with E0840, and the build caches no object it compiled.
 
+- **A relative path in `blink.toml` or `blink.lock` is relative to the dir of that file (section 6.7.2).** A path dependency or a vendored native dependency was looked up from the working directory, so a command run outside the package root failed. An absolute path dependency was joined to `./` and was not found. `check`, `build`, `run` and `test` now resolve the dependencies of the package that holds the entry file, not of the working directory.
+
 ## What's New (unreleased)
 
 - **`server.stop_on(ch)` stops an HTTP server from the program (section 4.4.2).** It returns a new `Server`. A value on `ch`, or its close, starts the same drain as SIGTERM. `ch` is a `Channel[T]` of any `T`, so `server.stop_on(trap.channel())` gives a server the signals of a trap. The server writes a line to stderr when a drain starts, at its deadline, and when it ends, with the counts of 408, 413 and 431 answers.

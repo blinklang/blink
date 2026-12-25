@@ -47,7 +47,7 @@ import typecheck.{TypeCheck, check_types, tc_audit_verdicts, strip_module_qualif
 import sha256.{sha256_hex}
 import compiler.{
     compile_to_program, reset_compiler_state, resolve_module_path, add_entry_module_row,
-    find_src_root, manifest_above, check_unused_imports, add_sibling_decl_help, check_file_exists, exit_if_input_unread, report_input_unread, read_entry_or_exit,
+    find_src_root, manifest_above, root_manifest_path, check_unused_imports, add_sibling_decl_help, check_file_exists, exit_if_input_unread, report_input_unread, read_entry_or_exit,
     loaded_inputs, embedded_get_source, std_homes_report,
     collect_imports, inject_prelude, merge_programs,
     set_strict_struct_layout, tune_compiler_gc, apply_manifest_lints, quiet_manifest_lib,
@@ -497,37 +497,64 @@ fn resolve_lockfile_path() -> Str ! FS.Read {
     ""
 }
 
-// Whether blink.toml is newer than the lock, or has none, so a build resolves its
+// Whether the blink.toml in root is newer than its lock, or has none, so a build resolves its
 // dependencies first.
-fn deps_unresolved() -> Bool ! FS.Read {
-    let manifest = resolve_manifest_path()
-    if manifest == "" {
-        return false
-    }
-    let toml_mt = build_fs.mtime_ms(manifest)
+fn deps_unresolved(root: Str) -> Bool ! FS.Read {
+    let toml_mt = build_fs.mtime_ms(path_join(root, "blink.toml"))
     if toml_mt == -1 {
         return false
     }
-    let lockfile = resolve_lockfile_path()
-    let lock_mt = if lockfile != "" { build_fs.mtime_ms(lockfile) } else { -1 }
+    let lock_mt = build_fs.mtime_ms(path_join(root, "blink.lock"))
     lock_mt == -1 || toml_mt > lock_mt
 }
 
-fn ensure_deps_resolved() ! Diag.Report, Env.Exit, FS.Read, IO, FS.Write, Process.Spawn, Time, Env.Read {
-    if !deps_resolved() {
+// The package dirs that hold sources. The package in the cwd is ".", which keeps its messages
+// short; the lock written is the same either way.
+fn packages_of(sources: List[Str]) -> List[Str] ! State, FS.Read {
+    let cwd = build_fs.real_path(".") ?? ""
+    let mut roots: List[Str] = []
+    for source in sources {
+        let package = package_of_source(source)
+        if package == "" { continue }
+        let root = if package == cwd { "." } else { package }
+        if !roots.contains(root) { roots.push(root) }
+    }
+    roots
+}
+
+// A package other than the cwd's gets a lock only when it declares a dependency, so a command
+// on one of its files does not add a lock that nothing reads.
+fn needs_resolve(root: Str) -> Bool ! FS.Read {
+    deps_unresolved(root) && (root == "." || declares_dependencies(path_join(root, "blink.toml")))
+}
+
+fn declares_dependencies(toml_path: Str) -> Bool ! FS.Read {
+    match fs.read(toml_path) {
+        Ok(text) => text.split("\n").any(fn(line: Str) -> Bool { line.trim().starts_with("[dependencies") })
+        Err(_) => false
+    }
+}
+
+fn any_deps_unresolved(sources: List[Str]) -> Bool ! State, FS.Read {
+    packages_of(sources).any(fn(root: Str) -> Bool { needs_resolve(root) })
+}
+
+fn ensure_deps_resolved(sources: List[Str]) ! State, Diag.Report, Env.Exit, FS.Read, IO, FS.Write, Process.Spawn, Time, Env.Read {
+    if !deps_resolved(sources) {
         env.exit(1)
     }
 }
 
-// Resolves the dependencies when blink.toml is newer than the lock. False when the resolve
-// failed, with the errors printed on stderr.
-fn deps_resolved() -> Bool ! Diag.Report, IO, FS.Read, FS.Write, Process.Spawn, Time, Env.Read {
-    if deps_unresolved() {
+// Resolves the dependencies of each package that holds one of sources, when its blink.toml is
+// newer than its lock. False when a resolve failed, with the errors printed on stderr.
+fn deps_resolved(sources: List[Str]) -> Bool ! State, Diag.Report, IO, FS.Read, FS.Write, Process.Spawn, Time, Env.Read {
+    for root in packages_of(sources) {
+        if !needs_resolve(root) { continue }
         io.eprintln("resolving dependencies...")
         // The compile that follows loads blink.toml again and reports its issues once. Those
         // of a dependency's manifest go unreported, as in a check with a lock, which never
         // loads those manifests.
-        if resolve_reporting(".", "") != 0 {
+        if resolve_reporting(root, "") != 0 {
             io.eprintln("error: dependency resolution failed")
             return false
         }
@@ -2037,7 +2064,7 @@ fn report_native_dep_error(name: Str, code: Str, message: Str, e: GraphNativeDep
 // host. `linked` holds the entries that the build links.
 fn validate_cross_target_deps(target: Str, winners: List[GraphNativeDep], linked: List[GraphNativeDep]) -> Int ! State, Diag.Report, IO, FS.Read {
     let mut errors = 0
-    let toml = native_toml_of(resolve_manifest_path())
+    let toml = native_toml_of(root_manifest_path())
     for e in winners {
         if e.dep_type != "system" || e.link == "dynamic" { continue }
         let name = e.key
@@ -2078,7 +2105,7 @@ fn validate_host_pkg_config(linked: List[GraphNativeDep]) -> Int ! State, Diag.R
             Ok(_) => continue
             Err(missing_tool) => missing_tool
         }
-        if toml.is_none() { toml = native_toml_of(resolve_manifest_path()) }
+        if toml.is_none() { toml = native_toml_of(root_manifest_path()) }
         let package = e.pkg_config
         let label = if why { "pkg-config is not installed" } else { "pkg-config has no package \"{package}\"" }
         let help = "install the package that provides {package}.pc, or set PKG_CONFIG_PATH\nor declare the library directly: {e.key} = \{ type = \"system\" \}"
@@ -2165,7 +2192,7 @@ fn stamp_blink_version() ! Diag.Report, FS.Write, FS.Read, IO, Env.Exit, Env.Rea
 // pkg-config lookup. The `@ffi` library names are checked in the front end, which `blink
 // check` runs too.
 fn validate_build_deps(targets: List[Str], winners: List[GraphNativeDep], ffi_libs: List[Str]) -> Int ! State, Diag.Report, FS.Read, Process.Spawn, IO {
-    if resolve_manifest_path() == "" { return 0 }
+    if root_manifest_path() == "" { return 0 }
     let linked = linked_entries(winners, ffi_libs)
     let first_target = if targets.len() == 0 { "" } else { resolve_target_triple(targets.get(0).unwrap()) }
     if first_target == "" { return validate_host_pkg_config(linked) }
@@ -5467,7 +5494,7 @@ fn cmd_build(p: ArgParser, a: Args) ! Lex.Tokenize, Parse, Parse.Build, Diag.Rep
         io.eprintln("error: `blink build --trace` takes no filters; set BLINK_TRACE=<filters> when the built program runs")
         env.exit(1)
     }
-    ensure_deps_resolved()
+    ensure_deps_resolved([args_positional(a, 0)])
     if !locked_deps_fetched([args_positional(a, 0)]) {
         env.exit(1)
     }
@@ -5562,7 +5589,7 @@ fn build_here(p: ArgParser, a: Args, checked: Option[DaemonBuild], test_build: B
     let _ = build_fs.mkdir_p(out_dir)
     let out_base = strip_extension(path_basename(output_path))
     let c_path = "{out_dir}/{out_base}.c"
-    ensure_deps_resolved()
+    ensure_deps_resolved([source_path])
     let rc = do_build(source_path, output_path, c_path, debug_flag, release_flag, test_build, emit_flag, targets, json_output, strict_flag, unit_jobs, args_has(a, "per-module"), checked)
     if rc == 0 {
         if emit_flag == "c" {
@@ -5603,7 +5630,7 @@ fn cmd_run(p: ArgParser, a: Args) ! Lex.Tokenize, Parse, Parse.Build, Diag.Repor
     exit_if_run_has_no_entry(a)
     let trace_note = run_trace_env_note(a)
     if trace_note != "" { io.eprintln(trace_note) }
-    ensure_deps_resolved()
+    ensure_deps_resolved([args_positional(a, 0)])
     if !locked_deps_fetched([args_positional(a, 0)]) {
         env.exit(1)
     }
@@ -5667,7 +5694,7 @@ fn run_build_here(p: ArgParser, a: Args, checked: Option[DaemonBuild]) -> Str ! 
         cli_trace.run_filter = args_get(a, TRACE_FILTER_KEY)
     }
     cli_deterministic = if args_has(a, "deterministic") { 1 } else { 0 }
-    ensure_deps_resolved()
+    ensure_deps_resolved([source_path])
     // The program's stdout is all a human run prints there, so it gets no "built:" line.
     let status_mode = if json_output != 0 { BUILD_STATUS_JSON } else { BUILD_STATUS_NONE }
     let rc = do_build(source_path, output_path, c_path, debug_flag, release_flag, false, "", targets, status_mode, strict_flag, unit_jobs, args_has(a, "per-module"), checked)
@@ -6393,7 +6420,7 @@ fn cmd_test(_p: ArgParser, a: Args) ! Lex.Tokenize, Parse, Parse.Build, Diag.Rep
         env.exit(2)
     }
 
-    ensure_deps_resolved()
+    ensure_deps_resolved(test_files)
     if !locked_deps_fetched(test_files) {
         env.exit(1)
     }
@@ -6840,7 +6867,7 @@ fn cmd_check(p: ArgParser, a: Args) ! Lex.Tokenize, Parse, Parse.Build, Diag.Rep
     set_strict_struct_layout(strict_struct_layout_flag)
 
     trace_mode = args_get(a, "blink-trace")
-    if !deps_resolved() || !locked_deps_fetched([source_path]) {
+    if !deps_resolved([source_path]) || !locked_deps_fetched([source_path]) {
         check_failed_exit(source_path, json_output)
     }
     if json_output != 0 {
@@ -6878,7 +6905,7 @@ fn cmd_fix(p: ArgParser, a: Args) ! Lex.Tokenize, Parse, Parse.Build, Diag.Repor
         io.eprintln("error: file not found: {source_path}")
         env.exit(1)
     }
-    if !deps_resolved() || !locked_deps_fetched([source_path]) {
+    if !deps_resolved([source_path]) || !locked_deps_fetched([source_path]) {
         env.exit(1)
     }
     diag_set_abort_status_line(check_status_line(source_path, 0, 0, 1, 0, 0))
@@ -7342,7 +7369,7 @@ fn build_in_daemon_child(b: DaemonBuild) ! Lex.Tokenize, Parse, Parse.Build, Dia
     let p = cli_parser()
     let a = parse_cli_argv(p, b.argv)
     let command = args_command(a)
-    if args_error(a) != "" || (command != "build" && command != "run") || !daemon_may_build(a) || deps_unresolved() || !dev_archive_current() {
+    if args_error(a) != "" || (command != "build" && command != "run") || !daemon_may_build(a) || any_deps_unresolved([args_positional(a, 0)]) || !dev_archive_current() {
         let _ = fs.write(b.declined, "")
         env.exit(0)
     }
@@ -7533,7 +7560,7 @@ fn cmd_audit(_p: ArgParser, a: Args) ! State, Lex.Tokenize, Parse, Parse.Build, 
     if ffi_flag != 0 || source_path != "" || args_has(a, "require-all") {
         let audit_path = if source_path != "" { source_path } else { "src/main.bl" }
         check_file_exists(audit_path)
-        if !deps_resolved() {
+        if !deps_resolved([audit_path]) {
             env.exit(1)
         }
         if json_output != 0 {

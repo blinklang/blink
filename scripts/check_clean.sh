@@ -8,11 +8,9 @@
 # examples/*.bl and examples/with_deps/<name>/src/main.bl with gen1. An example
 # package keeps its siblings in the copy, as it names them by path.
 #
-# The copy has two reasons. A build writes build/ into its cwd, and a vendored
-# native dependency's path resolves against the cwd, so the cwd must be the
-# package root and must not be the tree. A relative entry path also keeps the
-# verdict the same wherever the checkout lives: from an absolute path, the
-# compiler takes the first /src/ in the path as the module root.
+# Both commands run from an empty directory beside the copy, so each program
+# also proves that the working directory is not an input (§6.7.2). A build
+# writes build/ there, which keeps the tree clean.
 #
 # Does not cover:
 #   - tests/test_*.bl: about 18 minutes under `blink build`, and the corpus
@@ -21,7 +19,6 @@
 #     does not see;
 #   - code that only a test block reaches, since `blink build` leaves it out;
 #   - run-time behaviour, and flags other than the default;
-#   - §6.7.2's promise that the cwd is not an input, since the row uses one cwd;
 #   - a package in tests/check_clean/ with a path dependency outside its own
 #     directory: the copy does not hold it;
 #   - a program in tests/check_clean/ that check wrongly rejects and that is not
@@ -165,7 +162,9 @@ judge_one() {
     esac
     w=$(mktemp -d "$CHECK_CLEAN_WORK/w.XXXXXX") || return
     cp -r "$CHECK_CLEAN_TREE/$from" "$w/p" || return
-    cd "$w/p/$sub" || return
+    mkdir "$w/cwd" && cd "$w/cwd" || return
+    [ "$sub" = . ] || entry="$sub/$entry"
+    entry="../p/$entry"
     "$CHECK_CLEAN_CAPPED" --child --timeout 120 "$CHECK_CLEAN_BLINKBIN" check "$entry" > "$w/c.out" 2>&1
     c=$?
     if [ "$c" = 1 ]; then

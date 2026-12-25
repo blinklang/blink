@@ -164,6 +164,12 @@ pub fn set_strict_struct_layout(flag: Int) ! State {
     compiler_strict_struct_layout = flag
 }
 
+// The blink.toml of the entry's package as loaded, or "" for a file in none. The commands that
+// judge its entries read this one, not the one of the cwd.
+pub fn root_manifest_path() -> Str ! State {
+    loaded_inputs.root_manifest
+}
+
 // Load [lints] overrides from the blink.toml sibling to `src_root`
 // (none for a file in no package, src_root == ""). No caching: other
 // callers of manifest_load() (resolver, pathdeps, cli) repopulate
@@ -172,6 +178,7 @@ pub fn set_strict_struct_layout(flag: Int) ! State {
 pub fn load_lint_overrides(src_root: Str) ! State, Diag.Report, FS.Read, IO, Env.Read {
     let manifest_path = manifest_path_for_src_root(src_root)
     if manifest_path != "" && probe_file(manifest_path) {
+        loaded_inputs.root_manifest = display_config_path(manifest_path)
         manifest_clear()
         note_config_file(manifest_path)
         // The compile reports the issues of this load through diag, so the lib must not print
@@ -1815,14 +1822,20 @@ fn path_dir_as_spelled(path: Str) -> Str {
     path.byte_slice(0, end - 1)
 }
 
-// The nearest directory at or above dir that holds a blink.toml, spelled as dir is. The cwd is
+fn package_dir_above(dir: Str) -> Option[Str] ! State, FS.Read {
+    dir_above_holding(dir, ["blink.toml"])
+}
+
+// The nearest directory at or above dir that holds one of names, spelled as dir is. The cwd is
 // no input: a relative dir climbs by `..` past its own segments, and the walk ends at the
 // filesystem root, which it searches too. A dir that no longer resolves ends it as well.
-fn package_dir_above(dir: Str) -> Option[Str] ! State, FS.Read {
+fn dir_above_holding(dir: Str, names: List[Str]) -> Option[Str] ! State, FS.Read {
     let mut d = dir
     while d.byte_len() > 1 && d.ends_with("/") { d = d.byte_slice(0, d.byte_len() - 1) }
     while true {
-        if probe_file(path_join(d, "blink.toml")) { return Some(d) }
+        for name in names {
+            if probe_file(path_join(d, name)) { return Some(d) }
+        }
         if d == "/" { return None }
         if !d.starts_with("/") || has_dotdot_segment(d) {
             match build_fs.real_path(if d == "" { "." } else { d }) {
@@ -1945,6 +1958,7 @@ fn load_lockfile_or_report(path: Str) ! Diag.Report, FS.Read, IO, Env.Read {
         report_config_unloaded(path)
         return
     }
+    loaded_inputs.lock_dir = path_dirname(path)
     validate_lockfile_versions()
     note_lock_native_deps(path)
 }
@@ -1954,6 +1968,7 @@ fn ensure_lockfile_loaded(src_root: Str) ! Diag.Report, FS.Read, IO, Env.Read {
         return
     }
     lockfile_loaded = 1
+    loaded_inputs.lock_dir = ""
     if src_root == "" { return }
     let mut project_root = src_root
     if src_root.ends_with("src/") {
@@ -1962,43 +1977,18 @@ fn ensure_lockfile_loaded(src_root: Str) ! Diag.Report, FS.Read, IO, Env.Read {
     if project_root == "" {
         project_root = "."
     }
-    let lock_path_new = path_join(project_root, "blink.lock")
-    if probe_file(lock_path_new) {
-        note_config_file(lock_path_new)
-        load_lockfile_or_report(lock_path_new)
-        return
+    let names = ["blink.lock", "pact.lock"]
+    let dir = match dir_above_holding(project_root, names) {
+        Some(d) => d
+        None => return
     }
-    let lock_path = path_join(project_root, "pact.lock")
-    if probe_file(lock_path) {
-        note_config_file(lock_path)
-        load_lockfile_or_report(lock_path)
-        return
-    }
-    // Walk up from src_root looking for blink.lock / pact.lock
-    let mut dir = src_root
-    if dir.ends_with("/") {
-        dir = dir.byte_slice(0, dir.byte_len() - 1)
-    }
-    let mut depth = 0
-    while depth < 20 {
-        let parent = path_dirname(dir)
-        if parent == dir || parent == "" {
+    for name in names {
+        let path = path_join(dir, name)
+        if probe_file(path) {
+            note_config_file(path)
+            load_lockfile_or_report(path)
             return
         }
-        let candidate_new = path_join(parent, "blink.lock")
-        if probe_file(candidate_new) {
-            note_config_file(candidate_new)
-            load_lockfile_or_report(candidate_new)
-            return
-        }
-        let candidate = path_join(parent, "pact.lock")
-        if probe_file(candidate) {
-            note_config_file(candidate)
-            load_lockfile_or_report(candidate)
-            return
-        }
-        dir = parent
-        depth = depth + 1
     }
 }
 
@@ -2006,12 +1996,13 @@ fn compiler_get_home() -> Str ! Env.Read {
     env.var("HOME") ?? ""
 }
 
-// The dir a blink.lock package's source names: a path source as the lock spells it, relative
-// to the project root, or a git source's checkout in the cache. "" for any other source.
+// The dir a blink.lock package's source names: a path source, relative to the lock's dir, or a git source's checkout in the cache. "" for any other source.
 fn lock_source_dir(source: Str) -> Str ! Env.Read {
     let mut base_dir = ""
     if source.starts_with("path:") {
-        base_dir = source.byte_slice(5, source.byte_len())
+        let path = source.byte_slice(5, source.byte_len())
+        // A lock in the cwd keeps the spelling it has, so paths in diagnostics stay short.
+        base_dir = if path.starts_with("/") || loaded_inputs.lock_dir == "." { path } else { path_join(loaded_inputs.lock_dir, path) }
     } else if source.starts_with("git:") {
         let home = compiler_get_home()
         let mut url_part = source.byte_slice(4, source.byte_len())
@@ -2730,6 +2721,10 @@ pub type LoadedInputs {
     bundled_files: Map[Str, Bool]
     // The blink.toml of each lock package whose manifest loaded, by package name.
     dep_manifests: Map[Str, Str]
+    // The blink.toml of the package that holds the entry file, or "" for a file in none.
+    root_manifest: Str
+    // The dir of the loaded lock: a relative path source in it is relative to this.
+    lock_dir: Str
     // The module each import names, keyed "<importing module>|<dotted path>". A dependency's own
     // import path is not its module key, so a later pass reads the key here.
     import_target_keys: Map[Str, Str]
@@ -2744,7 +2739,7 @@ pub type LoadedInputs {
 }
 
 fn loaded_inputs_empty() -> LoadedInputs {
-    LoadedInputs { files: [], source_paths: [], source_texts: [], source_modules: [], source_first_nodes: [], source_end_nodes: [], source_interfaces: [], interface_parts: [], config_paths: [], config_texts: [], embed_paths: [], embed_texts: Map(), probe_paths: [], probe_found: Map(), audit_dirs: Map(), audit_records: Map(), pin_paths: [], pin_items: [], input_read_error: "", unloaded_configs: Map(), native_deps: [], dep_file_pkgs: Map(), bundled_files: Map(), dep_manifests: Map(), import_target_keys: Map(), src_root: "", scanned_paths: [], scanned_texts: [], scanned_dirs: [], scanned_listings: [] }
+    LoadedInputs { root_manifest: "", lock_dir: "", files: [], source_paths: [], source_texts: [], source_modules: [], source_first_nodes: [], source_end_nodes: [], source_interfaces: [], interface_parts: [], config_paths: [], config_texts: [], embed_paths: [], embed_texts: Map(), probe_paths: [], probe_found: Map(), audit_dirs: Map(), audit_records: Map(), pin_paths: [], pin_items: [], input_read_error: "", unloaded_configs: Map(), native_deps: [], dep_file_pkgs: Map(), bundled_files: Map(), dep_manifests: Map(), import_target_keys: Map(), src_root: "", scanned_paths: [], scanned_texts: [], scanned_dirs: [], scanned_listings: [] }
 }
 
 pub let mut loaded_inputs: LoadedInputs = loaded_inputs_empty()

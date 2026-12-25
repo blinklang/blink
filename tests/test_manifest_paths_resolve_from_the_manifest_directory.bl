@@ -1,0 +1,170 @@
+// A relative path in blink.toml or blink.lock is relative to the dir of that file, never to
+// the working directory (§6.7.2): each command gives one result from every directory.
+import pkg.resolver.{resolve_and_lock}
+import std.process.{ProcessResult}
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+// `blink args` in `dir`, with the cache under {root}/home.
+fn blink(root: Str, dir: Str, args: Str) -> ProcessResult ! Process.Spawn {
+    sh("B=$(pwd)/build/blink; cd {dir} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE HOME={root}/home timeout 300 $B {args} 2>&1")
+}
+
+fn pkg(dir: Str, name: Str, sections: Str) ! FS.Write, Process.Spawn {
+    let _ = sh("mkdir -p {dir}/src {dir}/vendor")
+    fs.write("{dir}/blink.toml", "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{sections}").unwrap()
+}
+
+fn c_fn(dir: Str, key: Str, body: Str) ! FS.Write {
+    fs.write("{dir}/vendor/{key}.c", "long long {key}(long long a) \{ return {body}; \}\n").unwrap()
+}
+
+fn binding(key: Str) -> Str {
+    "@ffi(\"{key}\", \"{key}\")\n@trusted(audit: \"K\")\nfn raw_{key}(a: Int) -> Int ! ()\n\n"
+}
+
+fn audits(dir: Str) ! FS.Write {
+    fs.write("{dir}/audits.toml", "[K]\nclaim = \"a long in, a long out\"\n").unwrap()
+}
+
+// app depends on libs/mid and mid on deps/leaf, a path relative to mid. Each of the three
+// vendors a C source.
+fn fixture() -> Str ! FS.Write, Process.Spawn {
+    let root = sh("mktemp -d /tmp/blink_manifest_paths.XXXXXX").out.trim()
+    let _ = sh("mkdir {root}/elsewhere")
+    let app = "{root}/app"
+    let mid = "{root}/libs/mid"
+    let leaf = "{root}/deps/leaf"
+    pkg(app, "acme/app", "\n[dependencies]\n\"acme/mid\" = \{ path = \"../libs/mid\" \}\n\n[native-dependencies]\nown = \{ type = \"vendored\", path = \"vendor/own.c\" \}\n")
+    pkg(mid, "acme/mid", "\n[dependencies]\n\"acme/leaf\" = \{ path = \"../../deps/leaf\" \}\n\n[native-dependencies]\nhalf = \{ type = \"vendored\", path = \"vendor/half.c\" \}\n")
+    pkg(leaf, "acme/leaf", "\n[native-dependencies]\nleafc = \{ type = \"vendored\", path = \"vendor/leafc.c\" \}\n")
+    c_fn(app, "own", "a + 1000")
+    c_fn(mid, "half", "a + 100")
+    c_fn(leaf, "leafc", "a + 10")
+    audits(app)
+    audits(mid)
+    audits(leaf)
+    fs.write("{leaf}/src/leaf.bl", "{binding("leafc")}pub fn up(a: Int) -> Int \{ raw_leafc(a) \}\n").unwrap()
+    fs.write("{mid}/src/mid.bl", "import acme.leaf\n\n{binding("half")}pub fn up(a: Int) -> Int \{ raw_half(leaf.up(a)) \}\n").unwrap()
+    fs.write("{app}/src/main.bl", "import acme.mid\n\n{binding("own")}fn total() -> Int \{ raw_own(mid.up(1)) \}\n\nfn main() \{\n    io.println(\"\{total()}\")\n}\n\ntest \"total\" \{\n    assert_eq(total(), 1111)\n}\n").unwrap()
+    root
+}
+
+// The dirs a command runs in, each with the spelling of the entry file from there.
+fn places(root: Str) -> List[(Str, Str)] {
+    [
+        ("{root}/app", "src/main.bl"),
+        ("{root}/app/src", "main.bl"),
+        ("{root}", "app/src/main.bl"),
+        ("{root}/libs", "../app/src/main.bl"),
+        ("{root}/elsewhere", "{root}/app/src/main.bl")
+    ]
+}
+
+fn lock_text(root: Str) -> Str ! Process.Spawn {
+    sh("grep -v '^generated' {root}/app/blink.lock").out
+}
+
+test "check, build, run and test give one result from each directory with no lock yet" {
+    let root = fixture()
+    let mut failures: List[Str] = []
+    for place in places(root) {
+        let (dir, entry) = place
+        let _ = sh("rm -f {root}/app/blink.lock")
+        let check = blink(root, dir, "check {entry}")
+        if !check.success() { failures.push("check in {dir}: {check.out}") }
+        let build = blink(root, dir, "build {entry} -o {root}/out")
+        if !build.success() {
+            failures.push("build in {dir}: {build.out}")
+        } else if sh("{root}/out").out != "1111\n" {
+            failures.push("binary built in {dir}: {sh("{root}/out").out}")
+        }
+        let run = blink(root, dir, "run {entry}")
+        if !run.success() || !run.out.contains("1111") { failures.push("run in {dir}: {run.out}") }
+        let tested = blink(root, dir, "test {entry}")
+        if !tested.success() { failures.push("test in {dir}: {tested.out}") }
+    }
+    let _ = sh("rm -rf {root}")
+    assert_eq(failures.join("\n"), "")
+}
+
+// The library call, so that this proves the lib/pkg of this tree and not that of the CLI.
+test "the lock spells each path from the package, however the package dir is spelled" {
+    let root = fixture()
+    let other = "{root}/other"
+    pkg(other, "acme/other", "")
+    fs.write("{root}/app/blink.toml", "[package]\nname = \"acme/app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\"acme/mid\" = \{ path = \"../libs/mid\" \}\n\"acme/other\" = \{ path = \"{other}\" \}\n").unwrap()
+    let rc = resolve_and_lock("{root}/app", "0.0.0")
+    let lock = lock_text(root)
+    let _ = sh("rm -rf {root}")
+    assert_eq(rc, 0)
+    assert(lock.contains("\"path:./../libs/mid\""), "got: {lock}")
+    assert(lock.contains("\"path:./../libs/mid/../../deps/leaf\""), "got: {lock}")
+    assert(lock.contains("\"path:{other}\""), "got: {lock}")
+}
+
+test "a lock written in the package root is read from the lock's directory" {
+    let root = fixture()
+    let first = blink(root, "{root}/app", "check src/main.bl")
+    let before = lock_text(root)
+    let mut failures: List[Str] = []
+    for place in places(root) {
+        let (dir, entry) = place
+        let r = blink(root, dir, "run {entry}")
+        if !r.success() || !r.out.contains("1111") { failures.push("run in {dir}: {r.out}") }
+    }
+    let after = lock_text(root)
+    let _ = sh("rm -rf {root}")
+    assert(first.success(), "got: {first.out}")
+    assert_eq(failures.join("\n"), "")
+    assert_eq(after, before)
+}
+
+test "audit and doc read a dependency from each directory" {
+    let root = fixture()
+    let first = blink(root, "{root}/app", "check src/main.bl")
+    let home_audit = blink(root, "{root}/app", "audit --ffi src/main.bl")
+    let mut failures: List[Str] = []
+    for place in places(root) {
+        let (dir, entry) = place
+        let audit = blink(root, dir, "audit --ffi {entry}")
+        if audit.success() != home_audit.success() { failures.push("audit in {dir}: {audit.out}") }
+        let doc = blink(root, dir, "doc {entry}")
+        if !doc.success() { failures.push("doc in {dir}: {doc.out}") }
+    }
+    let _ = sh("rm -rf {root}")
+    assert(first.success(), "got: {first.out}")
+    assert_eq(failures.join("\n"), "")
+}
+
+test "a manifest entry is checked from each directory" {
+    let root = fixture()
+    fs.write("{root}/app/blink.toml", "[package]\nname = \"acme/app\"\nversion = \"0.1.0\"\n\n[native-dependencies]\nlibfoo = \{ type = \"system\" \}\n").unwrap()
+    fs.write("{root}/app/src/main.bl", "fn main() \{\}\n").unwrap()
+    let mut outputs: List[Str] = []
+    for place in places(root) {
+        let (dir, entry) = place
+        let r = blink(root, dir, "check {entry}")
+        outputs.push("{r.success()} {r.out.contains("NativeDepKeyLibPrefix")} {if r.out.contains("NativeDepKeyLibPrefix") { "" } else { "{dir}: {r.out}" }}")
+    }
+    let _ = sh("rm -rf {root}")
+    for out in outputs {
+        assert_eq(out, "false true ")
+    }
+}
+
+// A command on a file of another package leaves that package's tree as it was, unless the
+// package needs a lock.
+test "a check from outside a package with no dependencies writes no lock into it" {
+    let root = fixture()
+    let plain = "{root}/plain"
+    pkg(plain, "acme/plain", "")
+    fs.write("{plain}/src/main.bl", "fn main() \{\}\n").unwrap()
+    let r = blink(root, "{root}/elsewhere", "check {plain}/src/main.bl")
+    let wrote = sh("test -e {plain}/blink.lock").success()
+    let _ = sh("rm -rf {root}")
+    assert(r.success(), "got: {r.out}")
+    assert(!wrote)
+}

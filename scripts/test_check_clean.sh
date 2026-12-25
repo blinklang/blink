@@ -15,8 +15,7 @@ script="$(pwd)/scripts/check_clean.sh"
 # A program's first line is
 # `// check=<rc> build=<rc> binary=<0|1|2> need=<path> hang=<0|1> say=<text>`.
 # It keeps what real blink does with the row's setup: `need` is a path that the
-# build resolves against its cwd, and an absolute entry path makes the verdict
-# depend on where the checkout lives. A setting that the row must set or clear
+# build resolves against the package of the entry, whatever the cwd. A setting that the row must set or clear
 # stops the fake with an ICE, so each row below also proves the setup.
 cat > "$WORK/blink" <<'FAKE'
 #!/bin/bash
@@ -29,7 +28,9 @@ for v in BLINK_ROOT BLINK_COMPILER_ARCHIVE BLINK_PER_MODULE BLINK_ONLY_MODULE; d
 done
 [ "${BLINK_JOBS:-}" = 1 ] || bad="BLINK_JOBS is ${BLINK_JOBS:-unset}"
 [ -n "${GC_MARKERS:-}" ] || bad="GC_MARKERS is unset"
-case "$1" in /*) bad="absolute entry path" ;; esac
+# The row judges from outside the package, so that each program also proves that the
+# cwd is not an input (§6.7.2).
+case "$1" in ../*) ;; *) bad="the entry $1 is not reached from a foreign dir" ;; esac
 if [ -n "$bad" ]; then
     echo "internal compiler error[FakeSetup]: $bad" >&2
     exit 101
@@ -46,7 +47,9 @@ if [ "$(get hang)" = 1 ]; then
     exec sleep 30
 fi
 need=$(get need)
-if [ -n "$need" ] && [ ! -e "$need" ]; then
+pkg=$(dirname "$1")
+[ "${pkg##*/}" = src ] && pkg=$(dirname "$pkg")
+if [ -n "$need" ] && [ ! -e "$pkg/$need" ]; then
     echo "error[NativeDependencyBuildFailed]: $need: No such file or directory" >&2
     exit 1
 fi
@@ -156,7 +159,7 @@ reset; mkdir -p "$T/tests/check_clean/ven/src" "$T/tests/check_clean/ven/vendor"
 printf '// check=0 build=0 binary=1 need=vendor/z.c\nfn main() { }\n' > "$T/tests/check_clean/ven/src/main.bl"
 : > "$T/tests/check_clean/ven/vendor/z.c"
 printf '[native-dependencies]\n' > "$T/tests/check_clean/ven/blink.toml"
-expect 0 "a package builds from its own root, so a vendored path resolves" "check-clean: ok (2 judged: 2 built"
+expect 0 "a package builds from a foreign dir, with its vendored source copied" "check-clean: ok (2 judged: 2 built"
 
 reset; prog ffiword check=0 build=1 binary=0 "say=error[LinkFailed]: x"
 printf '// no @ffi here\n' >> "$T/tests/check_clean/ffiword.bl"
