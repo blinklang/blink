@@ -1,0 +1,154 @@
+// A scope that spawns for the life of a program (a server that spawns a task for each
+// connection) must not keep a record of each task that ended. The scope still joins each
+// task that runs, and a program that holds a handle can still await it.
+
+import compile_test_helpers
+
+// Each memory row runs in a program of its own: a heap that an earlier row grew and freed would
+// hide the growth of a later row. The program prints the growth of its RSS between a warm-up
+// point and the end. 20000 spawns warm the allocator and the pool; the 120000 after them add
+// about 30 MB while the scope keeps each handle, and about nothing once it lets go. The bar is
+// 12 MB, which holds the noise of the allocator (a few MB) and fails by a wide margin without the fix.
+let BAR_KB = 12000
+
+fn memory_program(spawn_line: Str) -> List[Str] {
+    [
+        #"fn rss_kb() -> Int ! FS.Read {"#,
+        #"    let text = match fs.read("/proc/self/status") { Ok(t) => t  Err(_) => "" }"#,
+        #"    for line in text.split("\n") {"#,
+        #"        if line.starts_with("VmRSS:") {"#,
+        #"            let digits = line.substring(6, line.len()).trim().split(" ").get(0) ?? "0""#,
+        #"            return match digits.parse_int() { Ok(n) => n  Err(_) => 0 }"#,
+        #"        }"#,
+        #"    }"#,
+        #"    0"#,
+        #"}"#,
+        #"fn main() {"#,
+        #"    let mut base = 0"#,
+        #"    async.scope {"#,
+        #"        let mut i = 0"#,
+        #"        while i < 140000 {"#,
+        spawn_line,
+        #"            i = i + 1"#,
+        #"            if i == 20000 { base = rss_kb() }"#,
+        #"            if i % 256 == 0 { time.sleep(Duration.ms(1)) }"#,
+        #"        }"#,
+        #"    }"#,
+        #"    io.println("grown {rss_kb() - base}")"#,
+        #"}"#,
+        #""#,
+    ]
+}
+
+fn grown_kb(tag: Str, spawn_line: Str) -> Int ! Process.Spawn, FS, Env.Read {
+    let scratch = "{compile_test_helpers.scratch_root()}/_test_scope_lets_go_{env.pid()}_{tag}"
+    process.run("sh", ["-c", "rm -rf {scratch} && mkdir -p {scratch}"]).unwrap()
+    let fixture = "{scratch}/scope_lets_go_{tag}_{env.pid()}.bl"
+    fs.write(fixture, memory_program(spawn_line).join("\n")).unwrap()
+    let r = process.run("sh", ["-c", "build/blink run {fixture} 2>&1"]).unwrap()
+    process.run("sh", ["-c", "rm -rf {scratch}"]).unwrap()
+    for line in r.out.split("\n") {
+        if line.starts_with("grown ") {
+            return match line.substring(6, line.len()).trim().parse_int() {
+                Ok(n) => n
+                Err(_) => 0 - 1
+            }
+        }
+    }
+    assert(false, "the program printed no growth: {r.out}")
+    -1
+}
+
+test "a scope that spawns and awaits many tasks does not grow" {
+    if !compile_test_helpers.path_exists("/proc/self/status") { skip("this system has no /proc/self/status") }
+    let grown = grown_kb("awaited", #"            let h = async.spawn(fn() -> Int { 1 })  let _ = h.await"#)
+    assert(grown >= 0, "the program printed no usable growth")
+    assert(grown < BAR_KB, "RSS grew {grown} kB over 120000 tasks")
+}
+
+test "a scope that spawns tasks nobody awaits does not grow" {
+    if !compile_test_helpers.path_exists("/proc/self/status") { skip("this system has no /proc/self/status") }
+    let grown = grown_kb("unawaited", #"            let _ = async.spawn(fn() -> Int { 1 })"#)
+    assert(grown >= 0, "the program printed no usable growth")
+    assert(grown < BAR_KB, "RSS grew {grown} kB over 120000 tasks")
+}
+
+test "a task that runs through more than 1000 short tasks is joined at the scope exit" {
+    let gate = channel.new[Int](buffer: 1)
+    let out = channel.new[Int](buffer: 1)
+    async.scope {
+        let _ = async.spawn(fn() {
+            let v = gate.recv() ?? 0
+            time.sleep(Duration.ms(20))
+            out.send(v + 1)
+        })
+        let mut i = 0
+        while i < 5000 {
+            let h = async.spawn(fn() -> Int { 1 })
+            let _ = h.await
+            i = i + 1
+        }
+        gate.send(41)
+    }
+    let got = out.recv_timeout(Duration.ms(0))
+    let seen = match got {
+        Value(v) => v
+        _ => -1
+    }
+    assert_eq(seen, 42)
+}
+
+test "a handle the program keeps is awaited after the scope let go of finished tasks" {
+    let mut kept: List[Handle[Int]] = []
+    let mut total = 0
+    async.scope {
+        let mut i = 0
+        while i < 3000 {
+            let h = async.spawn(fn() -> Int { 7 })
+            if i % 500 == 0 { kept.push(h) } else { total = total + h.await }
+            i = i + 1
+        }
+        for h in kept { total = total + h.await }
+    }
+    assert_eq(total, 3000 * 7)
+}
+
+test "a handle kept in a variable gives its result after more than 1000 later tasks" {
+    async.scope {
+        let first = async.spawn(fn() -> Int { 99 })
+        let mut i = 0
+        while i < 3000 {
+            let h = async.spawn(fn() -> Int { 1 })
+            let _ = h.await
+            i = i + 1
+        }
+        assert_eq(first.await, 99)
+    }
+}
+
+test "a panic in one of many tasks after the sweeps stops the scope and reaches its frame" {
+    assert_panics(matching: "late failure") {
+        async.scope {
+            let mut i = 0
+            while i < 3000 {
+                let h = async.spawn(fn() -> Int { 1 })
+                let _ = h.await
+                i = i + 1
+            }
+            let _ = async.spawn(fn() -> Int { panic("late failure") })
+        }
+    }
+}
+
+test "a panic that comes before the sweeps still reaches the frame after them" {
+    assert_panics(matching: "early failure") {
+        async.scope {
+            let _ = async.spawn(fn() -> Int { panic("early failure") })
+            let mut i = 0
+            while i < 3000 {
+                let _ = async.spawn(fn() -> Int { 1 })
+                i = i + 1
+            }
+        }
+    }
+}

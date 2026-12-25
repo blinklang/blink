@@ -237,6 +237,8 @@ typedef struct blink_scope {
     pthread_mutex_t mu;
     size_t mark;
     blink_list* tasks;
+    /* The length of `tasks` at which the next adopt drops the handles of tasks that ended. */
+    int64_t next_sweep;
     void* outcome;
     int outcome_kind;
     int saved_armed;
@@ -1076,7 +1078,7 @@ BLINK_RT_FN void blink_handle_set_result(blink_handle* h, void* result);
 BLINK_RT_FN void blink_handle_set_result(blink_handle* h, void* result) {
     pthread_mutex_lock(&h->mutex);
     h->result = result;
-    h->status = BLINK_HANDLE_DONE;
+    __atomic_store_n(&h->status, BLINK_HANDLE_DONE, __ATOMIC_RELEASE);
     blink_waitq_wake_all(&h->waiters);
     pthread_cond_broadcast(&h->cond);
     pthread_mutex_unlock(&h->mutex);
@@ -1093,7 +1095,7 @@ BLINK_RT_FN void blink_handle_set_panic(blink_handle* h, const char* msg) {
     memcpy(copy, msg ? msg : "", n);
     pthread_mutex_lock(&h->mutex);
     h->panic = copy;
-    h->status = BLINK_HANDLE_PANICKED;
+    __atomic_store_n(&h->status, BLINK_HANDLE_PANICKED, __ATOMIC_RELEASE);
     blink_waitq_wake_all(&h->waiters);
     pthread_cond_broadcast(&h->cond);
     pthread_mutex_unlock(&h->mutex);
@@ -1104,7 +1106,7 @@ BLINK_RT_FN void blink_handle_set_stopped(blink_handle* h, const char* cause);
 BLINK_RT_FN void blink_handle_set_stopped(blink_handle* h, const char* cause) {
     pthread_mutex_lock(&h->mutex);
     h->panic = cause;
-    h->status = BLINK_HANDLE_STOPPED;
+    __atomic_store_n(&h->status, BLINK_HANDLE_STOPPED, __ATOMIC_RELEASE);
     blink_waitq_wake_all(&h->waiters);
     pthread_cond_broadcast(&h->cond);
     pthread_mutex_unlock(&h->mutex);
@@ -1702,7 +1704,7 @@ static void blink_scope_join_all(blink_list* l) {
         blink_handle* h = i < blink_list_len(l) ? (blink_handle*)blink_list_get(l, i) : NULL;
         pthread_mutex_unlock(&s->mu);
         if (!h) break;
-        if (h->status == BLINK_HANDLE_RUNNING) {
+        if (__atomic_load_n(&h->status, __ATOMIC_ACQUIRE) == BLINK_HANDLE_RUNNING) {
             blink_handle_join_op(h, "scope exit", s->file, s->line, s->col);
         }
     }
@@ -1722,9 +1724,30 @@ BLINK_RT_FN void blink_async_spawn_check(blink_list* l, const char* file, int64_
         file, (long long)line, (long long)col, s->file, (long long)s->line, (long long)s->col, why));
 }
 
+#define BLINK_SCOPE_SWEEP_MIN 64
+
+/* Drops the handles of tasks that ended, so a scope that spawns for the life of a program does
+   not keep one for each. A panic or a stop is on the scope before the handle changes, and the
+   exit joins only handles that still run. The program may keep a handle and await it later: the handle is its own memory. The freed slots
+   are cleared because the collector reads the whole list storage. The next sweep runs at twice
+   the length that stays, so a spawn costs constant time. Element 0 is the scope: it stays. */
+static void blink_scope_sweep_locked(blink_scope* s, blink_list* l) {
+    int64_t keep = 1;
+    for (int64_t i = 1; i < l->len; i++) {
+        blink_handle* h = (blink_handle*)l->items[i];
+        if (__atomic_load_n(&h->status, __ATOMIC_ACQUIRE) == BLINK_HANDLE_RUNNING) l->items[keep++] = h;
+    }
+    for (int64_t i = keep; i < l->len; i++) l->items[i] = NULL;
+    l->len = keep;
+    int64_t next = 2 * keep;
+    s->next_sweep = next > BLINK_SCOPE_SWEEP_MIN ? next : BLINK_SCOPE_SWEEP_MIN;
+}
+
 BLINK_RT_FN void blink_async_scope_adopt(blink_list* l, blink_handle* h) {
     blink_scope* s = (blink_scope*)blink_list_get(l, 0);
     pthread_mutex_lock(&s->mu);
+    if (s->next_sweep == 0) s->next_sweep = BLINK_SCOPE_SWEEP_MIN;
+    if (l->len >= s->next_sweep) blink_scope_sweep_locked(s, l);
     blink_list_push(l, h);
     pthread_mutex_unlock(&s->mu);
 }
