@@ -340,6 +340,52 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **A handler that answers `Process` has `Process.Trap` in its row (section 4.4.8).** A type that names each effect of such a handler, such as `Handler[Process ! (Process.Signal, Process.Spawn)]`, needs `Process.Trap` too, if the handler leaves `trap` to the enclosing one.
 
+- **A call through a closure param with no written type no longer hides an effect (section 4.15.1).** A function with no `! IO` could run an effect through such a param when something other than the result of the call fixed the return type of the closure. It is now `E0500 UndeclaredEffect`. Declare the effect on the function.
+
+  Before, this passed the check and printed `h`:
+
+  ```blink fragment
+  fn run() -> Int {
+      let f = fn(k) -> Int { k(1) }
+      f(fn(x: Int) { io.println("h")
+          x })
+  }
+  ```
+
+  After:
+
+  ```blink fragment
+  fn run() -> Int ! IO.Print {
+      let f = fn(k) -> Int { k(1) }
+      f(fn(x: Int) { io.println("h")
+          x })
+  }
+  ```
+
+- **A closure param with no written type takes the return type of the function that it gets (section 3.4).** Two groups of programs passed the check only because the param had no type, and are now a `TypeError`. Write the type that the other closure asks for.
+
+  A `-> Never` function, or a closure in a `let`, keeps its own return type. Before, this passed the check:
+
+  ```blink fragment
+  fn fail(y: Int) -> Never { panic("p{y}") }
+
+  fn run() -> Int {
+      let f = fn(k) -> Int { k(fail) }
+      f(fn(_g: fn(Int) -> Int) { 3 })
+  }
+  ```
+
+  After, with a closure that has the return type:
+
+  ```blink fragment
+  fn run() -> Int {
+      let f = fn(k) -> Int { k(fn(y: Int) -> Int { panic("p{y}") }) }
+      f(fn(_g: fn(Int) -> Int) { 3 })
+  }
+  ```
+
+  A tuple with an element that never completes has the type `Never` at that element. Before, `k((1, panic("x")))` passed the check when `k` got `fn(x: (Int, Str)) { 3 }`. After, stop outside the tuple: `let s: Str = panic("x")`, then `k((1, s))`.
+
 ## Fixes (unreleased)
 
 - **An argument that never completes does not type a parameter that is still open (section 3.2).** With `let id = fn(x) { x }`, a first call `id(panic("x"))` made `x` a `Never`, and `id(3)` after it passed the check and crashed. Now a later call gives the type. A `let` in an inner block that holds the result of the first call, as `if go { let s = id(panic("x")) }`, still needs a written type (`E0301`). An argument of type `Never` also fits a parameter that is open in part: `second(xs, panic("x"))` with `let mut xs = []` was `TypeError` (`expects List[?], got Never`).
@@ -353,6 +399,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 - **`<<` and `~` on an 8-bit or a 16-bit integer drop the bits above its width (section 3.2).** With `y: U8 = 122`, `(y << 4) == 160` and `~y == 133` were false, `(y << 4).to_int()` was 1952, and `"{~y}"` printed 18446744073709551493. The value was right only after a store, such as a `let` or a call argument. Now it is right in each position: a comparison, a conversion, a string hole, an operand and a constant.
 
 - **`wrapping_mul` on a U16 has no undefined behavior in C (section 3.2).** `w.wrapping_mul(w)` with `w: U16 = 65535` multiplied in C's signed `int`, which cannot hold the product. The printed result was right, but C did not promise it. The wrapping methods of the 8-bit and 16-bit types now compute in 32 unsigned bits.
+
+- **A closure param with no written type gets its type from its uses, wherever the closure is stored (section 3.4).** `let f = fn(k) { if true { k(true) } else { 0 } }` and then `f(fn(x) { if x { 4 } else { 5 } })` stopped the compiler with an internal error, and so did `[fn(x) { x + 1 }]`. Both work now. A closure that does not take the argument of the call `k(true)` is a `TypeError`, and `f` has the effects of the closure that it gets.
 
 - **The order of the arguments does not change whether a closure gets its type (section 3.3).** With `fn two[U](g: fn(U) -> Int, f: fn() -> U) -> Int`, the call `two(fn(s) { s.len() }, fn() { "abc" })` was `CannotInferType`, or stopped the compiler with an internal error, because the closure that gives `U` its type is second. It now works, as it did with the two parameters in the other order. This is also true of a closure in a list, a tuple, `Some(..)`, `Ok(..)` or a variant.
 

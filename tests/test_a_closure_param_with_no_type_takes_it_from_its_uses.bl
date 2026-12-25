@@ -1,0 +1,303 @@
+// A closure param with no written type is one open slot, wherever the closure is stored
+// (sections/03_types.md 3.4: a later use settles an open type). A call is a use of its callee:
+// it settles an open callee as a function that takes those arguments.
+
+import std.process.{ProcessResult}
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn refusal_of(src: Str) -> Str ! FS.Write, Process.Spawn {
+    let dir = sh("mktemp -d /tmp/blink_closure_param.XXXXXX").out.trim()
+    fs.write("{dir}/main.bl", src).unwrap()
+    let r = sh("B=$(pwd)/build/blink; cd {dir} && timeout 120 $B check main.bl < /dev/null 2>&1")
+    let _ = sh("rm -rf {dir}")
+    r.out
+}
+
+fn expect_refused(src: Str, want: Str) ! FS.Write, IO, Process.Spawn {
+    let out = refusal_of(src)
+    if !out.contains(want) || out.contains("internal compiler error") { io.eprintln(out) }
+    assert(out.contains(want))
+    assert(!out.contains("internal compiler error"))
+}
+
+fn apply_to[T](f: fn(fn() -> T) -> T, x: fn() -> T) -> T { f(x) }
+
+fn first_of[T](ch: Channel[T]) -> T? ! Async {
+    ch.recv()
+}
+
+test "a closure that calls its param takes the type of the closure passed to it" {
+    let k = fn(g) { g() }
+    assert_eq(k(fn() { 2 }), 2)
+}
+
+test "a closure that calls its param goes to a generic function" {
+    let k = fn(g) { g() }
+    assert_eq(apply_to(k, fn() { 2 }), 2)
+}
+
+test "the argument of the call gives the passed closure its param type" {
+    let f = fn(k) { if true { k(true) } else { 0 } }
+    assert_eq(f(fn(x) { if x { 4 } else { 5 } }), 4)
+}
+
+test "an argument that is itself a param reaches the passed closure" {
+    let f = fn(b, k) { if true { k(b) } else { 0 } }
+    assert_eq(f(1, fn(x) { x + 4 }), 5)
+}
+
+test "an annotated let in the passed closure settles its param" {
+    let f = fn(b, k) { if true { k(b) } else { 0 } }
+    assert_eq(f(true, fn(x) { let d: Bool = x
+        if d { 4 } else { 5 } }), 4)
+}
+
+test "a closure calls its param more than once" {
+    let f = fn(k) { k(1) + k(2) }
+    assert_eq(f(fn(x) { x + 4 }), 11)
+}
+
+test "a list of closures with no written param type gives each its type" {
+    let fs = [fn(x) { x + 1 }, fn(x) { x * 2 }]
+    let f = fs.get(0).unwrap()
+    let g = fs.get(1).unwrap()
+    assert_eq(f(3), 4)
+    assert_eq(g(3), 6)
+}
+
+test "a call of an element of an empty list settles the list" {
+    let mut fs = []
+    let r = if fs.len() > 0 { fs.get(0).unwrap()(1) } else { 5 }
+    fs.push(fn(x) { x + 1 })
+    assert_eq(r, 5)
+    assert_eq(fs.get(0).unwrap()(3), 4)
+}
+
+test "guard: a spawned closure whose tail calls a generic function on a channel" {
+    let ch = channel.new[Int](buffer: 1)
+    ch.send(7)
+    async.scope {
+        let h = async.spawn(fn() { first_of(ch) })
+        assert_eq(h.await.unwrap(), 7)
+    }
+}
+
+test "a passed closure that does not take the argument of the call is refused" {
+    expect_refused("fn main() \{\n    let f = fn(k) \{ k(true) }\n    let n: Int = f(fn(x: Int) \{ x + 4 })\n    let _ = n\n}\n", "Bool")
+    expect_refused("fn main() \{\n    let f = fn(k) \{ k(true) }\n    let n: Int = f(fn(x) \{ x + 4 })\n    let _ = n\n}\n", "got Bool")
+}
+
+test "a label at a call of an open param is refused" {
+    expect_refused("fn main() \{\n    let f = fn(k) \{ k(x: 1) }\n    let n: Int = f(fn(x) \{ x + 4 })\n    let _ = n\n}\n", "InvalidKeywordArg")
+}
+
+test "a param that nothing types is reported and is not an internal error" {
+    expect_refused("fn main() \{\n    let fs = [fn(x) \{ 4 }]\n    let _ = fs.len()\n}\n", "CannotInferType")
+    expect_refused("fn main() \{\n    let f = fn(x) \{ 4 }\n    let _ = f\n}\n", "CannotInferType")
+    expect_refused("fn main() \{\n    let f = fn(k) \{ k(1) }\n    let _ = f\n}\n", "CannotInferType")
+}
+
+test "a call of a param has the effects of the closure passed to it" {
+    expect_refused(#"fn take(g: fn() -> Int) -> Int { g() }
+fn main() {
+    let f = fn(k) { k() }
+    let n = take(fn() { f(fn() { io.println("x")
+        1 }) })
+    let _ = n
+}
+"#, "EffectMismatchInFnType")
+}
+
+fn run_of(row: Str, body: Str) -> Str {
+    "fn run() -> Int{row} \{\n{body}\n}\nfn main() \{ io.println(\"\{run()}\") }\n"
+}
+
+fn errors_in(out: Str) -> Int { out.split("error[").len() - 1 }
+
+// Each way that the result of `k(1)` can give the outer closure its return type.
+fn forms_of_a_param_call() -> List[Str] {
+    [
+        "let f = fn(k) \{ k(1) }",
+        "let f = fn(k) \{ k(1) + 1 }",
+        "let f = fn(k) \{ 1 + k(1) }",
+        "let f = fn(k) \{ let r = k(1)\n        r }",
+        "let f = fn(k) \{ let r: Int = k(1)\n        r }",
+        "let f = fn(k) -> Int \{ k(1) }",
+        "let f = fn(k) \{ if true \{ k(1) } else \{ 0 } }",
+        "let f = fn(k) \{ if k(1) > 0 \{ 1 } else \{ 2 } }",
+        "let f = fn(k) \{ k(1)\n        7 }",
+        "let f = fn(k) \{ [k(1)].len() }",
+        "let f = fn(k) \{ let h = k\n        h(1) }",
+        "let g = fn(k) \{ k(1) + 1 }\n    let f = g",
+        "let g = fn(k, n: Int) \{ k(n) }\n    let f = fn(j) \{ g(j, 2) }",
+        "let g = fn(k) \{ k(1) }\n    let a = fn(h, j) \{ h(j) }\n    let f = fn(j) \{ a(g, j) }"
+    ]
+}
+
+fn pure_arg() -> Str { "fn(x: Int) \{ x }" }
+
+fn io_arg() -> Str { "fn(x: Int) \{ io.println(\"h\")\n        x }" }
+
+fn expect_undeclared(body: Str, errors: Int) ! FS.Write, IO, Process.Spawn {
+    let out = refusal_of(run_of("", body))
+    let good = out.contains("error[UndeclaredEffect]") && errors_in(out) == errors
+    if !good { io.eprintln("{body}\n{out}") }
+    assert(good)
+}
+
+fn expect_accepted(src: Str) ! FS.Write, IO, Process.Spawn {
+    let out = refusal_of(src)
+    let good = out.contains("ok:") && errors_in(out) == 0
+    if !good { io.eprintln("{src}\n{out}") }
+    assert(good)
+}
+
+test "a param call of a pure closure charges nothing" {
+    for form in forms_of_a_param_call() { expect_accepted(run_of("", "    {form}\n    f({pure_arg()})")) }
+}
+
+test "a param call charges the effects of its closure, however its result is used" {
+    for form in forms_of_a_param_call() { expect_undeclared("    {form}\n    f({io_arg()})", 1) }
+}
+
+test "a pure closure after one with an effect does not hide the effect" {
+    for form in forms_of_a_param_call() {
+        expect_undeclared("    {form}\n    let a = f({io_arg()})\n    a + f({pure_arg()})", 2)
+        expect_accepted(run_of(" ! IO", "    {form}\n    let a = f({io_arg()})\n    a + f({pure_arg()})"))
+    }
+}
+
+test "a closure with an effect after a pure one is one error" {
+    for form in forms_of_a_param_call() {
+        let out = refusal_of(run_of("", "    {form}\n    let a = f({pure_arg()})\n    a + f({io_arg()})"))
+        let good = errors_in(out) == 1 && !out.contains("internal compiler error")
+        if !good { io.eprintln("{form}\n{out}") }
+        assert(good)
+    }
+}
+
+test "an argument that is one of two closures charges the effects of both" {
+    let ends = ["if c \{ p } else \{ q }", "if c \{ q } else \{ p }"]
+    for end in ends {
+        for form in forms_of_a_param_call() {
+            expect_undeclared("    let c = true\n    {form}\n    let p = {pure_arg()}\n    let q = {io_arg()}\n    f({end})", 1)
+        }
+    }
+}
+
+test "an argument that never completes leaves the param open" {
+    let f = fn(k, b: Bool) { if b { k(panic("x")) } else { 0 } }
+    assert_eq(f(fn(x: Int) { x }, false), 0)
+    let g = fn(k, b: Bool) { if b { k(panic("x")) } else { k(4) } }
+    assert_eq(g(fn(x: Int) { x + 1 }, false), 5)
+    let h = fn(k, b: Bool) { if b { k(4) } else { k(panic("x")) } }
+    assert_eq(h(fn(x: Int) { x + 1 }, true), 5)
+}
+
+test "a closure that never completes leaves the result of the param call open" {
+    let f = fn(k, b: Bool) { if b { k(1) }
+        5 }
+    assert_eq(f(fn(x: Int) { panic("p{x}") }, false), 5)
+    assert_eq(f(fn(x: Int) { x }, true), 5)
+    let g = fn(k, b: Bool) { if b { k(1) }
+        5 }
+    assert_eq(g(fn(x: Int) { x }, true), 5)
+    assert_eq(g(fn(x: Int) { panic("p{x}") }, false), 5)
+}
+
+test "a param call that only a closure that never completes fills" {
+    let f = fn(k, b: Bool) { if b { k(1) }
+        5 }
+    assert_eq(f(fn(x: Int) { panic("p{x}") }, false), 5)
+    let g = fn(k, b: Bool) { if b { let r = k(1)
+            r }
+        5 }
+    assert_eq(g(fn(x: Int) { panic("p{x}") }, false), 5)
+}
+
+test "a dropped result of a param call that only a closure that never completes gives" {
+    expect_accepted("fn main() \{\n    let f = fn(k) \{ k(1)\n        5 }\n    io.println(\"\{f(fn(x: Int) \{ panic(\"p\") })}\")\n}\n")
+    expect_accepted("fn main() \{\n    let f = fn(k) \{ k(1) }\n    f(fn(x: Int) \{ panic(\"p\") })\n}\n")
+    expect_refused("fn main() \{\n    let f = fn(k) \{ k(1)\n        5 }\n    let _ = f\n}\n", "CannotInferType")
+}
+
+// A closure that never completes, given to a param with no type, returns what the param's uses say.
+test "the result of a closure that never completes is open at a param with no type" {
+    let run = fn(k) -> Int { k(1, fn(e: Str) { panic(e) }) }
+    assert_eq(run(fn(n: Int, bad: fn(Str) -> Int) { if n > 0 { n } else { bad("neg") } }), 1)
+    let as_unit = fn(k) -> Int { k(fn(y: Int) { panic("p{y}") }) }
+    assert_eq(as_unit(fn(_g: fn(Int) -> ()) { 3 }), 3)
+    let unused = fn(k) -> Int { k(fn(y: Int) { panic("p{y}") }) }
+    assert_eq(unused(fn(_g) { 3 }), 3)
+    let returned = fn(k) -> Int { k(fn(y: Int) { return panic("p{y}") }) }
+    assert_eq(returned(fn(_g: fn(Int) -> Int) { 3 }), 3)
+}
+
+test "a closure that never completes takes the result of another one in both orders" {
+    let first = fn(k, b: Bool) -> Int { if b { k(fn(y: Int) { panic("p{y}") }) } else { k(fn(y: Int) { y }) } }
+    assert_eq(first(fn(g: fn(Int) -> Int) { g(4) }, false), 4)
+    let second = fn(k, b: Bool) -> Int { if b { k(fn(y: Int) { y }) } else { k(fn(y: Int) { panic("p{y}") }) } }
+    assert_eq(second(fn(g: fn(Int) -> Int) { g(4) }, true), 4)
+    let both = fn(k, b: Bool) -> Int { if b { k(fn(y: Int) { panic("p{y}") }) } else { k(fn(y: Int) { panic("q{y}") }) } }
+    assert_eq(both(fn(_g: fn(Int) -> Int) { 3 }, true), 3)
+}
+
+test "a closure that never completes fits a passed closure whose param has no type, in both orders" {
+    let first = fn(k, b: Bool) -> Int { if b { k(fn(y: Int) { panic("p{y}") }) } else { k(fn(y: Int) { y }) } }
+    assert_eq(first(fn(g) { g(4) + 1 }, false), 5)
+    let second = fn(k, b: Bool) -> Int { if b { k(fn(y: Int) { y }) } else { k(fn(y: Int) { panic("p{y}") }) } }
+    assert_eq(second(fn(g) { g(4) + 1 }, true), 5)
+}
+
+test "a closure that never completes stays open inside the value that holds it" {
+    let branch = fn(k, b: Bool) -> Int { k(if b { fn(y: Int) { panic("p{y}") } } else { fn(y: Int) { panic("q{y}") } }) }
+    assert_eq(branch(fn(_g: fn(Int) -> Int) { 3 }, true), 3)
+    let listed = fn(k) -> Int { k([fn(y: Int) { panic("p{y}") }]) }
+    assert_eq(listed(fn(gs: List[fn(Int) -> Int]) { gs.len() }), 1)
+    let pair = fn(k) -> Int { k((1, fn(y: Int) { panic("p{y}") })) }
+    assert_eq(pair(fn(p: (Int, fn(Int) -> Int)) { p.0 }), 1)
+    let some = fn(k) -> Int { k(Some(fn(y: Int) { panic("p{y}") })) }
+    assert_eq(some(fn(o: Option[fn(Int) -> Int]) { if o.is_some() { 3 } else { 4 } }), 3)
+}
+
+test "a closure that never completes charges its effects at a param with no type" {
+    let stops = "fn(y: Int) \{ io.println(\"h\")\n        panic(\"p\") }"
+    let calls = ["fn(g: fn(Int) -> Int) \{ g(4) }", "fn(g) \{ g(4) + 1 }", "fn(g) \{ g(4) }"]
+    for call in calls {
+        let body = "    let f = fn(k) -> Int \{ k({stops}) }\n    f({call})"
+        let out = refusal_of(run_of("", body))
+        let good = errors_in(out) == 1 && (out.contains("UndeclaredEffect") || out.contains("EffectMismatchInFnType"))
+        if !good { io.eprintln("{body}\n{out}") }
+        assert(good)
+    }
+}
+
+test "a method on a result that only closures that never complete give is refused" {
+    expect_refused("fn main() \{\n    let f = fn(k) -> Int \{ k(fn(y: Int) \{ panic(\"a\") }) }\n    let _ = f(fn(g) \{ let s = g(1)\n        s.foo()\n        3 })\n}\n", "UnresolvedMethod")
+    expect_refused("fn main() \{\n    let f = fn(k) -> Int \{ k(fn(y: Int) \{ panic(\"a\") }) }\n    let _ = f(fn(g) \{ let s = g(1)\n        let t = s.foo().bar()\n        t.baz()\n        3 })\n}\n", "UnresolvedMethod")
+    expect_refused("fn main() \{\n    let f = fn(k, b: Bool) \{ if b \{ let r = k(1)\n            r.zork() }\n        5 }\n    let _ = f(fn(x: Int) \{ panic(\"a\") }, false)\n}\n", "method `.zork` is found at the type of its receiver")
+}
+
+test "guard: a closure that completes keeps its own result at a param with no type" {
+    expect_refused("fn main() \{\n    let f = fn(k) -> Int \{ k(fn(y: Int) \{ \"s\" }) }\n    let _ = f(fn(g: fn(Int) -> Int) \{ 3 })\n}\n", "TypeError")
+    expect_refused("fn main() \{\n    let f = fn(k) -> Int \{ k(fn(y: Int) \{ io.println(\"p\") }) }\n    let _ = f(fn(g: fn(Int) -> Int) \{ 3 })\n}\n", "TypeError")
+}
+
+test "a closure passed on through two closures gives them their types" {
+    let g = fn(k) { k(1) }
+    let a = fn(h, j) { h(j) }
+    let f = fn(j) { a(g, j) }
+    assert_eq(f(fn(x: Int) { x + 40 }), 41)
+    assert_eq(f(fn(x: Int) { x + 1 }), 2)
+}
+
+test "a closure that calls its param with itself is refused" {
+    expect_refused("fn main() \{\n    let f = fn(g) \{ g(g) }\n    f(f)\n}\n", "CannotInferType")
+}
+
+test "a closure has one type for all its calls" {
+    expect_refused("fn main() \{\n    let id = fn(x) \{ x }\n    let a = id(1)\n    let b = id(\"a\")\n    io.println(\"\{a}\{b}\")\n}\n", "TypeError")
+}
