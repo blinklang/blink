@@ -806,15 +806,16 @@ BLINK_RT_FN GC_descr blink_gc_descr_init(blink_gc_descr_cell* cell, int64_t size
     }
     GC_descr d = GC_make_descriptor(bm, (size_t)nwords);
     free(bm);
-    /* Two threads may both build it; they build the same value. */
-    cell->descr = d;
+    /* Two threads may both build it; they build the same value. The store is atomic, because
+       two plain stores of one cell are a race whatever they write. */
+    __atomic_store_n(&cell->descr, d, __ATOMIC_RELAXED);
     __atomic_store_n(&cell->ready, 1, __ATOMIC_RELEASE);
     return d;
 }
 #endif
 
 static inline GC_descr blink_gc_descr_get(blink_gc_descr_cell* cell, int64_t size, const int64_t* spans, int64_t n) {
-    if (__builtin_expect(__atomic_load_n(&cell->ready, __ATOMIC_ACQUIRE), 1)) return cell->descr;
+    if (__builtin_expect(__atomic_load_n(&cell->ready, __ATOMIC_ACQUIRE), 1)) return __atomic_load_n(&cell->descr, __ATOMIC_RELAXED);
     return blink_gc_descr_init(cell, size, spans, n);
 }
 
