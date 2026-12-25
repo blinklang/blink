@@ -1,0 +1,558 @@
+// A method of `trait Mid: Has` may name `Self.Item` of `Has` (sections/03_types.md §3.6). The
+// impl of `Mid` for a type is held to the `Item` that the type's impl of `Has` gives.
+
+import std.process.{ProcessResult, ChildEnd}
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/an_impl_method_reads_the_associated_type_of_a_supertrait"
+
+fn setup() ! Process.Spawn {
+    let _ = compile_test_helpers.sh("rm -rf {DIR}; mkdir -p {DIR}")
+}
+
+fn expect_runs(name: Str, src: Str, prints: Str) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let r = compile_test_helpers.blink_in_dir(DIR, "run {name}.bl")
+    if r.end != ChildEnd.Exited(0) || r.out.trim() != prints { return "{name}: want exit 0 and `{prints}`, got {r.end}\n{r.out}{r.err_out}" }
+    ""
+}
+
+// `name`.bl is refused with exactly one error, `code`, that says `says`.
+fn expect_one_error(name: Str, src: Str, code: Str, says: Str) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let r = compile_test_helpers.blink_in_dir(DIR, "check {name}.bl")
+    let out = "{r.out}{r.err_out}"
+    let one = compile_test_helpers.count_of(out, "error[") == 1 && out.contains("error[{code}]")
+    if r.end != ChildEnd.Exited(1) || !one || !out.contains(says) { return "{name}: want one {code} with `{says}`, got {r.end}\n{out}" }
+    ""
+}
+
+fn expect_refused(name: Str, src: Str, says: Str) -> Str ! FS.Write, Process.Spawn {
+    expect_one_error(name, src, "TraitContractReturnMismatch", says)
+}
+
+fn report(problems: List[Str]) ! IO.Eprint {
+    let bad = problems.filter(fn(p: Str) -> Bool { p != "" })
+    for p in bad { io.eprintln(p) }
+    assert(bad.len() == 0)
+}
+
+test "an impl over a type parameter reads the supertrait's associated type" {
+    setup()
+    report([
+        expect_runs("generic", #"trait Has {
+    type Item
+    fn first(self) -> Self.Item
+}
+trait Mid: Has { fn mid(self) -> Self.Item }
+type Bx[T] { v: T }
+impl[T] Has for Bx[T] {
+    type Item = T
+    fn first(self) -> T { self.v }
+}
+impl[T] Mid for Bx[T] { fn mid(self) -> T { self.v } }
+fn main() { io.println("{Bx { v: 1 }.mid()} {Bx { v: "a" }.mid()}") }
+"#, "1 a"),
+        expect_runs("generic_list", #"trait Has {
+    type Item
+    fn first(self) -> Self.Item
+}
+trait Mid: Has { fn mid(self) -> Self.Item }
+type Bx[T] { v: T }
+impl[T] Has for Bx[T] {
+    type Item = List[T]
+    fn first(self) -> List[T] { [self.v] }
+}
+impl[U] Mid for Bx[U] { fn mid(self) -> List[U] { [self.v, self.v] } }
+fn main() { io.println("{Bx { v: 1 }.mid().debug()} {Bx { v: "a" }.mid().debug()}") }
+"#, "[1, 1] [\"a\", \"a\"]"),
+    ])
+}
+
+test "a method of a subtrait impl reads the supertrait's associated type in any position" {
+    setup()
+    report([
+        expect_runs("returned", #"trait Has {
+    type Item
+    fn first(self) -> Self.Item
+}
+trait Mid: Has { fn mid(self) -> Self.Item }
+type A { n: Int }
+impl Has for A {
+    type Item = Int
+    fn first(self) -> Int { self.n }
+}
+impl Mid for A { fn mid(self) -> Int { self.n + 1 } }
+fn main() { io.println("{A { n: 1 }.mid()}") }
+"#, "2"),
+        expect_runs("taken", #"trait Has {
+    type Item
+    fn first(self) -> Self.Item
+}
+trait Mid: Has { fn use_it(self, c: Self.Item) -> Self.Item }
+type A { n: Int }
+impl Has for A {
+    type Item = Int
+    fn first(self) -> Int { self.n }
+}
+impl Mid for A { fn use_it(self, c: Int) -> Int { c + self.n } }
+fn main() { io.println("{A { n: 1 }.use_it(2)}") }
+"#, "3"),
+        expect_runs("override_of_a_default", #"trait Has {
+    type Item
+    fn first(self) -> Self.Item
+}
+trait Mid: Has { fn all(self) -> List[Self.Item] { [self.first()] } }
+type A { n: Int }
+impl Has for A {
+    type Item = Int
+    fn first(self) -> Int { self.n }
+}
+impl Mid for A { fn all(self) -> List[Int] { [5, 6] } }
+fn main() { io.println("{A { n: 1 }.all().debug()}") }
+"#, "[5, 6]"),
+        expect_runs("method_bound", #"trait Conv[T] { fn conv(self) -> T }
+trait Has {
+    type Item
+    fn first(self) -> Self.Item
+}
+trait Mid: Has { fn m[T: Conv[Self.Item]](self, x: T) -> Self.Item }
+type A { n: Int }
+impl Has for A {
+    type Item = Int
+    fn first(self) -> Int { self.n }
+}
+type B { b: Int }
+impl Conv[Int] for B { fn conv(self) -> Int { self.b } }
+impl Mid for A { fn m[T: Conv[Int]](self, x: T) -> Int { x.conv() } }
+fn main() { io.println("{A { n: 1 }.m(B { b: 7 })}") }
+"#, "7"),
+    ])
+}
+
+test "the supertrait is found through a chain, a diamond and its trait arguments" {
+    setup()
+    report([
+        expect_runs("three_levels", #"trait Has {
+    type Item
+    fn first(self) -> Self.Item
+}
+trait Mid: Has {}
+trait Leaf: Mid { fn leaf(self) -> Self.Item }
+type A { n: Int }
+impl Has for A {
+    type Item = Int
+    fn first(self) -> Int { self.n }
+}
+impl Mid for A {}
+impl Leaf for A { fn leaf(self) -> Int { self.n + 3 } }
+fn main() { io.println("{A { n: 1 }.leaf()}") }
+"#, "4"),
+        expect_runs("diamond", #"trait Has {
+    type Item
+    fn first(self) -> Self.Item
+}
+trait Lt: Has {}
+trait Rt: Has {}
+trait Dm: Lt + Rt { fn dm(self) -> Self.Item }
+type A { n: Int }
+impl Has for A {
+    type Item = Int
+    fn first(self) -> Int { self.n }
+}
+impl Lt for A {}
+impl Rt for A {}
+impl Dm for A { fn dm(self) -> Int { self.n + 8 } }
+fn main() { io.println("{A { n: 1 }.dm()}") }
+"#, "9"),
+        expect_runs("one_instance_two_spellings", #"trait K { type Key  fn k(self) -> Self.Key }
+trait GetK[T] { type Val  fn at(self, t: T) -> Self.Val }
+trait L: GetK[Str] { fn l(self) -> Int { 0 } }
+trait Su: L + K + GetK[Self.Key] { fn su(self) -> Self.Val }
+type A { n: Int }
+impl K for A { type Key = Str  fn k(self) -> Str { "k" } }
+impl GetK[Str] for A { type Val = Int  fn at(self, t: Str) -> Int { t.len() + self.n } }
+impl L for A {}
+impl Su for A { fn su(self) -> Int { self.n } }
+fn main() { io.println("{A { n: 3 }.su()}") }
+"#, "3"),
+        expect_runs("super_args", #"trait Conv[T] {
+    type Item
+    fn conv(self, t: T) -> Self.Item
+}
+trait Mid: Conv[Int] { fn mid(self) -> Self.Item }
+type A { n: Int }
+impl Conv[Int] for A {
+    type Item = Str
+    fn conv(self, t: Int) -> Str { "{t + self.n}" }
+}
+impl Conv[Str] for A {
+    type Item = Bool
+    fn conv(self, t: Str) -> Bool { t.len() == self.n }
+}
+impl Mid for A { fn mid(self) -> Str { self.conv(4) } }
+fn main() { io.println(A { n: 1 }.mid()) }
+"#, "5"),
+        expect_runs("clause_names_an_associated_type", #"trait GetK[K] {
+    type Val
+    fn getk(self, k: K) -> Self.Val
+}
+trait Base {
+    type Key
+    fn key(self) -> Self.Key
+}
+trait Su: Base + GetK[Self.Key] { fn su(self) -> Self.Val }
+type A { n: Int }
+impl Base for A {
+    type Key = Int
+    fn key(self) -> Int { self.n }
+}
+impl GetK[Int] for A {
+    type Val = Str
+    fn getk(self, k: Int) -> Str { "{k}" }
+}
+impl Su for A { fn su(self) -> Str { self.getk(self.key()) } }
+fn main() { io.println(A { n: 1 }.su()) }
+"#, "1"),
+        expect_runs("clause_before_the_trait_that_declares_it", #"trait GetK[K] {
+    type Val
+    fn getk(self, k: K) -> Self.Val
+}
+trait Base {
+    type Key
+    fn key(self) -> Self.Key
+}
+trait Su: GetK[Self.Key] + Base { fn su(self) -> Self.Val }
+type A { n: Int }
+impl Base for A {
+    type Key = Int
+    fn key(self) -> Int { self.n }
+}
+impl GetK[Int] for A {
+    type Val = Str
+    fn getk(self, k: Int) -> Str { "{k}" }
+}
+impl Su for A { fn su(self) -> Str { self.getk(self.key()) } }
+fn main() { io.println(A { n: 1 }.su()) }
+"#, "1"),
+    ])
+}
+
+test "the supertrait impl may have no method" {
+    setup()
+    report([
+        expect_runs("no_method", #"trait Has { type Item }
+trait Mid: Has { fn mid(self) -> Self.Item }
+type A { n: Int }
+impl Has for A { type Item = Int }
+impl Mid for A { fn mid(self) -> Int { self.n + 1 } }
+fn main() { io.println("{A { n: 1 }.mid()}") }
+"#, "2"),
+    ])
+}
+
+test "a method that gives another type than the supertrait's is refused" {
+    setup()
+    report([
+        expect_refused("wrong", #"trait Has {
+    type Item
+    fn first(self) -> Self.Item
+}
+trait Mid: Has { fn mid(self) -> Self.Item }
+type A { n: Int }
+impl Has for A {
+    type Item = Int
+    fn first(self) -> Int { self.n }
+}
+impl Mid for A { fn mid(self) -> Str { "x" } }
+fn main() { io.println("x") }
+"#, "returns `Str`, expected `Int`"),
+        expect_refused("wrong_generic", #"trait Has {
+    type Item
+    fn first(self) -> Self.Item
+}
+trait Mid: Has { fn mid(self) -> Self.Item }
+type Bx[T] { v: T }
+impl[T] Has for Bx[T] {
+    type Item = List[T]
+    fn first(self) -> List[T] { [self.v] }
+}
+impl[T] Mid for Bx[T] { fn mid(self) -> T { self.v } }
+fn main() { io.println("x") }
+"#, "expected `List[T]`"),
+    ])
+}
+
+test "guard: an associated type that two supertraits give stays unnamed in the subtrait impl" {
+    setup()
+    report([
+        expect_refused("two_str", #"trait P { type Out
+    fn p(self) -> Self.Out }
+trait Q { type Out
+    fn q(self) -> Self.Out }
+trait B: P + Q { fn d(self) -> Self.Out }
+type A { n: Int }
+impl P for A { type Out = Int
+    fn p(self) -> Int { self.n } }
+impl Q for A { type Out = Str
+    fn q(self) -> Str { "q" } }
+impl B for A { fn d(self) -> Str { "d" } }
+fn main() { io.println("x") }
+"#, "expected `Self.Out`"),
+        expect_refused("two_int", #"trait P { type Out
+    fn p(self) -> Self.Out }
+trait Q { type Out
+    fn q(self) -> Self.Out }
+trait B: P + Q { fn d(self) -> Self.Out }
+type A { n: Int }
+impl P for A { type Out = Int
+    fn p(self) -> Int { self.n } }
+impl Q for A { type Out = Str
+    fn q(self) -> Str { "q" } }
+impl B for A { fn d(self) -> Int { 1 } }
+fn main() { io.println("x") }
+"#, "expected `Self.Out`"),
+    ])
+}
+
+test "guard: a subtrait that declares its supertrait's associated type again reads its own in its impl" {
+    setup()
+    report([
+        expect_runs("again_own", #"trait Has {
+    type Item
+    fn first(self) -> Self.Item
+}
+trait Mid: Has {
+    type Item
+    fn mid(self) -> Self.Item
+}
+type A { n: Int }
+impl Has for A {
+    type Item = Int
+    fn first(self) -> Int { self.n }
+}
+impl Mid for A {
+    type Item = Str
+    fn mid(self) -> Str { "m" }
+}
+fn main() { io.println("{A { n: 1 }.mid()}") }
+"#, "m"),
+        expect_refused("again_super", #"trait Has {
+    type Item
+    fn first(self) -> Self.Item
+}
+trait Mid: Has {
+    type Item
+    fn mid(self) -> Self.Item
+}
+type A { n: Int }
+impl Has for A {
+    type Item = Int
+    fn first(self) -> Int { self.n }
+}
+impl Mid for A {
+    type Item = Str
+    fn mid(self) -> Int { 4 }
+}
+fn main() { io.println("{A { n: 1 }.mid()}") }
+"#, "returns `Int`, expected `Str`"),
+    ])
+}
+
+// An impl for one instance of a generic type is E0908; the contract check adds no error to it.
+test "the impl for `Bx[Int]` reads the supertrait's associated type at `Bx[Int]`" {
+    setup()
+    fs.write("{DIR}/two_receivers.bl", #"trait Has { type Item  fn get(self) -> Self.Item }
+trait Mid: Has { fn mid(self) -> Self.Item }
+type Bx[T] { v: T }
+impl Has for Bx[Int] { type Item = Str  fn get(self) -> Str { "i{self.v}" } }
+impl Has for Bx[Str] { type Item = Int  fn get(self) -> Int { self.v.len() } }
+impl Mid for Bx[Int] { fn mid(self) -> Str { "m{self.v}" } }
+fn main() { io.println(Bx { v: 4 }.mid()) }
+"#).unwrap()
+    let r = compile_test_helpers.blink_in_dir(DIR, "check two_receivers.bl")
+    let out = "{r.out}{r.err_out}"
+    assert_eq(compile_test_helpers.count_of(out, "error["), 3)
+    assert_eq(compile_test_helpers.count_of(out, "error[PolyImplUnsupported]"), 3)
+}
+
+// `Self.Key` in a supertrait clause has one meaning only when one trait of the subtrait and its
+// supertraits declares `Key`. GetK[Int] and GetK[Str] give different `Val` types, so a program
+// that took one of two meanings would show it.
+test "a name in a supertrait clause that two traits declare names no associated type" {
+    setup()
+    report([
+        expect_refused("two_declare", #"trait GetK[K] { type Val  fn getk(self, k: K) -> Self.Val }
+trait Base { type Key  fn key(self) -> Self.Key }
+trait Leaf: Base + GetK[Self.Key] { type Key  fn leaf(self) -> Self.Val }
+type A { n: Int }
+impl Base for A { type Key = Int  fn key(self) -> Int { self.n } }
+impl GetK[Int] for A { type Val = Str  fn getk(self, _k: Int) -> Str { "i{self.n}" } }
+impl GetK[Str] for A { type Val = Bool  fn getk(self, _k: Str) -> Bool { self.n > 0 } }
+impl Leaf for A { type Key = Str  fn leaf(self) -> Bool { self.n > 0 } }
+fn main() { io.println("{A { n: 1 }.leaf()}") }
+"#, "expected `Self.Val`"),
+        expect_refused("two_declare_other_order", #"trait GetK[K] { type Val  fn getk(self, k: K) -> Self.Val }
+trait Base { type Key  fn key(self) -> Self.Key }
+trait Leaf: GetK[Self.Key] + Base { type Key  fn leaf(self) -> Self.Val }
+type A { n: Int }
+impl Base for A { type Key = Int  fn key(self) -> Int { self.n } }
+impl GetK[Int] for A { type Val = Str  fn getk(self, _k: Int) -> Str { "i{self.n}" } }
+impl GetK[Str] for A { type Val = Bool  fn getk(self, _k: Str) -> Bool { self.n > 0 } }
+impl Leaf for A { type Key = Str  fn leaf(self) -> Bool { self.n > 0 } }
+fn main() { io.println("{A { n: 1 }.leaf()}") }
+"#, "expected `Self.Val`"),
+        expect_refused("two_declare_through_a_chain", #"trait GetK[K] { type Val  fn getk(self, k: K) -> Self.Val }
+trait Base { type Key  fn key(self) -> Self.Key }
+trait Mid: Base + GetK[Self.Key] { fn mid(self) -> Self.Val }
+trait Leaf: Mid { type Key  fn leaf(self) -> Self.Val }
+type A { n: Int }
+impl Base for A { type Key = Int  fn key(self) -> Int { self.n } }
+impl GetK[Int] for A { type Val = Str  fn getk(self, _k: Int) -> Str { "i{self.n}" } }
+impl GetK[Str] for A { type Val = Bool  fn getk(self, _k: Str) -> Bool { self.n > 0 } }
+impl Mid for A { fn mid(self) -> Str { "mid" } }
+impl Leaf for A { type Key = Str  fn leaf(self) -> Bool { self.n > 0 } }
+fn main() { io.println("{A { n: 1 }.mid()} {A { n: 1 }.leaf()}") }
+"#, "method `leaf` returns `Bool`, expected `Self.Val`"),
+    ])
+}
+
+test "a name in a supertrait clause that the subtrait alone declares is the subtrait's own" {
+    setup()
+    report([
+        expect_runs("own_alone", #"trait GetK[K] { type Val  fn getk(self, k: K) -> Self.Val }
+trait Leaf: GetK[Self.Key] { type Key  fn leaf(self) -> Self.Val }
+type A { n: Int }
+impl GetK[Int] for A { type Val = Str  fn getk(self, _k: Int) -> Str { "i{self.n}" } }
+impl GetK[Str] for A { type Val = Bool  fn getk(self, _k: Str) -> Bool { self.n > 0 } }
+impl Leaf for A { type Key = Str  fn leaf(self) -> Bool { self.n > 0 } }
+fn main() { io.println("{A { n: 1 }.leaf()}") }
+"#, "true"),
+    ])
+}
+
+test "a type that an impl gives and its trait does not declare names nothing in a supertrait clause" {
+    setup()
+    report([
+        expect_refused("undeclared", #"trait GetK[K] { type Val  fn getk(self, k: K) -> Self.Val }
+trait Base { type Key  fn key(self) -> Self.Key }
+trait Leaf: Base + GetK[Self.Key] { fn leaf(self) -> Self.Val }
+type A { n: Int }
+impl Base for A { type Key = Int  fn key(self) -> Int { self.n } }
+impl GetK[Int] for A { type Val = Str  fn getk(self, _k: Int) -> Str { "i{self.n}" } }
+impl GetK[Str] for A { type Val = Bool  fn getk(self, _k: Str) -> Bool { self.n > 0 } }
+impl Leaf for A { type Key = Str  fn leaf(self) -> Bool { self.n > 0 } }
+fn main() { io.println("{A { n: 1 }.leaf()}") }
+"#, "returns `Bool`, expected `Str`"),
+        expect_refused("undeclared_other_order", #"trait GetK[K] { type Val  fn getk(self, k: K) -> Self.Val }
+trait Base { type Key  fn key(self) -> Self.Key }
+trait Leaf: GetK[Self.Key] + Base { fn leaf(self) -> Self.Val }
+type A { n: Int }
+impl Base for A { type Key = Int  fn key(self) -> Int { self.n } }
+impl GetK[Int] for A { type Val = Str  fn getk(self, _k: Int) -> Str { "i{self.n}" } }
+impl GetK[Str] for A { type Val = Bool  fn getk(self, _k: Str) -> Bool { self.n > 0 } }
+impl Leaf for A { type Key = Str  fn leaf(self) -> Bool { self.n > 0 } }
+fn main() { io.println("{A { n: 1 }.leaf()}") }
+"#, "returns `Bool`, expected `Str`"),
+        expect_runs("undeclared_right_type", #"trait GetK[K] { type Val  fn getk(self, k: K) -> Self.Val }
+trait Base { type Key  fn key(self) -> Self.Key }
+trait Leaf: Base + GetK[Self.Key] { fn leaf(self) -> Self.Val }
+type A { n: Int }
+impl Base for A { type Key = Int  fn key(self) -> Int { self.n } }
+impl GetK[Int] for A { type Val = Str  fn getk(self, _k: Int) -> Str { "i{self.n}" } }
+impl GetK[Str] for A { type Val = Bool  fn getk(self, _k: Str) -> Bool { self.n > 0 } }
+impl Leaf for A { type Key = Str  fn leaf(self) -> Str { "good" } }
+fn main() { io.println("{A { n: 1 }.leaf()}") }
+"#, "good"),
+        expect_runs("undeclared_right_type_other_order", #"trait GetK[K] { type Val  fn getk(self, k: K) -> Self.Val }
+trait Base { type Key  fn key(self) -> Self.Key }
+trait Leaf: GetK[Self.Key] + Base { fn leaf(self) -> Self.Val }
+type A { n: Int }
+impl Base for A { type Key = Int  fn key(self) -> Int { self.n } }
+impl GetK[Int] for A { type Val = Str  fn getk(self, _k: Int) -> Str { "i{self.n}" } }
+impl GetK[Str] for A { type Val = Bool  fn getk(self, _k: Str) -> Bool { self.n > 0 } }
+impl Leaf for A { type Key = Str  fn leaf(self) -> Str { "good" } }
+fn main() { io.println("{A { n: 1 }.leaf()}") }
+"#, "good"),
+    ])
+}
+
+// The contract check adds no error to the UnknownType.
+fn expect_unknown_alone(name: Str, src: Str) -> Str ! FS.Write, Process.Spawn {
+    expect_one_error(name, src, "UnknownType", "")
+}
+
+test "an impl that writes the supertrait's `Self.Item` gets one error" {
+    setup()
+    report([
+        expect_unknown_alone("returned_name", #"trait Has { type Item  fn first(self) -> Self.Item }
+trait Mid: Has { fn mid(self) -> Self.Item }
+type A { n: Int }
+impl Has for A { type Item = Int  fn first(self) -> Int { self.n } }
+impl Mid for A { fn mid(self) -> Self.Item { self.n } }
+fn main() { io.println("{A { n: 1 }.mid()}") }
+"#),
+        expect_unknown_alone("taken_name", #"trait Has { type Item  fn first(self) -> Self.Item }
+trait Mid: Has { fn mid(self, x: Self.Item) -> Int }
+type A { n: Int }
+impl Has for A { type Item = Int  fn first(self) -> Int { self.n } }
+impl Mid for A { fn mid(self, x: Self.Item) -> Int { self.n } }
+fn main() { io.println("{A { n: 1 }.mid(2)}") }
+"#),
+        expect_unknown_alone("name_in_a_method_bound", #"trait Conv[T] { fn conv(self) -> T }
+trait Mid { fn m[T: Conv[Int]](self, x: T) -> Int }
+type A { n: Int }
+impl Mid for A { fn m[T: Conv[Self.Nope]](self, x: T) -> Int { self.n } }
+fn main() { io.println("x") }
+"#),
+        expect_unknown_alone("name_bound_to_an_unknown_name", #"trait T1 { type P  fn a(self) -> Int }
+type A { n: Int }
+impl T1 for A { type P = Self.Nope  fn a(self) -> Self.P { "str" } }
+fn main() { io.println("x") }
+"#),
+    ])
+}
+
+// `P` is bound, so nothing reports `Self.P` as unknown: the contract check must.
+test "an associated type bound in a cycle does not match a type that the trait writes" {
+    setup()
+    report([
+        expect_refused("cycle_returned", #"trait T1 { type P  fn a(self) -> Int }
+type A { n: Int }
+impl T1 for A { type P = Self.P  fn a(self) -> Self.P { "str" } }
+fn main() { io.println("x") }
+"#, "returns `Self.P`, expected `Int`"),
+        expect_refused("cycle_of_two", #"trait T1 { type P  type Q  fn a(self) -> Int }
+type A { n: Int }
+impl T1 for A { type P = Self.Q  type Q = Self.P  fn a(self) -> Self.P { "str" } }
+fn main() { io.println("x") }
+"#, "expected `Int`"),
+        expect_one_error("cycle_taken", #"trait T1 { type P  fn a(self, x: Int) -> Int }
+type A { n: Int }
+impl T1 for A { type P = Self.P  fn a(self, x: Self.P) -> Int { 1 } }
+fn main() { io.println("x") }
+"#, "TraitContractParamMismatch", "`Self.P`, expected `Int`"),
+        expect_one_error("cycle_in_a_method_bound", #"trait Conv[T] { fn conv(self) -> T }
+trait T1 { type P  fn m[T: Conv[Int]](self, x: T) -> Int }
+type A { n: Int }
+impl T1 for A { type P = Self.P  fn m[T: Conv[Self.P]](self, x: T) -> Int { self.n } }
+fn main() { io.println("x") }
+"#, "TraitContractGenericMismatch", ""),
+    ])
+}
+
+// The two E0908 errors are the impls'; the contract check adds no third.
+test "an impl binder that only the trait arguments fix is filled in the supertrait's associated type" {
+    setup()
+    fs.write("{DIR}/binder_from_trait_args.bl", #"trait Conv[T] { type Out  fn conv(self, t: T) -> Self.Out }
+trait Mid[T]: Conv[T] { fn mid(self, t: T) -> Self.Out }
+type Bx[T] { v: T }
+impl[T, U] Conv[U] for Bx[T] { type Out = List[U]  fn conv(self, t: U) -> List[U] { [t] } }
+impl[T, U] Mid[U] for Bx[T] { fn mid(self, t: U) -> List[U] { [t] } }
+fn main() { io.println("{Bx { v: 1 }.mid(4).debug()}") }
+"#).unwrap()
+    let r = compile_test_helpers.blink_in_dir(DIR, "check binder_from_trait_args.bl")
+    let out = "{r.out}{r.err_out}"
+    assert(out.contains("error[PolyImplUnsupported]"))
+    assert(!out.contains("error[TraitContractReturnMismatch]"))
+}

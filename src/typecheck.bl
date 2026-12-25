@@ -1141,6 +1141,21 @@ fn tc_tid_mentions_binder(tid0: Int, binder: Int) -> Bool {
     false
 }
 
+// Whether `tid0` mentions a `Self.X` for which impl `im` writes no `type X = ...`. That name is
+// reported as unknown where it is written. A `Self.X` left open by a cycle of bindings is not.
+fn tc_tid_mentions_unbound_self_assoc(tid0: Int, im: Int) -> Bool {
+    let tid = tc_resolve(tid0)
+    if tid < 0 || tid >= ty_pool.len() { return false }
+    if type_kind(tid) == TyKind.Typevar {
+        let name = tc_tid_name(tid)
+        return tc_tid_binder(tid) == NO_BINDER_NODE && name.starts_with("Self.") && tc_impl_assoc_node(im, name.byte_slice(5, name.byte_len())) == -1
+    }
+    for i in 0..tc_tid_child_count(tid) {
+        if tc_tid_mentions_unbound_self_assoc(tc_tid_child(tid, i), im) { return true }
+    }
+    false
+}
+
 // Bare type names declared by more than one module, each with the modules that declare it
 // as "|m1|m2|". Only these carry a module in their nominal name; every other type keeps its
 // bare spelling, so a program without a namesake registers exactly as before.
@@ -2858,6 +2873,11 @@ type TraitArgMemos {
     // The arguments each supertrait clause names, by clause node, in the trait's own type
     // parameters. Read once the impls are registered so a default's binds need no resolution.
     super_clauses: Map[Int, List[Int]]
+    // Per impl of a subtrait, the associated types its supertraits give (tc_super_assocs_of_impl).
+    super_assocs: Map[Int, Map[Str, Int]]
+    // The impls with a receiver type, by trait key and tc_recv_base_key, for a lookup that runs
+    // before impls_by_trait is filled.
+    impls_at: Map[Str, Map[Int, List[Int]]]
     // Every impl of a trait, in load order, once the impls are registered (impls_ready).
     impls_by_trait: Map[Str, List[Int]]
     impls_ready: Bool
@@ -2865,7 +2885,7 @@ type TraitArgMemos {
 let mut tc_trait_args: TraitArgMemos = new_trait_arg_memos()
 
 fn new_trait_arg_memos() -> TraitArgMemos {
-    TraitArgMemos { impl_args: Map(), bound_insts: Map(), impl_assoc: Map(), projections: [], reaches_assoc: Map(), where_keys: Map(), where_raw: Map(), where_refused: Set(), user_defaults: Map(), left_out: Map(), super_clauses: Map(), impls_by_trait: Map(), impls_ready: false }
+    TraitArgMemos { impl_args: Map(), bound_insts: Map(), impl_assoc: Map(), projections: [], reaches_assoc: Map(), where_keys: Map(), where_raw: Map(), where_refused: Set(), user_defaults: Map(), left_out: Map(), super_clauses: Map(), super_assocs: Map(), impls_at: Map(), impls_by_trait: Map(), impls_ready: false }
 }
 // Which generic impls are checked and emitted per instance, keyed by impl node.
 // user_decl: an impl over a user generic type, to the receiver type's declaration. Written
@@ -20925,6 +20945,20 @@ fn tc_record_impl_recv_tid(im: Int) ! TypeCheck.Resolve, Diag.Report {
     // The fnsig loop resolves the trait arguments of an impl with methods; an operator reads
     // them for every impl, so one with no methods is resolved here.
     let _ = tc_impl_trait_args_resolve(im)
+    let trait_key = tc_impl_trait_id(im)
+    let mut by_recv = tc_trait_args.impls_at.get(trait_key) ?? Map()
+    let mut ims = by_recv.get(tc_recv_base_key(t)) ?? []
+    ims.push(im)
+    by_recv.insert(tc_recv_base_key(t), ims)
+    tc_trait_args.impls_at.insert(trait_key, by_recv)
+}
+
+// The part of a receiver that tc_impl_fits_receiver compares first: its declaration, or below -1
+// its kind.
+fn tc_recv_base_key(recv: Int) -> Int {
+    let decl = tc_tid_decl_node(recv)
+    if decl < 0 { return -2 - type_kind(tc_resolve(recv)).to_int() }
+    decl
 }
 
 // Reads the bounds of an impl's binders and `where` constraints through tc_bound_insts_of, with
@@ -27436,7 +27470,94 @@ fn subst_trait_type_tid(type_tid: Int, impl_recv_tid: Int, tmsig_idx: Int, impl_
         binds.insert("Self.{name}", at_tid)
         binds.insert(tc_binder_key(NO_BINDER_NODE, "Self.{name}"), at_tid)
     }
-    substitute_typevar_tid(type_tid, binds)
+    let own = substitute_typevar_tid(type_tid, binds)
+    if !tc_tid_mentions_binder(own, NO_BINDER_NODE) { return own }
+    substitute_typevar_tid(own, tc_super_assocs_of_impl(impl_node, _tmsig.trait_name, impl_recv_tid))
+}
+
+// The binds that give the impl `im` of `trait_key` for `recv` the associated types its supertraits
+// give. Each method type of the impl asks, so the answer is kept.
+fn tc_super_assocs_of_impl(im: Int, trait_key: Str, recv: Int) -> Map[Str, Int] {
+    match tc_trait_args.super_assocs.get(im) {
+        Some(known) => return known
+        None => {}
+    }
+    let mut all: List[BoundInst] = []
+    tc_collect_super_insts(trait_key, tc_impl_trait_args(im), "|", all)
+    let mut binds = tc_clause_binds_of_impl(im, trait_key, recv, all)
+    tc_bind_one_giver_assocs(binds, all, tc_trait_assoc_of(trait_key), recv)
+    tc_trait_args.super_assocs.insert(im, binds)
+    binds
+}
+
+// What the impl `im` of `trait_key` itself gives the names in the clauses of its supertraits
+// `supers`. A name that a supertrait declares too has two meanings there, so it gets none.
+fn tc_clause_binds_of_impl(im: Int, trait_key: Str, recv: Int, supers: List[BoundInst]) -> Map[Str, Int] {
+    let mut binds: Map[Str, Int] = Map()
+    binds.insert("Self", recv)
+    binds.insert(tc_binder_key(SELF_BINDER_NODE, "Self"), recv)
+    let given = tc_trait_args.impl_assoc.get(im) ?? Map()
+    for assoc in tc_trait_assoc_of(trait_key) {
+        let t = given.get(assoc) ?? -1
+        if t < 0 || supers.any(fn(s: BoundInst) -> Bool { s.tr != trait_key && tc_trait_assoc_of(s.tr).contains(assoc) }) { continue }
+        binds.insert("Self.{assoc}", t)
+        binds.insert(tc_binder_key(NO_BINDER_NODE, "Self.{assoc}"), t)
+    }
+    binds
+}
+
+// Adds to `binds` each associated type that exactly one of the supertrait instances `all` gives
+// `recv`, and that is not in `own`, the names the subtrait declares.
+fn tc_bind_one_giver_assocs(mut binds: Map[Str, Int], all: List[BoundInst], own: List[Str], recv: Int) {
+    let none: Map[Str, Int] = Map()
+    // A clause argument may be an associated type that another supertrait gives, in any order.
+    let mut todo = all.filter(fn(s: BoundInst) -> Bool { tc_trait_assoc_of(s.tr).len() > 0 })
+    while todo.len() > 0 {
+        let mut later: List[BoundInst] = []
+        for s in todo {
+            let at = tc_substitute_all(s.args, binds)
+            if at.any(fn(a: Int) -> Bool { tc_tid_mentions_binder(a, NO_BINDER_NODE) }) {
+                later.push(s)
+                continue
+            }
+            let im = tc_one_impl_at(s.tr, recv, at)
+            if im < 0 { continue }
+            let mut gives: Map[Str, Int] = Map()
+            tc_bind_impl_assocs(gives, im, s.tr, tc_impl_instance_binds(im, recv, at) ?? none)
+            for assoc in tc_trait_assoc_of(s.tr) {
+                if own.contains(assoc) || !gives.contains("Self.{assoc}") { continue }
+                let two = all.any(fn(o: BoundInst) -> Bool {
+                    tc_trait_assoc_of(o.tr).contains(assoc) && (o.tr != s.tr || !tc_tid_lists_same(tc_substitute_all(o.args, binds), at))
+                })
+                if two { continue }
+                let t = gives.get("Self.{assoc}").unwrap()
+                binds.insert("Self.{assoc}", t)
+                binds.insert(tc_binder_key(NO_BINDER_NODE, "Self.{assoc}"), t)
+            }
+        }
+        if later.len() == todo.len() { return }
+        todo = later
+    }
+}
+
+fn tc_substitute_all(tids: List[Int], binds: Map[Str, Int]) -> List[Int] {
+    let mut out: List[Int] = []
+    for t in tids { out.push(substitute_typevar_tid(t, binds)) }
+    out
+}
+
+// The one impl of `trait_key` at `args` whose receiver is `recv` itself and not only its base,
+// or -1.
+fn tc_one_impl_at(trait_key: Str, recv: Int, args: List[Int]) -> Int {
+    let mut found = -1
+    let none: Map[Str, Int] = Map()
+    for im in tc_impls_of_trait_on(trait_key, recv, args) {
+        let at = substitute_typevar_tid(tc_impl_recv_tids.get(im) ?? -1, tc_impl_instance_binds(im, recv, args) ?? none)
+        if !tc_tid_same_type(at, recv) { continue }
+        if found >= 0 { return -1 }
+        found = im
+    }
+    found
 }
 
 // The binds a call through a bound reads the trait method's declared signature with: `Self`
@@ -28114,6 +28235,10 @@ fn tc_check_method_binders(tmsig_idx: Int, impl_m: Int, impl_recv_tid: Int, im: 
     for b in impl_bounds {
         let mut args: List[Int] = []
         for a in b.args { args.push(substitute_typevar_tid(a, self_binds)) }
+        if args.any(fn(a: Int) -> Bool { tc_tid_mentions_unbound_self_assoc(a, im) }) {
+            tc_suppress_ann_validation = saved_suppress
+            return true
+        }
         have.push(MethodBinderBound { pos: b.pos, trait_key: b.trait_key, args: args })
     }
     tc_suppress_ann_validation = saved_suppress
@@ -28290,7 +28415,7 @@ fn tc_trait_contract_tid_check_actual(trait_tid: Int, actual: Int, impl_recv_tid
     if tc_tid_is_no_info(expected) != 0 || tc_tid_is_no_info(actual) != 0 {
         return TraitContractTidResult { verdict: -1, actual: actual, expected: expected }
     }
-    let v = if tc_tid_same_type(actual, expected) { 0 } else { 1 }
+    let v = if tc_tid_same_type(actual, expected) { 0 } else if tc_tid_mentions_unbound_self_assoc(actual, im) { -1 } else { 1 }
     TraitContractTidResult { verdict: v, actual: actual, expected: expected }
 }
 
@@ -29736,9 +29861,10 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
     }
 
     // Validate trait impl contracts
+    // The contract check reads the supertraits' arguments.
+    tc_read_super_clauses()
     validate_trait_impls(program)
     tc_build_left_out_index()
-    tc_read_super_clauses()
     tc_judge_pending_keys()
 
     // @derive(Hash/Eq/Ord) requires every field's type to implement that trait
@@ -40037,7 +40163,12 @@ fn tc_impl_instance_binds(im: Int, recv0: Int, want: List[Int]) -> Option[Map[St
 // registers no trait arguments and is not listed, so this answers for calls, not for headers.
 fn tc_impls_of_trait_on(trait_key: Str, recv: Int, want: List[Int]) -> List[Int] {
     let mut found: List[Int] = []
-    for im in if tc_trait_args.impls_ready { tc_trait_args.impls_by_trait.get(trait_key) ?? [] } else { tc_trait_args.impl_args.keys() } {
+    let near = if tc_trait_args.impls_ready {
+        tc_trait_args.impls_by_trait.get(trait_key) ?? []
+    } else {
+        (tc_trait_args.impls_at.get(trait_key) ?? Map()).get(tc_recv_base_key(recv)) ?? []
+    }
+    for im in near {
         if tc_impl_trait_id(im) != trait_key { continue }
         if !tc_impl_fits_receiver(im, recv, want) { continue }
         let mut at = found.len()
