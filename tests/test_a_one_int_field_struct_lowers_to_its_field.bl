@@ -1,0 +1,364 @@
+import compile_test_helpers
+import std.json
+import std.time.{Date}
+
+@derive(Eq, Hash, Ord, Debug, Serialize, Deserialize)
+type Code {
+    n: Int
+}
+
+type Holder {
+    code: Code
+    tag: Str
+}
+
+type Wrap[T] {
+    value: T
+}
+
+fn fails(n: Int) -> Result[Str, Code] {
+    Err(Code { n: n })
+}
+
+fn succeeds(n: Int) -> Result[Code, Str] {
+    Ok(Code { n: n })
+}
+
+fn number(c: Code) -> Int {
+    match c {
+        Code { n: 0 } => -1
+        Code { n } => n
+    }
+}
+
+test "a literal and a field read give the number" {
+    let c = Code { n: 7 }
+    assert_eq(c.n, 7)
+    assert_eq(number(c), 7)
+    assert_eq(number(Code { n: 0 }), -1)
+}
+
+test "a field write changes only the place written" {
+    let mut c = Code { n: 1 }
+    let copy = c
+    c.n = 5
+    c.n += 2
+    assert_eq(c.n, 7)
+    assert_eq(copy.n, 1)
+    let mut h = Holder { code: c, tag: "h" }
+    h.code.n = 40
+    assert_eq(h.code.n, 40)
+    assert_eq(c.n, 7)
+}
+
+test "the value crosses carriers and containers" {
+    let some: Option[Code] = Some(Code { n: 2 })
+    assert_eq(some.unwrap().n, 2)
+    match some {
+        Some(Code { n }) => assert_eq(n, 2)
+        None => assert(false)
+    }
+    match fails(3) {
+        Err(c) => assert_eq(c.n, 3)
+        Ok(_) => assert(false)
+    }
+    match succeeds(4) {
+        Ok(c) => assert_eq(c.n, 4)
+        Err(_) => assert(false)
+    }
+    let list = [Code { n: 5 }, Code { n: 6 }]
+    assert_eq(list.get(1).unwrap().n, 6)
+    let mut map: Map[Str, Code] = Map()
+    map.insert("a", Code { n: 8 })
+    assert_eq(map.get("a").unwrap().n, 8)
+    let pair = (Code { n: 9 }, "p")
+    assert_eq(pair.0.n, 9)
+    let w: Wrap[Code] = Wrap { value: Code { n: 10 } }
+    assert_eq(w.value.n, 10)
+}
+
+test "the derived impls treat it as a struct" {
+    let a = Code { n: 2 }
+    assert(a == Code { n: 2 })
+    assert(a != Code { n: 3 })
+    assert(a < Code { n: 3 })
+    let mut seen: Set[Code] = Set()
+    seen.insert(a)
+    assert(seen.contains(Code { n: 2 }))
+    assert_eq(a.debug(), "Code \{ n: 2 }")
+    assert_eq(json.encode(a), "\{\"n\":2}")
+    let back: Code = json.decode[Code]("\{\"n\":4}").unwrap()
+    assert_eq(back.n, 4)
+}
+
+test "a spread takes the field from its source" {
+    let base = Code { n: 11 }
+    let next = Code { ..base }
+    assert_eq(next.n, 11)
+}
+
+test "the C holds it as a bare int64_t" {
+    let src = "type W \{ n: Int }\n"
+        .concat("fn make(rc: Int) -> W \{ W \{ n: rc } }\n")
+        .concat("fn take(w: W) -> Int \{ w.n }\n")
+        .concat("fn main() \{ let r: Result[Int, W] = Err(make(1))\n")
+        .concat("match r \{ Err(w) => io.println(\"\{take(w)}\") Ok(_) => \{} } }\n")
+    let c = compile_test_helpers.compile_and_emit_c(src, "_a_one_int_field_struct_lowers_to_its_field_wb")
+    assert(c.contains("int64_t blink_2make(int64_t b_rc)"))
+    assert(c.contains("int64_t ok; int64_t err;"))
+}
+
+test "an FFI struct keeps the C struct it mirrors" {
+    let src = "@ffi.struct(header: \"one.h\", name: \"one_c\")\n"
+        .concat("type OneC \{ n: Int }\n")
+        .concat("fn take(c: OneC) -> Int \{ c.n }\n")
+        .concat("fn main() \{ let _n = take(OneC \{ n: 3 }) }\n")
+    let c = compile_test_helpers.compile_and_emit_c(src, "_an_ffi_struct_with_one_int_field_keeps_its_c_struct")
+    assert(c.contains(".n offset mismatch"))
+    assert(!c.contains("int64_t b_c)"))
+}
+
+test "a struct of one Ptr field keeps its C struct" {
+    let src = "type Held \{ p: Ptr[U8] }\n"
+        .concat("fn take(h: Held) -> Held \{ h }\n")
+        .concat("fn main() \{}\n")
+    let c = compile_test_helpers.compile_and_emit_c(src, "_a_struct_of_one_ptr_field_keeps_its_c_struct")
+    assert(c.contains("blink_4Held blink_2take(blink_4Held b_h)"))
+}
+
+// runtime.h defines Duration, so the unit must pass it as the C struct the runtime takes.
+test "a runtime.h type of one Int field keeps its C struct" {
+    let src = "import std.time.\{Duration}\n"
+        .concat("fn take(d: Duration) -> Duration \{ d }\n")
+        .concat("fn main() \{ let _d = take(Duration.seconds(1)) }\n")
+    let c = compile_test_helpers.compile_and_emit_c(src, "_a_runtime_h_type_of_one_int_field_keeps_its_c_struct")
+    assert(c.contains("blink_Duration blink_2take(blink_Duration b_d)"))
+}
+
+type Outer {
+    w: Code
+}
+
+test "a write to the nested field of a copy gives the written value" {
+    let o = Outer { w: Code { n: 5 } }
+    let mut p = o
+    p.w.n = 6
+    assert_eq(p.w.n, 6)
+}
+
+// Two structs that differ only in a second field must share values alike: what one sees after
+// a write through another name, the other sees too.
+type One {
+    n: Int
+}
+
+type Two {
+    n: Int
+    m: Int
+}
+
+fn set_one(c: One) {
+    let mut c = c
+    c.n = 5
+}
+
+fn set_two(c: Two) {
+    let mut c = c
+    c.n = 5
+}
+
+test "a store into a copy of a parameter is seen as with a two-field struct" {
+    let a = One { n: 1 }
+    let b = Two { n: 1, m: 0 }
+    set_one(a)
+    set_two(b)
+    assert_eq(a.n, b.n)
+}
+
+test "two names for one value answer a store alike" {
+    let mut a = One { n: 1 }
+    let mut a2 = a
+    a2.n = 2
+    let mut b = Two { n: 1, m: 0 }
+    let mut b2 = b
+    b2.n = 2
+    assert_eq(a.n, b.n)
+    assert_eq(a2.n, b2.n)
+}
+
+test "a store into a name taken from a List element answers alike" {
+    let ones = [One { n: 1 }]
+    let twos = [Two { n: 1, m: 0 }]
+    let mut a = ones.get(0).unwrap()
+    let mut b = twos.get(0).unwrap()
+    a.n = 3
+    b.n = 3
+    assert_eq(ones.get(0).unwrap().n, twos.get(0).unwrap().n)
+    assert_eq(a.n, b.n)
+}
+
+test "a store into a name taken from a Map value answers alike" {
+    let mut ones: Map[Str, One] = Map()
+    let mut twos: Map[Str, Two] = Map()
+    ones.insert("k", One { n: 1 })
+    twos.insert("k", Two { n: 1, m: 0 })
+    let mut a = ones.get("k").unwrap()
+    let mut b = twos.get("k").unwrap()
+    a.n = 3
+    b.n = 3
+    assert_eq(ones.get("k").unwrap().n, twos.get("k").unwrap().n)
+    assert_eq(a.n, b.n)
+}
+
+test "a closure sees a later store as with a two-field struct" {
+    let mut a = One { n: 1 }
+    let mut b = Two { n: 1, m: 0 }
+    let read_a = fn() -> Int { a.n }
+    let read_b = fn() -> Int { b.n }
+    a.n = 4
+    b.n = 4
+    assert_eq(read_a(), read_b())
+}
+
+test "a closure that stores is seen as with a two-field struct" {
+    let mut a = One { n: 1 }
+    let mut b = Two { n: 1, m: 0 }
+    let write_a = fn() { a.n = 6 }
+    let write_b = fn() { b.n = 6 }
+    write_a()
+    write_b()
+    assert_eq(a.n, b.n)
+}
+
+trait Sized2 {
+    fn doubled(self) -> Int
+}
+
+impl Sized2 for One {
+    fn doubled(self) -> Int {
+        self.n * 2
+    }
+}
+
+fn twice[T: Sized2](x: T) -> Int {
+    x.doubled()
+}
+
+test "a trait bound and a Map key take it" {
+    assert_eq(twice(One { n: 4 }), 8)
+    let mut by_code: Map[Code, Str] = Map()
+    by_code.insert(Code { n: 1 }, "one")
+    assert_eq(by_code.get(Code { n: 1 }).unwrap(), "one")
+}
+
+test "a generic one-field struct at Int holds its field" {
+    let mut w: Wrap[Int] = Wrap { value: 1 }
+    w.value += 1
+    assert_eq(w.value, 2)
+}
+
+effect Note {
+    effect Say {
+        fn say(n: Int)
+    }
+}
+
+type Res {
+    n: Int
+}
+
+impl Closeable for Res {
+    fn close(self) ! Note.Say {
+        note.say(self.n)
+    }
+}
+
+test "with closes it" {
+    let mut said: List[Int] = []
+    with handler Note.Say {
+        fn say(n: Int) {
+            said.push(n)
+        }
+    } {
+        with Res { n: 12 } as r {
+            assert_eq(r.n, 12)
+        }
+    }
+    assert_eq(said, [12])
+}
+
+test "a lib struct with one Int field crosses the module" {
+    let d = Date.from_ymd(2026, 3, 1).unwrap()
+    let e = d
+    assert(d == e)
+    assert_eq("{d}", "2026-03-01")
+}
+
+// Equal by last digit and ordered in reverse, so that a compare of the field gives a different
+// answer from the written one.
+type Odd1 { n: Int }
+type Odd2 { n: Int, m: Int }
+
+impl Eq for Odd1 {
+    fn eq(self, other: Odd1) -> Bool { self.n % 10 == other.n % 10 }
+}
+impl Eq for Odd2 {
+    fn eq(self, other: Odd2) -> Bool { self.n % 10 == other.n % 10 }
+}
+impl Ord for Odd1 {
+    fn cmp(self, other: Odd1) -> Ordering { other.n.cmp(self.n) }
+}
+impl Ord for Odd2 {
+    fn cmp(self, other: Odd2) -> Ordering { other.n.cmp(self.n) }
+}
+impl Hash for Odd1 {
+    fn hash(self) -> U64 { (self.n % 10).hash() }
+}
+impl Hash for Odd2 {
+    fn hash(self) -> U64 { (self.n % 10).hash() }
+}
+
+test "the written Eq and Ord decide each operator" {
+    let a = Odd1 { n: 1 }
+    let b = Odd1 { n: 11 }
+    let x = Odd2 { n: 1, m: 0 }
+    let y = Odd2 { n: 11, m: 0 }
+    assert_eq(a == b, x == y)
+    assert_eq(a != b, x != y)
+    assert_eq(a < b, x < y)
+    assert_eq(a > b, x > y)
+    assert_eq(a <= b, x <= y)
+    assert_eq(a >= b, x >= y)
+    assert_eq(Some(a) == Some(b), Some(x) == Some(y))
+    assert_eq((a, 1) == (b, 1), (x, 1) == (y, 1))
+    assert_eq([a].contains(b), [x].contains(y))
+}
+
+test "a Map key is found by the written Eq and Hash" {
+    let mut m: Map[Odd1, Int] = Map()
+    m.insert(Odd1 { n: 1 }, 7)
+    let mut w: Map[Odd2, Int] = Map()
+    w.insert(Odd2 { n: 1, m: 0 }, 7)
+    assert_eq(m.get(Odd1 { n: 11 }) ?? -1, w.get(Odd2 { n: 11, m: 0 }) ?? -1)
+    assert_eq(m.contains(Odd1 { n: 21 }), w.contains(Odd2 { n: 21, m: 0 }))
+}
+
+impl Debug for Odd1 {
+    fn debug(self) -> Str { "odd<{self.n}>" }
+}
+
+// Each row also builds the Int tuple or list of the same shape, which must keep its own answer.
+test "a compound of the struct shares no helper with the same compound of Int" {
+    assert((Odd1 { n: 1 }, 1) == (Odd1 { n: 11 }, 1))
+    assert((1, 1) != (11, 1))
+    assert([(Odd1 { n: 1 }, 1)].contains((Odd1 { n: 11 }, 1)))
+    assert(![(1, 1)].contains((11, 1)))
+    assert_eq((Odd1 { n: 1 }, 1).debug(), "(odd<1>, 1)")
+    assert_eq((1, 1).debug(), "(1, 1)")
+    let xs: List[Odd1] = [Odd1 { n: 1 }]
+    let ys: List[Int] = [1]
+    assert(xs == [Odd1 { n: 11 }])
+    assert(ys != [11])
+    assert_eq(xs.debug(), "[odd<1>]")
+    assert_eq(ys.debug(), "[1]")
+}

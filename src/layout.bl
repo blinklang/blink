@@ -20,7 +20,7 @@ import typecheck.{
 }
 import parser.{
     node_fields, node_name, node_value, node_kind, node_type_params,
-    get_annotation, is_handle_type, sublist_get, sublist_length,
+    get_annotation, is_handle_type, sublist_get, sublist_length, node_count,
 }
 import ast.{NodeKind}
 import module_table.{std_key, STD_ERRNO_KEY}
@@ -30,7 +30,7 @@ import cname.{
     c_typedef_name, c_type_decl_name, c_seg_inner, c_tuple_member, c_vtable_type_name, c_kops_table_name,
     td_guard_open_lines, td_guard_close_line, td_forward_guard_name, td_forward_decl_lines, cname_reset, cname_mark_transparent_newtype,
     cname_mark_runtime_owned, cname_is_transparent_newtype, cname_is_runtime_owned, c_gc_layout_name,
-    c_gc_layout_head, c_field_name, c_local_name_nth,
+    c_gc_layout_head, c_field_name, c_local_name_nth, cname_ffi_struct_mirror,
 }
 
 pub type Position { Local, Field, Param, Return, ContainerSlot, VtableSlot, TupleElem }
@@ -473,7 +473,7 @@ fn lo_declare_ptr_pointee(r: Int) {
         lo_declare_ptr_pointee(pointee)
         return
     }
-    if k != TyKind.Struct || lo_is_opaque(pointee) { return }
+    if k != TyKind.Struct || lo_fits_word(pointee) { return }
     if lo_decline_reason_of(pointee) != "" { return }
     lo_ensure_pointee_typedef(pointee)
 }
@@ -524,8 +524,8 @@ fn lo_field_never_holds_pointer(field_tid: Int, rec: LayoutRecord) -> Bool {
     if rec.slot_form != SlotForm.InlineWord { return false }
     let r = lo_res(field_tid)
     let k = tc_tid_kind(r)
+    if lo_is_transparent_newtype(r) { return true }
     if k == TyKind.Enum {
-        if lo_is_transparent_newtype(r) { return true }
         return !lo_is_opaque(r) && !lo_decl_is_data_enum(tc_tid_decl_node(r))
     }
     match k {
@@ -626,7 +626,7 @@ pub fn varargs_spelling(tid: Int) -> Str ! State {
     let reason = lo_decline_reason_of(tid)
     if reason != "" { return "" }
     let r = lo_res(tid)
-    if lo_is_transparent_newtype(r) { return "long long" }
+    if lo_is_transparent_newtype(r) && tc_tid_kind(r) == TyKind.Enum { return "long long" }
     let k = tc_tid_kind(r)
     if lo_spec_is_signed(k) { return "long long" }
     if lo_spec_is_unsigned(k) { return "unsigned long long" }
@@ -639,7 +639,7 @@ pub fn format_spec_of(tid: Int) -> Str ! State {
     let r = lo_res(tid)
     // The integer is the newtype's storage, not its face. A Display impl says how the
     // type shows itself, so no conversion prints the raw word past it.
-    if lo_is_transparent_newtype(r) {
+    if lo_is_transparent_newtype(r) && tc_tid_kind(r) == TyKind.Enum {
         if lo_decl_has_display_impl(tc_tid_decl_node(r)) { return "" }
         return "%lld"
     }
@@ -1369,9 +1369,16 @@ fn lo_decl_is_data_enum(decl: Int) -> Bool {
 }
 
 fn lo_is_transparent_newtype(r: Int) -> Bool {
-    if tc_tid_kind(r) != TyKind.Enum { return false }
+    let k = tc_tid_kind(r)
+    if k != TyKind.Enum && k != TyKind.Struct { return false }
     let decl = tc_tid_decl_node(r)
     decl >= 0 && cname_is_transparent_newtype(decl)
+}
+
+// A struct that is held as its one field: a literal is that value and a field read is a cast.
+pub fn layout_is_field_newtype(tid: Int) -> Bool ! State {
+    let r = lo_res(tid)
+    tc_tid_kind(r) == TyKind.Struct && lo_is_transparent_newtype(r)
 }
 
 fn lo_is_opaque(r: Int) -> Bool { lo_opaque_decl(r) >= 0 }
@@ -1444,6 +1451,42 @@ fn lo_mark_decl_facts() {
             if row.fact == LO_FACT_RUNTIME_OWNED { cname_mark_runtime_owned(decl) }
         }
     }
+    // After the rows above, so a type that runtime.h declares keeps its C struct.
+    for name in tc_type_decl_nodes.keys() {
+        let decl = tc_type_decl_nodes.get(name) ?? -1
+        if !lo_is_decl_of_key(decl, name) { continue }
+        let field_ann = lo_sole_field_ann(decl)
+        if field_ann != -1 && lo_struct_is_held_as_field(decl, field_ann) { cname_mark_transparent_newtype(decl) }
+    }
+}
+
+// A test can reset layout before its parse, and the table then names the nodes of an earlier
+// program.
+fn lo_is_decl_of_key(decl: Int, key: Str) -> Bool {
+    if decl < 0 || decl >= node_count() || node_kind(decl) != NodeKind.TypeDef { return false }
+    key == node_name(decl) || key.ends_with(".{node_name(decl)}")
+}
+
+// The one rule for which struct is held as its field: by shape, so every such struct is laid
+// out alike. An FFI struct keeps the C layout it mirrors.
+fn lo_struct_is_held_as_field(decl: Int, field_ann: Int) -> Bool {
+    if lo_decl_is_generic(decl) || cname_is_runtime_owned(decl) { return false }
+    if is_handle_type(decl) || cname_ffi_struct_mirror(decl) { return false }
+    lo_ann_is_int(field_ann)
+}
+
+// The annotation of the only field of a one-field struct, else -1.
+fn lo_sole_field_ann(decl: Int) -> Int {
+    if lo_decl_is_enum(decl) { return -1 }
+    let flds = node_fields(decl)
+    if flds == -1 || sublist_length(flds) != 1 { return -1 }
+    let field = sublist_get(flds, 0)
+    if node_kind(field) != NodeKind.TypeField { return -1 }
+    node_value(field)
+}
+
+fn lo_ann_is_int(ann: Int) -> Bool {
+    ann != -1 && node_name(ann) == "Int"
 }
 
 fn lo_decl_is_int_newtype_shape(decl: Int) -> Bool {
@@ -1453,7 +1496,7 @@ fn lo_decl_is_int_newtype_shape(decl: Int) -> Bool {
     let vflds = node_fields(sublist_get(vars, 0))
     if vflds == -1 || sublist_length(vflds) != 1 { return false }
     let ann = node_value(sublist_get(vflds, 0))
-    ann != -1 && node_name(ann) == "Int"
+    lo_ann_is_int(ann)
 }
 
 // An @ffi.opaque handle is a pointer to a foreign body this compiler cannot see, so

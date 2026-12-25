@@ -26,7 +26,7 @@ import typecheck.{
     tc_alias_decl_of_ann, tc_ensures_preds_of, tc_is_old_snapshot, tc_requires_preds_of, tc_result_binder,
     tc_is_panic_hook_item, tc_panic_hook_fn_type, tc_panic_info_type, make_option_type,
 }
-import layout.{
+import layout.{layout_is_field_newtype, 
     Position, Slot, SlotForm, LayoutRecord, async_scope_handles_spelling, SPAWN_SCOPE_BINDER,
     bind_binder_mut, binder_c_local_name, binder_c_names_begin, binder_is_celled,
     binder_scope_pop, binder_scope_push_under, carrier_member_layout, child_tid,
@@ -54,7 +54,7 @@ import diagnostics.{
     Diag, diag_file_for_node, diag_ice_at, diag_ice_count, diag_ice_stage_not_built, diag_is_ice_seg,
     CODEGEN_STAGE_NOT_BUILT, POISONED_IR_AT_SEAM, UNSOLVED_TYPEVAR_AT_CODEGEN,
 }
-import cg_expr.{
+import cg_expr.{cg_expr_struct_member, 
     cg_expr_drain_pending, cg_expr_drop_values,
     cg_expr_frame_close, cg_expr_frame_current, cg_expr_frame_left_by_jump, cg_expr_frame_loop_enter,
     cg_expr_frame_loop_exit, cg_expr_frame_open,
@@ -1631,9 +1631,12 @@ fn assign_place(node: Int, place: Int, value: Int, outlives: Bool, mut out: List
     let home = if outlives { cg_rehome_gc_home(place) } else { -1 }
     let stored = cg_expr_field_stored_in(ftid, place, checked, value, home)
     if stored < 0 { return false }
+    // A struct held as its one field has no member to assign: the write is to the value itself.
+    let whole = layout_is_field_newtype(otid)
     if !place_crosses_box(obj) {
         let base = lower_target(obj)
-        out.push(ir_assign(node, ir_field_get(ftid, place, checked.c_spelling, member, checked.slot_form, base), stored))
+        let lhs = if whole { base } else { ir_field_get(ftid, place, checked.c_spelling, member, checked.slot_form, base) }
+        out.push(ir_assign(node, lhs, stored))
         return true
     }
     let orec = layout_at(otid, Position.Local, obj)
@@ -1641,7 +1644,8 @@ fn assign_place(node: Int, place: Int, value: Int, outlives: Bool, mut out: List
     let tmp = c_mint_local("place")
     out.push(ir_let(otid, obj, orec.c_spelling, tmp, orec.slot_form, lower_value(obj)))
     let base = ir_var_ref(otid, obj, orec.c_spelling, tmp, orec.slot_form)
-    out.push(ir_assign(node, ir_field_get(ftid, place, checked.c_spelling, member, checked.slot_form, base), stored))
+    let lhs = if whole { base } else { ir_field_get(ftid, place, checked.c_spelling, member, checked.slot_form, base) }
+    out.push(ir_assign(node, lhs, stored))
     assign_place(node, obj, ir_var_ref(otid, obj, orec.c_spelling, tmp, orec.slot_form), outlives, out)
 }
 
@@ -1707,7 +1711,11 @@ fn bytes_call(node: Int, helper: Str, value: Int) -> Int {
 // FieldGet for it, and `is_lvalue_kind` in ir.bl already accepts a FieldGet as an Assign
 // target, so this is not a new node shape, only a new place lower_target reaches it from.
 fn lower_target(node: Int) -> Int ! Diag.Report {
-    if node_kind(node) == NodeKind.FieldAccess { return lower_value(node) }
+    if node_kind(node) == NodeKind.FieldAccess {
+        let owner = tid_of_node(node_obj(node))
+        if owner >= 0 && layout_is_field_newtype(owner) { return lower_target(node_obj(node)) }
+        return lower_value(node)
+    }
     let name = node_name(node)
     let tid = tid_of_binder(cur_scope(), name)
     if tid >= 0 {
@@ -4415,7 +4423,7 @@ fn positional_payload_binds(ctx: MatchCtx, pat: Int, vname: Str, flds: Int, mut 
 // ir_field_get's dotted-path reads instead of a carrier's named arm.
 fn variant_field_read(ctx: MatchCtx, node: Int, tid: Int, path: Str) -> Int ! Diag.Report {
     let member = field_layout_of(ctx.tid, tid)
-    let read = ir_field_get(tid, node, member.c_spelling, path, member.slot_form, scrut_ref(ctx, node))
+    let read = cg_expr_struct_member(ctx.tid, tid, node, member.c_spelling, path, member.slot_form, scrut_ref(ctx, node))
     cg_expr_field_value(tid, node, member, read)
 }
 
