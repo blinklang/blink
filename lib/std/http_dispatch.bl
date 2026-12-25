@@ -18,15 +18,63 @@ pub type Route[! _] {
     method: Str
     pattern: Str
     segments: List[RouteSegment]
-    callback: fn(Request) -> Response ! _
+    handler: fn(Request) -> Response ! _
     /// Answers the route's errors in place of the server's handler
     error_handler: Option[fn(Request, ServerError) -> Response ! _] = None
 }
 
-@derive(Clone)
-pub type Hook[! _] {
-    name: Str
-    process: fn(Request) -> Request ! _
+/// Parse a route pattern into pre-split segments
+pub fn parse_pattern(pattern: Str) -> List[RouteSegment] {
+    let parts = split_path(pattern)
+    let mut segments: List[RouteSegment] = []
+    let mut i = 0
+    while i < parts.len() {
+        let part = parts.get(i).unwrap()
+        if part == "*" && i == parts.len() - 1 {
+            segments.push(RouteSegment.Rest)
+        } else if part.byte_len() > 0 && part.byte_at(0) == 58 {
+            let name = part.byte_slice(1, part.byte_len())
+            for seen in segments {
+                match seen {
+                    RouteSegment.Param(other) => {
+                        if other == name {
+                            panic("route \"{pattern}\" has two parameters named \"{name}\"")
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            segments.push(RouteSegment.Param(name))
+        } else {
+            segments.push(RouteSegment.Literal(part))
+        }
+        i = i + 1
+    }
+    segments
+}
+
+/// A route for `method` and `pattern`. A pattern with one parameter name twice panics.
+pub fn Route.new(method: Str, pattern: Str, h: fn(Request) -> Response ! _) -> Route[! _] {
+    Route { method: method, pattern: pattern, segments: parse_pattern(pattern), handler: h, error_handler: None }
+}
+
+pub fn Route.get(pattern: Str, h: fn(Request) -> Response ! _) -> Route[! _] {
+    Route.new("GET", pattern, h)
+}
+
+pub fn Route.post(pattern: Str, h: fn(Request) -> Response ! _) -> Route[! _] {
+    Route.new("POST", pattern, h)
+}
+
+pub trait RouteOps {
+    /// A new `Route` whose errors `h` answers in place of the server's handler
+    fn on_error(self, h: fn(Request, ServerError) -> Response ! _) -> Route[! _]
+}
+
+impl RouteOps for Route[! _] {
+    fn on_error(self, h: fn(Request, ServerError) -> Response ! _) -> Route[! _] {
+        Route { method: self.method, pattern: self.pattern, segments: self.segments, handler: self.handler, error_handler: Some(h) }
+    }
 }
 
 @derive(Clone, Debug)
@@ -177,10 +225,10 @@ pub fn read_http_request(conn: TcpConn) -> Bytes ! Net.Listen {
     raw
 }
 
-pub fn dispatch_connection(routes: List[Route[! _]], hooks: List[Hook[! _]], err_fn: fn(Request, ServerError) -> Response ! _, conn: TcpConn) -> Int ! Net.Listen, IO, _ {
+pub fn dispatch_connection(routes: List[Route[! _]], err_fn: fn(Request, ServerError) -> Response ! _, conn: TcpConn) -> Int ! Net.Listen, IO, _ {
     let raw = read_http_request(conn)
     if raw.len() > 0 {
-        let mut req = parse_request(raw)
+        let req = parse_request(raw)
 
         match request_rejection(raw, req.url) {
             Some(why) => {
@@ -189,13 +237,6 @@ pub fn dispatch_connection(routes: List[Route[! _]], hooks: List[Hook[! _]], err
                 return 0
             }
             None => {}
-        }
-
-        let mut hi = 0
-        while hi < hooks.len() {
-            let hook = hooks.get(hi).unwrap()
-            req = (hook.process)(req)
-            hi = hi + 1
         }
 
         let result = match_route_with(routes, req.method, url_path(req.url))
@@ -208,7 +249,7 @@ pub fn dispatch_connection(routes: List[Route[! _]], hooks: List[Hook[! _]], err
                 Some(h) => { handler_err = h }
                 None => {}
             }
-            resp = (matched_route.callback)(matched_req)
+            resp = (matched_route.handler)(matched_req)
         }
 
         if resp.status <= 0 {
@@ -256,9 +297,9 @@ pub fn split_path(path: Str) -> List[Str] {
 }
 
 /// Accept one connection from `listener` and answer it.
-pub fn dispatch_one(routes: List[Route[! _]], hooks: List[Hook[! _]], err_fn: fn(Request, ServerError) -> Response ! _, listener: TcpListener) -> Int ! Net.Listen, IO, _ {
+pub fn dispatch_one(routes: List[Route[! _]], err_fn: fn(Request, ServerError) -> Response ! _, listener: TcpListener) -> Int ! Net.Listen, IO, _ {
     match listener.accept() {
-        Ok(conn) => dispatch_connection(routes, hooks, err_fn, conn)
+        Ok(conn) => dispatch_connection(routes, err_fn, conn)
         Err(_) => -1
     }
 }

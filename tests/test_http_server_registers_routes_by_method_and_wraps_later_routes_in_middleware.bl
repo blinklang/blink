@@ -1,0 +1,206 @@
+// Methods of `Server` and `Route` register routes and return a new value. `.use` wraps each route
+// that is registered after it, once, at registration (sections/04_effects.md 4.4.2). The ports sit
+// below the ephemeral range and apart from the ports of the other TCP tests.
+import std.http_client.{http_do_request}
+import std.http_dispatch.{dispatch_one}
+import std.http_server.{Server, Route, server_new, match_route}
+import std.http_types.{Request, Response, ServerError, RequestOps, HeadersOps}
+import std.net_tcp.{tcp_listen}
+import std.http.{NetError}
+
+fn ok_handler(_req: Request) -> Response {
+    Response.ok("ok")
+}
+
+fn chain_of(req: Request) -> Str {
+    req.header("X-Chain") ?? ""
+}
+
+fn show_chain(req: Request) -> Response {
+    Response.ok(chain_of(req))
+}
+
+fn with_chain(tag: Str) -> (fn(fn(Request) -> Response ! _) -> (fn(Request) -> Response ! _)) {
+    fn(next) {
+        fn(req: Request) -> Response {
+            next(req.with_header("X-Chain", "{chain_of(req)}>{tag}"))
+        }
+    }
+}
+
+fn named_chain(next: fn(Request) -> Response ! _) -> (fn(Request) -> Response ! _) {
+    fn(req: Request) -> Response {
+        next(req.with_header("X-Chain", "{chain_of(req)}>named"))
+    }
+}
+
+fn with_auth(next: fn(Request) -> Response ! _) -> (fn(Request) -> Response ! _) {
+    fn(req: Request) -> Response {
+        match req.header("Authorization") {
+            Some(_) => next(req)
+            None => Response.new(401, "Missing Authorization header")
+        }
+    }
+}
+
+let mut LOG_RUNS = 0
+
+// The outer fn runs at registration and is pure. A counter that the closure it returns
+// captures goes up once per request when the wrap ran once, and stays at 1 if it ran per request.
+fn counting(next: fn(Request) -> Response ! _) -> (fn(Request) -> Response ! (State, _)) {
+    let mut runs = 0
+    fn(req: Request) -> Response ! State, _ {
+        runs = runs + 1
+        next(req.with_header("X-Runs", "{runs}"))
+    }
+}
+
+fn show_runs(req: Request) -> Response {
+    Response.ok(req.header("X-Runs") ?? "none")
+}
+
+fn logging(next: fn(Request) -> Response ! _) -> (fn(Request) -> Response ! (State, _)) {
+    fn(req: Request) -> Response ! State, _ {
+        LOG_RUNS = LOG_RUNS + 1
+        next(req.with_header("X-Chain", "{chain_of(req)}>log"))
+    }
+}
+
+fn get_once(srv: Server[! _], port: Int, path: Str) -> Result[Response, NetError] ! Net.Listen, Net.Connect, IO, Async, _ {
+    let listener = tcp_listen("127.0.0.1", port).unwrap()
+    let mut out: Option[Result[Response, NetError]] = None
+    async.scope {
+        let t = async.spawn(fn() -> Result[Response, NetError] { http_do_request(Request.new("GET", "http://127.0.0.1:{port}{path}")) })
+        let _ = dispatch_one(srv.routes, srv.error_handler, listener)
+        out = Some(t.await)
+    }
+    listener.close()
+    out.unwrap()
+}
+
+fn body_of(r: Response) -> Str {
+    r.body.to_str().unwrap()
+}
+
+test "the four registration forms give servers that answer the same" {
+    let base = server_new("127.0.0.1", 1)
+    let a = base.get("/users/:id", ok_handler)
+    let b = base.route("GET", "/users/:id", ok_handler)
+    let c = base.add(Route.get("/users/:id", ok_handler))
+    let d = base.add(Route.new("GET", "/users/:id", ok_handler))
+    for s in [a, b, c, d] {
+        assert_eq(s.routes.len(), 1)
+        let r = s.routes.get(0).unwrap()
+        assert_eq(r.method, "GET")
+        assert_eq(r.pattern, "/users/:id")
+        assert_eq(match_route(s, "GET", "/users/7").index, 0)
+        assert_eq(match_route(s, "POST", "/users/7").index, -1)
+        assert_eq((r.handler)(Request.new("GET", "/users/7")).status, 200)
+    }
+}
+
+test "post and PUT register through the method verbs" {
+    let s = server_new("127.0.0.1", 1)
+        .post("/p", ok_handler)
+        .route("PUT", "/q", ok_handler)
+        .add(Route.post("/r", ok_handler))
+    assert_eq(match_route(s, "POST", "/p").index, 0)
+    assert_eq(match_route(s, "PUT", "/q").index, 1)
+    assert_eq(match_route(s, "POST", "/r").index, 2)
+}
+
+test "a registration leaves the old server unchanged" {
+    let s0 = server_new("127.0.0.1", 1)
+    let s1 = s0.get("/a", ok_handler)
+    let s2 = s1.use(with_chain("m")).get("/b", ok_handler)
+    let s3 = s2.with_error_handler(fn(_r: Request, _e: ServerError) -> Response { Response.new(500, "mine") })
+    assert_eq(s0.routes.len(), 0)
+    assert_eq(s1.routes.len(), 1)
+    assert_eq(s1.middleware.len(), 0)
+    assert_eq(s2.routes.len(), 2)
+    assert_eq(s2.middleware.len(), 1)
+    let kept = (s2.error_handler)(Request.new("GET", "/"), ServerError.Internal("x"))
+    assert_eq(kept.status, 500)
+    assert_eq(body_of(kept), "Internal Server Error")
+    assert_eq(body_of((s3.error_handler)(Request.new("GET", "/"), ServerError.Internal("x"))), "mine")
+}
+
+test "a route on_error wins over the server handler and other routes use the server's" {
+    let s = server_new("127.0.0.1", 1)
+        .with_error_handler(fn(_r: Request, _e: ServerError) -> Response { Response.new(500, "server") })
+        .add(Route.get("/own", ok_handler).on_error(fn(_r: Request, _e: ServerError) -> Response { Response.new(500, "route") }))
+        .get("/plain", ok_handler)
+    let own = s.routes.get(0).unwrap()
+    let plain = s.routes.get(1).unwrap()
+    match own.error_handler {
+        Some(h) => assert_eq(body_of(h(Request.new("GET", "/own"), ServerError.Internal("x"))), "route")
+        None => assert(false, "the route has its own error handler")
+    }
+    assert(plain.error_handler.is_none())
+    assert_eq(body_of((s.error_handler)(Request.new("GET", "/plain"), ServerError.Internal("x"))), "server")
+}
+
+test "a pattern with one parameter name twice panics when the route is registered" {
+    assert_panics(matching: "route \"/a/:id/b/:id\" has two parameters named \"id\"") {
+        let _ = Route.new("GET", "/a/:id/b/:id", ok_handler)
+    }
+    assert_panics(matching: "route \"/a/:id/b/:id\" has two parameters named \"id\"") {
+        let _ = server_new("127.0.0.1", 1).get("/a/:id/b/:id", ok_handler)
+    }
+}
+
+test "use wraps only the routes registered after it and the first use is outermost" {
+    let s = server_new("127.0.0.1", 1)
+        .get("/before", show_chain)
+        .use(with_chain("one"))
+        .get("/one", show_chain)
+        .use(with_chain("two"))
+        .get("/two", show_chain)
+    let before = s.routes.get(0).unwrap()
+    let one = s.routes.get(1).unwrap()
+    let two = s.routes.get(2).unwrap()
+    assert_eq(body_of((before.handler)(Request.new("GET", "/before"))), "")
+    assert_eq(body_of((one.handler)(Request.new("GET", "/one"))), ">one")
+    assert_eq(body_of((two.handler)(Request.new("GET", "/two"))), ">one>two")
+}
+
+test "wrapping runs once at registration and not once per request" {
+    let s = server_new("127.0.0.1", 1)
+        .use(counting)
+        .get("/x", show_runs)
+    let r = s.routes.get(0).unwrap()
+    assert_eq(body_of((r.handler)(Request.new("GET", "/x"))), "1")
+    assert_eq(body_of((r.handler)(Request.new("GET", "/x"))), "2")
+    assert_eq(body_of((r.handler)(Request.new("GET", "/x"))), "3")
+    assert_eq(s.routes.len(), 1)
+}
+
+test "middleware is a named fn, a fn literal and the result of a fn" {
+    let s = server_new("127.0.0.1", 1)
+        .use(named_chain)
+        .use(with_chain("tag"))
+        .use(fn(next) { fn(req) { next(req.with_header("X-Chain", "{chain_of(req)}>lit")) } })
+        .get("/x", show_chain)
+    let r = s.routes.get(0).unwrap()
+    assert_eq(body_of((r.handler)(Request.new("GET", "/x"))), ">named>tag>lit")
+}
+
+test "middleware answers 200, 401 and 404 over a loopback socket and a 404 runs none" {
+    LOG_RUNS = 0
+    let s = server_new("127.0.0.1", 1)
+        .use(logging)
+        .get("/health", show_chain)
+        .use(with_auth)
+        .get("/admin", show_chain)
+    let health = get_once(s, 29871, "/health").unwrap()
+    assert_eq(health.status, 200)
+    assert_eq(body_of(health), ">log")
+    assert_eq(LOG_RUNS, 1)
+    let admin = get_once(s, 29872, "/admin").unwrap()
+    assert_eq(admin.status, 401)
+    assert_eq(body_of(admin), "Missing Authorization header")
+    assert_eq(LOG_RUNS, 2)
+    let missing = get_once(s, 29873, "/nothing").unwrap()
+    assert_eq(missing.status, 404)
+    assert_eq(LOG_RUNS, 2)
+}

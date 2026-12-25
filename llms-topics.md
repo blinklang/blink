@@ -1383,7 +1383,7 @@ fn main() {
 }                          // note: `Counter.Inc` comes from `counter.inc` at app.bl:2:25, in the closure `make` returns
 ```
 
-- A value never changes its row after it exists, and a list of slotted values never widens in place. A builder that adds a callback returns a new value with the union row: `std.http_server`'s `server_get(s, path, h)` returns a new `Server` with copied route lists, and `s` keeps its old row and its old routes. `server_serve(s)` is charged `Net.Listen, IO` and the slot of `s`, not the row of a route added later.
+- A value never changes its row after it exists, and a list of slotted values never widens in place. A builder that adds a callback returns a new value with the union row: `std.http_server`'s `s.get(path, h)` (also `.post`, `.route(method, path, h)`, `.add(route)`, `.use(mw)`) returns a new `Server` with copied route lists, and `s` keeps its old row and its old routes. `server_serve(s)` is charged `Net.Listen, IO` and the slot of `s`, not the row of a route added later.
 - A fn type's row is part of the type. A fn value with an effect that the expected row lacks is `E0574 EffectMismatchInFnType`: `apply(logger, 42)` where `apply` takes `f: fn(Int) -> Int` and `logger` does `IO.Log`. A pure fn fits an effectful fn type, and `_` takes any row. A closure or fn that touches a module `let mut` has `State` in its row, so it fits `fn() -> Int ! State` or `! _`, not `fn() -> Int`. In a parameter of a fn type the rule is reversed, and in a type argument (`List[fn() -> Int ! IO]`) the rows must match exactly. Widen the parameter to `! _` (and give the fn `! _`), give a struct a row slot, or remove the effect from the callback. A fn that returns a fn type with `! _` may not return a literal with an effect of its own: write `! (IO.Print, _)`.
 
 ## with, Closeable and BlockHandler: Details (closeable, blockhandler, on_panic)
@@ -1897,7 +1897,7 @@ See §5.2.1 "Expression-form semantics" point 3 for the spec cross-reference.
 - Square bracket generics: `List[T]`, `Map[K, V]`, `Result[T, E]`
 - Error handling: `Result[T, E]` + `?` propagation, `Option[T]` + `??` default
 - Effects: `fn foo() ! IO, DB` — tracked in signatures, provided by handlers
-- A type that stores a callback with a `_` row has one row slot: `type Cleanup[! _] { action: fn() -> () ! _ }`, used as `Cleanup[! FS.Delete]`; bare `Cleanup` is the empty row. A literal takes the slot from its closures, and a call of the stored closure (or a `with` on the value) is charged the slot. A value never changes its row: a builder such as `server_get` returns a new value. Bad slots are E0551, E0571-E0573
+- A type that stores a callback with a `_` row has one row slot: `type Cleanup[! _] { action: fn() -> () ! _ }`, used as `Cleanup[! FS.Delete]`; bare `Cleanup` is the empty row. A literal takes the slot from its closures, and a call of the stored closure (or a `with` on the value) is charged the slot. A value never changes its row: a builder such as `Server.get` returns a new value. Bad slots are E0551, E0571-E0573
 - A closure's effect row is charged where the closure is called, or passed to a `! _` param or a built-in that runs it (`map`, `async.spawn`), never where it is written; the row stays on the closure type. `let f = fn() { io.println("x") }` charges nothing; `f()` in a fn without `IO.Print` is E0500 at `f()` (E0539 in `main` for a user effect), with a note naming the closure binding and the op line. A pass to a `! _` param is E0500 "call to `apply` needs effect `IO.Print`, which `f` does not declare". A fn that calls its own `! _` fn param must have `_` in its row; one that only stores it (`fn job(f: fn() ! _) -> Job[! _]`) needs none
 - A fn that reads or writes a module-level `let mut`, calls a fn or a fn value whose row declares `State` (such as `Stmt.new()`), or holds a `with` of a handler whose clause row has `State` has `State` in its row. A private fn, a closure, `main` and a test block get it from the compiler; a `pub fn` or a trait impl method writes it (`pub fn next_id() -> Int ! State`), or it is E0552; `blink fix` adds it. A trait method with a default body writes it too, in any trait (`fn count(self) -> Int ! State { hits }`, or `! State, _` in a `! _` method), or it is E0552 at the trait method name; `blink fix` does not add this one. A fn value passed to `async.spawn` whose row has `State` is E0651: pass the data in, return it from the task, or use a `Channel`
 - `io.println(...)` not `print(...)` — IO goes through effect handles
@@ -1996,6 +1996,21 @@ headers.entries()         // -> List[(Str, Str)]: each line, in order, name as w
 ```
 
 Header names compare without ASCII case: only A-Z fold.
+
+`std.http_server` builds a server with methods; each returns a new `Server`, and the old value keeps its routes:
+
+```blink fragment
+import std.http_server.{Server, Route, server_new, server_serve}
+server_new(host, port)
+    .use(mw)                         // wraps each route added after it; the first .use is outermost
+    .get("/users/:id", h)            // .get and .post are short forms of .route(method, pattern, h)
+    .route("PUT", "/users/:id", h)   // PUT, DELETE and others go through .route
+    .add(Route.get("/x", h).on_error(eh))   // a route error handler wins over the server one
+    .with_error_handler(eh)          // fn(Request, ServerError) -> Response
+// mw: fn(next: fn(Request) -> Response ! _) -> (fn(Request) -> Response ! _)
+```
+
+No middleware runs on a 404. The row slot of the result is the slot of the receiver plus the row of the new handler or middleware. A pure `next` (`fn(Request) -> Response`) in a middleware is E0574; a fn that adds routes with an effect names it: `-> Server[! (IO.Log, _)]`. `server_serve(srv)` is charged `Net.Listen, IO` and the slot of `srv`.
 
 ## DB Sessions (db, session, savepoint, driver)
 

@@ -1,14 +1,14 @@
 // http_server.bl — HTTP server with struct types + closure handlers
 
 import std.http_types.{Request, Response, ServerError, Headers, HeadersOps, RequestOps, status_reason}
-import std.http_dispatch.{RouteSegment, Route, Hook, MatchResult, dispatch_connection, match_route_with, split_path}
+import std.http_dispatch.{RouteSegment, Route, RouteOps, MatchResult, dispatch_connection, match_route_with, split_path}
 import std.http_send.{format_response_for, default_error_handler}
 import std.net_tcp.{tcp_listen}
 
 pub import std.http_send.{default_error_handler}
-pub import std.http_dispatch.{RouteSegment, Route, Hook, MatchResult, path_match, parse_request, read_http_request}
+pub import std.http_dispatch.{RouteSegment, Route, RouteOps, MatchResult, parse_pattern, path_match, parse_request, read_http_request}
 
-// ── Route, Hook, and Server types ───────────────────────────────────
+// ── Route and Server types ───────────────────────────────────
 
 
 // The row slot is the union of the rows of every handler the server holds, so a handler may
@@ -19,7 +19,7 @@ pub type Server[! _] {
     host: Str
     port: Int
     routes: List[Route[! _]]
-    before_hooks: List[Hook[! _]]
+    middleware: List[fn(fn(Request) -> Response ! _) -> (fn(Request) -> Response ! _)]
     error_handler: fn(Request, ServerError) -> Response ! _
     max_connections: Int
 }
@@ -30,121 +30,74 @@ pub type Server[! _] {
 /// Create an HTTP server on host:port
 pub fn server_new(host: Str, port: Int) -> Server {
     let routes: List[Route] = []
-    let hooks: List[Hook] = []
-    Server { host: host, port: port, routes: routes, before_hooks: hooks, error_handler: default_error_handler, max_connections: 0 }
+    let mw: List[fn(fn(Request) -> Response) -> (fn(Request) -> Response)] = []
+    Server { host: host, port: port, routes: routes, middleware: mw, error_handler: default_error_handler, max_connections: 0 }
 }
 
-/// Parse a route pattern into pre-split segments
-pub fn parse_pattern(pattern: Str) -> List[RouteSegment] {
-    let parts = split_path(pattern)
-    let mut segments: List[RouteSegment] = []
-    let mut i = 0
-    while i < parts.len() {
-        let part = parts.get(i).unwrap()
-        if part == "*" && i == parts.len() - 1 {
-            segments.push(RouteSegment.Rest)
-        } else if part.byte_len() > 0 && part.byte_at(0) == 58 {
-            let name = part.byte_slice(1, part.byte_len())
-            for seen in segments {
-                match seen {
-                    RouteSegment.Param(other) => {
-                        if other == name {
-                            panic("route \"{pattern}\" has two parameters named \"{name}\"")
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            segments.push(RouteSegment.Param(name))
-        } else {
-            segments.push(RouteSegment.Literal(part))
+/// Methods that register routes. Each returns a new `Server`, and the old one does not change.
+pub trait ServerOps {
+    fn add(self, route: Route[! _]) -> Server[! _]
+    fn route(self, method: Str, pattern: Str, h: fn(Request) -> Response ! _) -> Server[! _]
+    fn get(self, pattern: Str, h: fn(Request) -> Response ! _) -> Server[! _]
+    fn post(self, pattern: Str, h: fn(Request) -> Response ! _) -> Server[! _]
+    fn use(self, mw: fn(fn(Request) -> Response ! _) -> (fn(Request) -> Response ! _)) -> Server[! _]
+    fn with_error_handler(self, h: fn(Request, ServerError) -> Response ! _) -> Server[! _]
+}
+
+impl ServerOps for Server[! _] {
+    /// Register `route`. The result is a new `Server`; `self` keeps its routes. The handler of
+    /// `route` is wrapped by each middleware that `.use` added before this call.
+    fn add(self, route: Route[! _]) -> Server[! _] {
+        let mut wrapped = route.handler
+        let mut i = self.middleware.len()
+        while i > 0 {
+            i = i - 1
+            wrapped = (self.middleware.get(i).unwrap())(wrapped)
         }
-        i = i + 1
+        // New lists, since the server's row may grow by the row of the route.
+        let mut routes: List[Route[! _]] = []
+        for r in self.routes { routes.push(r) }
+        routes.push(Route { method: route.method, pattern: route.pattern, segments: route.segments, handler: wrapped, error_handler: route.error_handler })
+        Server { host: self.host, port: self.port, routes: routes, middleware: self.middleware, error_handler: self.error_handler, max_connections: self.max_connections }
     }
-    segments
-}
 
-/// Add a route handler for a method and path pattern
-pub fn server_route(srv: Server[! _], method: Str, pattern: Str, cb: fn(Request) -> Response ! _) -> Server[! _] {
-    let segments = parse_pattern(pattern)
-    // A new list, since the server's row may grow by `cb`'s row.
-    let mut routes: List[Route[! _]] = []
-    for r in srv.routes { routes.push(r) }
-    routes.push(Route { method: method, pattern: pattern, segments: segments, callback: cb, error_handler: None })
-    let mut hooks: List[Hook[! _]] = []
-    for h in srv.before_hooks { hooks.push(h) }
-    Server { host: srv.host, port: srv.port, routes: routes, before_hooks: hooks, error_handler: srv.error_handler, max_connections: srv.max_connections }
-}
+    /// Register a route for `method` and `pattern`
+    fn route(self, method: Str, pattern: Str, h: fn(Request) -> Response ! _) -> Server[! _] {
+        self.add(Route.new(method, pattern, h))
+    }
 
-/// Add a GET route
-pub fn server_get(srv: Server[! _], pattern: Str, cb: fn(Request) -> Response ! _) -> Server[! _] {
-    server_route(srv, "GET", pattern, cb)
-}
+    /// Register a GET route
+    fn get(self, pattern: Str, h: fn(Request) -> Response ! _) -> Server[! _] {
+        self.route("GET", pattern, h)
+    }
 
-/// Add a POST route
-pub fn server_post(srv: Server[! _], pattern: Str, cb: fn(Request) -> Response ! _) -> Server[! _] {
-    server_route(srv, "POST", pattern, cb)
-}
+    /// Register a POST route
+    fn post(self, pattern: Str, h: fn(Request) -> Response ! _) -> Server[! _] {
+        self.route("POST", pattern, h)
+    }
 
-/// Add a PUT route
-pub fn server_put(srv: Server[! _], pattern: Str, cb: fn(Request) -> Response ! _) -> Server[! _] {
-    server_route(srv, "PUT", pattern, cb)
-}
+    /// Wrap each route registered after this call in `mw`. The first `.use` is the outermost
+    /// wrapper. A route registered before it stays as it is.
+    fn use(self, mw: fn(fn(Request) -> Response ! _) -> (fn(Request) -> Response ! _)) -> Server[! _] {
+        let mut routes: List[Route[! _]] = []
+        for r in self.routes { routes.push(r) }
+        let mut list = []
+        for m in self.middleware { list.push(m) }
+        list.push(mw)
+        Server { host: self.host, port: self.port, routes: routes, middleware: list, error_handler: self.error_handler, max_connections: self.max_connections }
+    }
 
-/// Add a DELETE route
-pub fn server_delete(srv: Server[! _], pattern: Str, cb: fn(Request) -> Response ! _) -> Server[! _] {
-    server_route(srv, "DELETE", pattern, cb)
-}
-
-// ── Middleware API ──────────────────────────────────────────────────
-
-/// Add a middleware hook that transforms requests
-pub fn server_use(srv: Server[! _], name: Str, hook: fn(Request) -> Request ! _) -> Server[! _] {
-    // New lists, since the server's row may grow by `hook`'s row.
-    let mut routes: List[Route[! _]] = []
-    for r in srv.routes { routes.push(r) }
-    let mut hooks: List[Hook[! _]] = []
-    for h in srv.before_hooks { hooks.push(h) }
-    hooks.push(Hook { name: name, process: hook })
-    Server { host: srv.host, port: srv.port, routes: routes, before_hooks: hooks, error_handler: srv.error_handler, max_connections: srv.max_connections }
+    /// Set the error handler of every route that has none of its own
+    fn with_error_handler(self, h: fn(Request, ServerError) -> Response ! _) -> Server[! _] {
+        let mut routes: List[Route[! _]] = []
+        for r in self.routes { routes.push(r) }
+        Server { host: self.host, port: self.port, routes: routes, middleware: self.middleware, error_handler: h, max_connections: self.max_connections }
+    }
 }
 
 /// Set the maximum number of concurrent connections (0 = unlimited)
 pub fn server_max_connections(srv: Server[! _], max: Int) -> Server[! _] {
-    Server { host: srv.host, port: srv.port, routes: srv.routes, before_hooks: srv.before_hooks, error_handler: srv.error_handler, max_connections: max }
-}
-
-/// Set the error handler
-pub fn server_on_error(srv: Server[! _], err_fn: fn(Request, ServerError) -> Response ! _) -> Server[! _] {
-    // New lists, since the server's row may grow by `err_fn`'s row.
-    let mut routes: List[Route[! _]] = []
-    for r in srv.routes { routes.push(r) }
-    let mut hooks: List[Hook[! _]] = []
-    for h in srv.before_hooks { hooks.push(h) }
-    Server { host: srv.host, port: srv.port, routes: routes, before_hooks: hooks, error_handler: err_fn, max_connections: srv.max_connections }
-}
-
-/// Set the error handler of the route added last. It answers that route's errors in place of the
-/// server's handler.
-pub fn server_route_on_error(srv: Server[! _], err_fn: fn(Request, ServerError) -> Response ! _) -> Server[! _] {
-    if srv.routes.len() == 0 {
-        panic("server_route_on_error: no route has been added")
-    }
-    let last = srv.routes.len() - 1
-    let mut routes: List[Route[! _]] = []
-    let mut i = 0
-    while i < srv.routes.len() {
-        let r = srv.routes.get(i).unwrap()
-        if i == last {
-            routes.push(Route { method: r.method, pattern: r.pattern, segments: r.segments, callback: r.callback, error_handler: Some(err_fn) })
-        } else {
-            routes.push(r)
-        }
-        i = i + 1
-    }
-    let mut hooks: List[Hook[! _]] = []
-    for h in srv.before_hooks { hooks.push(h) }
-    Server { host: srv.host, port: srv.port, routes: routes, before_hooks: hooks, error_handler: srv.error_handler, max_connections: srv.max_connections }
+    Server { host: srv.host, port: srv.port, routes: srv.routes, middleware: srv.middleware, error_handler: srv.error_handler, max_connections: max }
 }
 
 // ── Route matching ──────────────────────────────────────────────────
@@ -184,7 +137,7 @@ pub fn server_serve(srv: Server[! _]) ! Net.Listen, IO, _ {
         if accept_result.is_err() {
             io.eprintln("Accept failed")
         } else {
-            dispatch_connection(srv.routes, srv.before_hooks, srv.error_handler, accept_result.unwrap())
+            dispatch_connection(srv.routes, srv.error_handler, accept_result.unwrap())
         }
     }
 }
@@ -200,7 +153,6 @@ pub fn server_serve_async(srv: Server[! _]) ! Net.Listen, IO, Async, _ {
     io.println("Listening on {srv.host}:{srv.port.to_string()}")
 
     let routes = srv.routes
-    let hooks = srv.before_hooks
     let err_fn = srv.error_handler
     let max = srv.max_connections
 
@@ -218,7 +170,7 @@ pub fn server_serve_async(srv: Server[! _]) ! Net.Listen, IO, Async, _ {
                 if accept_result.is_ok() {
                     let conn = accept_result.unwrap()
                     async.spawn(fn() {
-                        dispatch_connection(routes, hooks, err_fn, conn)
+                        dispatch_connection(routes, err_fn, conn)
                         sem.send(1)
                     })
                 } else {
@@ -233,7 +185,7 @@ pub fn server_serve_async(srv: Server[! _]) ! Net.Listen, IO, Async, _ {
                 if accept_result.is_ok() {
                     let conn = accept_result.unwrap()
                     async.spawn(fn() {
-                        dispatch_connection(routes, hooks, err_fn, conn)
+                        dispatch_connection(routes, err_fn, conn)
                     })
                 }
             }
