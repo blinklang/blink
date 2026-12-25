@@ -28,4 +28,5 @@ cat "$src/runtime_core.h" \
     "$src/runtime_trace.h" \
     "$src/runtime_trace_log.h" \
     "$src/runtime_request.h" \
+    "$src/runtime_http_server.h" \
     > "$out"

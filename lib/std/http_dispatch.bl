@@ -1,9 +1,11 @@
 // Reading a request and answering it on one connection. The std.http facade does not re-export
 // this module, so what is public here and not named in http_server is not std API.
-import std.http_types.{Request, Response, ServerError, Headers, HeadersOps}
+import std.http_types.{Request, Response, ServerError, Headers, HeadersOps, status_reason}
 import std.http_wire.{percent_decode, url_path, find_head_end, header_lines_problem}
-import std.http_send.{format_response_for, settle_response, request_rejection, default_error_handler}
-import std.net_tcp.{TcpConn, TcpListener}
+import std.http_send.{format_kept_response, response_closes, settle_response, request_rejection, default_error_handler}
+import std.http_limits.{ServerLimits}
+import std.http_exchange.{Exchange, ExchangeOps, ServerCoreOps, server_core, SERVER_DONE, GOT_BAD_REQUEST, GOT_LARGE_HEAD, GOT_LARGE_BODY, GOT_READ_TIMEOUT, GOT_HANDLER_TIMEOUT}
+import std.net_tcp.{TcpListener}
 
 @derive(Clone, Debug)
 pub type RouteSegment {
@@ -146,9 +148,12 @@ fn head_text(b: Bytes) -> Str {
 /// with its name as received. The body is the bytes after the blank line.
 pub fn parse_request(raw: Bytes) -> Request {
     let end = find_head_end(raw)
-    let head_bytes = if end < 0 { raw } else { raw.slice(0, end) }
+    if end < 0 { return request_of(raw, Bytes.new()) }
+    request_of(raw.slice(0, end), raw.slice(end + 4, raw.len()))
+}
+
+fn request_of(head_bytes: Bytes, body: Bytes) -> Request {
     let head = head_text(head_bytes)
-    let body = if end < 0 { Bytes.new() } else { raw.slice(end + 4, raw.len()) }
     let lines = head.split("\r\n")
     let request_line = lines.get(0) ?? ""
     let pieces = request_line.split(" ")
@@ -173,56 +178,6 @@ pub fn parse_request(raw: Bytes) -> Request {
         req = req.with_added_header(name, value)
     }
     req
-}
-
-fn parse_content_length(headers: Str) -> Int {
-    let lower = headers.to_lower()
-    let idx = match lower.byte_index_of("content-length:", 0) {
-        Some(i) => i
-        None => { return 0 }
-    }
-    let start = idx + 15
-    let cr = match lower.byte_index_of("\r", start) {
-        Some(i) => i
-        None => { return 0 }
-    }
-    let val = lower.byte_slice(start, cr).trim()
-    // A value that is no number or is negative counts as no header.
-    match val.parse_int() {
-        Ok(n) => if n < 0 { 0 } else { n }
-        Err(_) => 0
-    }
-}
-
-pub fn read_http_request(conn: TcpConn) -> Bytes ! Net.Listen {
-    let mut raw = Bytes.new()
-    let mut head_end = -1
-    while head_end < 0 {
-        let chunk = match conn.read_bytes(4096) {
-            Ok(c) => c
-            Err(_) => Bytes.new()
-        }
-        if chunk.len() == 0 {
-            return raw
-        }
-        raw = raw.concat(chunk)
-        head_end = find_head_end(raw)
-    }
-    let head = head_text(raw.slice(0, head_end))
-    let content_length = parse_content_length("{head}\r\n")
-    let mut remaining = content_length - (raw.len() - (head_end + 4))
-    while remaining > 0 {
-        let chunk = match conn.read_bytes(if remaining > 4096 { 4096 } else { remaining }) {
-            Ok(c) => c
-            Err(_) => Bytes.new()
-        }
-        if chunk.len() == 0 {
-            return raw
-        }
-        raw = raw.concat(chunk)
-        remaining = remaining - chunk.len()
-    }
-    raw
 }
 
 // Runs `body` in the catch frame of one request. An empty list: it returned. Else four strings
@@ -262,15 +217,48 @@ fn report_panics(route: Route[! _], caught: List[Str]) {
     if caught.len() > 0 { stop_point() }
 }
 
+@derive(Clone)
+type Answer {
+    response: Response
+    /// The error handler panicked, so the connection has no more requests
+    closing: Bool
+}
+
 /// A status line holds a code of three digits, and the first digit is the class, 1 to 5.
 fn is_status(code: Int) -> Bool { code >= 100 && code <= 599 }
 
-/// The response of `route` to `req`. A panic of the handler becomes `ServerError.HandlerPanic` for
-/// `err_fn`; a panic of `err_fn` becomes the plain 500 of the default error handler.
-fn answer_route(route: Route[! _], err_fn: fn(Request, ServerError) -> Response ! _, req: Request) -> Response ! _ {
-    let mut resp = Response.new(0, "")
-    let caught = request_frame(fn() { resp = (route.handler)(req) })
+/// The response of `err_fn` to `fault`, or `resp` with the send check when there is no fault. A
+/// panic of `err_fn` becomes the plain 500 of the default error handler.
+fn settle_route(route: Route[! _], err_fn: fn(Request, ServerError) -> Response ! _, req: Request, resp: Response, fault: Option[ServerError]) -> Answer ! _ {
+    if fault.is_none() && header_lines_problem(resp.headers.entries()).is_none() {
+        return Answer { response: resp, closing: false }
+    }
+    let mut settled = Response.new(0, "")
+    let caught = request_frame(fn() {
+        settled = match fault {
+            Some(e) => settle_response(err_fn(req, e), req, err_fn)
+            None => settle_response(resp, req, err_fn)
+        }
+    })
     report_panics(route, caught)
+    if caught.len() > 0 {
+        return Answer { response: default_error_handler(req, ServerError.Internal("error handler panicked")), closing: true }
+    }
+    if !is_status(settled.status) {
+        return Answer { response: default_error_handler(req, ServerError.Internal("error handler returned invalid response")), closing: false }
+    }
+    Answer { response: settled, closing: false }
+}
+
+/// The answer of `route` to `req`, or None when the handler limit passed before its handler ended:
+/// the client then has its answer. A panic of the handler becomes `ServerError.HandlerPanic`.
+fn answer_route(route: Route[! _], err_fn: fn(Request, ServerError) -> Response ! _, req: Request, ex: Exchange) -> Option[Answer] ! _ {
+    let mut resp = Response.new(0, "")
+    ex.handler_start()
+    let caught = request_frame(fn() { resp = (route.handler)(req) })
+    let in_time = ex.handler_end()
+    report_panics(route, caught)
+    if !in_time { return None }
     let fault = if caught.len() > 0 {
         Some(ServerError.HandlerPanic(caught.get(1).unwrap()))
     } else if !is_status(resp.status) {
@@ -278,51 +266,79 @@ fn answer_route(route: Route[! _], err_fn: fn(Request, ServerError) -> Response 
     } else {
         None
     }
-    if fault.is_none() && header_lines_problem(resp.headers.entries()).is_none() {
-        return resp
-    }
-    let mut settled = Response.new(0, "")
-    let second = request_frame(fn() {
-        settled = match fault {
-            Some(e) => settle_response(err_fn(req, e), req, err_fn)
-            None => settle_response(resp, req, err_fn)
-        }
-    })
-    report_panics(route, second)
-    if second.len() > 0 {
-        return default_error_handler(req, ServerError.Internal("error handler panicked"))
-    }
-    if !is_status(settled.status) {
-        return default_error_handler(req, ServerError.Internal("error handler returned invalid response"))
-    }
-    settled
+    Some(settle_route(route, err_fn, req, resp, fault))
 }
 
-pub fn dispatch_connection(routes: List[Route[! _]], err_fn: fn(Request, ServerError) -> Response ! _, conn: TcpConn) -> Int ! Net.Listen, _ {
-    let raw = read_http_request(conn)
-    if raw.len() > 0 {
-        let req = parse_request(raw)
+/// The response that the server itself gives to a request it does not hand to a route: 400, then
+/// 431, then 413. None when the request may go on.
+fn refusal(event: Int, ex: Exchange, url: Str) -> Option[Response] {
+    if event == GOT_READ_TIMEOUT { return Some(plain_answer(408)) }
+    match request_rejection(ex.head(), url) {
+        Some(why) => { return Some(Response.bad_request(why)) }
+        None => {}
+    }
+    if event == GOT_BAD_REQUEST { return Some(Response.bad_request(ex.problem())) }
+    if event == GOT_LARGE_HEAD { return Some(plain_answer(431)) }
+    if event == GOT_LARGE_BODY { return Some(plain_answer(413)) }
+    None
+}
 
-        match request_rejection(raw, req.url) {
-            Some(why) => {
-                let _ = conn.write_bytes(format_response_for(Response.bad_request(why), req.method))
-                conn.close()
-                return 0
+fn plain_answer(status: Int) -> Response {
+    Response.new(status, status_reason(status)).with_header("Content-Type", "text/plain; charset=utf-8")
+}
+
+fn answer_exchange(routes: List[Route[! _]], err_fn: fn(Request, ServerError) -> Response ! _, ex: Exchange, event: Int) ! Net.Listen, _ {
+    let req = request_of(ex.head(), ex.body())
+    let late = event == GOT_HANDLER_TIMEOUT
+    if !late {
+        match refusal(event, ex, req.url) {
+            Some(resp) => {
+                ex.respond(format_kept_response(resp, req.method, keep: false), late: false, closing: true)
+                return
             }
             None => {}
         }
-
-        let result = match_route_with(routes, req.method, url_path(req.url))
-        let answer = if result.index < 0 {
-            Response.not_found("Not Found")
-        } else {
-            let route = routes.get(result.index).unwrap()
-            answer_route(route, route.error_handler ?? err_fn, Request { params: result.params, ..req })
-        }
-        let _ = conn.write_bytes(format_response_for(answer, req.method))
     }
-    conn.close()
-    0
+    let found = match_route_with(routes, req.method, url_path(req.url))
+    let answer = if found.index < 0 {
+        Answer { response: Response.not_found("Not Found"), closing: false }
+    } else {
+        let route = routes.get(found.index).unwrap()
+        let handle_error = route.error_handler ?? err_fn
+        let routed = Request { params: found.params, ..req }
+        if late {
+            let fault = ServerError.Timeout("handler: no response after {ex.handler_limit()}")
+            settle_route(route, handle_error, routed, Response.new(0, ""), Some(fault))
+        } else {
+            match answer_route(route, handle_error, routed, ex) {
+                Some(a) => a
+                None => return
+            }
+        }
+    }
+    let keep = ex.keeps() && !answer.closing && !response_closes(answer.response)
+    ex.respond(format_kept_response(answer.response, req.method, keep: keep), late: late, closing: !keep)
+}
+
+/// Answer clients of `listener`, each request on its own task. With a count: that many clients,
+/// one request each, and the listener stays open. With None: every client, until a stop.
+pub fn dispatch_clients(routes: List[Route[! _]], err_fn: fn(Request, ServerError) -> Response ! _, listener: TcpListener, limits: ServerLimits, count: Option[Int]) ! Net.Listen, Async, _ {
+    with server_core(listener, limits, count) as core {
+        async.scope {
+            let mut event = core.next()
+            while event != SERVER_DONE {
+                let ex = core.exchange()
+                let got = event
+                async.spawn(fn() { answer_exchange(routes, err_fn, ex, got) })
+                event = core.next()
+            }
+        }
+    }
+}
+
+/// Accept one client from `listener` and answer its first request.
+pub fn dispatch_one(routes: List[Route[! _]], err_fn: fn(Request, ServerError) -> Response ! _, listener: TcpListener) ! Net.Listen, Async, _ {
+    dispatch_clients(routes, err_fn, listener, ServerLimits {}, Some(1))
 }
 
 pub fn match_route_with(routes: List[Route[! _]], method: Str, path: Str) -> MatchResult {
@@ -356,12 +372,4 @@ pub fn split_path(path: Str) -> List[Str] {
         i = i + 1
     }
     parts
-}
-
-/// Accept one connection from `listener` and answer it.
-pub fn dispatch_one(routes: List[Route[! _]], err_fn: fn(Request, ServerError) -> Response ! _, listener: TcpListener) -> Int ! Net.Listen, IO, _ {
-    match listener.accept() {
-        Ok(conn) => dispatch_connection(routes, err_fn, conn)
-        Err(_) => -1
-    }
 }

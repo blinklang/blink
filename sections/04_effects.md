@@ -1916,7 +1916,7 @@ pub type ServerLimits {
 
 A program that needs a different limit names only that field:
 
-```blink pending
+```blink
 import std.time.{Duration}
 import std.http.{Request, Response, ServerError, ServerLimits}
 
@@ -1987,7 +1987,7 @@ The server writes no stderr line for each 408, 431 or 413. It counts them, and t
 
 **The handler limit.** `handler` is off by default, because a handler that the server stops waiting for can still finish its work: a `POST /charge` that takes 31 s under a 30 s limit charges the card, and the client gets 503 and can send the request again. When `handler` is set and the middleware chain has not returned in time, the server sends `error_handler(req, ServerError.Timeout(msg))`, and by default the client gets 503. The handler is not stopped. It runs on, and the server drops the `Response` that it returns late. The `timeout_ms` field of the `Request` that the handler gets keeps its default (§4.4.1); it does not show the handler limit.
 
-```blink pending
+```blink
 import std.time.{Duration}
 import std.http.{Request, Response, ServerLimits}
 
@@ -2058,7 +2058,7 @@ When two `serve` calls run at the same time, one signal starts a drain in each. 
 
 `serve` then returns `Err(ServerError.Timeout(msg))`, and `msg` gives the number of requests that were still open. It returns only after the last handler task has ended, because a task does not outlive its scope (§4.13). So the drain time does not limit how long `serve` takes. A handler that never waits keeps `serve` from returning. Then only a second signal (below) or SIGKILL ends the process.
 
-```blink pending
+```blink
 import std.time.{Duration}
 import std.http.{Request, Response, ServerLimits}
 

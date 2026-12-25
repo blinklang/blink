@@ -2019,17 +2019,32 @@ Header names compare without ASCII case: only A-Z fold.
 `std.http_server` builds a server with methods; each returns a new `Server`, and the old value keeps its routes:
 
 ```blink fragment
-import std.http_server.{Server, Route}
+import std.http_server.{Server, Route, ServerLimits}
 net.listen(host, port)
     .use(mw)                         // wraps each route added after it; the first .use is outermost
     .get("/users/:id", h)            // .get and .post are short forms of .route(method, pattern, h)
     .route("PUT", "/users/:id", h)   // PUT, DELETE and others go through .route
     .add(Route.get("/x", h).on_error(eh))   // a route error handler wins over the server one
     .with_error_handler(eh)          // fn(Request, ServerError) -> Response
+    .with_limits(ServerLimits { connections: 200, handler: Some(Duration.seconds(30)) })   // replaces all limits
 // mw: fn(next: fn(Request) -> Response ! _) -> (fn(Request) -> Response ! _)
 ```
 
 No middleware runs on a 404. The row slot of the result is the slot of the receiver plus the row of the new handler or middleware. A pure `next` (`fn(Request) -> Response`) in a middleware is E0574; a fn that adds routes with an effect names it: `-> Server[! (IO.Log, _)]`. `net.serve(srv)` is charged `Net.Listen` and the slot of `srv`, and nothing else; a `handler Net.Listen` can answer `net.listen` and `net.serve`.
+
+Each server has limits, and a field that `ServerLimits { .. }` omits keeps its default:
+
+| Field | Default | When it ends |
+|---|---|---|
+| `read` | 10 s | the whole request did not arrive: 408, close |
+| `idle` | 75 s | no next request on a kept connection: close |
+| `write` | 10 s | the client did not take the whole answer: close |
+| `handler` | `None` | the error handler gets `ServerError.Timeout`, else a plain 503; the handler runs on and its answer is dropped |
+| `header_bytes` | 65536 | 431, close |
+| `body_bytes` | 1048576 | 413, close |
+| `connections` | 1024 | the server closes the longest-idle kept connection, or accepts no more until one ends |
+
+A 400, 408, 413 or 431 calls no error handler. A limit of zero or less makes `net.serve` return `Err(ServerError.Internal(..))`.
 
 A panic in middleware, in a route handler or in a task of the handler ends that request only. The `with` cleanups run with `ok=false`, the error handler gets `ServerError.HandlerPanic(msg)`, and the server goes on. With no error handler the client gets a plain 500 that does not hold the panic text. A panic in the error handler gives the same plain 500. `on_panic` does not run. Each panic writes one line to stderr with the method, the route pattern (not the path), the message and the place:
 

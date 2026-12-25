@@ -19,5 +19,6 @@
 #include "runtime_trace.h"
 #include "runtime_trace_log.h"
 #include "runtime_request.h"
+#include "runtime_http_server.h"
 
 #endif /* BLINK_RUNTIME_H */

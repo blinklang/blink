@@ -1,0 +1,129 @@
+// The runtime side of `net.serve`: a core holds the connections of one server, its thread reads
+// the requests and looks at the clocks, and each request comes out as one exchange
+// (sections/04_effects.md §4.4.2 *Server limits*). The std.http facade does not re-export this
+// module, so none of it is public std API.
+import std.http_limits.{ServerLimits}
+import std.net_tcp.{TcpHandle, TcpListener}
+
+@derive(Clone)
+@runtime("blink_http_server")
+pub type ServerCore
+
+/// One request and the place its response goes to.
+@derive(Clone)
+@runtime("blink_http_exchange")
+pub type Exchange
+
+/// What `next_exchange` gives. The numbers are those of bootstrap/runtime_http_server.h.
+pub let SERVER_DONE = 0
+pub let GOT_REQUEST = 1
+pub let GOT_BAD_REQUEST = 2
+pub let GOT_LARGE_HEAD = 3
+pub let GOT_LARGE_BODY = 4
+pub let GOT_READ_TIMEOUT = 5
+pub let GOT_HANDLER_TIMEOUT = 6
+
+// A count of -1 accepts clients with no end, keeps connections open between requests, and closes
+// the listener with the core.
+@runtime("blink_http_server_new")
+@trusted(audit: "STD-HTTP-SERVER")
+fn c_server_new(listener: TcpHandle, read_ns: Int, idle_ns: Int, write_ns: Int, handler_ns: Int, header_bytes: Int, body_bytes: Int, connections: Int, accept_count: Int) -> ServerCore ! Net.Listen
+
+@runtime("blink_http_server_next")
+@trusted(audit: "STD-HTTP-SERVER")
+fn c_server_next(core: ServerCore) -> Int ! Net.Listen
+
+@runtime("blink_http_server_exchange")
+@trusted(audit: "STD-HTTP-SERVER")
+fn c_server_exchange(core: ServerCore) -> Exchange
+
+@runtime("blink_http_server_close")
+@trusted(audit: "STD-HTTP-SERVER")
+fn c_server_close(core: ServerCore)
+
+@runtime("blink_http_exchange_head")
+@trusted(audit: "STD-HTTP-SERVER")
+fn c_exchange_head(ex: Exchange) -> Bytes
+
+@runtime("blink_http_exchange_body")
+@trusted(audit: "STD-HTTP-SERVER")
+fn c_exchange_body(ex: Exchange) -> Bytes
+
+@runtime("blink_http_exchange_problem")
+@trusted(audit: "STD-HTTP-SERVER")
+fn c_exchange_problem(ex: Exchange) -> Str
+
+@runtime("blink_http_exchange_keeps")
+@trusted(audit: "STD-HTTP-SERVER")
+fn c_exchange_keeps(ex: Exchange) -> Int
+
+@runtime("blink_http_exchange_handler_limit")
+@trusted(audit: "STD-HTTP-SERVER")
+fn c_exchange_handler_limit(ex: Exchange) -> Int
+
+@runtime("blink_http_handler_start")
+@trusted(audit: "STD-HTTP-SERVER")
+fn c_handler_start(ex: Exchange)
+
+@runtime("blink_http_handler_end")
+@trusted(audit: "STD-HTTP-SERVER")
+fn c_handler_end(ex: Exchange) -> Int
+
+@runtime("blink_http_respond")
+@trusted(audit: "STD-HTTP-SERVER")
+fn c_respond(ex: Exchange, late: Int, closing: Int, data: Bytes) -> Int ! Net.Listen
+
+impl Closeable for ServerCore {
+    fn close(self) {
+        c_server_close(self)
+    }
+}
+
+/// A core that accepts from `listener`: `count` clients with one request each, or with None every
+/// client until the scope around it stops.
+pub fn server_core(listener: TcpListener, limits: ServerLimits, count: Option[Int]) -> ServerCore ! Net.Listen {
+    let handler_ns = match limits.handler { Some(d) => d.nanos  None => 0 }
+    c_server_new(listener.handle, limits.read.nanos, limits.idle.nanos, limits.write.nanos, handler_ns, limits.header_bytes, limits.body_bytes, limits.connections, count ?? -1)
+}
+
+pub trait ServerCoreOps {
+    /// Wait for the next event, a GOT_ value, or SERVER_DONE
+    fn next(self) -> Int ! Net.Listen
+    /// The exchange of the last event
+    fn exchange(self) -> Exchange
+}
+
+impl ServerCoreOps for ServerCore {
+    fn next(self) -> Int ! Net.Listen { c_server_next(self) }
+    fn exchange(self) -> Exchange { c_server_exchange(self) }
+}
+
+pub trait ExchangeOps {
+    /// The request line and the header lines, with no blank line at the end
+    fn head(self) -> Bytes
+    fn body(self) -> Bytes
+    /// Why the framing of the request is bad, or ""
+    fn problem(self) -> Str
+    /// Whether the client lets the connection stay open after the response
+    fn keeps(self) -> Bool
+    fn handler_limit(self) -> Duration
+    fn handler_start(self)
+    /// False when the server has stopped waiting for this handler
+    fn handler_end(self) -> Bool
+    /// Send the response. It is dropped when the exchange has another answer: `late` marks the one
+    /// that a passed handler limit gives.
+    fn respond(self, data: Bytes, *, late: Bool, closing: Bool) ! Net.Listen
+}
+
+impl ExchangeOps for Exchange {
+    fn head(self) -> Bytes { c_exchange_head(self) }
+    fn body(self) -> Bytes { c_exchange_body(self) }
+    fn problem(self) -> Str { c_exchange_problem(self) }
+    fn keeps(self) -> Bool { c_exchange_keeps(self) != 0 }
+    fn handler_limit(self) -> Duration { Duration.nanos(c_exchange_handler_limit(self)) }
+    fn handler_start(self) { c_handler_start(self) }
+    fn handler_end(self) -> Bool { c_handler_end(self) != 0 }
+    fn respond(self, data: Bytes, *, late: Bool, closing: Bool) ! Net.Listen {
+        let _ = c_respond(self, if late { 1 } else { 0 }, if closing { 1 } else { 0 }, data)
+    }
+}

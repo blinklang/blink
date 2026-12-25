@@ -1,0 +1,414 @@
+// Each row of ServerLimits ends its wait with the answer that sections/04_effects.md §4.4.2
+// *Server limits* names, and the server goes on. The clients write raw bytes, so a test decides
+// where a request stops. Each server process is stopped before an assert runs.
+import compile_test_helpers
+import std.http.{ServerError, ServerLimits}
+import std.net_tcp.{tcp_connect, TcpStream}
+
+fn server_src() -> Str {
+    #"import std.http.{Request, Response, ServerError, ServerLimits}
+fn limits(name: Str) -> ServerLimits {
+    let s = Duration.seconds(1)
+    match name {
+        "read" => ServerLimits { read: s }
+        "drip" => ServerLimits { read: Duration.seconds(3) }
+        "idle" => ServerLimits { idle: s, read: Duration.seconds(5) }
+        "write" => ServerLimits { write: s }
+        "handler" => ServerLimits { handler: Some(s) }
+        "sizes" => ServerLimits { header_bytes: 300, body_bytes: 10 }
+        "one" => ServerLimits { connections: 1 }
+        "two" => ServerLimits { connections: 2 }
+        _ => ServerLimits {}
+    }
+}
+fn big() -> Str { let mut t = "0123456789abcdef"
+    while t.len() < 64000000 { t = t.concat(t) }
+    t }
+fn slow(_r: Request) -> Response ! IO.Print, Time.Sleep { time.sleep(Duration.ms(2000))
+    io.println("slow ended")
+    Response.ok("slow") }
+fn on_error(r: Request, e: ServerError) -> Response { match e {
+    ServerError.Timeout(m) => Response.new(503, "timeout<{m}> {r.timeout_ms}")
+    _ => Response.new(500, "other") } }
+fn main() {
+    let server = net.listen("127.0.0.1", env.args().get(1).unwrap().parse_int().unwrap())
+        .with_limits(limits(env.args().get(2).unwrap()))
+        .with_error_handler(on_error)
+        .get("/hi", fn(_r: Request) -> Response { Response.ok("hi") })
+        .get("/last", fn(_r: Request) -> Response { Response.ok("last").with_header("Connection", "close") })
+        .get("/big", fn(_r: Request) -> Response { Response.ok(big()) })
+        .post("/len", fn(r: Request) -> Response { Response.ok("{r.body.len()}") })
+        .get("/slow", slow)
+        .get("/bye", fn(_r: Request) -> Response ! Env { env.exit(0) })
+    match net.serve(server) { Ok(_) => io.println("ok")  Err(e) => io.println("{e.debug()}") }
+}
+"#
+}
+
+fn start(stem: Str, port: Int, limits: Str) -> Str ! FS.Write, Process.Spawn, Env.Read, Net.Connect, Time.Sleep {
+    let bin = compile_test_helpers.build_bin(server_src(), stem, [])
+    let pid = compile_test_helpers.sh("timeout 60 {bin} {port} {limits} > {bin}.out 2> {bin}.err & echo $!")
+    let mut tries = 0
+    while tries < 100 {
+        match tcp_connect("127.0.0.1", port) {
+            Ok(s) => {
+                s.close()
+                return pid
+            }
+            Err(_) => {}
+        }
+        time.sleep(Duration.ms(100))
+        tries = tries + 1
+    }
+    pid
+}
+
+/// Stop the server and give what it wrote to stdout and stderr.
+fn stop(stem: Str, port: Int, pid: Str) -> Str ! FS.Write, Process.Spawn, Env.Read, Net.Connect {
+    let _ = raw(port, "GET /bye HTTP/1.1\r\nHost: a\r\n\r\n")
+    let _ = compile_test_helpers.sh("kill {pid} 2>/dev/null; echo stopped")
+    let bin = "{compile_test_helpers.scratch_root()}/{stem}/{stem}_bin"
+    let said = compile_test_helpers.sh("cat {bin}.out {bin}.err")
+    compile_test_helpers.clean_bin(stem)
+    said
+}
+
+fn open(port: Int) -> TcpStream ! Net.Connect {
+    let s = tcp_connect("127.0.0.1", port).unwrap()
+    s.set_timeout(20000)
+    s
+}
+
+/// Everything the server sends for `data` until it closes the connection.
+fn raw(port: Int, data: Str) -> Str ! Net.Connect {
+    let s = open(port)
+    s.write(data)
+    let got = s.read_all()
+    s.close()
+    got
+}
+
+/// Read from `s` until the text ends with `tail`.
+fn until(s: TcpStream, tail: Str) -> Str ! Net.Connect {
+    let mut got = ""
+    while !got.ends_with(tail) {
+        let more = s.read(4096)
+        if more == "" { return "{got}<closed>" }
+        got = got.concat(more)
+    }
+    got
+}
+
+fn status(answer: Str) -> Str { answer.split("\r\n").get(0) ?? "" }
+
+fn times(piece: Str, n: Int) -> Str {
+    let mut parts: List[Str] = []
+    while parts.len() < n { parts.push(piece) }
+    parts.join("")
+}
+
+fn has(answer: Str, part: Str) { assert(answer.contains(part), "`{part}` is not in: {answer}") }
+
+fn get_req(path: Str) -> Str { "GET {path} HTTP/1.1\r\nHost: a\r\n\r\n" }
+
+test "the read limit answers 408 and closes, with no bytes, a part of the head and a part of the body" {
+    let stem = "server_limit_read"
+    let pid = start(stem, 29900, "read")
+    let began = time.monotonic()
+    let none = raw(29900, "")
+    let took = time.monotonic().since(began).to_ms()
+    let head = raw(29900, "GET /hi HTTP/1.1\r\nHo")
+    let body = raw(29900, "POST /len HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nab")
+    let said = stop(stem, 29900, pid)
+    for a in [none, head, body] {
+        assert_eq(status(a), "HTTP/1.1 408 Request Timeout")
+        has(a, "Connection: close\r\n")
+    }
+    assert(took >= 900 && took < 8000, "408 came after {took} ms")
+    assert_eq(said, "")
+}
+
+test "the read limit is for the whole request, so a client that drips bytes gets 408" {
+    let stem = "server_limit_drip"
+    let pid = start(stem, 29901, "drip")
+    let s = open(29901)
+    let began = time.monotonic()
+    let mut i = 0
+    while i < 13 {
+        s.write("G")
+        time.sleep(Duration.ms(200))
+        i = i + 1
+    }
+    let got = s.read_all()
+    let took = time.monotonic().since(began).to_ms()
+    s.close()
+    let _ = stop(stem, 29901, pid)
+    assert_eq(status(got), "HTTP/1.1 408 Request Timeout")
+    assert(took < 5400, "each byte started the clock again: 408 came after {took} ms")
+}
+
+test "the idle limit closes a connection after its response and sends nothing" {
+    let stem = "server_limit_idle"
+    let pid = start(stem, 29902, "idle")
+    let s = open(29902)
+    s.write(get_req("/hi"))
+    let first = until(s, "hi")
+    time.sleep(Duration.ms(400))
+    s.write(get_req("/hi"))
+    let second = until(s, "hi")
+    let began = time.monotonic()
+    let rest = s.read_all()
+    let took = time.monotonic().since(began).to_ms()
+    s.close()
+    let _ = stop(stem, 29902, pid)
+    has(first, "Connection: keep-alive\r\n")
+    assert_eq(status(second), "HTTP/1.1 200 OK")
+    assert_eq(rest, "")
+    assert(took >= 900 && took < 4500, "the close came after {took} ms")
+}
+
+test "the write limit closes the connection of a client that does not read" {
+    let stem = "server_limit_write"
+    let pid = start(stem, 29903, "write")
+    let s = open(29903)
+    s.write(get_req("/big"))
+    time.sleep(Duration.ms(3000))
+    let got = s.read_all()
+    s.close()
+    let after = raw(29903, get_req("/last"))
+    let _ = stop(stem, 29903, pid)
+    assert(got.byte_len() < 64000000, "the client got the whole response")
+    has(after, "\r\n\r\nlast")
+}
+
+test "the handler limit answers with the error handler, drops the late response and keeps the connection" {
+    let stem = "server_limit_handler"
+    let pid = start(stem, 29904, "handler")
+    let s = open(29904)
+    s.write(get_req("/slow"))
+    let first = until(s, " 0")
+    time.sleep(Duration.ms(1500))
+    s.write(get_req("/last"))
+    let second = s.read_all()
+    s.close()
+    let said = stop(stem, 29904, pid)
+    assert_eq(status(first), "HTTP/1.1 503 Service Unavailable")
+    has(first, "timeout<")
+    assert_eq(status(second), "HTTP/1.1 200 OK")
+    assert(!second.contains("slow"), second)
+    assert_eq(said, "slow ended")
+}
+
+test "a large head gets 431 and a large body gets 413, by its length and in chunks" {
+    let stem = "server_limit_sizes"
+    let pid = start(stem, 29905, "sizes")
+    let long = times("x", 400)
+    let answers = [
+        raw(29905, "GET /hi HTTP/1.1\r\nHost: a\r\nX-Long: {long}\r\n\r\n"),
+        raw(29905, "GET /{long} HTTP/1.1\r\n"),
+        raw(29905, "POST /len HTTP/1.1\r\nHost: a\r\nContent-Length: 11\r\n\r\n"),
+        raw(29905, "POST /len HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nabcdef\r\n6\r\nabcdef\r\n0\r\n\r\n"),
+        raw(29905, "POST /len HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 10\r\n\r\n0123456789"),
+        raw(29905, "POST /len HTTP/1.1\r\nHost: a\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nabcdef\r\n4\r\nabcd\r\n0\r\n\r\n"),
+        raw(29905, "POST /len HTTP/1.1\r\nHost: a\r\nContent-Length: 99999999999999999999\r\n\r\n"),
+        raw(29905, "POST /len HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFFFFFFFFFFF\r\n")
+    ]
+    let said = stop(stem, 29905, pid)
+    let lines = answers.map(status)
+    assert_eq(lines, [
+        "HTTP/1.1 431 Request Header Fields Too Large", "HTTP/1.1 431 Request Header Fields Too Large",
+        "HTTP/1.1 413 Content Too Large", "HTTP/1.1 413 Content Too Large",
+        "HTTP/1.1 200 OK", "HTTP/1.1 200 OK",
+        "HTTP/1.1 413 Content Too Large", "HTTP/1.1 413 Content Too Large"
+    ])
+    has(answers.get(0).unwrap(), "Connection: close\r\n")
+    has(answers.get(2).unwrap(), "Connection: close\r\n")
+    has(answers.get(5).unwrap(), "\r\n\r\n10")
+    assert_eq(said, "")
+}
+
+test "a request with two faults gets 400 before 431 and 431 before 413" {
+    let stem = "server_limit_order"
+    let pid = start(stem, 29906, "sizes")
+    let long = times("x", 400)
+    let all = raw(29906, "POST /%zz HTTP/1.1\r\nHost: a\r\nContent-Length: 11\r\nX-Long: {long}\r\n\r\n")
+    let head_and_body = raw(29906, "POST /len HTTP/1.1\r\nHost: a\r\nContent-Length: 11\r\nX-Long: {long}\r\n\r\n")
+    let path_and_body = raw(29906, "POST /%zz HTTP/1.1\r\nHost: a\r\nContent-Length: 11\r\n\r\n")
+    let length_and_head = raw(29906, "POST /len HTTP/1.1\r\nHost: a\r\nContent-Length: 12x\r\nX-Long: {long}\r\n\r\n")
+    let _ = stop(stem, 29906, pid)
+    assert_eq(status(all), "HTTP/1.1 400 Bad Request")
+    assert_eq(status(length_and_head), "HTTP/1.1 400 Bad Request")
+    assert_eq(status(head_and_body), "HTTP/1.1 431 Request Header Fields Too Large")
+    assert_eq(status(path_and_body), "HTTP/1.1 400 Bad Request")
+}
+
+test "a client over the connection cap waits for a place" {
+    let stem = "server_limit_wait"
+    let pid = start(stem, 29907, "one")
+    let mut slow_got = ""
+    let mut fast_got = ""
+    let mut took = 0
+    async.scope {
+        let slow = async.spawn(fn() -> Str { raw(29907, "GET /slow HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n") })
+        time.sleep(Duration.ms(300))
+        let began = time.monotonic()
+        fast_got = raw(29907, get_req("/last"))
+        took = time.monotonic().since(began).to_ms()
+        slow_got = slow.await
+    }
+    let _ = stop(stem, 29907, pid)
+    has(slow_got, "\r\n\r\nslow")
+    assert_eq(status(fast_got), "HTTP/1.1 200 OK")
+    assert(took >= 1200, "the second client got its answer after {took} ms")
+}
+
+test "a new client over the connection cap takes the place of the connection idle the longest" {
+    let stem = "server_limit_evict"
+    let pid = start(stem, 29908, "two")
+    let old = open(29908)
+    old.write(get_req("/hi"))
+    let _ = until(old, "hi")
+    time.sleep(Duration.ms(200))
+    let young = open(29908)
+    young.write(get_req("/hi"))
+    let _ = until(young, "hi")
+    let began = time.monotonic()
+    let new_got = raw(29908, get_req("/last"))
+    let took = time.monotonic().since(began).to_ms()
+    let old_rest = old.read_all()
+    young.write(get_req("/last"))
+    let young_got = young.read_all()
+    old.close()
+    young.close()
+    let _ = stop(stem, 29908, pid)
+    assert_eq(status(new_got), "HTTP/1.1 200 OK")
+    assert(took < 5000, "the new client waited {took} ms")
+    assert_eq(old_rest, "")
+    assert_eq(status(young_got), "HTTP/1.1 200 OK")
+}
+
+test "two requests sent at once on one connection get their answers in order" {
+    let stem = "server_limit_pipeline"
+    let pid = start(stem, 29909, "default")
+    let got = raw(29909, "POST /len HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabc{get_req("/last")}")
+    let old_client = raw(29909, "GET /hi HTTP/1.0\r\n\r\n")
+    let _ = stop(stem, 29909, pid)
+    let parts = got.split("HTTP/1.1 200 OK\r\n")
+    assert_eq(parts.len(), 3)
+    has(parts.get(1).unwrap(), "\r\n\r\n3")
+    has(parts.get(2).unwrap(), "\r\n\r\nlast")
+    has(old_client, "Connection: close\r\n")
+}
+
+test "a limit of 0 or below is an error from net.serve that names the field" {
+    let bad = [
+        ServerLimits { read: Duration.ms(0) }, ServerLimits { idle: Duration.ms(-1) },
+        ServerLimits { write: Duration.ms(0) }, ServerLimits { handler: Some(Duration.ms(0)) },
+        ServerLimits { header_bytes: 0 }, ServerLimits { body_bytes: 0 }, ServerLimits { connections: -1 }
+    ]
+    let names = ["read", "idle", "write", "handler", "header_bytes", "body_bytes", "connections"]
+    for (i, limits) in bad.enumerate() {
+        match net.serve(net.listen("127.0.0.1", 29910).with_limits(limits)) {
+            Err(ServerError.Internal(why)) => has(why, "limits.{names.get(i).unwrap()} is ")
+            other => assert(false, "limits.{names.get(i).unwrap()}: {other.debug()}")
+        }
+    }
+}
+
+test "with_limits gives a new server and replaces every field" {
+    let base = net.listen("127.0.0.1", 29911)
+    let small = base.with_limits(ServerLimits { connections: 64 }).with_limits(ServerLimits { body_bytes: 9 })
+    assert_eq(base.limits.body_bytes, 1048576)
+    assert_eq(small.limits.body_bytes, 9)
+    assert_eq(small.limits.connections, 1024)
+    assert_eq(small.limits.read, Duration.seconds(10))
+    assert_eq(small.limits.idle, Duration.seconds(75))
+    assert_eq(small.limits.header_bytes, 65536)
+    assert(small.limits.handler.is_none())
+}
+
+test "a request with a length that cannot be read gets 400 and its connection closes" {
+    let pid = start("_limit_framing", 29912, "plain")
+    let after = "GET /hi HTTP/1.1\r\nHost: a\r\n\r\n"
+    let word = raw(29912, "POST /len HTTP/1.1\r\nHost: a\r\nContent-Length: 12x\r\n\r\nhello{after}")
+    let negative = raw(29912, "POST /len HTTP/1.1\r\nHost: a\r\nContent-Length: -5\r\n\r\nhello{after}")
+    let two = raw(29912, "POST /len HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello{after}")
+    let chunk = raw(29912, "POST /len HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhello\r\n0\r\n\r\n{after}")
+    let other = raw(29912, "POST /len HTTP/1.1\r\nHost: a\r\nConnection: close\r\nX-Content-Length: 5\r\n\r\n")
+    let _ = stop("_limit_framing", 29912, pid)
+    for answer in [word, negative, two, chunk] {
+        has(status(answer), "400")
+        assert_eq(answer.split("HTTP/1.1 ").len(), 2)
+    }
+    has(status(other), "200")
+    has(other, "\r\n\r\n0")
+}
+
+test "a head that a proxy can read in two ways gets 400, and no second request is read from it" {
+    let pid = start("_limit_smuggle", 29913, "default")
+    let hidden = "GET /hi HTTP/1.1\r\nHost: a\r\n\r\n"
+    let heads = [
+        "Host: a\r\nX: b\nContent-Length: 28", "Host: a\r\nX: b\rContent-Length: 28",
+        "Host: a\r\nX: b\r\n Content-Length: 28", "Host: a\r\nTransfer-Encoding\u{b}: chunked",
+        "Host: a\r\nContent-Length : 28", "Host: a\r\nContent-Length", "Host: a\r\n: 28"
+    ]
+    let mut answers = heads.map(fn(h) { raw(29913, "GET /last HTTP/1.1\r\n{h}\r\n\r\n{hidden}") })
+    let nul = open(29913)
+    let mut with_nul = Bytes.from_str("GET /last HTTP/1.1\r\nHost: a\r\nX: ")
+    with_nul.push(0)
+    nul.write_bytes(with_nul.concat(Bytes.from_str("\r\n\r\n{hidden}"))).unwrap()
+    let nul_got = nul.read_all()
+    nul.close()
+    let chunk = raw(29913, "POST /len HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5 5\r\nhello\r\n0\r\n\r\n{hidden}")
+    let trailer = raw(29913, "POST /len HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX: b\n\r\n\r\n{hidden}")
+    let ext = raw(29913, "POST /len HTTP/1.1\r\nHost: a\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n5 ;a=b c\r\nhello\r\n0\r\nX: b\r\n\r\n")
+    let old = raw(29913, "POST /len HTTP/1.0\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n{hidden}")
+    let _ = stop("_limit_smuggle", 29913, pid)
+    for answer in [nul_got, chunk, trailer] { answers.push(answer) }
+    for (i, answer) in answers.enumerate() {
+        assert_eq("{i}: {status(answer)}", "{i}: HTTP/1.1 400 Bad Request")
+        assert_eq(answer.split("HTTP/1.1 ").len(), 2)
+    }
+    has(ext, "\r\n\r\n5")
+    assert_eq(status(old), "HTTP/1.1 200 OK")
+    assert_eq(old.split("HTTP/1.1 ").len(), 2)
+}
+
+test "a request behind line breaks on an idle connection is answered when the server is full" {
+    let pid = start("_limit_breaks", 29914, "one")
+    let s = open(29914)
+    s.write(get_req("/hi"))
+    let _ = until(s, "hi")
+    s.write("\r\n\r\n\r\n{get_req("/last")}")
+    let got = s.read_all()
+    s.close()
+    let _ = stop("_limit_breaks", 29914, pid)
+    has(got, "\r\n\r\nlast")
+}
+
+test "a server with fewer descriptors than connections closes an idle one for a new client" {
+    let bin = compile_test_helpers.build_bin(server_src(), "_limit_files", [])
+    let pid = compile_test_helpers.sh("ulimit -n 24; timeout 60 {bin} 29915 default > {bin}.out 2> {bin}.err & echo $!")
+    let mut idle: List[TcpStream] = []
+    let mut tries = 0
+    while idle.len() < 40 && tries < 200 {
+        match tcp_connect("127.0.0.1", 29915) {
+            Ok(s) => {
+                s.set_timeout(20000)
+                s.write(get_req("/hi"))
+                let _ = until(s, "hi")
+                idle.push(s)
+            }
+            Err(_) => time.sleep(Duration.ms(100))
+        }
+        tries = tries + 1
+    }
+    let began = time.monotonic()
+    let got = raw(29915, get_req("/last"))
+    let took = time.monotonic().since(began).to_ms()
+    for s in idle { s.close() }
+    let _ = stop("_limit_files", 29915, pid)
+    assert_eq(idle.len(), 40)
+    has(got, "\r\n\r\nlast")
+    assert(took < 8000, "the new client waited {took} ms")
+}
