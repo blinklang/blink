@@ -4687,7 +4687,10 @@ BLINK_RT_FN int64_t blink_fs_stat(const char* path, blink_bytes* out);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN int64_t blink_fs_stat(const char* path, blink_bytes* out) {
     struct stat st;
-    if (stat(path, &st) != 0) return (int64_t)errno;
+    int w = blink_foreign_wait_enter();
+    int err = stat(path, &st) != 0 ? errno : 0;
+    blink_foreign_wait_exit(w);
+    if (err != 0) return (int64_t)err;
     int64_t kind = S_ISREG(st.st_mode) ? 0 : (S_ISDIR(st.st_mode) ? 1 : 2);
 #ifdef __APPLE__
     int64_t mtime_ns = (int64_t)st.st_mtimespec.tv_sec * 1000000000 + (int64_t)st.st_mtimespec.tv_nsec;
@@ -5258,35 +5261,45 @@ BLINK_RT_FN blink_io_vtable* blink_io_vtable_promote(blink_promote_ctx* ctx, bli
 BLINK_RT_FN void blink_io_default_print(void* __self, const char* msg);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN void blink_io_default_print(void* __self, const char* msg) {
+    int w = blink_foreign_wait_enter();
     printf("%s\n", msg);
+    blink_foreign_wait_exit(w);
 }
 #endif
 
 BLINK_RT_FN void blink_io_default_print_no_nl(void* __self, const char* msg);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN void blink_io_default_print_no_nl(void* __self, const char* msg) {
+    int w = blink_foreign_wait_enter();
     printf("%s", msg);
+    blink_foreign_wait_exit(w);
 }
 #endif
 
 BLINK_RT_FN void blink_io_default_log(void* __self, const char* msg);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN void blink_io_default_log(void* __self, const char* msg) {
+    int w = blink_foreign_wait_enter();
     fprintf(stderr, "[LOG] %s\n", msg);
+    blink_foreign_wait_exit(w);
 }
 #endif
 
 BLINK_RT_FN void blink_io_default_eprint(void* __self, const char* msg);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN void blink_io_default_eprint(void* __self, const char* msg) {
+    int w = blink_foreign_wait_enter();
     fprintf(stderr, "%s\n", msg);
+    blink_foreign_wait_exit(w);
 }
 #endif
 
 BLINK_RT_FN void blink_io_default_eprint_no_nl(void* __self, const char* msg);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN void blink_io_default_eprint_no_nl(void* __self, const char* msg) {
+    int w = blink_foreign_wait_enter();
     fprintf(stderr, "%s", msg);
+    blink_foreign_wait_exit(w);
 }
 #endif
 
@@ -5296,6 +5309,7 @@ BLINK_RT_FN void blink_io_default_eprint_no_nl(void* __self, const char* msg) {
 BLINK_RT_FN void blink_io_write_all(FILE* out, const uint8_t* data, int64_t len);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN void blink_io_write_all(FILE* out, const uint8_t* data, int64_t len) {
+    int w = blink_foreign_wait_enter();
     int64_t done = 0;
     while (done < len) {
         size_t n = fwrite(data + done, 1, (size_t)(len - done), out);
@@ -5303,6 +5317,7 @@ BLINK_RT_FN void blink_io_write_all(FILE* out, const uint8_t* data, int64_t len)
         done += (int64_t)n;
     }
     fflush(out);
+    blink_foreign_wait_exit(w);
 }
 #endif
 
@@ -5458,14 +5473,20 @@ BLINK_RT_FN int blink_fs_default_write(void* __self, const char* path, const cha
 BLINK_RT_FN int blink_fs_default_delete(void* __self, const char* path);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN int blink_fs_default_delete(void* __self, const char* path) {
-    return remove(path);
+    int w = blink_foreign_wait_enter();
+    int r = remove(path);
+    blink_foreign_wait_exit(w);
+    return r;
 }
 #endif
 
 BLINK_RT_FN int64_t blink_fs_remove(const char* path);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN int64_t blink_fs_remove(const char* path) {
-    return unlink(path) != 0 ? (int64_t)errno : 0;
+    int w = blink_foreign_wait_enter();
+    int64_t err = unlink(path) != 0 ? (int64_t)errno : 0;
+    blink_foreign_wait_exit(w);
+    return err;
 }
 #endif
 
@@ -5694,7 +5715,11 @@ BLINK_RT_FN int blink_os_entropy_fill(uint8_t* out, size_t n) {
 BLINK_RT_FN void blink_rand_os_entropy(uint8_t* out, size_t n);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN void blink_rand_os_entropy(uint8_t* out, size_t n) {
+    /* No stop point: only the first draw of a thread comes here, so a stop would depend on which
+       thread runs the task. */
+    int w = blink_foreign_wait_enter_held();
     int err = blink_os_entropy_fill(out, n);
+    blink_foreign_wait_exit(w);
     if (err != 0) {
         /* A program must not go on with a weak stream, and a panic can be caught. */
         fprintf(stderr, "blink: fatal: the default Rand handler cannot read OS entropy (getrandom: %s)\n",
@@ -5868,7 +5893,9 @@ BLINK_UNUSED static blink_rand_vtable blink_rand_vtable_default = {
 BLINK_RT_FN blink_bytes* blink_crypto_random_bytes(int64_t n) {
     if (n < 0) __blink_panic_dispatchf("crypto.random_bytes: negative length %lld", (long long)n);
     blink_bytes* b = blink_bytes_zeroed(n);
+    int w = blink_foreign_wait_enter();
     int err = blink_os_entropy_fill(b->data, (size_t)n);
+    blink_foreign_wait_exit(w);
     if (err != 0) __blink_panic_dispatchf("crypto.random_bytes: the OS entropy source failed: %s", strerror(err));
     return b;
 }

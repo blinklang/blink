@@ -276,6 +276,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **A box inside a value that a fn sends on a channel while `with arena` is open stays valid after the block (section 5.2.1).** A `Some(..)` whose payload is wider than a word, a child of a recursive enum, and a struct or tuple that holds one of these stayed in the arena of the sender, so `recv()` gave garbage after that arena closed. A `List` or `Bytes` that the sender makes in the arena is still not copied.
 
+- **A print, `fs.stat` and `fs.delete` are foreign waits (section 4.13).** A task that printed to a pipe that nobody read kept its run slot, so on one CPU no other task ran until the reader came. The task now gives its slot back while it prints, and so do `fs.stat`, `fs.delete`, `crypto.random_bytes` and `std.libc.getentropy_bytes`. A task that its scope stopped now ends at the start of these calls, so it no longer prints or deletes a file. The first draw of `Rand` on a thread gives the slot back too, and is not a stop point. A print also counts toward `BLINK_MAX_FOREIGN_WAITS`, so when that many calls wait, it waits until one of them ends.
+
 - **A stop no longer ends a cleanup that began at a normal block end (section 4.13).** When a scope stopped a task during a call in a `with` block, and the block then came to its end, the `exit()` or `close()` ended at its first stop point, such as `fs.write` or `send`, and the rest of it did not run. It now runs to its end, and the task stops at the first stop point after the block. A scope that a cleanup opens still stops when one of its own tasks panics. When such a cleanup waits for something that no task can give, the deadlock is an E0824 entry and the first panic of the scope stays the result.
 
 - **A new `async.scope` runs after `assert_panics` catches a deadlock.** The scope that the deadlock left stayed current, so the next scope began under a stopped scope, and the test crashed or used all memory. The scope around the `assert_panics` is now current again.
@@ -285,6 +287,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 - **A failed assertion or a `skip()` in a task of a `for_each` case ends its case only.** It ended every scope of the test, also a scope around `for_each`, and the test crashed. The next case now runs, and the scope around `for_each` stays open.
 
 - **A failed assertion in a task closes the inner `with` blocks first (sections 4.7, 4.13).** The test ended all its scopes and then ran the `close()` of each `with` block. A task of an outer scope thus ended before the `close()` of a `with` block inside that scope, and when it waited for that `close()`, the test reported a false deadlock (E0824). The test now ends scopes and closes `with` values from the inside out.
+
+- **A panic hook no longer waits for a run slot.** A hook that reached a foreign wait, such as `process.run`, gave its slot away and then waited for one. When the other tasks held every slot for good, the program did not end.
 
 ## What's New (unreleased)
 

@@ -99,7 +99,10 @@ BLINK_RT_FN int64_t blink_send(int32_t fd, const void* buf, uint64_t len, int32_
     return r;
 }
 BLINK_RT_FN int32_t blink_getentropy(void* buf, uint64_t buflen) {
-    return getentropy(buf, (size_t)buflen) == 0 ? 0 : -(int32_t)errno;
+    int w = blink_foreign_wait_enter();
+    int32_t r = getentropy(buf, (size_t)buflen) == 0 ? 0 : -(int32_t)errno;
+    blink_foreign_wait_exit(w);
+    return r;
 }
 #endif
 

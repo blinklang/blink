@@ -96,7 +96,8 @@ typedef struct {
     /* Counters for the deadlock check, each kept under `mutex`. The tasks that run Blink code
        are the slots in use (`base - slots_free`). `blink_waiting` counts tasks in a Blink wait.
        `foreign_waiting` counts tasks in a foreign wait: those that hold a place (`foreign_held`,
-       at most the limit) and those that wait for one. Places go out in ticket order. */
+       at most the limit, and the panic hook) and those that wait for one. Places go out in
+       ticket order. */
     int blink_waiting;
     /* Tasks in a Blink wait that has a time limit; such a task wakes with no help, so while
        one exists no deadlock is reported. */
@@ -748,10 +749,12 @@ BLINK_RT_FN void blink_slot_give_locked(blink_threadpool* pool) {
     pool->slots_free++;
 }
 
-/* Caller holds pool->mutex. A task that waits for a slot goes before queued work. */
+/* Caller holds pool->mutex. A task that waits for a slot goes before queued work. The panic hook
+   ends the process, and a task that loops never gives its slot back, so the hook takes a slot
+   past the count: `slots_free` is then below zero, and the hook still counts as a running task. */
 BLINK_RT_FN void blink_slot_take_locked(blink_threadpool* pool) {
     pool->slot_waiters++;
-    while (pool->slots_free == 0) {
+    while (pool->slots_free <= 0 && !__blink_in_panic_hook) {
         pthread_cond_wait(&pool->slot_cond, &pool->mutex);
     }
     pool->slot_waiters--;
@@ -1080,6 +1083,13 @@ BLINK_RT_FN int blink_foreign_wait_enter_held(void) {
         blink_slot_take_locked(pool);
         pthread_mutex_unlock(&pool->mutex);
         blink_threadpool_grow_failed(n);
+    }
+    if (__blink_in_panic_hook) {
+        /* The program ends here, so the hook does not wait for the calls of other tasks. */
+        pool->foreign_held++;
+        pthread_mutex_unlock(&pool->mutex);
+        __blink_in_foreign = 1;
+        return 1;
     }
     unsigned long ticket = pool->ticket_next++;
     int queued = 0;

@@ -58,10 +58,12 @@ or handle mutex, or other waiters stall behind it.
   thread, and it cannot deadlock: the waiter needs exactly that task). No other queued task runs
   inline, because a task run inside a `recv` or `send` frame can need the waiter to go on.
 - *Foreign waits* (each call of an `@ffi` fn whose row is not `! ()`, emitted by the compiler,
-  and the runtime operations that reach the world: process run and wait, sleep, socket and
-  file and stdin I/O) count toward the foreign limit. Past the limit the call waits in FIFO order
+  and the runtime operations that reach the world: process run and wait, sleep, socket, file and
+  stdin I/O, the read of the OS entropy source, and the `io` prints) count toward the foreign limit. Past the limit the call waits in FIFO order
   for a free place, and the first such wait per process writes one stderr line that names
-  `BLINK_MAX_FOREIGN_WAITS`. A `! ()` call is not a wait and holds its slot.
+  `BLINK_MAX_FOREIGN_WAITS`. A print waits for a place too, so it can wait as long as the calls that
+  hold all places; the warning line itself takes no place. A `! ()` call is not a wait and holds its
+  slot.
 
 **Handoff is eager**: `enter` gives the slot back at once (no monitor thread). When nothing is
 queued it costs one lock pair and wakes no thread, so a short C call pays little. If profiles
@@ -107,11 +109,13 @@ continuations. It removes the thread per Blink wait. Out of scope here.
 
 **Limit.** `blink_foreign_limit_init()` runs in the generated `main` shim right after `GC_INIT`, in every program. It reads the variable once into `__blink_max_foreign_waits`; a later `env.set_var` has no effect.
 
-**`@ffi` calls.** The pair sits in the per-fn C wrapper that the compiler writes for each `@ffi` fn (`foreign_call_block` and `foreign_cast_back_block` in src/cg_decl.bl), not at each call site. One site covers a direct call and a call through a fn value. The wrapper brackets only a fn whose row is not the spelled empty row `! ()`. The place is given back before the answer is returned, and before the cast-back of a pointer or string answer. A binding whose symbol is the runtime's own `blink_<name>` has no wrapper; the runtime brackets its own blocking calls instead.
+**`@ffi` calls.** The pair sits in the per-fn C wrapper that the compiler writes for each `@ffi` fn (`foreign_call_block` and `foreign_cast_back_block` in src/cg_decl.bl), not at each call site. One site covers a direct call and a call through a fn value. The wrapper brackets only a fn whose row is not the spelled empty row `! ()`. The place is given back before the answer is returned, and before the cast-back of a pointer or string answer. An `@ffi` fn over a runtime symbol, such as `blink_mkdir`, has the wrapper too. A `@runtime` binding has none; the runtime brackets its own blocking calls instead.
 
-**Runtime sites that bracket themselves** (each wraps its whole op, so its inner reads, polls and sleeps count once): `time` sleep; `blink_read_file`, `blink_write_file`, `blink_list_dir`; stdin read_bytes, read_line and read_all; `blink_read`, `blink_write`, `blink_recv`, `blink_send`, `blink_open`, `blink_waitpid`; TCP listen, accept, connect, read, read_bytes, read_all, send_all; unix socket connect, accept (once and with a wait), wait_any, read_line, write; process run, spawn, wait and their limited variants. The limits thread, the SIGCHLD helper and other runtime threads hold no slot, so the hook does nothing there.
+**Runtime sites that bracket themselves** (each wraps its whole op, so its inner reads, polls and sleeps count once): `time` sleep; `blink_read_file`, `blink_write_file`, `blink_list_dir`, `blink_fs_stat`, `blink_fs_remove`; each `io` print, eprint and log default, with the raw forms; stdin read_bytes, read_line and read_all; `blink_read`, `blink_write`, `blink_recv`, `blink_send`, `blink_open`, `blink_waitpid`, `blink_getentropy`; `crypto.random_bytes`; the seed read of `Rand`; TCP listen, accept, connect, read, read_bytes, read_all, send_all; unix socket connect, accept (once and with a wait), wait_any, read_line, write; process run, spawn, wait and their limited variants. The seed read of `Rand` gives the slot back but is not a stop point: only the first draw of a thread reads the source, so a stop there would depend on which thread runs the task. `env.cwd`, the link of the program's own file and the process id have no bracket: the kernel answers them from memory, so they do not wait. The limits thread, the SIGCHLD helper and other runtime threads hold no slot, so the hook does nothing there.
 
-**Locks.** The pair goes outside any runtime lock the op takes: exit takes a slot back, and a task that holds a slot may wait for that lock. The stdin reads bracket the stdin lock (enter before the lock, exit after the unlock). No other wrapped site holds a runtime lock across the pair: the pid table, box and limits locks are taken inside ops that are bracketed from outside, and the file, socket, errno and sleep sites take none.
+**Locks.** The pair goes outside any runtime lock the op takes: exit takes a slot back, and a task that holds a slot may wait for that lock. The stdin reads bracket the stdin lock (enter before the lock, exit after the unlock). An `io` print takes the lock of its C stream only after enter, so a task that waits there for the stream holds no slot. `trace.log` and the `--trace` writers are different: they have no bracket, so they take the stderr lock and write while the task holds its slot. No other wrapped site holds a runtime lock across the pair: the pid table, box and limits locks are taken inside ops that are bracketed from outside, and the file, socket, errno and sleep sites take none.
+
+**Panic hook.** The hook runs on the thread that panics, and the process ends after it. Other tasks may hold every slot for good, so a thread in the hook never waits for a slot or for a foreign place: enter gives the slot back, and exit takes one even when `slots_free` is 0, which can make the count negative for that time. The flag `__blink_in_panic_hook` is thread-local, so the waits of other tasks do not change.
 
 **Cleanup.** A stop does not stop a cleanup, also one that starts at a normal block end. A guard exit sets the thread-local `__blink_cleanup_floor` to the scope that is current when the cleanup starts. A stop of that scope, or of a scope around it, does not count until the cleanup ends. A scope that the cleanup opens is above the floor, so a panic in one of its tasks still stops it.
 

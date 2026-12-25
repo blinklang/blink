@@ -276,8 +276,10 @@ BLINK_RT_FN void blink_stdout_write(const char* data);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN void blink_stdout_write(const char* data) {
     size_t len = strlen(data);
+    int w = blink_foreign_wait_enter();
     fwrite(data, 1, len, stdout);
     fflush(stdout);
+    blink_foreign_wait_exit(w);
 }
 #endif
 
@@ -285,8 +287,10 @@ BLINK_RT_FN void blink_stdout_write(const char* data) {
 BLINK_RT_FN void blink_stdout_write_bytes(blink_bytes* b);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN void blink_stdout_write_bytes(blink_bytes* b) {
+    int w = blink_foreign_wait_enter();
     fwrite(b->data, 1, (size_t)b->len, stdout);
     fflush(stdout);
+    blink_foreign_wait_exit(w);
 }
 #endif
 

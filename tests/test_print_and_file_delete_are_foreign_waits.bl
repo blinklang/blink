@@ -1,0 +1,254 @@
+// sections/04_effects.md §4.13: the built-in operations that reach the world are foreign waits.
+// A print to a pipe that nobody reads gives its run slot to other tasks, and a stopped task
+// starts no print and no delete. The blocked programs run under `taskset -c 0`, so the pool has
+// one slot.
+
+import compile_test_helpers
+import std.libc.{getentropy_bytes}
+
+fn build(dir: Str, src: Str) -> Str ! FS.Write, Process.Spawn {
+    compile_test_helpers.sh("rm -rf {dir} && mkdir -p {dir}")
+    fs.write("{dir}/prog.bl", src).unwrap()
+    let b = process.run("sh", ["-c", "env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE BLINK_CACHE_DIR={dir}/objcache build/blink build {dir}/prog.bl -o {dir}/prog"]).unwrap()
+    assert(b.success(), "build failed: {b.out}{b.err_out}")
+    "{dir}/prog"
+}
+
+fn scratch(name: Str) -> Str ! Env.Read, Process.Spawn {
+    "{compile_test_helpers.scratch_root()}/{name}_{env.pid()}"
+}
+
+// Runs a program whose first task calls `op` on more bytes than a pipe holds, while a second
+// task writes a marker file. The script reads the pipe only after the marker is there, or after
+// 20 s without one.
+fn other_task_runs_during(name: Str, op: Str, redirect: Str) -> Str ! FS.Write, Process.Spawn, Env.Read {
+    let dir = scratch(name)
+    let src = #"
+fn main() ! Async, IO, FS.Write, Env.Read {
+    let marker = env.args().get(1).unwrap()
+    let mut sb = StringBuilder.new()
+    for _ in 0..20000 {
+        sb.write("0123456789abcdef")
+    }
+    let big = sb.to_str()
+    async.scope {
+        let started = channel.new[Int](buffer: 1)
+        async.spawn(fn() {
+            started.send(1)
+            OP
+        })
+        async.spawn(fn() {
+            let _ = started.recv()
+            fs.write(marker, "ran").unwrap()
+        })
+    }
+}
+"#.replace("OP", op)
+    let bin = build(dir, src)
+    let script = #"
+cd "$1" && mkfifo pipe
+timeout 60 taskset -c 0 ./prog "$1/marker" REDIRECT pipe &
+pid=$!
+exec 3< pipe
+n=0
+while [ ! -e marker ] && [ $n -lt 200 ]; do sleep 0.1; n=$((n + 1)); done
+if [ -e marker ]; then echo "other task ran"; else echo "other task stopped"; fi
+cat <&3 > drained
+wait $pid
+echo "exit $? bytes $(($(wc -c < drained) / 320000))"
+"#.replace("REDIRECT", redirect)
+    let r = process.run("sh", ["-c", script, "sh", dir]).unwrap()
+    compile_test_helpers.sh("rm -rf {dir}")
+    "{bin.len() > 0} {r.out}{r.err_out}"
+}
+
+test "a println that waits for its reader does not stop another task" {
+    assert_eq(other_task_runs_during("blocked_println", "io.println(big)", ">"), "true other task ran\nexit 0 bytes 1\n")
+}
+
+test "a print_raw that waits for its reader does not stop another task" {
+    assert_eq(other_task_runs_during("blocked_print_raw", "io.print_raw(big)", ">"), "true other task ran\nexit 0 bytes 1\n")
+}
+
+test "an eprintln that waits for its reader does not stop another task" {
+    assert_eq(other_task_runs_during("blocked_eprintln", "io.eprintln(big)", "2>"), "true other task ran\nexit 0 bytes 1\n")
+}
+
+test "an eprint that waits for its reader does not stop another task" {
+    assert_eq(other_task_runs_during("blocked_eprint", "io.eprint(big)", "2>"), "true other task ran\nexit 0 bytes 1\n")
+}
+
+test "an io.log that waits for its reader does not stop another task" {
+    assert_eq(other_task_runs_during("blocked_log", "io.log(big)", "2>"), "true other task ran\nexit 0 bytes 1\n")
+}
+
+// Waits at most 60 s for the file `path`. With `mark`, first makes the file `mark`, which shows
+// that the child runs. A stop does not end this call, and its end is no stop point.
+fn wait_for_file(path: Str, mark: Str) ! Process.Spawn {
+    let script = "[ -z \"$2\" ] || : > \"$2\"; n=0; while [ ! -e \"$1\" ] && [ $n -lt 6000 ]; do sleep 0.01; n=$((n + 1)); done"
+    let _ = process.run("sh", ["-c", script, "sh", path, mark])
+}
+
+// Its task waits for good, so only a stop runs this close: the file shows that the scope stopped.
+type MarksTheStop { path: Str }
+
+impl Closeable for MarksTheStop {
+    fn close(self) ! FS.Write {
+        fs.write(self.path, "").unwrap()
+    }
+}
+
+fn witness(name: Str) -> Str { "BLINK_TEST_WENT_ON_{name}" }
+
+// Stops a task during a call that a stop does not end, then lets the task call `op`.
+// env.set_var is no stop point, so it shows whether the task went on after `op`.
+fn stop_then_call(name: Str, op: fn(Str) ! (IO, FS, Rand, Crypto)) ! Async, IO, FS, Rand, Crypto, Process.Spawn, Env {
+    let dir = scratch(name)
+    compile_test_helpers.sh("rm -rf {dir} && mkdir -p {dir}")
+    let ready = channel.new[Int](buffer: 1)
+    let never = channel.new[Int](buffer: 1)
+    async.scope {
+        async.spawn(fn() {
+            with MarksTheStop { path: "{dir}/stopped" } as _m {
+                ready.send(1)
+                let _ = never.recv()
+            }
+        })
+        async.spawn(fn() {
+            wait_for_file("{dir}/stopped", "{dir}/running")
+            op(dir)
+            env.set_var(witness(name), "yes")
+        })
+        let _ = ready.recv()
+        wait_for_file("{dir}/running", "")
+        async.spawn(fn() { panic("bad row") })
+    }
+}
+
+fn went_on(name: Str) -> Bool ! FS.Read, Process.Spawn, Env.Read {
+    let dir = scratch(name)
+    let stopped = fs.stat("{dir}/stopped").is_ok()
+    compile_test_helpers.sh("rm -rf {dir}")
+    assert(stopped, "the scope did not stop")
+    env.var(witness(name)).is_some()
+}
+
+test "a stopped task goes on after a call that is no wait" {
+    assert_panics(matching: "bad row") {
+        stop_then_call("nothing", fn(_dir) {})
+    }
+    assert(went_on("nothing"), "the task ended with no stop point")
+}
+
+test "a stopped task ends at the start of a print" {
+    assert_panics(matching: "bad row") {
+        stop_then_call("println", fn(_dir) { io.println("x") })
+    }
+    assert(!went_on("println"), "the task went on after println")
+    assert_panics(matching: "bad row") {
+        stop_then_call("print", fn(_dir) { io.print("x") })
+    }
+    assert(!went_on("print"), "the task went on after print")
+    assert_panics(matching: "bad row") {
+        stop_then_call("print_raw", fn(_dir) { io.print_raw("x") })
+    }
+    assert(!went_on("print_raw"), "the task went on after print_raw")
+    assert_panics(matching: "bad row") {
+        stop_then_call("eprintln", fn(_dir) { io.eprintln("x") })
+    }
+    assert(!went_on("eprintln"), "the task went on after eprintln")
+    assert_panics(matching: "bad row") {
+        stop_then_call("eprint", fn(_dir) { io.eprint("x") })
+    }
+    assert(!went_on("eprint"), "the task went on after eprint")
+    assert_panics(matching: "bad row") {
+        stop_then_call("eprint_raw", fn(_dir) { io.eprint_raw("x") })
+    }
+    assert(!went_on("eprint_raw"), "the task went on after eprint_raw")
+    assert_panics(matching: "bad row") {
+        stop_then_call("log", fn(_dir) { io.log("x") })
+    }
+    assert(!went_on("log"), "the task went on after log")
+}
+
+test "a stopped task ends at the start of fs.stat and fs.delete" {
+    assert_panics(matching: "bad row") {
+        stop_then_call("stat", fn(dir) { let _ = fs.stat(dir) })
+    }
+    assert(!went_on("stat"), "the task went on after stat")
+    assert_panics(matching: "bad row") {
+        stop_then_call("delete", fn(dir) { let _ = fs.delete("{dir}/running") })
+    }
+    assert(!went_on("delete"), "the task went on after delete")
+}
+
+test "a stopped task ends at the start of a read of the OS entropy source" {
+    assert_panics(matching: "bad row") {
+        stop_then_call("getentropy", fn(_dir) { let _ = getentropy_bytes(8) })
+    }
+    assert(!went_on("getentropy"), "the task went on after getentropy")
+    assert_panics(matching: "bad row") {
+        stop_then_call("random_bytes", fn(_dir) { let _ = crypto.random_bytes(8) })
+    }
+    assert(!went_on("random_bytes"), "the task went on after crypto.random_bytes")
+}
+
+test "a stopped task deletes no file" {
+    let kept = "{scratch("kept")}.txt"
+    fs.write(kept, "x").unwrap()
+    assert_panics(matching: "bad row") {
+        stop_then_call("keeps", fn(_dir) { let _ = fs.delete(kept) })
+    }
+    let _ = went_on("keeps")
+    let still = fs.read(kept).is_ok()
+    compile_test_helpers.sh("rm -f {kept}")
+    assert(still, "the stopped task deleted the file")
+}
+
+// The print goes to the stdout of this program, so a program of its own holds the task.
+test "a stopped task prints nothing" {
+    let dir = scratch("stopped_print")
+    compile_test_helpers.sh("rm -rf {dir} && mkdir -p {dir}")
+    fs.write("{dir}/stopped_print_probe.bl", #"
+fn wait_for_file(path: Str, mark: Str) ! Process.Spawn {
+    let script = "[ -z \"$2\" ] || : > \"$2\"; n=0; while [ ! -e \"$1\" ] && [ $n -lt 6000 ]; do sleep 0.01; n=$((n + 1)); done"
+    let _ = process.run("sh", ["-c", script, "sh", path, mark])
+}
+
+type MarksTheStop { path: Str }
+
+impl Closeable for MarksTheStop {
+    fn close(self) ! FS.Write {
+        fs.write(self.path, "").unwrap()
+    }
+}
+
+test "stop" {
+    let ready = channel.new[Int](buffer: 1)
+    let never = channel.new[Int](buffer: 1)
+    assert_panics(matching: "bad row") {
+        async.scope {
+            async.spawn(fn() {
+                with MarksTheStop { path: "DIR/stopped" } as _m {
+                    ready.send(1)
+                    let _ = never.recv()
+                }
+            })
+            async.spawn(fn() {
+                io.println("print before the stop")
+                wait_for_file("DIR/stopped", "DIR/running")
+                io.println("print after the stop")
+            })
+            let _ = ready.recv()
+            wait_for_file("DIR/running", "")
+            async.spawn(fn() { panic("bad row") })
+        }
+    }
+}
+"#.replace("DIR", dir)).unwrap()
+    let r = process.run("sh", ["-c", "BLINK_CACHE_DIR={dir}/objcache timeout 120 build/blink test {dir}/stopped_print_probe.bl --verbose"]).unwrap()
+    compile_test_helpers.sh("rm -rf {dir}")
+    assert(r.success(), "{r.out}{r.err_out}")
+    assert(r.out.contains("print before the stop"), r.out)
+    assert(!r.out.contains("print after the stop"), r.out)
+}

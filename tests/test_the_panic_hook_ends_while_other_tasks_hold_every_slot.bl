@@ -1,0 +1,79 @@
+// sections/02_syntax.md §2.20 and sections/04_effects.md §4.13: the hook ends the program, so a
+// wait in it needs no run slot and no foreign place that another task holds. A task that loops
+// with no wait never gives a slot back. The programs run under `taskset -c 0`, so the pool has one
+// slot, and under `timeout`, so a hook that hangs exits 124.
+
+import compile_test_helpers
+
+fn run_on_one_slot(name: Str, vars: Str, src: Str) -> Str ! FS.Write, Process.Spawn, Env.Read {
+    let dir = "{compile_test_helpers.scratch_root()}/{name}_{env.pid()}"
+    compile_test_helpers.sh("rm -rf {dir} && mkdir -p {dir}")
+    fs.write("{dir}/prog.bl", src).unwrap()
+    let b = process.run("sh", ["-c", "env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE BLINK_CACHE_DIR={dir}/objcache build/blink build {dir}/prog.bl -o {dir}/prog"]).unwrap()
+    assert(b.success(), "build failed: {b.out}{b.err_out}")
+    let r = process.run("sh", ["-c", "{vars} timeout 20 taskset -c 0 {dir}/prog {dir}; echo \"exit $?\""]).unwrap()
+    compile_test_helpers.sh("rm -rf {dir}")
+    "{r.out}{r.err_out}"
+}
+
+test "a hook that waits for a process ends while a loop holds the only slot" {
+    let out = run_on_one_slot("hook_slot", "", #"
+import std.panic.{PanicInfo}
+
+fn report(info: PanicInfo) -> Never ! IO, Process, Env.Exit {
+    let _ = process.run("sleep", ["0.3"])
+    io.eprintln("fatal: {info.message}")
+    env.exit(70)
+}
+
+fn spin() -> Int {
+    let mut i = 0
+    while i >= 0 {
+        i = (i + 1) % 1000
+    }
+    i
+}
+
+fn main() ! Async, IO, Process, Env.Exit {
+    with on_panic(report) {
+        async.scope {
+            async.spawn(fn() { spin() })
+            panic("boom")
+        }
+    }
+}
+"#)
+    assert_eq(out, "exit 70\nfatal: boom\n")
+}
+
+test "a hook prints while other tasks hold every foreign place" {
+    let out = run_on_one_slot("hook_place", "BLINK_MAX_FOREIGN_WAITS=64", #"
+import std.panic.{PanicInfo}
+
+fn report(info: PanicInfo) -> Never ! IO, Env.Exit {
+    io.eprintln("fatal: {info.message}")
+    env.exit(70)
+}
+
+fn main() ! Async, IO, FS.Read, Process, Env {
+    let pipe = "{env.args().get(1).unwrap()}/pipe"
+    let _ = process.run("mkfifo", [pipe]).unwrap()
+    with on_panic(report) {
+        async.scope {
+            let started = channel.new[Int](buffer: 64)
+            for _ in 0..64 {
+                async.spawn(fn() {
+                    started.send(1)
+                    let _ = fs.read(pipe)       // nobody writes, so the read never ends
+                })
+            }
+            for _ in 0..64 {
+                let _ = started.recv()
+            }
+            async.spawn(fn() { panic("boom") })
+        }
+    }
+}
+"#)
+    assert_eq(out, "exit 70\nfatal: boom\n")
+}
