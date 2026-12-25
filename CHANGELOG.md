@@ -276,6 +276,16 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **A box inside a value that a fn sends on a channel while `with arena` is open stays valid after the block (section 5.2.1).** A `Some(..)` whose payload is wider than a word, a child of a recursive enum, and a struct or tuple that holds one of these stayed in the arena of the sender, so `recv()` gave garbage after that arena closed. A `List` or `Bytes` that the sender makes in the arena is still not copied.
 
+- **A stop no longer ends a cleanup that began at a normal block end (section 4.13).** When a scope stopped a task during a call in a `with` block, and the block then came to its end, the `exit()` or `close()` ended at its first stop point, such as `fs.write` or `send`, and the rest of it did not run. It now runs to its end, and the task stops at the first stop point after the block. A scope that a cleanup opens still stops when one of its own tasks panics. When such a cleanup waits for something that no task can give, the deadlock is an E0824 entry and the first panic of the scope stays the result.
+
+- **A new `async.scope` runs after `assert_panics` catches a deadlock.** The scope that the deadlock left stayed current, so the next scope began under a stopped scope, and the test crashed or used all memory. The scope around the `assert_panics` is now current again.
+
+- **A deadlock in a task that runs on the thread of its waiter no longer breaks the next test.** When no other thread has started a task, the `await` runs it. A deadlock in that task left its scope current, and the next test crashed. When the task was in a cleanup of an unwind, the deadlock was the result; it is now an E0824 entry and the first panic is the result (section 4.13). The report of a deadlock of `main` no longer has the line `in the task spawned at`.
+
+- **A failed assertion or a `skip()` in a task of a `for_each` case ends its case only.** It ended every scope of the test, also a scope around `for_each`, and the test crashed. The next case now runs, and the scope around `for_each` stays open.
+
+- **A failed assertion in a task closes the inner `with` blocks first (sections 4.7, 4.13).** The test ended all its scopes and then ran the `close()` of each `with` block. A task of an outer scope thus ended before the `close()` of a `with` block inside that scope, and when it waited for that `close()`, the test reported a false deadlock (E0824). The test now ends scopes and closes `with` values from the inside out.
+
 ## What's New (unreleased)
 
 - **`server.stop_on(ch)` stops an HTTP server from the program (section 4.4.2).** It returns a new `Server`. A value on `ch`, or its close, starts the same drain as SIGTERM. `ch` is a `Channel[T]` of any `T`, so `server.stop_on(trap.channel())` gives a server the signals of a trap. The server writes a line to stderr when a drain starts, at its deadline, and when it ends, with the counts of 408, 413 and 431 answers.

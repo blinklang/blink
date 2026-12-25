@@ -46,13 +46,10 @@ static int end_of(int skips, const char** cause) {
     return status;
 }
 
-static jmp_buf waiter;
-
-/* The way a deadlock panic goes from a task that runs inline to the catch point of its waiter. */
+/* The way a task that runs inline ends when its waiter raises a deadlock panic. */
 static void leave_for_waiter(void* arg) {
     (void)arg;
-    blink_task_inline_unwind();
-    longjmp(waiter, 1);
+    longjmp(*__blink_task_leave, 1);
 }
 
 /* The status of a handle that gets its result after its inline task was left that way. */
@@ -62,7 +59,7 @@ static int end_after_unwind(void) {
     t->fn = leave_for_waiter;
     t->framed = 1;
     t->handle = blink_handle_new();
-    if (setjmp(waiter) == 0) blink_task_run_inline(t);
+    blink_task_run_inline(t);
     blink_handle_set_result(t->handle, NULL);
     return __atomic_load_n(&t->handle->status, __ATOMIC_ACQUIRE);
 }

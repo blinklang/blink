@@ -1,0 +1,157 @@
+// sections/04_effects.md §4.13 and §4.7.2: an unwind leaves the open blocks in order, so a scope
+// inside a `with` ends its tasks before the close(), and one around the `with` ends them after it.
+// Each `test.failing` row ends early on purpose, and the last row reads what each one logged.
+
+import std.time.{Duration}
+
+type Says { name: Str, log: Channel[Str] }
+
+impl Closeable for Says {
+    fn close(self) ! Async {
+        self.log.send(self.name)
+    }
+}
+
+fn loops(log: Channel[Str], started: Channel[Int]) ! Async, Time.Sleep {
+    with Says { name: "task ended", log: log } as _s {
+        started.send(1)
+        loop {
+            time.sleep(Duration.ms(1))
+        }
+    }
+}
+
+type OpensAScopeAndPanics { log: Channel[Str] }
+
+impl Closeable for OpensAScopeAndPanics {
+    fn close(self) ! Async, Time.Sleep {
+        let started = channel.new[Int](buffer: 1)
+        with Says { name: "inner close", log: self.log } as _s {
+            async.scope {
+                async.spawn(fn() { loops(self.log, started) })
+                let _ = started.recv()
+                panic("in the close")
+            }
+        }
+    }
+}
+
+let events: Channel[Str] = channel.new[Str](buffer: 32)
+
+fn drain(log: Channel[Str]) -> Str ! Async {
+    log.close()
+    let mut all = ""
+    for line in log {
+        all = "{all}{line};"
+    }
+    all
+}
+
+test "a scope that a close opened ends its task when the close panics under a catch" {
+    let log = channel.new[Str](buffer: 8)
+    assert_panics(matching: "boom") {
+        with OpensAScopeAndPanics { log: log } as _o {
+            panic("boom")
+        }
+    }
+    assert_eq(drain(log), "task ended;inner close;")
+}
+
+test.failing("a failed assertion runs a close that opens a scope and panics", reason: "the test ends early on purpose") {
+    let log = events
+    log.send("1")
+    with OpensAScopeAndPanics { log: log } as _o {
+        assert(false)
+    }
+}
+
+test "a scope runs after the failed test" {
+    let mut got = 0
+    async.scope {
+        let h = async.spawn(fn() { 3 })
+        got = h.await
+    }
+    assert_eq(got, 3)
+}
+
+test.failing("a failed assertion leaves a scope inside a with", reason: "the test ends early on purpose") {
+    let log = events
+    let started = channel.new[Int](buffer: 1)
+    log.send("2")
+    with Says { name: "closed", log: log } as _s {
+        async.scope {
+            async.spawn(fn() { loops(log, started) })
+            let _ = started.recv()
+            assert(false)
+        }
+    }
+}
+
+test.failing("a failed assertion leaves a with inside a scope", reason: "the test ends early on purpose") {
+    let log = events
+    let started = channel.new[Int](buffer: 1)
+    log.send("3")
+    async.scope {
+        async.spawn(fn() { loops(log, started) })
+        let _ = started.recv()
+        with Says { name: "closed", log: log } as _s {
+            assert(false)
+        }
+    }
+}
+
+type SaysAndSends { log: Channel[Str], to: Channel[Int] }
+
+impl Closeable for SaysAndSends {
+    fn close(self) ! Async {
+        self.log.send("closed")
+        self.to.send(1)
+    }
+}
+
+// Its close waits for the close() of the `with` inside the scope, so a scope that ends first
+// is a deadlock.
+type WaitsInClose { log: Channel[Str], from: Channel[Int] }
+
+impl Closeable for WaitsInClose {
+    fn close(self) ! Async {
+        let _ = self.from.recv()
+        self.log.send("task ended")
+    }
+}
+
+// Runs `end` in a task of a scope that is inside a `with`, which is inside a scope.
+fn end_in_an_inner_task(row: Str, end: fn() ! Async) ! Async, Time.Sleep {
+    let log = events
+    let started = channel.new[Int](buffer: 1)
+    let closed = channel.new[Int](buffer: 1)
+    log.send(row)
+    async.scope {
+        async.spawn(fn() {
+            with WaitsInClose { log: log, from: closed } as _w {
+                started.send(1)
+                loop {
+                    time.sleep(Duration.ms(1))
+                }
+            }
+        })
+        let _ = started.recv()
+        with SaysAndSends { log: log, to: closed } as _s {
+            async.scope {
+                async.spawn(fn() { end() })
+            }
+        }
+    }
+}
+
+test.failing("a failed assertion in a task leaves a scope, a with and a scope", reason: "the test ends early on purpose") {
+    end_in_an_inner_task("4", fn() { assert(false) })
+}
+
+test "a skip in a task leaves a scope, a with and a scope" {
+    end_in_an_inner_task("5", fn() { skip("the test ends early on purpose") })
+}
+
+test "each test that ended early ran its cleanups from the inside out" {
+    assert_eq(drain(events), "1;task ended;inner close;2;task ended;closed;3;closed;task ended;4;closed;task ended;5;closed;task ended;")
+}

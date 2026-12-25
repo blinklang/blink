@@ -1,0 +1,181 @@
+// sections/04_effects.md §4.13: a stop does not stop a cleanup, and only for as long as the
+// cleanup runs. After it, also after a close() that panicked, stops count again on the thread.
+
+fn drain(ch: Channel[Str]) -> Str ! Async {
+    ch.close()
+    let mut all = ""
+    for line in ch {
+        all = "{all}{line};"
+    }
+    all
+}
+
+// A scope whose task panics while its body waits for good. It ends only when the stop reaches
+// the body.
+fn scope_that_must_stop() ! Async {
+    let never = channel.new[Int](buffer: 1)
+    async.scope {
+        async.spawn(fn() { panic("stop it") })
+        let _ = never.recv()
+    }
+}
+
+type Panics { n: Int }
+
+impl Closeable for Panics {
+    fn close(self) {
+        panic("close failed")
+    }
+}
+
+test "a stop still counts after a close that panicked at a normal block end" {
+    async.scope {
+        async.spawn(fn() {
+            assert_panics(matching: "close failed") {
+                with Panics { n: 1 } as _p {}
+            }
+            assert_panics(matching: "stop it") {
+                scope_that_must_stop()
+            }
+        })
+    }
+    async.scope {
+        let inner = channel.new[Int](buffer: 1)
+        assert_panics(matching: "close failed") {
+            with Panics { n: 1 } as _p {}
+        }
+        assert_panics(matching: "stop it") {
+            async.scope {
+                async.spawn(fn() { panic("stop it") })
+                let _ = inner.recv()
+            }
+        }
+    }
+}
+
+type Records { log: Channel[Str], name: Str }
+
+impl Closeable for Records {
+    fn close(self) ! Async {
+        self.log.send(self.name)
+    }
+}
+
+type OpensAScope { log: Channel[Str] }
+
+impl Closeable for OpensAScope {
+    fn close(self) ! Async {
+        async.scope {
+            with Records { log: self.log, name: "nested close" } as _r {}
+            self.log.send("inner scope goes on")
+        }
+        self.log.send("outer close goes on")
+    }
+}
+
+test "a scope still stops its body after a close that held a scope and a with of its own" {
+    let log = channel.new[Str](buffer: 8)
+    let never = channel.new[Int](buffer: 1)
+    assert_panics(matching: "stop it") {
+        async.scope {
+            with OpensAScope { log: log } as _o {}
+            async.spawn(fn() { panic("stop it") })
+            let _ = never.recv()
+            log.send("outer scope went on")
+        }
+    }
+    assert_eq(drain(log), "nested close;inner scope goes on;outer close goes on;")
+}
+
+type Awaits { log: Channel[Str] }
+
+impl Closeable for Awaits {
+    fn close(self) ! Async {
+        async.scope {
+            let h = async.spawn(fn() {
+                with Records { log: self.log, name: "close in the task" } as _r {}
+                1
+            })
+            self.log.send("awaited {h.await}")
+        }
+        self.log.send("released")
+    }
+}
+
+test "a scope still stops its body after a close that awaited a task" {
+    let log = channel.new[Str](buffer: 8)
+    let never = channel.new[Int](buffer: 1)
+    assert_panics(matching: "stop it") {
+        async.scope {
+            with Awaits { log: log } as _a {}
+            async.spawn(fn() { panic("stop it") })
+            let _ = never.recv()
+            log.send("went on")
+        }
+    }
+    assert_eq(drain(log), "close in the task;awaited 1;released;")
+}
+
+type AwaitsAFailure { n: Int }
+
+impl Closeable for AwaitsAFailure {
+    fn close(self) ! Async {
+        async.scope {
+            let h = async.spawn(fn() {
+                scope_that_must_stop()
+                self.n
+            })
+            let _ = h.await
+        }
+    }
+}
+
+test "a task that a close awaits can stop, with no scope around the close and with one" {
+    assert_panics(matching: "stop it") {
+        with AwaitsAFailure { n: 1 } as _a {}
+    }
+    async.scope {
+        assert_panics(matching: "stop it") {
+            with AwaitsAFailure { n: 1 } as _a {}
+        }
+        assert_panics(matching: "stop it") {
+            scope_that_must_stop()
+        }
+    }
+}
+
+// Waits for good. `started` shows that the close runs.
+type Waits { ch: Channel[Int], started: Channel[Int] }
+
+impl Closeable for Waits {
+    fn close(self) ! Async {
+        self.started.send(1)
+        let _ = self.ch.recv()
+    }
+}
+
+test "a scope whose body panics ends with that panic when the close of a task waits for good" {
+    let never = channel.new[Int](buffer: 1)
+    let started = channel.new[Int](buffer: 1)
+    assert_panics(matching: "boom") {
+        async.scope {
+            async.spawn(fn() {
+                with Waits { ch: never, started: started } as _w {}
+            })
+            let _ = started.recv()
+            panic("boom")
+        }
+    }
+}
+
+test "a deadlock in a cleanup that began at a normal block end is a deadlock panic" {
+    let never = channel.new[Int](buffer: 1)
+    let started = channel.new[Int](buffer: 1)
+    assert_panics(matching: "deadlock:") {
+        async.scope {
+            async.spawn(fn() {
+                with Waits { ch: never, started: started } as _w {}
+            })
+        }
+    }
+}

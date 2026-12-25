@@ -72,6 +72,9 @@ BLINK_TEST_STORAGE char __blink_test_case_label[256];
  * runs the armed `with` cleanups above it before the longjmp, while their
  * guards are still on the stack. */
 BLINK_TEST_STORAGE size_t __blink_test_jmp_mark;
+/* The innermost scope open where the running for_each case began. The scopes up to it are not the
+ * case's, so an outcome of the case leaves them open. NULL outside a case. */
+BLINK_TEST_STORAGE void* __blink_test_case_scopes;
 
 /* One record per for_each case that ran, written by blink_test_run_case.
  * Accumulate-then-emit, mirroring __blink_cleanup_warnings.
@@ -689,7 +692,6 @@ BLINK_RT_FN void __blink_test_task_outcome_raise(void* p, const char* cause) {
         longjmp(*__blink_task_stop, 2);
     }
     if (__blink_in_cleanup_drain) { __blink_test_task_outcome_release(o); return; }
-    blink_scopes_abandon(cause);
     if (o->kind == BLINK_TASK_OUTCOME_SKIP) {
         if (!__blink_test_failed) {
             __blink_test_skipped = 1;
@@ -703,7 +705,12 @@ BLINK_RT_FN void __blink_test_task_outcome_raise(void* p, const char* cause) {
         __blink_test_skip_reason[0] = '\0';
     }
     __blink_test_task_outcome_release(o);
-    __blink_test_unwind();
+    /* The cleanups end the open scopes and the `with` blocks from the inside out, so no scope is
+       ended before them. */
+    __blink_test_note_fail_time();
+    __blink_cleanup_run_to(__blink_test_jmp_mark);
+    blink_scopes_abandon(cause, __blink_test_case_scopes);
+    longjmp(__blink_test_jmp, 1);
 }
 
 /* The text of the failure the test holds now, as it reads in the other panics; NULL when none. */
@@ -814,13 +821,18 @@ BLINK_RT_FN void blink_test_run_case(const char* label, const char* duplicate, b
     __blink_test_skipped = 0;
     BLINK_COPY_OR_EMPTY(__blink_test_case_label, label);
     int status;
+    void* prev_scopes = __blink_test_case_scopes;
     void* scopes_at_case = blink_scopes_mark();
+    __blink_test_case_scopes = scopes_at_case;
     __blink_test_fail_ns = 0;
     if (setjmp(__blink_panic_jmp) != 0) {
         __blink_test_note_panic(__blink_panic_msg);
         status = __blink_test_is_panicked() ? BLINK_TEST_CASE_PANICKED : BLINK_TEST_CASE_FAILED;
     } else if (setjmp(__blink_test_jmp) != 0) {
-        status = __blink_test_is_panicked() ? BLINK_TEST_CASE_PANICKED : BLINK_TEST_CASE_FAILED;
+        /* A skip() in a task of the case unwinds here too. */
+        status = __blink_test_is_panicked() ? BLINK_TEST_CASE_PANICKED
+               : !__blink_test_failed && __blink_test_skipped ? BLINK_TEST_CASE_SKIPPED
+               : BLINK_TEST_CASE_FAILED;
     } else {
         if (duplicate && duplicate[0]) { __blink_panic_dispatch(duplicate); }
         ((void (*)(const blink_closure*))body->fn_ptr)(body);
@@ -842,6 +854,7 @@ BLINK_RT_FN void blink_test_run_case(const char* label, const char* duplicate, b
     __blink_panic_cleanup_top = prev_top;
     memcpy(__blink_test_jmp, prev_jmp, sizeof(jmp_buf));
     __blink_test_jmp_mark = prev_jmp_mark;
+    __blink_test_case_scopes = prev_scopes;
 
     /* The parent takes the most severe case (spec §8.10.2); a case of the same
      * severity as the parent's record does not replace it, so the first wins. */
@@ -1222,6 +1235,7 @@ BLINK_RT_FN void blink_test_run(const blink_test_entry* tests, int count, int ar
         __blink_test_fail_actual[0] = '\0';
         __blink_test_case_label[0] = '\0';
         __blink_test_jmp_mark = 0;
+        __blink_test_case_scopes = NULL;
         __blink_test_case_records_reset();
         __blink_test_fail_cause = BLINK_TEST_CAUSE_ASSERTION;
         __blink_test_fail_error_type[0] = '\0';
@@ -1238,7 +1252,8 @@ BLINK_RT_FN void blink_test_run(const blink_test_entry* tests, int count, int ar
         /* Reset the E0824 cleanup-panic capture per test: secondary
          * warnings ride a single record and must not leak into the next. */
         __blink_in_cleanup_drain = 0;
-        __blink_cleanup_inert = 0;
+        __blink_cleanup_floor = NULL;
+        __blink_panic_frame_floor = NULL;
         __blink_unwinding = 0;
         __blink_cleanup_warning_count = 0;
         __blink_other_panic_count = 0;

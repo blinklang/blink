@@ -1,0 +1,141 @@
+// A caught panic leaves the scopes that its body opened. The scope around the
+// `assert_panics` is current again, so a scope opened later has no stopped scope above it.
+
+import compile_test_helpers
+
+fn scratch(name: Str) -> Str ! Env.Read, Process.Spawn {
+    let dir = "{compile_test_helpers.scratch_root()}/{name}_{env.pid()}"
+    compile_test_helpers.sh("rm -rf {dir} && mkdir -p {dir}")
+    dir
+}
+
+fn wait_for_file(path: Str, mark: Str) ! Process.Spawn {
+    let script = "[ -z \"$2\" ] || : > \"$2\"; n=0; while [ ! -e \"$1\" ] && [ $n -lt 1000 ]; do sleep 0.01; n=$((n + 1)); done"
+    let _ = process.run("sh", ["-c", script, "sh", path, mark])
+}
+
+type Waits { ch: Channel[Int] }
+
+impl Closeable for Waits {
+    fn close(self) ! Async {
+        let _ = self.ch.recv()
+    }
+}
+
+type MarksTheStop { path: Str }
+
+impl Closeable for MarksTheStop {
+    fn close(self) ! FS.Write {
+        fs.write(self.path, "").unwrap()
+    }
+}
+
+fn answer() -> Int ! Async {
+    let mut got = 0
+    async.scope {
+        let h = async.spawn(fn() { 3 })
+        got = h.await
+    }
+    got
+}
+
+fn deadlock_in_a_stopped_scope() ! Async {
+    let never = channel.new[Int](buffer: 1)
+    let ready = channel.new[Int](buffer: 1)
+    async.scope {
+        async.spawn(fn() {
+            with Waits { ch: never } as _w {
+                ready.send(1)
+                let _ = never.recv()
+            }
+        })
+        let _ = ready.recv()
+        async.spawn(fn() { panic("stop it") })
+    }
+}
+
+fn stopped_by_a_task() ! Async {
+    let never = channel.new[Int](buffer: 1)
+    async.scope {
+        async.spawn(fn() { panic("stop it") })
+        let _ = never.recv()
+    }
+}
+
+test "a new scope runs after a deadlock in a scope that was stopped" {
+    assert_panics(matching: "stop it") {
+        deadlock_in_a_stopped_scope()
+    }
+    assert_eq(answer(), 3)
+}
+
+test "a new scope runs after a deadlock in a close that began at a normal block end" {
+    let dir = scratch("caught_deadlock")
+    let ready = channel.new[Int](buffer: 1)
+    let never = channel.new[Int](buffer: 1)
+    assert_panics(matching: "boom") {
+        async.scope {
+            async.spawn(fn() {
+                with MarksTheStop { path: "{dir}/stopped" } as _m {
+                    ready.send(1)
+                    let _ = never.recv()
+                }
+            })
+            async.spawn(fn() {
+                with Waits { ch: never } as _w {
+                    wait_for_file("{dir}/stopped", "{dir}/running")
+                }
+            })
+            let _ = ready.recv()
+            wait_for_file("{dir}/running", "")
+            async.spawn(fn() { panic("boom") })
+        }
+    }
+    compile_test_helpers.sh("rm -rf {dir}")
+    assert_eq(answer(), 3)
+}
+
+test "a deadlock that leaves two scopes leaves neither of them current" {
+    assert_panics(matching: "stop it") {
+        async.scope {
+            deadlock_in_a_stopped_scope()
+        }
+    }
+    assert_eq(answer(), 3)
+}
+
+test "the scope around a caught panic is current again" {
+    let mut caught = 0
+    async.scope {
+        assert_panics(matching: "stop it") {
+            deadlock_in_a_stopped_scope()
+        }
+        caught += 1
+        assert_eq(answer(), 3)
+        assert_panics(matching: "stop it") {
+            stopped_by_a_task()
+        }
+        caught += 1
+        let h = async.spawn(fn() { 4 })
+        assert_eq(h.await, 4)
+    }
+    assert_eq(caught, 2)
+    assert_eq(answer(), 3)
+}
+
+test "a task that catches a panic keeps its own scope, and so does the task that waits for it" {
+    async.scope {
+        let h = async.spawn(fn() {
+            assert_panics(matching: "stop it") {
+                async.scope {
+                    stopped_by_a_task()
+                }
+            }
+            answer()
+        })
+        assert_eq(answer(), 3)
+        assert_eq(h.await, 3)
+        assert_eq(answer(), 3)
+    }
+    assert_eq(answer(), 3)
+}

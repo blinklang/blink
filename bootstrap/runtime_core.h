@@ -196,6 +196,8 @@ typedef struct {
     int restore;                    /* restores thread state, so an uncaught panic runs it too */
 } __blink_panic_cleanup_entry;
 
+struct blink_scope;
+
 #ifdef BLINK_USE_EXTERN_RUNTIME_STORAGE
   #ifdef BLINK_RUNTIME_STORAGE_DEFINE
     __thread int __blink_panic_armed = 0;
@@ -205,7 +207,10 @@ typedef struct {
     __thread size_t __blink_panic_cleanup_top = 0;
     __thread size_t __blink_panic_cleanup_mark = 0;
     __thread int __blink_in_cleanup_drain = 0;
-    __thread int __blink_cleanup_inert = 0;
+    __thread struct blink_scope* __blink_cleanup_floor = NULL;
+    __thread struct blink_scope* __blink_panic_frame_floor = NULL;
+    __thread struct blink_scope* __blink_scope_cur = NULL;
+    __thread struct blink_scope* __blink_scope_own = NULL;
     __thread int __blink_unwinding = 0;
     __thread int __blink_panic_reraise_next = 0;
     __thread int __blink_panic_reraised = 0;
@@ -231,7 +236,10 @@ typedef struct {
     extern __thread size_t __blink_panic_cleanup_top;
     extern __thread size_t __blink_panic_cleanup_mark;
     extern __thread int __blink_in_cleanup_drain;
-    extern __thread int __blink_cleanup_inert;
+    extern __thread struct blink_scope* __blink_cleanup_floor;
+    extern __thread struct blink_scope* __blink_panic_frame_floor;
+    extern __thread struct blink_scope* __blink_scope_cur;
+    extern __thread struct blink_scope* __blink_scope_own;
     extern __thread int __blink_unwinding;
     extern __thread int __blink_panic_reraise_next;
     extern __thread int __blink_panic_reraised;
@@ -258,8 +266,15 @@ static __thread __blink_panic_cleanup_entry __blink_panic_cleanup_stack[BLINK_PA
 static __thread size_t __blink_panic_cleanup_top = 0;
 static __thread size_t __blink_panic_cleanup_mark = 0;
 static __thread int __blink_in_cleanup_drain = 0;
-/* Above zero while a cleanup runs: a stop point inside a cleanup does not stop (spec 4.13). */
-static __thread int __blink_cleanup_inert = 0;
+/* While a cleanup runs: the innermost scope at its start. A stop does not stop a cleanup (spec
+   4.13), so a stop of this scope or of one around it does not count here. A scope that the
+   cleanup itself opens still stops its own body. */
+static __thread struct blink_scope* __blink_cleanup_floor = NULL;
+/* The floor at the innermost armed frame, so a deadlock can tell a frame inside a cleanup from one around it. */
+static __thread struct blink_scope* __blink_panic_frame_floor = NULL;
+/* The innermost scope this thread runs in, and the innermost one this thread opened. */
+static __thread struct blink_scope* __blink_scope_cur = NULL;
+static __thread struct blink_scope* __blink_scope_own = NULL;
 /* The number of cleanup drains that run on this thread now, so a scope tells an exit by an
    unwind from a normal one. */
 static __thread int __blink_unwinding = 0;
@@ -301,7 +316,11 @@ typedef struct {
     jmp_buf prev_jmp;
     size_t prev_mark;
     int prev_drain;
-    int prev_inert;
+    struct blink_scope* prev_floor;
+    struct blink_scope* prev_frame_floor;
+    /* A deadlock panic leaves a scope from its join, before the scope puts these back. */
+    struct blink_scope* prev_scope_cur;
+    struct blink_scope* prev_scope_own;
     char prev_msg[BLINK_PANIC_MSG_SIZE];
 } __blink_panic_frame;
 
@@ -314,10 +333,14 @@ BLINK_RT_FN void __blink_panic_frame_enter(__blink_panic_frame* f) {
     memcpy(f->prev_jmp, __blink_panic_jmp, sizeof(jmp_buf));
     f->prev_mark = __blink_panic_cleanup_mark;
     f->prev_drain = __blink_in_cleanup_drain;
-    f->prev_inert = __blink_cleanup_inert;
+    f->prev_floor = __blink_cleanup_floor;
+    f->prev_frame_floor = __blink_panic_frame_floor;
+    f->prev_scope_cur = __blink_scope_cur;
+    f->prev_scope_own = __blink_scope_own;
     memcpy(f->prev_msg, __blink_panic_msg, BLINK_PANIC_MSG_SIZE);
     __blink_panic_cleanup_mark = __blink_panic_cleanup_top;
     __blink_in_cleanup_drain = 0;
+    __blink_panic_frame_floor = __blink_cleanup_floor;
     __blink_panic_armed++;
 }
 #endif
@@ -331,7 +354,10 @@ BLINK_RT_FN void __blink_panic_frame_leave(__blink_panic_frame* f) {
     memcpy(__blink_panic_jmp, f->prev_jmp, sizeof(jmp_buf));
     __blink_panic_cleanup_mark = f->prev_mark;
     __blink_in_cleanup_drain = f->prev_drain;
-    __blink_cleanup_inert = f->prev_inert;
+    __blink_cleanup_floor = f->prev_floor;
+    __blink_panic_frame_floor = f->prev_frame_floor;
+    __blink_scope_cur = f->prev_scope_cur;
+    __blink_scope_own = f->prev_scope_own;
     memcpy(__blink_panic_msg, f->prev_msg, BLINK_PANIC_MSG_SIZE);
 }
 #endif
@@ -403,8 +429,8 @@ BLINK_RT_FN void __blink_cleanup_run_to(size_t mark) {
     jmp_buf __prev_thunk_jmp;
     memcpy(__prev_thunk_jmp, __blink_cleanup_thunk_jmp, sizeof(jmp_buf));
     __blink_in_cleanup_drain = 1;
-    int __prev_inert = __blink_cleanup_inert;
     size_t __prev_thunk_mark = __blink_cleanup_thunk_mark;
+    struct blink_scope* __prev_floor = __blink_cleanup_floor;
     __blink_unwinding++;
     while (__blink_panic_cleanup_top > mark) {
         __blink_panic_cleanup_top--;
@@ -427,7 +453,7 @@ BLINK_RT_FN void __blink_cleanup_run_to(size_t mark) {
             if (setjmp(__blink_cleanup_thunk_jmp) == 0) {
                 e->run(e->state, 0);
             } else {
-                __blink_cleanup_inert = __prev_inert;
+                __blink_cleanup_floor = __prev_floor;
             }
         }
     }
@@ -511,13 +537,13 @@ BLINK_RT_FN void __blink_test_note_fail_time(void);
 BLINK_RT_FN void __blink_test_hint_fail_time(int64_t ns);
 BLINK_RT_FN int64_t __blink_test_fail_time_ns(void);
 BLINK_RT_FN int __blink_test_swap_inflight(const char* first, void* outcome, int64_t first_ns);
-BLINK_RT_FN void blink_scopes_abandon(const char* msg);
+BLINK_RT_FN void blink_scopes_abandon(const char* msg, void* limit);
 BLINK_RT_FN const char* blink_scopes_abandon_first(const char* msg, void** outcome, int64_t* first_ns, void* limit);
 BLINK_RT_FN void* blink_scopes_mark(void);
 BLINK_RT_FN void __blink_panic_dispatch(const char* msg);
 BLINK_RT_FN void blink_request_note_panic(const char* text, const char* message, const char* place);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN void blink_scopes_abandon(const char* msg);
+BLINK_RT_FN void blink_scopes_abandon(const char* msg, void* limit);
 /* Copies a panic text into a buffer of BLINK_PANIC_MSG_SIZE. A text that does not fit loses its
    middle and keeps its " at file:line" end, and no character is split. */
 static void blink_panic_text_copy(char* buf, const char* msg) {

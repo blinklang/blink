@@ -1,0 +1,188 @@
+// sections/04_effects.md §4.13 *A panic in a task*: a stop does not stop a cleanup. This holds
+// also for the exit() or close() that runs because the block of a stopped task came to its end.
+// Each task here is stopped during a call that a stop does not end, and then leaves its block.
+
+import compile_test_helpers
+import std.time.{Duration}
+
+// Waits at most 60 s for the file `path`. With `mark`, first makes the file `mark`, which shows
+// that the child runs. A stop does not end this call, and its end is no stop point.
+fn wait_for_file(path: Str, mark: Str) ! Process.Spawn {
+    let script = "[ -z \"$2\" ] || : > \"$2\"; n=0; while [ ! -e \"$1\" ] && [ $n -lt 6000 ]; do sleep 0.01; n=$((n + 1)); done"
+    let _ = process.run("sh", ["-c", script, "sh", path, mark])
+}
+
+// Its task waits for good, so only a stop runs this close: the file shows that the scope stopped.
+type MarksTheStop { path: Str }
+
+impl Closeable for MarksTheStop {
+    fn close(self) ! FS.Write {
+        fs.write(self.path, "").unwrap()
+    }
+}
+
+fn scratch(name: Str) -> Str ! Env.Read, Process.Spawn {
+    let dir = "{compile_test_helpers.scratch_root()}/{name}_{env.pid()}"
+    compile_test_helpers.sh("rm -rf {dir} && mkdir -p {dir}")
+    dir
+}
+
+// Runs `task` in a scope and stops the scope while the task is in the wait_for_file call that
+// makes `running`. The wait ends after the stop.
+fn stop_during(dir: Str, task: fn() ! (Async, IO, FS, Process.Spawn, Time.Sleep)) ! Async, IO, FS, Process.Spawn, Time.Sleep {
+    let ready = channel.new[Int](buffer: 1)
+    let never = channel.new[Int](buffer: 1)
+    async.scope {
+        async.spawn(fn() {
+            with MarksTheStop { path: "{dir}/stopped" } as _m {
+                ready.send(1)
+                let _ = never.recv()
+            }
+        })
+        async.spawn(task)
+        let _ = ready.recv()
+        wait_for_file("{dir}/running", "")
+        async.spawn(fn() { panic("bad row") })
+    }
+}
+
+// False when wait_for_file ended by its time limit and not by the stop.
+fn did_stop(dir: Str) -> Bool ! FS.Read, Process.Spawn {
+    let stopped = fs.stat("{dir}/stopped").is_ok()
+    compile_test_helpers.sh("rm -rf {dir}")
+    stopped
+}
+
+type Lease { log: Channel[Str] }
+
+impl Closeable for Lease {
+    fn close(self) ! Async, Time.Sleep {
+        self.log.send("close starts")
+        time.sleep(Duration.ms(1))
+        self.log.send("released")
+    }
+}
+
+fn drain(ch: Channel[Str]) -> Str ! Async {
+    ch.close()
+    let mut all = ""
+    for line in ch {
+        all = "{all}{line};"
+    }
+    all
+}
+
+test "the close of a stopped task runs to its end when its block ends" {
+    let log = channel.new[Str](buffer: 8)
+    let dir = scratch("normal_end")
+    assert_panics(matching: "bad row") {
+        stop_during(dir, fn() {
+            with Lease { log: log } as _l {
+                wait_for_file("{dir}/stopped", "{dir}/running")
+            }
+            log.send("after the block")
+        })
+    }
+    assert(did_stop(dir), "the scope did not stop")
+    assert_eq(drain(log), "close starts;released;")
+}
+
+test "the close of a stopped task prints and then releases" {
+    let log = channel.new[Str](buffer: 8)
+    let dir = scratch("normal_end")
+    assert_panics(matching: "bad row") {
+        stop_during(dir, fn() {
+            with Printing { log: log } as _p {
+                wait_for_file("{dir}/stopped", "{dir}/running")
+            }
+        })
+    }
+    assert(did_stop(dir), "the scope did not stop")
+    assert_eq(drain(log), "released;")
+}
+
+type Deleting { log: Channel[Str], path: Str }
+
+impl Closeable for Deleting {
+    fn close(self) ! FS.Delete, Async {
+        fs.delete(self.path).unwrap()
+        self.log.send("released")
+    }
+}
+
+test "the close of a stopped task deletes its file and then releases" {
+    let log = channel.new[Str](buffer: 8)
+    let dir = scratch("normal_end")
+    let lock = "{scratch("normal_end_lock")}/lock"
+    fs.write(lock, "x").unwrap()
+    assert_panics(matching: "bad row") {
+        stop_during(dir, fn() {
+            with Deleting { log: log, path: lock } as _d {
+                wait_for_file("{dir}/stopped", "{dir}/running")
+            }
+            log.send("after the block")
+        })
+    }
+    assert(did_stop(dir), "the scope did not stop")
+    assert(fs.stat(lock).is_err(), "the close did not delete the file")
+    assert_eq(drain(log), "released;")
+}
+
+type Printing { log: Channel[Str] }
+
+impl Closeable for Printing {
+    fn close(self) ! IO.Print, Async {
+        io.println("closing")
+        self.log.send("released")
+    }
+}
+
+// A cleanup may open a scope of its own. Its tasks belong to the cleanup, so the stop around the
+// cleanup does not reach them either.
+type Flush { log: Channel[Str] }
+
+impl Closeable for Flush {
+    fn close(self) ! Async, Time.Sleep {
+        async.scope {
+            let part = async.spawn(fn() {
+                time.sleep(Duration.ms(1))
+                self.log.send("task of the close ran")
+                7
+            })
+            self.log.send("joined {part.await}")
+        }
+    }
+}
+
+test "a scope that the close of a stopped task opens runs its tasks" {
+    let log = channel.new[Str](buffer: 8)
+    let dir = scratch("normal_end")
+    assert_panics(matching: "bad row") {
+        stop_during(dir, fn() {
+            with Flush { log: log } as _f {
+                wait_for_file("{dir}/stopped", "{dir}/running")
+            }
+            log.send("after the block")
+        })
+    }
+    assert(did_stop(dir), "the scope did not stop")
+    assert_eq(drain(log), "task of the close ran;joined 7;")
+}
+
+type Nested { never: Channel[Int] }
+
+impl Closeable for Nested {
+    fn close(self) ! Async {
+        async.scope {
+            async.spawn(fn() { panic("inner") })
+            let _ = self.never.recv()
+        }
+    }
+}
+
+test "a scope in a close stops its body when its task panics" {
+    let never = channel.new[Int](buffer: 1)
+    assert_panics(matching: "inner") {
+        with Nested { never: never } as _n {}
+    }
+}
