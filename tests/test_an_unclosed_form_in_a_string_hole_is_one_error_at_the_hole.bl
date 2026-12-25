@@ -1,0 +1,60 @@
+// A hole whose expression is left open parses past the hole's closing brace: a closure's `(`
+// check eats it, and the block that should follow eats the rest of the file. The hole must
+// still be one error at its `{`. Each case runs under a time and a memory cap, so a parser
+// loop that stops eating tokens fails the row and does not grow without limit.
+
+import std.process.{ChildEnd, ChildLimits, LimitKind}
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/unclosed_form_in_hole"
+
+type Case {
+    name: Str
+    // The text between the hole's braces.
+    hole: Str
+}
+
+fn cases() -> List[Case] {
+    [
+        Case { name: "list", hole: "[" },
+        Case { name: "call", hole: "f(a," },
+        Case { name: "index", hole: "a[0" },
+        Case { name: "closure_params", hole: "fn(x" },
+        Case { name: "closure_param_type", hole: "fn(x: Int" },
+        Case { name: "closure_type_args", hole: "fn(x: List[" },
+        Case { name: "closure_return_type", hole: "fn() -> (" },
+        Case { name: "closure_fn_type", hole: "fn(x: fn(" },
+    ]
+}
+
+fn problem(c: Case) -> Str ! FS.Write, FS.Read, Env.Read, Process.Spawn {
+    let path = "{DIR}/{c.name}.bl"
+    fs.write(path, "fn main() \{\n    let _a = \"x\{{c.hole}}y\"\n}\n\nfn after() \{\n}\n").unwrap()
+    // A host that cannot cap memory still has the timeout, which ends a loop before it grows far.
+    let memory = if process.can_limit(LimitKind.Memory) { Some(512 * 1024 * 1024) } else { None }
+    let limits = ChildLimits { timeout: Some(Duration.seconds(10)), memory: memory, grace: Duration.seconds(0) }
+    let r = process.run(compile_test_helpers.blinkc_path(), ["--json", "--check-only", path, "/dev/null"], limits: limits).unwrap()
+    if r.end != ChildEnd.Exited(1) { return "{c.name}: {r.end}, want exit 1\n{r.err_out}" }
+    let mut rows: List[Str] = []
+    for line in r.err_out.split("\n") {
+        if line.contains("\"severity\":\"error\"") { rows.push(line) }
+    }
+    if rows.len() != 1 { return "{c.name}: want 1 error row, got {rows.len()}:\n{r.err_out}" }
+    let row = rows.get(0).unwrap()
+    if !row.contains("\"InterpParseFailure\"") || !row.contains("\"line\":2,\"col\":16") {
+        return "{c.name}: want InterpParseFailure at 2:16, got:\n{row}"
+    }
+    ""
+}
+
+test "an expression left open in a string hole is one error at the hole" {
+    let _ = process.run("sh", ["-c", "rm -rf {DIR}; mkdir -p {DIR}"]).unwrap()
+    let mut problems: List[Str] = []
+    for c in cases() {
+        let p = problem(c)
+        if p != "" { problems.push(p) }
+    }
+    let _ = process.run("sh", ["-c", "rm -rf {DIR}"]).unwrap()
+    if problems.len() > 0 { io.eprintln(problems.join("\n")) }
+    assert_eq(problems.len(), 0)
+}
