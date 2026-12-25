@@ -174,3 +174,533 @@ fn main() {
     assert(text.contains("CannotInferType"))
     assert(!text.contains("internal compiler error"))
 }
+
+// §3.3 fixes no order on arguments: a closure that takes a type parameter may stand before the
+// argument that solves it, also when another closure's body or a nested call solves it.
+
+test "a closure takes the type parameter that the body of a later closure solves" {
+    expect_runs("later_closure", #"fn two[U](g: fn(U) -> Int, f: fn(Int) -> U) -> Int { g(f(3)) }
+fn main() {
+    io.println("{two(fn(s) { s.len() }, fn(n) { "{n}{n}" })}")
+    let r = two(fn(s) { s + 4 }, fn(n) { n * 2 })
+    io.println("{r}")
+}
+"#, "2\n10\n")
+}
+
+// Control: arguments already in solving order.
+test "a closure takes the type parameter that the body of an earlier closure solves" {
+    expect_runs("earlier_closure", #"fn two[U](f: fn(Int) -> U, g: fn(U) -> Int) -> Int { g(f(3)) }
+fn main() {
+    io.println("{two(fn(n) { "{n}{n}" }, fn(s) { s.len() })}")
+    let r = two(fn(n) { n * 2 }, fn(s) { s + 4 })
+    io.println("{r}")
+}
+"#, "2\n10\n")
+}
+
+test "a closure takes the type parameter that a nested closure solves, in both orders" {
+    expect_runs("nested_both_orders", #"fn fg[U](f: fn(Int) -> fn() -> U, g: fn(U) -> Int) -> Int { g(f(3)()) }
+fn gf[U](g: fn(U) -> Int, f: fn(Int) -> fn() -> U) -> Int { g(f(3)()) }
+fn main() {
+    io.println("{fg(fn(n) { fn() { "{n}{n}" } }, fn(s) { s.len() })}")
+    io.println("{gf(fn(s) { s.len() }, fn(n) { fn() { "{n}{n}" } })}")
+}
+"#, "2\n2\n")
+}
+
+test "a closure takes the type parameter that a nested generic call solves, in both orders" {
+    expect_runs("nested_call_both_orders", #"fn mp[T, U](xs: List[T], f: fn(T) -> U) -> List[U] {
+    let mut out: List[U] = []
+    for x in xs { out.push(f(x)) }
+    out
+}
+fn before[T](f: fn(T) -> Str, xs: List[T]) -> Str {
+    let mut out = ""
+    for x in xs { out = "{out}{f(x)};" }
+    out
+}
+fn after[T](xs: List[T], f: fn(T) -> Str) -> Str { before(f, xs) }
+fn main() {
+    let r = before(fn(y) { "{y}" }, mp([1, 2], fn(x) { x + 1 }))
+    io.println(r)
+    io.println(after(mp([1, 2], fn(x) { x + 1 }), fn(y) { "{y}" }))
+}
+"#, "2;3;\n2;3;\n")
+}
+
+test "a closure between two arguments that solve its type parameters takes both" {
+    expect_runs("between", #"fn mid[A, B](a: A, f: fn(A, B) -> Str, b: fn(A) -> B) -> Str { f(a, b(a)) }
+fn main() {
+    io.println(mid(3, fn(x, y) { "{x + 1}{y.len()}" }, fn(x) { "ab{x}" }))
+}
+"#, "43\n")
+}
+
+test "a closure takes a List, Option or Result that a later closure returns" {
+    expect_runs("containers", #"fn li[U](g: fn(List[U]) -> Int, f: fn(Int) -> List[U]) -> Int { g(f(3)) }
+fn op[U](g: fn(Option[U]) -> Int, f: fn(Int) -> Option[U]) -> Int { g(f(3)) }
+fn re[U](g: fn(Result[U, Str]) -> Int, f: fn(Int) -> Result[U, Str]) -> Int { g(f(3)) }
+fn el[U](g: fn(U) -> Int, f: fn(Int) -> List[U]) -> Int { g(f(3).get(0).unwrap()) }
+fn main() {
+    io.println("{li(fn(xs) { xs.len() }, fn(n) { ["{n}", "b"] })}")
+    io.println("{op(fn(o) { (o ?? "").len() }, fn(n) { Some("x{n}") })}")
+    io.println("{re(fn(r) { if r.is_ok() { 5 } else { 6 } }, fn(n) { Ok("{n}") })}")
+    io.println("{el(fn(s) { s.len() }, fn(n) { ["{n}{n}{n}"] })}")
+}
+"#, "2\n2\n5\n3\n")
+}
+
+test "a closure body reads the parts of a value that a later closure solves" {
+    expect_runs("later_parts", #"type P { name: Str }
+fn two[U](g: fn(U) -> Int, f: fn(Int) -> U) -> Int { g(f(3)) }
+fn chain[A, B](h: fn(B) -> Int, g: fn(A) -> B, f: fn(Int) -> A) -> Int { h(g(f(3))) }
+fn main() {
+    io.println("{two(fn(p) { p.name.len() }, fn(n) { P { name: "{n}{n}" } })}")
+    let looped = two(fn(xs) {
+        let mut sum = 0
+        for x in xs { sum = sum + x }
+        sum
+    }, fn(n) { [n, n] })
+    io.println("{looped}")
+    let split = two(fn(t) {
+        let (a, b) = t
+        a + b
+    }, fn(n) { (n, n + 1) })
+    io.println("{split}")
+    io.println("{two(fn(b) { if b { 1 } else { 0 } }, fn(n) { n > 2 })}")
+    io.println("{two(fn(xs) { xs.map(fn(x) { x + 1 }).fold(0, fn(a, x) { a + x }) }, fn(n) { [n, n] })}")
+    let c = chain(fn(ys) {
+        let mut sum = 0
+        for y in ys { sum = sum + y }
+        sum
+    }, fn(t) {
+        let (a, b) = t
+        [a, b]
+    }, fn(n) { (n, n) })
+    io.println("{c}")
+}
+"#, "2\n6\n7\n1\n8\n6\n")
+}
+
+test "a generic method's closure takes the type parameter that a later closure solves" {
+    expect_runs("method_later", #"type B { k: Int }
+trait Two {
+    fn two[U](self, g: fn(U) -> Int, f: fn(Int) -> U) -> Int
+}
+impl Two for B {
+    fn two[U](self, g: fn(U) -> Int, f: fn(Int) -> U) -> Int { g(f(self.k)) }
+}
+fn main() {
+    io.println("{B { k: 7 }.two(fn(s) { s.len() }, fn(n) { "{n}{n}" })}")
+}
+"#, "2\n")
+}
+
+// The checker walks a solving closure first only when no argument before it can give a type to
+// something it reads. Here the first closure gives the captured list its element type.
+test "a closure that reads what an earlier closure solves is checked after it" {
+    expect_runs("captured_list", #"fn foo[T](xs: List[T], f: fn(T) -> Int, g: fn() -> T) -> Int { f(g()) + xs.len() }
+fn main() {
+    let mut acc = []
+    let mut n = 0
+    let r = foo([], fn(x) {
+        acc.push([1, 2])
+        x.len()
+    }, fn() {
+        for s in acc { for k in s { n = n + k } }
+        "abc"
+    })
+    io.println("{r}")
+}
+"#, "3\n")
+    expect_runs("captured_list_other_reader", #"fn foo[T](xs: List[T], f: fn(T) -> Int, h: fn() -> Int, g: fn() -> T) -> Int { f(g()) + h() + xs.len() }
+fn main() {
+    let mut acc = []
+    let r = foo([], fn(x) {
+        acc.push([1, 2])
+        x.len()
+    }, fn() {
+        let mut n = 0
+        for s in acc { for k in s { n = n + k } }
+        n
+    }, fn() { "abc" })
+    io.println("{r}")
+}
+"#, "6\n")
+    expect_runs("captured_list_holds_the_parameter", #"fn foo[T](xs: List[T], f: fn(T) -> Int, g: fn() -> T) -> Int { f(g()) + xs.len() }
+fn main() {
+    let mut ys = []
+    let mut n = 0
+    let r = foo(ys, fn(x) {
+        ys.push([1, 2])
+        for k in x { n = n + k }
+        1
+    }, fn() {
+        for y in ys { for k in y { n = n + k } }
+        [3]
+    })
+    io.println("{r}")
+}
+"#, "2\n")
+}
+
+test "a closure whose own parameter an earlier closure solves is checked after it" {
+    expect_runs("own_parameter", #"fn foo[A, B](a: List[A], b: List[B], f: fn(A) -> B, g: fn(B) -> A) -> Int { a.len() + b.len() }
+fn main() {
+    let r = foo([], [], fn(_a) { [1] }, fn(b) {
+        let mut n = 0
+        for k in b { n = n + k }
+        n
+    })
+    io.println("{r}")
+}
+"#, "0\n")
+}
+
+test "a closure in a list or an if takes the type parameter that a later closure solves" {
+    expect_runs("in_a_list", #"fn two[U](gs: List[fn(U) -> Int], f: fn() -> U) -> Int {
+    let g = gs.get(0).unwrap()
+    g(f())
+}
+fn main() {
+    let r = two([fn(xs) {
+        let mut t = 0
+        for x in xs { t = t + x }
+        t
+    }], fn() { [4, 5] })
+    io.println("{r}")
+}
+"#, "9\n")
+    expect_runs("in_an_if", #"fn two[U](g: fn(U) -> Int, f: fn() -> U) -> Int { g(f()) }
+fn main() {
+    let r = two(if true { fn(xs) {
+        let mut t = 0
+        for x in xs { t = t + x }
+        t
+    } } else { fn(_y) { 0 } }, fn() { [4, 5] })
+    io.println("{r}")
+}
+"#, "9\n")
+}
+
+test "a closure in a tuple takes the type parameter that a closure argument solves, in both orders" {
+    expect_runs("in_a_tuple", #"fn gf[U](g: (fn(U) -> Int, Int), f: fn() -> U) -> Int {
+    let (h, n) = g
+    h(f()) + n
+}
+fn fg[U](f: fn() -> U, g: (fn(U) -> Int, Int)) -> Int { gf(g, f) }
+fn main() {
+    io.println("{gf((fn(s) { s.len() }, 1), fn() { "abc" })}")
+    io.println("{fg(fn() { "abc" }, (fn(s) { s.len() }, 1))}")
+}
+"#, "4\n4\n")
+    // The empty list keeps its own open element type, which a later use fixes.
+    expect_runs("in_a_tuple_beside_an_open_list", #"fn gf[U, V](g: (fn(U) -> Int, List[V]), f: fn() -> U) -> List[V] ! IO {
+    let (h, l) = g
+    io.println("{h(f())}")
+    l
+}
+fn main() {
+    let mut r = gf((fn(s) { s.len() }, []), fn() { "abc" })
+    r.push("x")
+    io.println(r.get(0).unwrap())
+}
+"#, "3\nx\n")
+}
+
+test "a closure in Some, Ok or a variant takes the type parameter that a closure argument solves, in both orders" {
+    expect_runs("in_some", #"fn gf[U](g: Option[fn(U) -> Int], f: fn() -> U) -> Int { g.unwrap()(f()) }
+fn fg[U](f: fn() -> U, g: Option[fn(U) -> Int]) -> Int { g.unwrap()(f()) }
+fn main() {
+    io.println("{gf(Some(fn(s) { s.len() }), fn() { "abc" })}")
+    io.println("{fg(fn() { "abc" }, Some(fn(s) { s.len() }))}")
+}
+"#, "3\n3\n")
+    expect_runs("in_ok", #"fn gf[U](g: Result[fn(U) -> Int, Str], f: fn() -> U) -> Int { g.unwrap()(f()) }
+fn fg[U](f: fn() -> U, g: Result[fn(U) -> Int, Str]) -> Int { g.unwrap()(f()) }
+fn main() {
+    io.println("{gf(Ok(fn(s) { s.len() }), fn() { "abc" })}")
+    io.println("{fg(fn() { "abc" }, Ok(fn(s) { s.len() }))}")
+}
+"#, "3\n3\n")
+    expect_runs("in_a_variant", #"type Op[T] {
+    Yes(v: T)
+    No
+}
+fn gf[U](g: Op[fn(U) -> Int], f: fn() -> U) -> Int {
+    match g {
+        Op.Yes(h) => h(f())
+        Op.No => 0
+    }
+}
+fn fg[U](f: fn() -> U, g: Op[fn(U) -> Int]) -> Int { gf(g, f) }
+fn main() {
+    io.println("{gf(Op.Yes(fn(s) { s.len() }), fn() { "abc" })}")
+    io.println("{fg(fn() { "abc" }, Op.Yes(fn(s) { s.len() }))}")
+}
+"#, "3\n3\n")
+}
+
+test "a closure in a generic struct that a call builds takes the type parameter, in both orders" {
+    expect_runs("in_a_built_struct", #"type Box[T] { v: T }
+fn boxed[T](x: T) -> Box[T] { Box { v: x } }
+fn gf[U](g: Box[fn(U) -> Int], f: fn() -> U) -> Int {
+    let h = g.v
+    h(f())
+}
+fn fg[U](f: fn() -> U, g: Box[fn(U) -> Int]) -> Int { gf(g, f) }
+fn main() {
+    io.println("{gf(boxed(fn(s) { s.len() }), fn() { "abc" })}")
+    io.println("{fg(fn() { "abc" }, boxed(fn(s) { s.len() }))}")
+}
+"#, "3\n3\n")
+}
+
+// Inference never chooses `Never` for a type that the program left open (§3.2), so a closure
+// that never returns leaves `U` to the others. When nothing else fills it, the call still runs.
+test "a closure that never returns leaves the type parameter to the other closures, in both orders" {
+    expect_runs("never_returns", #"fn gf[U](z: List[U], g: fn(U) -> Int, f: fn() -> U) -> Int ! IO {
+    if z.len() > 0 { io.println("{g(f())}") }
+    z.len()
+}
+fn fg[U](z: List[U], f: fn() -> U, g: fn(U) -> Int) -> Int ! IO { gf(z, g, f) }
+fn sf[U](z: List[U], f: Option[fn() -> U], g: fn(U) -> Int) -> Int ! IO { gf(z, g, f.unwrap()) }
+fn size(x: Str) -> Int { x.len() }
+fn main() {
+    io.println("{gf([], fn(s) { size(s) }, fn() { panic("no") })}")
+    io.println("{fg([], fn() { panic("no") }, fn(s) { size(s) })}")
+    io.println("{sf([], Some(fn() { panic("no") }), fn(s) { size(s) })}")
+}
+"#, "0\n0\n0\n")
+    expect_runs("never_returns_alone", #"fn none_of[U](f: fn() -> U) -> List[U] ! IO {
+    let g = f
+    if false { let _ = g() }
+    []
+}
+fn main() {
+    let r = none_of(fn() { panic("no") })
+    io.println("{r.len()}")
+}
+"#, "0\n")
+}
+
+test "the expected type fills what a closure that never returns leaves open, in both orders" {
+    let decls = #"fn gf[U](c: Bool, g: fn(U) -> Int, f: fn() -> U) -> List[U] ! IO {
+    if c { io.println("{g(f())}") }
+    []
+}
+fn fg[U](c: Bool, f: fn() -> U, g: fn(U) -> Int) -> List[U] ! IO { gf(c, g, f) }
+fn total(xs: List[Str]) -> Int { xs.len() }
+"#
+    expect_runs("never_expected", decls.concat(#"fn tail_gf() -> List[Str] ! IO { gf(false, fn(s) { s.len() }, fn() { panic("no") }) }
+fn tail_fg() -> List[Str] ! IO { fg(false, fn() { panic("no") }, fn(s) { s.len() }) }
+fn main() {
+    let mut a: List[Str] = gf(false, fn(s) { s.len() }, fn() { panic("no") })
+    a.push("x")
+    let mut b: List[Str] = fg(false, fn() { panic("no") }, fn(s) { s.len() })
+    b.push("y")
+    io.println("{a.len()}{b.len()}")
+    io.println("{total(gf(false, fn(s) { 1 }, fn() { panic("no") }))}{total(fg(false, fn() { panic("no") }, fn(s) { 1 }))}")
+    io.println("{tail_gf().len()}{tail_fg().len()}")
+}
+"#), "11\n00\n00\n")
+    expect_runs("never_nothing", decls.concat(#"fn main() {
+    let a = gf(false, fn(s) { 1 }, fn() { panic("no") })
+    let b = fg(false, fn() { panic("no") }, fn(s) { 1 })
+    io.println("{a.len()}{b.len()}")
+}
+"#), "00\n")
+}
+
+// Each closure could give the others their type and none can go first. A search over the orders
+// takes minutes here, so this row also proves that the check visits each closure a few times.
+test "twelve closures that all wait for one type parameter are checked fast" {
+    expect_runs("twelve_open", #"fn many[U](f0: fn(U) -> U, f1: fn(U) -> U, f2: fn(U) -> U, f3: fn(U) -> U, f4: fn(U) -> U, f5: fn(U) -> U, f6: fn(U) -> U, f7: fn(U) -> U, f8: fn(U) -> U, f9: fn(U) -> U, f10: fn(U) -> U, f11: fn(U) -> U, z: List[U]) -> List[U] { z }
+fn main() {
+    let mut r = many(fn(x) { x }, fn(x) { x }, fn(x) { x }, fn(x) { x }, fn(x) { x }, fn(x) { x }, fn(x) { x }, fn(x) { x }, fn(x) { x }, fn(x) { x }, fn(x) { x }, fn(x) { x }, [])
+    r.push(3)
+    io.println("{r.len()}")
+}
+"#, "1\n")
+}
+
+test "a closure takes the type parameter that a later closure which returns a closure solves" {
+    expect_runs("solver_returns_closure", #"fn two[U](g: fn(U) -> Int, f: fn(Int) -> fn() -> U) -> Int {
+    let h = f(1)
+    g(h())
+}
+fn main() {
+    let r = two(fn(xs) {
+        let mut t = 0
+        for x in xs { t = t + x }
+        t
+    }, fn(n) { fn() { [n, 5] } })
+    io.println("{r}")
+}
+"#, "6\n")
+}
+
+test "a closure takes the result of a closure whose own parameter a later use solves" {
+    expect_runs("open_solver_later", #"fn two[A, B](h: fn(B) -> Int, g: fn(A) -> B, a: List[A]) -> List[A] ! IO {
+    for x in a { io.println("{h(g(x))}") }
+    a
+}
+fn main() {
+    let mut r = two(fn(ys) {
+        let mut t = 0
+        for y in ys { t = t + y }
+        t
+    }, fn(_n) { [4, 5] }, [])
+    r.push(3)
+    io.println("{r.len()}")
+}
+"#, "1\n")
+    expect_runs("open_solver_earlier", #"fn two[A, B](g: fn(A) -> B, h: fn(B) -> Int, a: List[A]) -> List[A] ! IO {
+    for x in a { io.println("{h(g(x))}") }
+    a
+}
+fn main() {
+    let mut r = two(fn(_n) { [4, 5] }, fn(ys) {
+        let mut t = 0
+        for y in ys { t = t + y }
+        t
+    }, [])
+    r.push(3)
+    io.println("{r.len()}")
+}
+"#, "1\n")
+}
+
+test "a labelled closure takes the type parameter that a later labelled closure solves" {
+    expect_runs("labelled", #"fn two[U](*, g: fn(U) -> Int, f: fn(Int) -> U) -> Int { g(f(3)) }
+fn main() { io.println("{two(g: fn(s) { s.len() }, f: fn(n) { "n{n}" })}") }
+"#, "2\n")
+}
+
+test "a method call checks its closures in the same order as a plain call" {
+    expect_runs("method_captured_list", #"trait Foo { fn foo[T](self, xs: List[T], f: fn(T) -> Int, g: fn() -> T) -> Int }
+impl Foo for Int {
+    fn foo[T](self, xs: List[T], f: fn(T) -> Int, g: fn() -> T) -> Int { self + f(g()) + xs.len() }
+}
+fn main() {
+    let mut acc = []
+    let mut n = 0
+    let r = 1.foo([], fn(x) {
+        acc.push([1, 2])
+        x.len()
+    }, fn() {
+        for s in acc { for k in s { n = n + k } }
+        "abc"
+    })
+    io.println("{r}")
+}
+"#, "4\n")
+    expect_runs("method_open_solver", #"trait Two { fn two[A, B](self, h: fn(B) -> Int, g: fn(A) -> B, a: List[A]) -> List[A] ! IO }
+impl Two for Int {
+    fn two[A, B](self, h: fn(B) -> Int, g: fn(A) -> B, a: List[A]) -> List[A] ! IO {
+        for x in a { io.println("{h(g(x)) + self}") }
+        a
+    }
+}
+fn main() {
+    let mut r = 1.two(fn(ys) {
+        let mut t = 0
+        for y in ys { t = t + y }
+        t
+    }, fn(_n) { [4, 5] }, [])
+    r.push(3)
+    io.println("{r.len()}")
+}
+"#, "1\n")
+}
+
+fn expect_check_error(tag: Str, src: Str, wants: List[Str]) ! IO, FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
+    let r = compile_and_run(src, "_closure_solves_{tag}")
+    let text = "{r.out}{r.err_out}"
+    let mut bad = r.exit_code == 0 || text.contains("internal compiler error")
+    for w in wants { if !text.contains(w) { bad = true } }
+    if bad { io.println("FAIL {tag}: exit {r.exit_code}\n{text}") }
+    assert(!bad)
+}
+
+test "a closure parameter that no argument solves is an error at the parameter" {
+    expect_check_error("order_open", #"fn two[U](g: fn(U) -> Int, n: Int) -> Int { n }
+fn main() {
+    let r = two(fn(s) { 4 }, 3)
+    io.println("{r}")
+}
+"#, ["CannotInferType", ":3:20"])
+}
+
+test "a method call on a type that only a closure that never returns could solve is an error, in both orders" {
+    expect_check_error("never_method_later", #"fn gf[U](g: fn(U) -> Int, f: fn() -> U) -> Int { g(f()) }
+fn main() {
+    let r = gf(fn(s) { s.len() }, fn() { panic("no") })
+    io.println("{r}")
+}
+"#, ["CannotInferType", ":3:19"])
+    expect_check_error("never_method_earlier", #"fn fg[U](f: fn() -> U, g: fn(U) -> Int) -> Int { g(f()) }
+fn main() {
+    let r = fg(fn() { panic("no") }, fn(s) { s.len() })
+    io.println("{r}")
+}
+"#, ["CannotInferType", ":3:41"])
+}
+
+test "a closure that takes () cannot use a type parameter that a later closure solves as Int" {
+    expect_check_error("unit_against_int", #"fn gf[U](g: fn(U) -> Int, f: fn() -> U) -> Int { g(f()) }
+fn unit(h: ()) -> Int { 5 }
+fn main() {
+    let r = gf(fn(s) { unit(s) }, fn() { 3 })
+    io.println("{r}")
+}
+"#, ["error[TypeError]", "got Int"])
+}
+
+test "a parameter declared fn() -> () takes a closure with a value tail" {
+    expect_runs("unit_declared", #"fn unit_cb(f: fn() -> ()) -> Int {
+    f()
+    4
+}
+fn main() {
+    io.println("{unit_cb(fn() { 3 })}")
+}
+"#, "4\n")
+}
+
+// Each level read its argument twice, so 24 levels did not end.
+test "a closure inside many nested generic calls is checked once" {
+    expect_runs("nested_calls", #"fn wrap[T](x: T) -> Option[T] { Some(x) }
+fn main() {
+    let r = wrap(wrap(wrap(wrap(wrap(wrap(wrap(wrap(wrap(wrap(wrap(wrap(wrap(wrap(wrap(wrap(wrap(wrap(wrap(wrap(wrap(wrap(wrap(wrap(fn(x: Int) { x + 1 }))))))))))))))))))))))))
+    io.println("{r.is_some()}")
+}
+"#, "true\n")
+}
+
+test "a closure body that does not fit the type a later closure solves is an error" {
+    expect_check_error("order_mismatch", #"fn two[U](g: fn(U) -> Int, f: fn(Int) -> U) -> Int { g(f(3)) }
+fn main() {
+    let r = two(fn(s) { s.no_such() }, fn(n) { "{n}" })
+    io.println("{r}")
+}
+"#, ["error[UnresolvedMethod]", ":3:25"])
+}
+
+test "an error in the closure that solves a type parameter gives no second error, in both orders" {
+    let first = #"fn two[U](g: fn(U) -> Int, f: fn(Int) -> U) -> List[U] { [f(g(f(3)))] }
+fn main() {
+    let r = two(fn(s) { s.len() }, fn(n) { n.no_such() })
+    io.println("{r.len()}")
+}
+"#
+    let last = #"fn two[U](f: fn(Int) -> U, g: fn(U) -> Int) -> List[U] { [f(g(f(3)))] }
+fn main() {
+    let r = two(fn(n) { n.no_such() }, fn(s) { s.len() })
+    io.println("{r.len()}")
+}
+"#
+    expect_check_error("order_first_error", first, ["no_such", "1 error(s) found"])
+    expect_check_error("order_last_error", last, ["no_such", "1 error(s) found"])
+}

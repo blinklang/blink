@@ -4,6 +4,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 ## Breaking Changes (unreleased)
 
+- **A closure that gives a type parameter its type may not end in a value when another closure needs `()` (section 3.3).** With `fn two[U](z: List[U], g: fn(U) -> Int, f: fn() -> U) -> Int` and `fn unit(x: ()) -> Int`, the call `two([], fn(s) { unit(s) }, fn() { 3 })` is now `TypeError`. Before, it dropped the `3` and ran, but the same call with `f` before `g` was `TypeError`. End the closure with `()`. A parameter declared `fn() -> ()` still takes `fn() { 3 }`.
+
 - **A handler that captures a `let mut` may not be installed in a spawned task (sections 4.7 and 2.8).** A `let`-held `handler E { }` captures as a closure does, so `async.spawn(fn() { with h { f() } })` is now `E0650 MutableCaptureInSpawn` when an operation of `h`, or a closure it calls, reads a `let mut` or another mutable root. Before, the task and the spawner shared the binding with no order between them. Copy the value into a `let` that the handler reads, or send values over a channel. A handler in force around the scope is not a capture and stays legal.
 
 - **A value that a built-in method makes in an arena, or takes from an arena container, may not be assigned out of the block (section 5.2.1).** Inside `with arena { }`, an assignment to a variable outside the block, or to its field, is now `E0700 ArenaValueEscapes` when the value is a new `Str`, `Bytes` or container from a method, such as `xs.map(f)` or `s.concat("b")`. It is also E0700 when the value may come out of a container, a struct or an enum that holds a value made in the arena, by a method, a field, a pattern, a `for` binding or another name, and when an inner arena block assigns a value of the outer one to a variable outside both. A put counts for every take in the block, whatever the order and whichever arm of an `if` it is in. So `if c { xs.push("v{n}") } else { got = xs.get(0) ?? "none" }` is an error although it is safe: take from a container that gets only outside values, or give the value as the result of the block. Before, only a literal or the container's own name was checked, and the program read freed memory.
@@ -183,6 +185,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 - **A handler that answers `Process` has `Process.Trap` in its row (section 4.4.8).** A type that names each effect of such a handler, such as `Handler[Process ! (Process.Signal, Process.Spawn)]`, needs `Process.Trap` too, if the handler leaves `trap` to the enclosing one.
 
 ## Fixes (unreleased)
+
+- **The order of the arguments does not change whether a closure gets its type (section 3.3).** With `fn two[U](g: fn(U) -> Int, f: fn() -> U) -> Int`, the call `two(fn(s) { s.len() }, fn() { "abc" })` was `CannotInferType`, or stopped the compiler with an internal error, because the closure that gives `U` its type is second. It now works, as it did with the two parameters in the other order. This is also true of a closure in a list, a tuple, `Some(..)`, `Ok(..)` or a variant.
 
 - **`map` works on `Option` and `Result`.** `o.map(f)` and `r.map(f)` were `UnresolvedMethod`. `None` and `Err` pass through and `f` does not run. The effects of `f` are charged to the caller.
 
