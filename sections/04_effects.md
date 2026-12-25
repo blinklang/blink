@@ -1480,7 +1480,7 @@ type Server[! _] {
 
 Each registration method returns a new `Server`, and the old one does not change. So a program chains the calls:
 
-```blink pending
+```blink
 import std.http.{Request, Response, ServerError}
 
 fn health(req: Request) -> Response {
@@ -1502,7 +1502,7 @@ fn start_server(host: Str, port: Int) -> Result[(), ServerError] ! Net.Listen, I
 
 The slot of the result is the slot of the receiver and the row of the new callback. A registration calls no handler, so it charges nothing. `net.serve` calls them, so it is charged `Net.Listen` and the slot. A caller that does not declare an effect of the slot gets E0500 at `net.serve`:
 
-```blink pending
+```blink
 import std.http.{Request, Response, ServerError}
 
 fn show_user(req: Request) -> Response ! IO.Log {
@@ -1767,7 +1767,7 @@ The slot of the result is the slot of the server and the effects that the middle
 
 `next` must take any row, because `.use` gives the middleware every later handler. A middleware whose `next` is pure, or has a fixed row, is E0574 at the argument:
 
-```blink pending
+```blink
 import std.http.{Request, Response}
 
 fn old_auth(next: fn(Request) -> Response) -> fn(Request) -> Response {
@@ -1793,7 +1793,7 @@ error[EffectMismatchInFnType]: middleware for `.use` must accept a `next` with a
 
 Middleware can be a fn literal, and a function can make it. A literal with no type on `next` takes the type from `.use`:
 
-```blink pending
+```blink
 import std.http.{Request, Response}
 
 fn with_tag(tag: Str) -> (fn(fn(Request) -> Response ! _) -> (fn(Request) -> Response ! (IO.Log, _))) {
@@ -2012,7 +2012,7 @@ fn slow(req: Request) -> Response ! Time.Sleep {
 
 A program that needs no stop code writes none:
 
-```blink pending
+```blink
 import std.http.{Request, Response, ServerError}
 import std.time.{Duration}
 
@@ -8734,7 +8734,7 @@ panic: `async.spawn` at src/main.bl:4:21: its `async.scope` at src/main.bl:2:5 w
 
 It is an ordinary panic of the task that makes the call (§2.20, and *A panic in a task*, below). A route closure of an HTTP server runs in the task of its request, so a scope around `net.serve` cannot own its tasks. Each request to `/save` below gets a 500, and the server goes on (§4.4.2 *A panic in a request*). The repair is an `async.scope` in the route:
 
-```blink pending
+```blink
 import std.http.{Request, Response}
 
 fn audit(path: Str) ! IO { io.println("audit {path}") }

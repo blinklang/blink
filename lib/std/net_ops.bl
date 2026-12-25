@@ -1,13 +1,17 @@
-// The Net.Connect effect (sections/04_effects.md §4.4.1, §4.7.1): the default body of its one
-// primitive operation, `request`, and the defaults of the six verbs written over it.
+// The Net.Connect and Net.Listen effects (sections/04_effects.md §4.4.1, §4.4.2, §4.7.1): the
+// default body of `request` and of the six verbs written over it, and the default bodies of
+// `listen` and `serve`.
 //
 // The defaults are private: a user call of one would skip every Handler[Net.Connect]. Inside
 // this module, `net.request(req)` is the raw operation, performed through the handler in
 // force, so a handler that writes only `request` also answers each verb.
 
 import std.http_client.{http_do_request}
-import std.http_types.{Request, Response}
-import std.net_error.{NetError}
+import std.http_types.{Request, Response, ServerError}
+import std.http_server.{Server}
+import std.http_dispatch.{Route, dispatch_connection}
+import std.net_tcp.{tcp_listen, TcpListenerOps}
+import std.net_error.{NetError, net_error_display}
 
 // The default request(req): one HTTP exchange through std.http_client.
 fn net_do_request(req: Request) -> Result[Response, NetError] ! Net.Connect {
@@ -36,4 +40,71 @@ fn net_do_head(url: Str) -> Result[Response, NetError] ! Net.Connect {
 
 fn net_do_patch(url: Str, body: Str) -> Result[Response, NetError] ! Net.Connect {
     net.request(Request.new("PATCH", url).with_body(body))
+}
+
+// The default listen(host, port): a Server with no routes. It binds nothing, so a program that
+// only builds a Server needs no socket.
+fn net_do_listen(host: Str, port: Int) -> Server ! Net.Listen {
+    let routes: List[Route] = []
+    let mw: List[fn(fn(Request) -> Response) -> (fn(Request) -> Response)] = []
+    Server { host: host, port: port, routes: routes, middleware: mw }
+}
+
+// The default serve(server): bind, then answer connections at the same time until the program
+// ends. The charge of a caller comes from the operation's own row, not from this body.
+fn net_do_serve(server: Server[! _]) -> Result[(), ServerError] ! Net.Listen, Async, _ {
+    let listener = match tcp_listen(server.host, server.port) {
+        Ok(l) => l
+        Err(e) => return Err(ServerError.Bind(net_bind_reason(server, e)))
+    }
+    let routes = server.routes
+    let err_fn = server.error_handler
+    let max = server.max_connections
+
+    if max > 0 {
+        let sem = channel.new[Int](buffer: max)
+        let mut i = 0
+        while i < max {
+            sem.send(1)
+            i = i + 1
+        }
+        async.scope {
+            while 1 == 1 {
+                sem.recv()
+                match listener.accept() {
+                    Ok(conn) => {
+                        async.spawn(fn() {
+                            dispatch_connection(routes, err_fn, conn)
+                            sem.send(1)
+                        })
+                    }
+                    Err(_) => sem.send(1)
+                }
+            }
+        }
+    } else {
+        async.scope {
+            while 1 == 1 {
+                match listener.accept() {
+                    Ok(conn) => {
+                        async.spawn(fn() {
+                            dispatch_connection(routes, err_fn, conn)
+                        })
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// A bind failure reads `host:port: reason`. The listener gives that text already; a failure that
+// has no address in it gets one.
+fn net_bind_reason(server: Server[! _], e: NetError) -> Str {
+    match e {
+        NetError.BindError(msg) => msg
+        NetError.DnsFailure(msg) => "{server.host}:{server.port.to_string()}: {msg}"
+        _ => "{server.host}:{server.port.to_string()}: {net_error_display(e)}"
+    }
 }

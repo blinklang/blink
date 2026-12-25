@@ -4,6 +4,28 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 ## Breaking Changes (unreleased)
 
+- **`net.listen` and `net.serve` are operations of `Net.Listen`, and `server_new`, `server_serve` and `server_serve_async` are removed (section 4.4.2).** `net.listen(host, port)` makes a `Server` and binds nothing; its Int form is gone. `net.serve(server)` binds, serves each connection on its own task and returns `Result[(), ServerError]`; a bind failure is `Err(ServerError.Bind("host:port: reason"))`. A `handler Net.Listen { .. }` can answer either one. A caller of `net.serve` is charged `Net.Listen` plus the row slot of `server`, and no other effect. `Server` has a default `error_handler` and `max_connections`, so a literal needs only `host`, `port`, `routes` and `middleware`. `server_max_connections` stays.
+
+  Before:
+
+  ```blink fragment
+  let s = server_new("127.0.0.1", 8080).get("/", home)
+  server_serve(s)
+  let fd = net.listen("127.0.0.1", 8080)
+  ```
+
+  After:
+
+  ```blink fragment
+  fn main() ! Net.Listen {
+      let s = net.listen("127.0.0.1", 8080).get("/", home)
+      match net.serve(s) {
+          Ok(_) => {}
+          Err(_) => panic("serve failed")
+      }
+  }
+  ```
+
 - **`std.http_server` registers routes with methods on `Server` and `Route`, and middleware wraps (section 4.4.2).** `server_route`, `server_get`, `server_post`, `server_put`, `server_delete`, `server_use`, `server_on_error` and `server_route_on_error` are gone, as are the `Hook` type and `Server.before_hooks`. `Server` has `.route(method, pattern, h)`, `.get`, `.post`, `.add(route)`, `.use(mw)` and `.with_error_handler(h)`; `Route` has `Route.new`, `Route.get`, `Route.post` and `.on_error(h)`. Each returns a new value. A hook `fn(Request) -> Request` becomes a middleware `fn(next) -> fn(Request) -> Response`, which wraps each route added after the `.use`, the first `.use` outermost; no middleware runs on a 404. `Route.callback` is now `Route.handler`, and `dispatch_connection` and `dispatch_one` take no hooks argument. Before:
 
   ```blink fragment
@@ -17,7 +39,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   After:
 
   ```blink fragment
-  let s = server_new("127.0.0.1", 8080)
+  let s = net.listen("127.0.0.1", 8080)
       .use(fn(next) { fn(req) { next(req.with_header("X-Tag", "1")) } })
       .get("/users/:id", show_user)
       .route("PUT", "/users/:id", put_user)

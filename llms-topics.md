@@ -590,7 +590,8 @@ db.rollback()                   // -> Result[(), DBError]
 // DBError enum variants: QueryError, ExecError, ConnectionError, ColumnError, PoolTimeout, NotFound
 
 // Net (effect: Net.Listen for listen, Net.Connect for connect)
-net.listen(host, port)          // -> Int (listen fd); binds `host`; a negative Int on failure (-2: host does not resolve)
+net.listen(host, port)          // -> Server (binds nothing)
+net.serve(server)               // -> Result[(), ServerError]; binds and serves; Err(ServerError.Bind("host:port: reason")) on a bind failure
 // The handle gives out no other fd. Sockets are std.net values:
 import std.net.{tcp_connect, tcp_listen}
 tcp_connect(host, port)         // -> Result[TcpStream, NetError] (Net.Connect)
@@ -2000,8 +2001,8 @@ Header names compare without ASCII case: only A-Z fold.
 `std.http_server` builds a server with methods; each returns a new `Server`, and the old value keeps its routes:
 
 ```blink fragment
-import std.http_server.{Server, Route, server_new, server_serve}
-server_new(host, port)
+import std.http_server.{Server, Route}
+net.listen(host, port)
     .use(mw)                         // wraps each route added after it; the first .use is outermost
     .get("/users/:id", h)            // .get and .post are short forms of .route(method, pattern, h)
     .route("PUT", "/users/:id", h)   // PUT, DELETE and others go through .route
@@ -2010,7 +2011,7 @@ server_new(host, port)
 // mw: fn(next: fn(Request) -> Response ! _) -> (fn(Request) -> Response ! _)
 ```
 
-No middleware runs on a 404. The row slot of the result is the slot of the receiver plus the row of the new handler or middleware. A pure `next` (`fn(Request) -> Response`) in a middleware is E0574; a fn that adds routes with an effect names it: `-> Server[! (IO.Log, _)]`. `server_serve(srv)` is charged `Net.Listen, IO` and the slot of `srv`.
+No middleware runs on a 404. The row slot of the result is the slot of the receiver plus the row of the new handler or middleware. A pure `next` (`fn(Request) -> Response`) in a middleware is E0574; a fn that adds routes with an effect names it: `-> Server[! (IO.Log, _)]`. `net.serve(srv)` is charged `Net.Listen` and the slot of `srv`, and nothing else; a `handler Net.Listen` can answer `net.listen` and `net.serve`.
 
 ## DB Sessions (db, session, savepoint, driver)
 

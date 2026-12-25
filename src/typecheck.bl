@@ -14865,9 +14865,7 @@ fn register_ns_intrinsic_sigs() {
     let bytes_t = type_bytes()
 
     // The `net` handle gives out no fd (sections/04_effects.md §4.4.2); sockets are the values
-    // of std.net (§4.4.6). `listen` still returns the fd of the runtime call, not the `Server`
-    // of §4.4.2.
-    register_intrinsic_fn_sig("net", "listen", [TYPE_STR, TYPE_INT], TYPE_INT)
+    // of std.net (§4.4.6).
     register_intrinsic_fn_sig("crypto", "random_bytes", [TYPE_INT], bytes_t)
 
     // The typed column of io_op_rows is the one list of the io.* calls that have a signature:
@@ -16893,10 +16891,10 @@ fn tc_clause_name_col(m: Int) -> Int {
     -1
 }
 
-// Whether `eff` is a part of `Net` that a handler cannot replace yet: only `Net.Connect` has
-// handler operations.
+// Whether `eff` is a part of `Net` that a handler cannot replace yet: `Net.Connect` and
+// `Net.Listen` have handler operations, `Net.DNS` has none.
 fn tc_net_handler_unbuilt(eff: Str) -> Bool {
-    tc_handler_effect_root(eff) == "Net" && eff != "Net" && eff != "Net.Connect"
+    tc_handler_effect_root(eff) == "Net" && eff != "Net" && eff != "Net.Connect" && eff != "Net.Listen"
 }
 
 // Each clause of the handler expression `he` names one operation of the handled effect, and
@@ -16926,7 +16924,7 @@ fn tc_check_handler_clauses(he: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag
         } else if node_kind(m) == NodeKind.FnDef && tc_net_handler_unbuilt(eff) {
             diag_error_at("UnknownHandlerOp", UNKNOWN_HANDLER_OP,
                 "a handler of `{eff}` is not built yet: the compiler cannot run the clause `{op}`", m,
-                "handle `Net.Connect`, or call `{eff}` through its default handler")
+                "handle `Net.Connect` or `Net.Listen`, or call `{eff}` through its default handler")
         } else if node_kind(m) == NodeKind.FnDef && ops.is_some() && !known.contains(op) {
             tc_report_unknown_handler_op(he, eff, known, names, m)
         } else if node_kind(m) == NodeKind.FnDef {
@@ -30457,6 +30455,8 @@ pub fn builtin_op_rows(root: Str) -> List[BuiltinOpRow] {
             BuiltinOpRow { op: "delete", sub_effect: "Connect", default_fn: "net_do_delete", call_fn: "net_do_delete", arity: 1, derived: true },
             BuiltinOpRow { op: "head", sub_effect: "Connect", default_fn: "net_do_head", call_fn: "net_do_head", arity: 1, derived: true },
             BuiltinOpRow { op: "patch", sub_effect: "Connect", default_fn: "net_do_patch", call_fn: "net_do_patch", arity: 2, derived: true },
+            BuiltinOpRow { op: "listen", sub_effect: "Listen", default_fn: "net_do_listen", call_fn: "net_do_listen", arity: 2, derived: false },
+            BuiltinOpRow { op: "serve", sub_effect: "Listen", default_fn: "net_do_serve", call_fn: "net_do_serve", arity: 1, derived: false },
         ]
         _ => []
     }
@@ -32004,8 +32004,6 @@ pub type HandleOpLower {
     TimePerform
     // An operation of a root whose vtable the compiler lays out from std defaults.
     CompiledRootPerform
-    // The runtime's listener call.
-    NetListen
     // The runtime's read of the OS entropy source, with no vtable slot in the call.
     CryptoRandomBytes
     // A new runtime arena.
@@ -32073,7 +32071,7 @@ fn handle_op_rows_of(ns: BuiltinNamespace) -> List[HandleOpRow] {
         // Only the operations of §4.4.2 the compiler builds: a name the table does not answer,
         // such as `net.request` or the removed raw fd calls (`net.read`), falls to the
         // module-member check and is E0505 (§4.4, removed names).
-        BuiltinNamespace.Net => compiled_root_handle_op_rows(ns, "Net").append([handle_op_row_of_op(ns, "listen", "Net", "listen", 2, HandleOpLower.NetListen)])
+        BuiltinNamespace.Net => compiled_root_handle_op_rows(ns, "Net")
         // Async is a leaf effect that declares no operation yet.
         BuiltinNamespace.Async => [HandleOpRow { ns: ns, caller: "spawn", operation: None, arity: 1, lower: HandleOpLower.AsyncSpawn }]
         // `ffi.scope` opens an arena and `trace.log` writes a line: neither is an operation.
@@ -59048,7 +59046,7 @@ fn tc_handle_ns_op_row(ns: Str, op: Str) -> List[Str] {
         "rand" => ["Rand"]
         "crypto" => ["Crypto.Random"]
         "async" => ["Async"]
-        "net" => if op == "listen" { ["Net.Listen"] } else if builtin_op_exists("Net", op) { ["Net.Connect"] } else { [] }
+        "net" => tc_op_row("Net", builtin_op_sub_effect("Net", op))
         _ => []
     }
 }
@@ -68025,7 +68023,17 @@ fn tc_er_charge_call(program: Int, node: Int, held: List[Str], mut owner: ErOwne
                 if f.decl >= 0 { tc_er_charge_call(program, node, held, owner, tc_call_decl_facts(node, f.decl)) }
                 return
             }
+            let before = diag_entries.len()
             tc_er_require_op(program, node, held, owner, "{node_name(node_obj(node))}.{node_method(node)}", op_row)
+            // An op whose std signature is written `! _` also runs what its args carry (§4.12),
+            // whichever handler answers it: `net.serve` runs the routes of its server.
+            let sig_decl = tc_handle_op_std_decl(node)
+            if sig_decl >= 0 && tc_er_sig_row_has_wild(sig_decl) {
+                for w in tc_er_call_wild_row(program, node, sig_decl, owner, Map()) {
+                    tc_er_require(program, node, held, owner, "{node_name(node_obj(node))}.{node_method(node)}", w)
+                }
+            }
+            tc_er_note_registrations(program, node, owner, before)
         }
         CallReach.UserOp => {
             let ed = tc_call_user_effect(node)
@@ -68179,6 +68187,30 @@ fn tc_er_require_sig_row(program: Int, node: Int, held: List[Str], mut owner: Er
         }
         i = i + 1
     }
+}
+
+// The std fn that gives the signature of the compiled-root op `node` calls, or -1 when the
+// call is no op of such a root.
+fn tc_handle_op_std_decl(node: Int) -> Int {
+    let root = builtin_op_root_of_handle(tc_call_head_name(node))
+    if root == "" { return -1 }
+    for row in builtin_op_rows(root) {
+        if row.op == node_method(node) && row.call_fn != "" { return nr_module_decl(builtin_op_module_key(root), row.call_fn) }
+    }
+    -1
+}
+
+// Whether the signature row of `decl` has the wild atom `_`.
+fn tc_er_sig_row_has_wild(decl: Int) -> Bool {
+    let idx = fnsig_decls.fns.get(decl) ?? -1
+    if idx < 0 { return false }
+    let fs = fnsig_pool.get(idx).unwrap()
+    let mut i = 0
+    while i < fs.effects_count {
+        if fnsig_effect_names.get(fs.effects_start + i).unwrap() == "_" { return true }
+        i = i + 1
+    }
+    false
 }
 
 fn tc_er_fn_value_binds(value: Int, fs: FnSigEntry) -> Map[Str, Int] {
@@ -71627,7 +71659,9 @@ fn tc_er_leaf_slot_row(program: Int, leaf: Int, owner: ErOwner, mut memo: Map[St
         if scrut >= 0 { return tc_er_held_row(program, scrut, owner, memo) }
     }
     if k == NodeKind.Call || k == NodeKind.MethodCall {
-        let decl = tc_call_decl_node(leaf)
+        let mut decl = tc_call_decl_node(leaf)
+        // A compiled-root op such as `net.listen` has the result its std signature gives.
+        if decl < 0 && tc_call_is_handle_op(leaf) { decl = tc_handle_op_std_decl(leaf) }
         if decl >= 0 && node_kind(decl) == NodeKind.FnDef {
             match tc_er_fn_result_row(program, leaf, decl, named, owner, memo) {
                 Some(r) => return r

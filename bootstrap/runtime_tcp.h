@@ -184,8 +184,8 @@ BLINK_RT_FN int blink_tcp_send_all(int64_t fd, const char* data, int64_t len) {
 }
 #endif
 
-/* Returns the fd, -1 when the port is out of range or the socket, bind or listen call
-   failed, and -2 when host does not resolve. The host is never replaced by INADDR_ANY: a
+/* Returns the fd, -1 when the port is out of range, -(1000 + errno) when the socket, bind, listen or
+   fcntl call failed, and -2 when host does not resolve. The host is never replaced by INADDR_ANY: a
    caller that wants every interface says "0.0.0.0". */
 BLINK_RT_FN int64_t blink_tcp_listen(const char* host, int64_t port);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
@@ -202,26 +202,30 @@ BLINK_UNUSED static int64_t blink_tcp_listen_blocking(const char* host, int64_t 
     if (gai != 0) return -2;
     int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
     if (fd < 0) {
+        int e = errno;
         freeaddrinfo(res);
-        return -1;
+        return -(1000 + (int64_t)(e ? e : EIO));
     }
     blink_socket_nosigpipe(fd);
     int opt = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
     if (bind(fd, res->ai_addr, res->ai_addrlen) < 0) {
+        int e = errno;
         freeaddrinfo(res);
         close(fd);
-        return -1;
+        return -(1000 + (int64_t)(e ? e : EIO));
     }
     freeaddrinfo(res);
     if (listen(fd, 128) < 0) {
+        int e = errno;
         close(fd);
-        return -1;
+        return -(1000 + (int64_t)(e ? e : EIO));
     }
     int lfl = fcntl(fd, F_GETFL);
     if (lfl < 0 || fcntl(fd, F_SETFL, lfl | O_NONBLOCK) < 0) {
+        int e = errno;
         close(fd);
-        return -1;
+        return -(1000 + (int64_t)(e ? e : EIO));
     }
     return (int64_t)fd;
 }
@@ -253,6 +257,9 @@ BLINK_UNUSED static int64_t blink_tcp_accept_blocking(int64_t listen_fd, int* st
         int client = accept((int)listen_fd, NULL, NULL);
         if (client < 0) {
             if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED) continue;
+            /* A failure that stays (EMFILE) would make a caller that loops on accept spin. */
+            struct timespec backoff = { 0, 10000000 };
+            nanosleep(&backoff, NULL);
             return -1;
         }
         int fl = fcntl(client, F_GETFL);

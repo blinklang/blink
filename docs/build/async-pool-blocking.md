@@ -13,7 +13,7 @@ The pool has a fixed 4 threads (`src/cg_emit.bl` emits `blink_threadpool_init(4)
 faults:
 
 1. Slow: 8 tasks that each block 0.5 s in `process.run` take 1 s, in two rounds of 4. An HTTP
-   server under `server_serve_async` stops answering when 4 clients sit idle.
+   server under `net.serve` stops answering when 4 clients sit idle.
 2. Hang: 4 tasks that each spawn a child task and await it hang for good. Each outer task holds a
    thread in `h.await`, and the children wait in the queue with no thread to run them (MVCE in the
    bug ticket). A channel recv in a task can hang the same way.

@@ -1,0 +1,90 @@
+// `net.serve` is charged Net.Listen and the slot of its server, whichever handler of Net.Listen
+// answers it (sections/04_effects.md 4.4.2).
+import compile_test_helpers
+
+fn head() -> Str {
+    ["import std.http_server.\{Server, ServerOps}\nimport std.http_types.\{Request, Response, ServerError}\n",
+    "fn show_user(_req: Request) -> Response ! IO.Log \{ io.log(\"u\")\n Response.ok(\"u\") }\n",
+    "fn quiet(_req: Request) -> Response \{ Response.ok(\"q\") }\n",
+    "fn main() \{}\n"].join("")
+}
+
+fn errors_of(body: Str, tag: Str) -> Str ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
+    compile_test_helpers.compile_and_capture("{head()}{body}", tag)
+}
+
+test "serve of a server with a noisy route fails at the serve call when the caller names only Net.Listen" {
+    let out = errors_of("fn start() -> Result[(), ServerError] ! Net.Listen \{\n let server = net.listen(\"h\", 1).get(\"/u\", show_user)\n net.serve(server)\n}\n", "net_serve_slot_e0500")
+    compile_test_helpers.expect_error(out, "E0500", "noisy route")
+    compile_test_helpers.expect_contains(out, "IO.Log", "names the effect")
+    compile_test_helpers.expect_contains(out, "net.serve", "names the call")
+}
+
+test "serve of the same server passes when the caller also declares IO.Log" {
+    let out = errors_of("fn start() -> Result[(), ServerError] ! Net.Listen, IO.Log \{\n let server = net.listen(\"h\", 1).get(\"/u\", show_user)\n net.serve(server)\n}\n", "net_serve_slot_declared")
+    compile_test_helpers.expect_compiles_clean(out, "declared")
+}
+
+test "a caller that declares only Net.Listen serves a server of pure routes" {
+    let out = errors_of("fn start() -> Result[(), ServerError] ! Net.Listen \{\n let server = net.listen(\"h\", 1).get(\"/q\", quiet)\n net.serve(server)\n}\n", "net_serve_slot_pure")
+    compile_test_helpers.expect_compiles_clean(out, "pure routes")
+}
+
+test "a mock handler of Net.Listen leaves the slot charged" {
+    let body = ["fn start() -> Result[(), ServerError] ! Net.Listen \{\n",
+        " let mock = handler Net.Listen \{\n fn listen(host: Str, port: Int) -> Server \{ Server \{ host: host, port: port, routes: [], middleware: [] } }\n",
+        " fn serve(_server: Server[! _]) -> Result[(), ServerError] ! _ \{ Ok(()) }\n }\n",
+        " let server = net.listen(\"h\", 1).get(\"/u\", show_user)\n",
+        " with mock \{ net.serve(server) }\n}\n"].join("")
+    let out = errors_of(body, "net_serve_slot_mock")
+    compile_test_helpers.expect_error(out, "E0500", "mock still charged")
+}
+
+test "a with that handles an effect of the slot discharges it" {
+    let body = ["fn quiet_log() -> Handler[IO.Log] \{ handler IO.Log \{ fn log(_msg: Str) \{} } }\n",
+        "fn start() -> Result[(), ServerError] ! Net.Listen \{\n",
+        " let server = net.listen(\"h\", 1).get(\"/u\", show_user)\n",
+        " with quiet_log() \{ net.serve(server) }\n}\n"].join("")
+    let out = errors_of(body, "net_serve_slot_discharged")
+    compile_test_helpers.expect_compiles_clean(out, "discharged")
+}
+
+test "a dropped registration warns W0606" {
+    let body = "fn start() -> Result[(), ServerError] ! Net.Listen \{\n let server = net.listen(\"h\", 1)\n server.get(\"/q\", quiet)\n net.serve(server)\n}\n"
+    let out = errors_of(body, "net_serve_dropped_registration")
+    compile_test_helpers.expect_warning(out, "W0606", "dropped get")
+}
+
+test "a method that Server lacks is reported on Server and not on Int" {
+    let out = errors_of("fn start() \{\n let s = net.listen(\"h\", 1).nope()\n}\n", "net_listen_unknown_method")
+    compile_test_helpers.expect_contains(out, "Server", "names Server")
+    assert(!out.contains("on Int"), "FAIL: names Int:\n{out}")
+}
+
+test "a noisy route reaches serve through a loop, a helper fn, a struct field or a local and is charged each time" {
+    let loop_body = "fn start() -> Result[(), ServerError] ! Net.Listen \{\n let mut server = net.listen(\"h\", 1)\n for p in [\"/a\"] \{ server = server.get(p, show_user) }\n net.serve(server)\n}\n"
+    compile_test_helpers.expect_error(errors_of(loop_body, "net_serve_leak_loop"), "E0500", "loop")
+    let helper = ["fn build() -> Server[! IO.Log] ! Net.Listen \{ net.listen(\"h\", 1).get(\"/a\", show_user) }\n",
+        "fn start() -> Result[(), ServerError] ! Net.Listen \{\n net.serve(build())\n}\n"].join("")
+    compile_test_helpers.expect_error(errors_of(helper, "net_serve_leak_helper"), "E0500", "helper")
+    let field = ["type Holder \{ s: Server[! IO.Log] }\n",
+        "fn start(h: Holder) -> Result[(), ServerError] ! Net.Listen \{\n net.serve(h.s)\n}\n"].join("")
+    compile_test_helpers.expect_error(errors_of(field, "net_serve_leak_field"), "E0500", "field")
+}
+
+test "a handler clause that runs a route handler of its server does not let the caller skip the slot" {
+    let src = ["fn run(server: Server[! _]) -> Result[(), ServerError] ! Net.Listen, _ \{\n",
+        " let h = handler Net.Listen \{\n  fn serve(s: Server[! _]) -> Result[(), ServerError] ! _ \{\n",
+        "   let _ = (s.routes.get(0).unwrap().handler)(Request.new(\"GET\", \"/\"))\n   Ok(())\n  }\n }\n",
+        " with h \{ net.serve(server) }\n}\n",
+        "fn start() -> Result[(), ServerError] ! Net.Listen \{\n run(net.listen(\"h\", 1).get(\"/u\", show_user))\n}\n"].join("")
+    let out = errors_of(src, "net_serve_leak_handler_clause")
+    compile_test_helpers.expect_error(out, "E0500", "handler clause")
+    compile_test_helpers.expect_contains(out, "IO.Log", "names the effect")
+}
+
+test "the error at net.serve names the registration that added the effect" {
+    let out = errors_of("fn start() -> Result[(), ServerError] ! Net.Listen \{\n let server = net.listen(\"h\", 1).get(\"/u\", show_user)\n net.serve(server)\n}\n", "net_serve_slot_note")
+    compile_test_helpers.expect_contains(out, ".get(", "the note names the registration")
+    compile_test_helpers.expect_contains(out, "adds `IO.Log`", "the note names the effect")
+}

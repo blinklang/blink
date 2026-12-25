@@ -1,0 +1,123 @@
+// `net.serve` of a real server in its own process: it answers a fast request while a slow one is
+// still running, and a second serve on a held port gives Err(Bind) with the address and the
+// reason (sections/04_effects.md 4.4.2). Each server process is stopped before an assert runs.
+import compile_test_helpers
+import std.http_client.{http_do_request}
+import std.http_types.{Request, Response}
+import std.net_tcp.{tcp_connect}
+
+fn server_src(port: Int, extra: Str) -> Str {
+    ["fn slow(_r: Request) -> Response ! Time.Sleep \{\n",
+     "    time.sleep(Duration.ms(1500))\n",
+     "    Response.ok(\"slow\")\n}\n",
+     "fn fast(_r: Request) -> Response \{ Response.ok(\"fast\") }\n",
+     "fn main() \{\n",
+     "    let server = net.listen(\"127.0.0.1\", {port}).get(\"/slow\", slow).get(\"/fast\", fast)\n",
+     "{extra}",
+     "    match net.serve(server) \{\n",
+     "        Ok(_) => io.println(\"done\")\n",
+     "        Err(ServerError.Bind(m)) => io.println(\"Bind(\\\"\{m}\\\")\")\n",
+     "        Err(_) => io.println(\"other error\")\n",
+     "    }\n}\n"].join("")
+}
+
+fn header() -> Str {
+    "import std.http_types.\{Request, Response, ServerError}\n"
+}
+
+fn start(bin: Str, out: Str) -> Str ! Process.Spawn {
+    compile_test_helpers.sh("timeout 60 {bin} > {out} 2>&1 & echo $!")
+}
+
+fn stop(pid: Str) ! Process.Spawn {
+    let _ = compile_test_helpers.sh("kill {pid} 2>/dev/null; echo stopped")
+}
+
+fn wait_listening(port: Int) -> Bool ! Net.Connect, Time.Sleep {
+    let mut tries = 0
+    while tries < 100 {
+        match tcp_connect("127.0.0.1", port) {
+            Ok(s) => {
+                s.close()
+                return true
+            }
+            Err(_) => {}
+        }
+        time.sleep(Duration.ms(100))
+        tries = tries + 1
+    }
+    false
+}
+
+fn body_of(port: Int, path: Str) -> Str ! Net.Connect {
+    match http_do_request(Request.new("GET", "http://127.0.0.1:{port}{path}")) {
+        Ok(r) => r.body.to_str().unwrap()
+        Err(_) => "error"
+    }
+}
+
+test "a fast request is answered while a slow one is still running" {
+    let port = 29881
+    let bin = compile_test_helpers.build_bin("{header()}{server_src(port, "")}", "net_serve_two_at_once", [])
+    let pid = start(bin, "{bin}.out")
+    let mut fast_ms = -1
+    let mut got = ""
+    let mut slow_got = ""
+    let up = wait_listening(port)
+    if up {
+        async.scope {
+            let slow = async.spawn(fn() -> Str { body_of(port, "/slow") })
+            time.sleep(Duration.ms(300))
+            let t0 = time.monotonic()
+            got = body_of(port, "/fast")
+            fast_ms = time.monotonic().since(t0).to_ms()
+            slow_got = slow.await
+        }
+    }
+    stop(pid)
+    compile_test_helpers.clean_bin("net_serve_two_at_once")
+    assert(up, "the server never listened")
+    assert_eq(got, "fast")
+    assert_eq(slow_got, "slow")
+    assert(fast_ms >= 0 && fast_ms < 1000, "the fast request waited {fast_ms} ms behind the slow one")
+}
+
+test "max_connections of one serves the second request after the first" {
+    let port = 29883
+    let src = "import std.http_server.\{server_max_connections}\n{header()}{server_src(port, "    let server = server_max_connections(server, 1)\n")}"
+    let bin = compile_test_helpers.build_bin(src, "net_serve_one_at_a_time", [])
+    let pid = start(bin, "{bin}.out")
+    let mut fast_ms = -1
+    let mut got = ""
+    let up = wait_listening(port)
+    if up {
+        async.scope {
+            let slow = async.spawn(fn() -> Str { body_of(port, "/slow") })
+            time.sleep(Duration.ms(300))
+            let t0 = time.monotonic()
+            got = body_of(port, "/fast")
+            fast_ms = time.monotonic().since(t0).to_ms()
+            let _ = slow.await
+        }
+    }
+    stop(pid)
+    compile_test_helpers.clean_bin("net_serve_one_at_a_time")
+    assert(up, "the server never listened")
+    assert_eq(got, "fast")
+    assert(fast_ms >= 900, "the fast request did not wait for the slow one: {fast_ms} ms")
+}
+
+test "a second serve on a held port gives Err Bind with the address and the reason" {
+    let port = 29882
+    let bin = compile_test_helpers.build_bin("{header()}{server_src(port, "")}", "net_serve_held_port", [])
+    let first = start(bin, "{bin}.out1")
+    let up = wait_listening(port)
+    let second = start(bin, "{bin}.out2")
+    time.sleep(Duration.ms(1500))
+    let said = compile_test_helpers.sh("cat {bin}.out2")
+    stop(first)
+    stop(second)
+    compile_test_helpers.clean_bin("net_serve_held_port")
+    assert(up, "the first server never listened")
+    assert(said.contains("Bind(\"127.0.0.1:{port}: address already in use\")"), said)
+}
