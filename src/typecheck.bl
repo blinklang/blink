@@ -71440,6 +71440,13 @@ fn tc_er_fn_result_row(program: Int, node: Int, decl: Int, named: List[Str], own
     Some(out)
 }
 
+// The local `x` that a chain of field reads, index reads and item reads such as `x.a.b[0].get(1)` starts at, or -1.
+fn tc_er_part_root(v: Int) -> Int ! TypeCheck.Resolve {
+    let mut n = v
+    while n >= 0 && (node_kind(n) == NodeKind.FieldAccess || node_kind(n) == NodeKind.IndexExpr || (node_kind(n) == NodeKind.MethodCall && tc_call_facts(n).kind == CallReach.BuiltinMethod && tc_er_reader_name(node_method(n)))) { n = node_obj(n) }
+    if n >= 0 && node_kind(n) == NodeKind.Ident { n } else { -1 }
+}
+
 // The row of a value that a builtin form makes from other values with no user fn: `a ?? b`,
 // `x?`, `t.0`, `xs[i]`, a builtin method such as `unwrap` or `get`, and an enum variant such as
 // `Some(x)`. It holds what its parts hold. None for any other value.
@@ -71465,6 +71472,12 @@ fn tc_er_derived_row(program: Int, v: Int, owner: ErOwner, mut memo: Map[Str, Li
         memo.insert(key, [])
         let mut row: List[Str] = []
         let vt = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(v)))
+        let root = tc_er_part_root(v)
+        let rheld = if root >= 0 { tc_tm_let_of(root) } else { -1 }
+        if rheld >= 0 && owner.decl >= 0 && vt >= 0 && tc_tid_kind(vt) != TyKind.Fn && tc_er_type_holds_callback(vt, 0) {
+            let mut rputs: List[Int] = []
+            if tc_er_local_uses_unknown(rheld, -1, true, owner, rputs) { tc_er_push_all(row, [FR_ROW_UNKNOWN]) }
+        }
         for x in tc_er_part_sources(node_obj(v), node_name(v), owner, Set()) {
             if x >= 0 {
                 tc_er_push_all(row, tc_er_held_row(program, x, owner, memo))
@@ -72422,8 +72435,10 @@ fn tc_er_arg_param(call: Int, arg: Int) -> Int ! TypeCheck.Resolve {
     if d < 0 || node_kind(d) != NodeKind.FnDef { return -1 }
     let ps = node_params(d)
     let args = node_args(call)
-    if ps == -1 || args == -1 { return -1 }
+    if ps == -1 { return -1 }
     let lead = tc_er_self_lead(call, ps)
+    if lead == 1 && node_obj(call) == arg { return sublist_get(ps, 0) }
+    if args == -1 { return -1 }
     let mut i = 0
     while i < sublist_length(args) {
         let a = sublist_get(args, i)
@@ -72460,8 +72475,9 @@ fn tc_er_runs_again(n: Int) -> Bool {
 // Classifies one use of a local that holds a container with a fn in it. Only these uses are read:
 // a whole-name put method (pushed to `puts` as the call), a whole reassignment (its value is read
 // with the others), a builtin method or a read of a part that only reads it, and a pass to a user
-// fn (pushed to `calls`, the call and then the arg). Any other use pushes -1 to `puts`: the
-// container may then be written through another name.
+// fn (pushed to `calls`, the call and then the arg). A store into a literal that a `let` holds pushes `-3 - let`: the
+// uses of that `let` are read in its place, and a store into an arg of a call is a pass of it. Any other use pushes -1 to `puts`: the container
+// may then be written through another name.
 fn tc_er_let_use(ident: Int, stack: List[Int], mut puts: List[Int], mut calls: List[Int]) ! TypeCheck.Resolve {
     if stack.len() == 0 {
         puts.push(-1)
@@ -72481,13 +72497,36 @@ fn tc_er_let_use(ident: Int, stack: List[Int], mut puts: List[Int], mut calls: L
         if tc_er_put_method(node_method(parent)) {
             puts.push(parent)
         } else if !tc_er_reader_use(parent, ident) {
-            puts.push(-1)
+            let gp = if si > 0 { stack.get(si - 1).unwrap() } else { -1 }
+            let chained = gp >= 0 && node_kind(gp) == NodeKind.MethodCall && node_obj(gp) == parent && tc_er_reader_name(node_method(parent)) && (tc_call_facts(gp).kind != CallReach.BuiltinMethod || tc_er_reader_name(node_method(gp)))
+            if chained {
+                let mut outer: List[Int] = []
+                let mut oi = 0
+                while oi < si {
+                    outer.push(stack.get(oi).unwrap())
+                    oi = oi + 1
+                }
+                tc_er_let_use(parent, outer, puts, calls)
+            } else {
+                puts.push(-1)
+            }
         }
         return
     }
     if (pk == NodeKind.FieldAccess || pk == NodeKind.IndexExpr) && node_obj(parent) == ident {
         let gp = if si > 0 { stack.get(si - 1).unwrap() } else { -1 }
         let written = gp >= 0 && (node_kind(gp) == NodeKind.Assignment || node_kind(gp) == NodeKind.CompoundAssign) && node_target(gp) == parent
+        let passed = gp >= 0 && (node_kind(gp) == NodeKind.Call || (node_kind(gp) == NodeKind.MethodCall && tc_call_facts(gp).kind != CallReach.BuiltinMethod))
+        if passed && !written && si > 0 && !tc_er_part_safe(tc_lookup_node_tid(parent), 0) {
+            let mut outer: List[Int] = []
+            let mut oi = 0
+            while oi < si {
+                outer.push(stack.get(oi).unwrap())
+                oi = oi + 1
+            }
+            tc_er_let_use(parent, outer, puts, calls)
+            return
+        }
         if written || !tc_er_part_safe(tc_lookup_node_tid(parent), 0) { puts.push(-1) }
         return
     }
@@ -72495,13 +72534,32 @@ fn tc_er_let_use(ident: Int, stack: List[Int], mut puts: List[Int], mut calls: L
         if !tc_er_children_safe(tc_lookup_node_tid(ident)) { puts.push(-1) }
         return
     }
-    if (pk == NodeKind.Call || pk == NodeKind.MethodCall) && node_obj(parent) != ident && node_left(parent) != ident && tc_er_arg_param(parent, at) >= 0 {
+    if (pk == NodeKind.Call || pk == NodeKind.MethodCall) && node_left(parent) != ident && tc_er_arg_param(parent, at) >= 0 {
         let mut again = 0
         for x in stack { if tc_er_runs_again(x) { again = 1 } }
         calls.push(parent)
         calls.push(at)
         calls.push(again)
         return
+    }
+    if pk == NodeKind.StructLitField || pk == NodeKind.ListLit || pk == NodeKind.TupleLit {
+        let li = if pk == NodeKind.StructLitField { si - 1 } else { si }
+        if li >= 1 {
+            let lit = stack.get(li).unwrap()
+            let h = stack.get(li - 1).unwrap()
+            if node_kind(h) == NodeKind.LetBinding && node_value(h) == lit {
+                puts.push(-3 - h)
+                return
+            }
+            if (node_kind(h) == NodeKind.Call || node_kind(h) == NodeKind.MethodCall) && node_left(h) != lit && tc_er_arg_param(h, lit) >= 0 {
+                let mut again = 0
+                for x in stack { if tc_er_runs_again(x) { again = 1 } }
+                calls.push(h)
+                calls.push(lit)
+                calls.push(again)
+                return
+            }
+        }
     }
     puts.push(-1)
 }
@@ -72527,7 +72585,10 @@ fn tc_er_local_uses_unknown(decl: Int, read: Int, calls_only: Bool, owner: ErOwn
     tc_er_let_uses(owner.decl, decl, stack, found, calls)
     let mut unknown = false
     for m in found {
-        if m < 0 { if !calls_only { unknown = true } } else { puts.push(m) }
+        if m <= -3 {
+            let mut scratch: List[Int] = []
+            if !calls_only || tc_er_local_uses_unknown(-3 - m, -1, true, owner, scratch) { unknown = true }
+        } else if m < 0 { if !calls_only { unknown = true } } else { puts.push(m) }
     }
     let mut ci = 0
     while ci < calls.len() {
@@ -72634,6 +72695,9 @@ fn tc_er_supply_at(program: Int, v: Int, ann0: Int, names: List[Str], env0: List
         if tc_er_fn_ann_params_supply(ann, names, env, false) || (tc_er_fn_ann_params_supply(ann, names, env, true) && !tc_er_fn_value_only_reads(v, owner)) {
             out.push(FR_ROW_UNKNOWN)
         }
+        // A generic fn given as the value takes its own params as places for its own type parameters.
+        if named >= 0 && node_kind(named) == NodeKind.FnDef && tc_er_decl_params_supply(named, false) { out.push(FR_ROW_UNKNOWN) }
+        if named >= 0 && node_kind(named) == NodeKind.FnDef && !out.contains(FR_ROW_UNKNOWN) && tc_er_decl_params_supply(named, true) && !tc_er_fn_value_only_reads(v, owner) { out.push(FR_ROW_UNKNOWN) }
         let c = if k == NodeKind.Closure { v } else { named }
         if c >= 0 && node_body(c) >= 0 {
             let mut vals: List[Int] = []
@@ -72791,6 +72855,34 @@ fn tc_er_fn_ann_params_flip(ann: Int, names: List[Str], env: List[Map[Str, Int]]
 // Whether a value of the fn type `ann` may supply a value of `names` by a call of one of its own
 // params, which it is given and which takes the value: `fn(fn(T) -> Int) -> Int` does, and
 // `fn(T) -> Int` does not.
+// Whether a param of generic fn `decl` takes a place that its own call may write a value of a
+// type parameter of the result into, as `fn(fn(T) -> Int) -> Int` does for `T`.
+fn tc_er_decl_params_supply(decl: Int, containers: Bool) -> Bool ! State {
+    let ps = node_params(decl)
+    let tps = node_type_params(decl)
+    let ret = node_type_ann(decl)
+    if ps == -1 || tps == -1 { return false }
+    let mut names: List[Str] = []
+    let mut ti = 0
+    while ti < sublist_length(tps) {
+        let nm = node_name(sublist_get(tps, ti))
+        if tc_er_ann_mentions(ret, nm) { names.push(nm) }
+        ti = ti + 1
+    }
+    if names.len() == 0 { return false }
+    let mut i = 0
+    while i < sublist_length(ps) {
+        let pann = node_type_ann(sublist_get(ps, i))
+        if is_fn_type_ann(pann) {
+            if tc_er_fn_ann_params_supply(pann, names, [], containers) { return true }
+        } else if containers && tc_er_ann_supplies(pann, names, [], 0, true, true, false, 0) {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
 fn tc_er_fn_ann_params_supply(ann: Int, names: List[Str], env: List[Map[Str, Int]], containers: Bool) -> Bool ! State {
     tc_er_fn_ann_params_flip(ann, names, env, 0, containers, false, 0)
 }
