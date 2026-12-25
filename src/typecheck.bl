@@ -15336,6 +15336,31 @@ fn tc_infer_fold_init(args_sl: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report
     t
 }
 
+// The accumulator type of a fold call. A Never start value leaves it open (tc_is_never_value):
+// the callback's stated type, the expected type or a later use fills it. Each pass over the
+// call reads the same slot back from the call's memo.
+fn tc_fold_acc(node: Int, args_sl: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    let init_t = tc_infer_fold_init(args_sl)
+    if !tc_is_never_value(init_t) { return init_t }
+    let hint = tc_fold_callback_acc(closure_arg_at(args_sl, 1))
+    if hint != -1 { return hint }
+    let memo = tc_lookup_node_tid(node)
+    if memo >= 0 && memo != TYPE_UNKNOWN && tc_tid_kind(memo) == TyKind.Unknown { return memo }
+    tc_note_open_value(node, make_metavar())
+}
+
+// An accumulator that a Never start value left open (tc_fold_acc) takes what the closure hands
+// back. The body can bind it first, and no other check compares the two: the closure had no
+// expected return when the walk began.
+fn tc_fill_fold_acc(label: Str, args_sl: Int, acc: Int, cls: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    if node_kind(cls) != NodeKind.Closure || !tc_is_never_value(tc_infer_fold_init(args_sl)) { return }
+    let ret = tc_fn_tid_ret(tc_lookup_node_tid(cls))
+    if ret < 0 || tc_tid_is_no_info(tc_resolve(ret)) != 0 || tc_is_never_value(ret) { return }
+    if tc_unify(acc, ret) == 0 {
+        tc_error_at("closure of `{label}` must return {type_to_str(tc_resolve(acc))}, got {type_to_str(tc_resolve(ret))}", cls)
+    }
+}
+
 // `fold` with a callback value, which can be what gives an empty `Map()` accumulator its key.
 // The node holds the type, so the pin has to reach it as a declared type's would.
 fn tc_check_fold_callback(label: Str, init: Int, cls: Int, acc: Int, elem: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
@@ -52043,7 +52068,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             }
             if method == "fold" {
                 if check_builtin_arity("Iterator", method, 2, args_sl, node) == 0 { return tc_error_recovery_tid() }
-                let init_t = tc_infer_fold_init(args_sl)
+                let init_t = tc_fold_acc(node, args_sl)
                 let cls = closure_arg_at(args_sl, 1)
                 check_closure_param(cls, 0, init_t, method, "Iterator")
                 check_closure_param(cls, 1, elem, method, "Iterator")
@@ -52223,7 +52248,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     }
                     return tc_error_recovery_tid()
                 }
-                let acc_t = tc_infer_fold_init(args_sl)
+                let acc_t = tc_fold_acc(node, args_sl)
                 let cls = closure_arg_at(args_sl, 1)
                 check_closure_param(cls, 0, acc_t, method, "List")
                 check_closure_param(cls, 1, elem, method, "List")
@@ -59613,7 +59638,9 @@ fn tc_tm_callback_binds(call: Int, fndef: Int, binds: Map[Str, Int]) -> Map[Str,
     if method == "fold" {
         let init = tc_tm_fold_init(call)
         let t = if init >= 0 { tc_lookup_node_tid(init) } else { -1 }
-        given = [if t >= 0 { tc_resolve(substitute_typevar_tid(t, binds)) } else { -1 }, elem]
+        // A Never start value binds nothing, so the result below fills the accumulator. The
+        // recorded type decides, as it does for a call argument.
+        given = [if t >= 0 && !tc_is_never_value(t) { tc_resolve(substitute_typevar_tid(t, binds)) } else { -1 }, elem]
     }
     let mut i = 0
     while i < given.len() && i < fs.params_count {
@@ -62524,11 +62551,12 @@ fn tc_check_body(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                 }
             } else if method == "fold" {
                 if args_sl != -1 && sublist_length(args_sl) >= 2 {
-                    let acc_t = tc_infer_fold_init(args_sl)
+                    let acc_t = tc_fold_acc(node, args_sl)
                     let fold_cls = closure_arg_at(args_sl, 1)
                     hof_arg = 1
                     if tc_closure_param_count_fits(label, 2, fold_cls, [acc_t, elem], acc_t) {
                         check_closure_body_held_by(label, fold_cls, make_fn_type(acc_t, [acc_t, elem]))
+                        tc_fill_fold_acc(label, args_sl, acc_t, fold_cls)
                     }
                 }
             } else if method == "sort_by" && type_kind(obj_t) == TyKind.List {

@@ -10,6 +10,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **`blink audit` typechecks the program first (section 9.1.4).** For a program that does not compile, `blink audit FILE`, `--ffi` and `--require-all` print the errors and no inventory, and exit non-zero, in text and with `--json`. Before, they printed the inventory and exited 0. A program with only warnings keeps its inventory, and now prints the warnings on stderr. As `blink check` does, the command first resolves dependencies when `blink.lock` needs it.
 
+- **A `fold` start value of type `Never` leaves the accumulator type open (section 3.2).** `xs.fold(todo(), keep)` took `Never` as the accumulator type; now the callback, the expected type or a later use gives it, and with none of them it is E0301. A closure that hands back a different type from the one the call needs is now an error. Write the type: `let n: Int = xs.fold(todo(), keep)`.
+
 - **`net.listen` and `net.serve` are operations of `Net.Listen`, and `server_new`, `server_serve` and `server_serve_async` are removed (section 4.4.2).** `net.listen(host, port)` makes a `Server` and binds nothing; its Int form is gone. `net.serve(server)` binds, serves each connection on its own task and returns `Result[(), ServerError]`; a bind failure is `Err(ServerError.Bind("host:port: reason"))`. A `handler Net.Listen { .. }` can answer either one. A caller of `net.serve` is charged `Net.Listen` plus the row slot of `server`, and no other effect. `Server` has a default `error_handler` and `max_connections`, so a literal needs only `host`, `port`, `routes` and `middleware`. `server_max_connections` stays.
 
   Before:
