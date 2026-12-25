@@ -4294,6 +4294,7 @@ fn parse_type_annotation() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
 }
 
 fn parse_type_annotation_unwritten() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
+    let start = written_pack(peek_line(), peek_col())
     if at(TokenKind.LBracket) {
         advance()
         skip_newlines()
@@ -4344,7 +4345,7 @@ fn parse_type_annotation_unwritten() -> Int ! Parse.Advance, Parse.Build, Diag.R
         finalize_sublist(elems)
         let ta = node_count()
         node_push(AstNode { kind: NodeKind.TypeAnn, name: "Tuple", op: COMPILER_KNOWN_TYPE_ANN, elements: elems, line: peek_line(), col: peek_col() })
-        return ta
+        return parse_optional_suffixes(ta, start)
     }
     if at(TokenKind.Fn) {
         advance()
@@ -4398,7 +4399,6 @@ fn parse_type_annotation_unwritten() -> Int ! Parse.Advance, Parse.Build, Diag.R
         node_push(AstNode { kind: NodeKind.TypeAnn, name: "Handler", op: COMPILER_KNOWN_TYPE_ANN, elements: elems, line: peek_line(), col: peek_col() })
         return ta
     }
-    let start = written_pack(peek_line(), peek_col())
     let mut name = expect_value(TokenKind.Ident)
     if at(TokenKind.Dot) {
         advance()
@@ -4430,18 +4430,36 @@ fn parse_type_annotation_unwritten() -> Int ! Parse.Advance, Parse.Build, Diag.R
     let ta = node_count()
     node_push(AstNode { kind: NodeKind.TypeAnn, name: name, elements: elems, effects: slot.row, line: peek_line(), col: peek_col() })
     attach_bang_row(ta, slot)
-    if at(TokenKind.Question) {
+    parse_optional_suffixes(ta, start)
+}
+
+// `?` after a type gives `T?`. The lexer makes one token of `??`, which is two suffixes here
+// (§3.4 *Option spelling*).
+fn parse_optional_suffixes(ty: Int, start: Int) -> Int ! Parse.Advance, Parse.Build {
+    let mut out = ty
+    while at(TokenKind.Question) || at(TokenKind.DoubleQuestion) {
+        let end_line = tokens.lines.get(pos - 1).unwrap()
+        let end_col = tokens.end_cols.get(pos - 1).unwrap()
         // The caller records where `T?` was written; the `T` inside it needs its own place.
-        written_put(ta, start, written_pack(tokens.lines.get(pos - 1).unwrap(), tokens.end_cols.get(pos - 1).unwrap()))
+        written_put(out, start, written_pack(end_line, end_col))
+        let layers = if at(TokenKind.DoubleQuestion) { 2 } else { 1 }
         advance()
-        let inner_sl = new_sublist()
-        sublist_push(inner_sl, ta)
-        finalize_sublist(inner_sl)
-        let opt = node_count()
-        node_push(AstNode { kind: NodeKind.TypeAnn, name: "Option", op: COMPILER_KNOWN_TYPE_ANN, elements: inner_sl, line: peek_line(), col: peek_col() })
-        return opt
+        out = option_type_ann(out)
+        if layers == 2 {
+            written_put(out, start, written_pack(tokens.lines.get(pos - 1).unwrap(), tokens.end_cols.get(pos - 1).unwrap() - 1))
+            out = option_type_ann(out)
+        }
     }
-    ta
+    out
+}
+
+fn option_type_ann(inner: Int) -> Int ! Parse.Build {
+    let elems = new_sublist()
+    sublist_push(elems, inner)
+    finalize_sublist(elems)
+    let opt = node_count()
+    node_push(AstNode { kind: NodeKind.TypeAnn, name: "Option", op: COMPILER_KNOWN_TYPE_ANN, elements: elems, line: peek_line(), col: peek_col() })
+    opt
 }
 
 // The fn type whose bare row ends type `t`, or -1. A fn type that ends in a fn type result
@@ -7000,7 +7018,7 @@ fn parse_postfix() -> Int ! Parse.Advance, Parse.Build, Diag.Report {
                 // replaces up to here.
                 node_set_end_pos(nd, tokens.lines.get(pos - 1).unwrap(), tokens.end_cols.get(pos - 1).unwrap())
                 node = nd
-            } else if at(TokenKind.LBracket) && brackets_then_call() && is_type_start(peek_kind_at(first_token_in_brackets())) {
+            } else if at(TokenKind.LBracket) && brackets_then_call() && is_type_start(peek_kind_at(first_token_in_brackets())) && !brackets_hold_coalesce() {
                 advance()
                 skip_newlines()
                 let targs = parse_type_arg_list()
@@ -7168,8 +7186,37 @@ fn brackets_hold_only_types() -> Bool {
         } else if k == TokenKind.RBracket {
             depth = depth - 1
             if depth == 0 { return true }
+        } else if k == TokenKind.DoubleQuestion {
+            if coalesce_has_operand(p) { return false }
         } else if !is_type_token(k) {
             return false
+        }
+        p = p + 1
+    }
+    false
+}
+
+// Two suffixes end a type, so a `??` with anything else after it is the operator.
+fn coalesce_has_operand(p: Int) -> Bool {
+    let mut next = p + 1
+    while peek_kind_at(next) == TokenKind.Newline { next = next + 1 }
+    let k = peek_kind_at(next)
+    !(k == TokenKind.RBracket || k == TokenKind.Comma || k == TokenKind.RParen || k == TokenKind.Question || k == TokenKind.DoubleQuestion)
+}
+
+// Whether the brackets at pos hold a `??` that defaults a value.
+fn brackets_hold_coalesce() -> Bool {
+    let mut p = pos
+    let mut depth = 0
+    while p < tokens.kinds.len() {
+        let k = peek_kind_at(p)
+        if k == TokenKind.LBracket {
+            depth = depth + 1
+        } else if k == TokenKind.RBracket {
+            depth = depth - 1
+            if depth == 0 { return false }
+        } else if k == TokenKind.DoubleQuestion && coalesce_has_operand(p) {
+            return true
         }
         p = p + 1
     }

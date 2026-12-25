@@ -239,6 +239,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 ## Fixes (unreleased)
 
+- **`T??` in a type is `Option[Option[T]]`, and `(A, B)?` is an optional tuple (section 3.4).** The parser stopped at each with "expected IDENT". `??` in an expression is still the default operator.
+
 - **The order of the arguments does not change whether a closure gets its type (section 3.3).** With `fn two[U](g: fn(U) -> Int, f: fn() -> U) -> Int`, the call `two(fn(s) { s.len() }, fn() { "abc" })` was `CannotInferType`, or stopped the compiler with an internal error, because the closure that gives `U` its type is second. It now works, as it did with the two parameters in the other order. This is also true of a closure in a list, a tuple, `Some(..)`, `Ok(..)` or a variant.
 
 - **A bounded call in a `let` of an impl method finds the impl (section 3.3).** In `impl[T: Eq] Ck for Hd[T]`, with `impl[T: Eq] Same for List[T]`, the line `let a = all_same([self.v])` was `E0306` for `List[?]`, while the same call as the last expression of the method worked. Both work now.

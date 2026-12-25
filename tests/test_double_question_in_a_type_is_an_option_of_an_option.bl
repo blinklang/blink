@@ -1,0 +1,174 @@
+// The type parser reads `??` as two `?` suffixes, so `Int??` is `Option[Option[Int]]`, and a
+// `?` suffix applies to the type before it, a tuple too (§3.4 *Option spelling*).
+// In an expression `??` stays the defaulting operator.
+
+import compile_test_helpers
+
+type Holder {
+    nested: Int??
+    listed: List[Str??]
+    pair: (Int, Str)??
+    counts: List[Int??]
+}
+
+type MaybeName = Str??
+
+fn pass_through(x: Int??) -> Int?? {
+    x
+}
+
+fn three(x: Int???) -> Int??? {
+    x
+}
+
+fn returned_by(f: fn() -> Int??) -> Int?? {
+    f()
+}
+
+fn in_fn_type(f: fn(Int??) -> Int??, x: Int??) -> Int?? {
+    f(x)
+}
+
+fn in_tuple(t: (Int??, Int)) -> Int?? {
+    t.0
+}
+
+fn name_of(n: MaybeName) -> Str {
+    (n ?? Some("unset")) ?? "empty"
+}
+
+fn count[T](_x: T) -> Int {
+    1
+}
+
+test "a parameter and a return read T?? as an Option of an Option" {
+    assert_eq(pass_through(Some(None)), Some(None))
+    assert_eq(pass_through(Some(Some(3))), Some(Some(3)))
+    assert_eq(three(Some(Some(None))), Some(Some(None)))
+}
+
+test "a let, a field, an alias and a tuple read T??" {
+    let a: Int??? = Some(Some(None))
+    let fallback: Int?? = Some(Some(2))
+    let b: Int?? = a ?? fallback
+    assert_eq(b, Some(None))
+    let absent: Int??? = None
+    let c: Int?? = absent ?? fallback
+    assert_eq(c, Some(Some(2)))
+    let h = Holder { nested: Some(None), listed: [Some(Some("s")), None], pair: Some(Some((1, "p"))), counts: [Some(None)] }
+    assert_eq(h.nested, Some(None))
+    assert_eq(h.listed.len(), 2)
+    assert_eq(h.pair.unwrap().unwrap().1, "p")
+    assert_eq(h.counts.get(0), Some(Some(None)))
+    assert_eq(name_of(Some(Some("n"))), "n")
+    assert_eq(name_of(Some(None)), "empty")
+    assert_eq(name_of(None), "unset")
+    assert_eq(in_tuple((Some(None), 0)), Some(None))
+}
+
+test "a fn type, a generic argument and a call type argument read T??" {
+    let id: fn(Int??) -> Int?? = pass_through
+    assert_eq(in_fn_type(id, Some(Some(7))), Some(Some(7)))
+    assert_eq(returned_by(fn() -> Int?? { Some(None) }), Some(None))
+    let xs: List[Int??] = [None, Some(None)]
+    assert_eq(xs.len(), 2)
+    assert_eq(count[Int??](Some(None)), 1)
+}
+
+test "?? in the brackets of an indexed call stays the defaulting operator" {
+    let src = "fn main() \{
+    let fs: List[fn() -> Int] = []
+    let pick: Int? = Some(1)
+    let other = 0
+    io.println(\"\{fs[pick ?? other]()\}\")
+\}
+"
+    compile_test_helpers.expect_compile_error(src, "double_question_in_index", "NoIndexOperator")
+}
+
+fn method_index_src(default: Str) -> Str {
+    "type Table \{
+    fs: List[fn() -> Int]
+\}
+fn main() \{
+    let t = Table \{ fs: [] \}
+    let pick: Int? = Some(1)
+    let other = 0
+    io.println(\"\{t.fs[pick ?? {default}]()\}\{other\}\")
+\}
+"
+}
+
+test "?? in the brackets after a field stays the defaulting operator" {
+    compile_test_helpers.expect_compile_error(method_index_src("other"), "double_question_method_name", "NoIndexOperator")
+    compile_test_helpers.expect_compile_error(method_index_src("0"), "double_question_method_literal", "NoIndexOperator")
+}
+
+fn annotated_src(ty: Str) -> Str {
+    "fn take(x: {ty}) \{\}
+fn main() \{\}
+"
+}
+
+// The spec does not say what a suffix after these binds to, so none of them parses.
+test "a suffix after a fn type, or a bracket list is a parse error" {
+    let types = ["fn()?", "fn()??", "fn() -> Int ! IO?", "fn() -> Int ! IO??", "fn() -> (Int)?", "fn() -> (Int)??", "fn() -> (fn() -> Int)?", "[Int]?"]
+    let mut row = 0
+    for ty in types {
+        compile_test_helpers.expect_compile_error(annotated_src(ty), "suffix_refused_{row}", "UnexpectedToken")
+        row = row + 1
+    }
+}
+
+fn derived_src(derive: Str) -> Str {
+    "@derive({derive})
+type Update \{
+    name: Str??
+\}
+fn main() \{\}
+"
+}
+
+fn aliased_src(derive: Str) -> Str {
+    "type MaybeName = Str??
+@derive({derive})
+type Update \{
+    name: MaybeName
+\}
+fn main() \{\}
+"
+}
+
+test "a derived field written T?? is E1401" {
+    for derive in ["Serialize", "Deserialize"] {
+        compile_test_helpers.expect_compile_error(derived_src(derive), "double_question_field_{derive}", "E1401")
+        compile_test_helpers.expect_compile_error(aliased_src(derive), "double_question_alias_{derive}", "E1401")
+    }
+}
+
+test "fmt of T?? gives the same type and is stable" {
+    let dir = "{compile_test_helpers.scratch_root()}/_double_question_fmt_{env.pid()}"
+    process.run("sh", ["-c", "rm -rf {dir} && mkdir -p {dir}"])?
+    let src = [
+        "fn f(x: Int??) -> Int?? \{",
+        "    let a: Int? = x ?? None",
+        "    Some(a)",
+        "\}",
+        "",
+        "fn main() \{",
+        "    io.println(f(Some(None)).debug())",
+        "\}",
+        "",
+    ].join("\n")
+    fs.write("{dir}/f.bl", src).unwrap()
+    let first = compile_test_helpers.blink_in_dir(dir, "fmt f.bl")
+    let once = fs.read("{dir}/f.bl").unwrap()
+    let second = compile_test_helpers.blink_in_dir(dir, "fmt f.bl")
+    let twice = fs.read("{dir}/f.bl").unwrap()
+    let checked = compile_test_helpers.blink_in_dir(dir, "check f.bl")
+    process.run("sh", ["-c", "rm -rf {dir}"])?
+    assert(first.success() && second.success(), "fmt failed: {first.err_out}{second.err_out}")
+    assert_eq(once, src.replace("Int??", "Option[Option[Int]]").replace("Int?", "Option[Int]"))
+    assert_eq(twice, once)
+    assert(checked.success(), "check of the fmt output failed: {checked.out}{checked.err_out}")
+}
