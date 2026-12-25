@@ -10,6 +10,39 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **An orphan impl is now `E0577 OrphanImpl` (section 3.6).** The package of `impl Trait for Type` must define the trait or the type. Before, the compiler took `impl Closeable for Str`, `impl Hash for Duration`, `impl[T] Closeable for List[T]`, and an impl of a dependency's trait for a dependency's type. Compiler-known traits and built-in types belong to no user package. Wrap the type in a type of your own, or declare a trait of your own.
 
+- **A value must have the row that the type of its place names (section 4.15.5).** A value with an effect that the type does not name is now `E0574 EffectMismatchInFnType` in a field of a struct literal, in a payload of an enum, in the result of a function or of a closure with a written result type, and in an assignment. Before, `Pure { h: hold(loud) }` with `type Pure { h: Hold }` passed, and code that got the `Pure` could run `IO.Print` undeclared. A value that a trait method gives through a bound, as `t.mk()` with `t: T`, has the row of the signature in the trait, at an argument also. A list, map or set that another name also holds must have the same row as the place, no wider and no narrower, because a write through the place can put in a value of the wider row. A new value, such as `[]` or `[hold(quiet)]`, takes the row of the place. A list or map that starts empty takes its row from its items, or from the first such place that it goes to, so `let mut out = []`, `out.push(hold(loud))` and then `out` as a `List[Hold]` result is an error too. For items of different rows, in any order, write the row in the type of the list: `let mut out: List[Hold[! IO.Print]] = []`. With no such type, the `push` of an item with an effect that another item does not have is an error, as before. An item for `push`, `insert` and `set` follows the same rule when the type of the container is written.
+
+  Before:
+
+  ```blink fragment
+  fn made() -> List[Hold[! IO.Print]] {
+      let xs = [hold(quiet)]
+      xs
+  }
+  ```
+
+  After, the type of the list names the row, or the list is the result itself:
+
+  ```blink fragment
+  fn made() -> List[Hold[! IO.Print]] {
+      let xs: List[Hold[! IO.Print]] = [hold(quiet)]
+      xs
+  }
+  ```
+
+  For a value with more effects than its place names, write the row in the type of the place: `h: Hold[! IO.Print]`. Some correct programs that were E0574 now pass: with `let ys = [hold(loud)]`, a `push`, an `insert`, a `set` or a field assignment of `ys` to a place whose type names `IO.Print`.
+
+  Not checked yet. These programs pass `blink check`, and an effect in such a value can run undeclared:
+
+  - The result of a closure with no written result type, as `takes(fn() { hold(loud) })` with a parameter `fn() -> Hold`.
+  - A field or payload that holds the type parameter inside another type, as `Opt { o: Some(hold(loud)) }` with `type Opt[T] { o: Option[T] }`.
+  - An empty list that goes to a place whose type has a type parameter, as `Box { v: xs }`, or that gets a new value later, and then gets a `push` through its first name.
+  - An empty list that goes inside another value or is a side of a `??`, as `PO { o: Some(xs) }`, `PT { t: (xs, 1) }`, `[xs]`, `m.insert("a", xs)` with a map `m` that has no type, or `P { xs: n ?? xs }`, and then gets a `push` through its first name.
+  - The default of a struct field, as `type D { h: Hold = Hold { f: loud } }`.
+  - A place whose type is not written, as `let mut xs = [hold(quiet)]` and then `xs = ys`.
+  - The result of a generic function that wraps its argument.
+  - A value whose row the compiler cannot tell; the entry for arguments below lists them.
+
 - **An argument must have the row that the type of its parameter names (section 4.15.5).** An argument with an effect that the parameter does not name is now `E0574 EffectMismatchInFnType` at the argument. This is so also when the parameter names no row, as in `h: Hold`. Before, `fn look(h: Hold) { (h.f)() }` took a `Hold` whose callback performs `IO.Print`, and the effect ran undeclared. The callee can write into a list, map or set that it gets through a `mut` parameter, so there the slot of the argument must have the same row, no wider and no narrower. The check reads the signature of the callee, not its body, and also covers a call of a closure. An argument with fewer effects still goes to a parameter without `mut`. A new value, such as `[]` or `[hold(quiet)]`, takes the row of the parameter.
 
   Before:
@@ -31,10 +64,9 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
   Not checked yet. These programs pass `blink check`, and an effect in such a value can run undeclared:
 
-  - A value that goes into a struct field, a variant of a user enum, an assignment or a returned value.
   - A callee that gives its own parameter without `mut` to a `mut` parameter, and a call through a fn value whose `mut` parameters the call cannot see, such as a parameter `k: fn(List[Hold[! IO.Print]]) -> ()`.
   - A call in the value of a module `let`.
-  - An empty list with two names, where each name gets another row.
+  - An empty list with a second name that has no type, as `let mut xs = []`, `let ys = xs` and then `xs.push(hold(loud))`: `ys` still goes to a parameter `List[Hold]`.
   - The receiver of a method: `h.go()` and `Rn.go(h)`, also when the method has `mut self`.
   - The result of a fn that returns its parameter, generic or not. With `fn pick(xs: List[Hold]) -> List[Hold] { xs }`, the call `fill(pick(xs))` writes into `xs`.
   - A `??` whose sides hold different rows, a field of an `if` or `match` with such arms, and a `let` with such a value. Also a `let mut` that gets a value with another row, as in `let mut y = made_loud()` and then `y = xs`.

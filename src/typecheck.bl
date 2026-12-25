@@ -71319,7 +71319,7 @@ fn tc_er_walk_fn(program: Int, fn_node: Int, msg_ran: Set[Int], assigns: Map[Int
     }
     let mut owner = ErOwner { sources: false, name: fn_def_display_name(fn_node), decl: fn_node, default_body: default_body, msg_ran: msg_ran, assigns: assigns, root: false, hook: hook, collect: false, missed: [], misses: [] }
     tc_er_walk(program, node_body(fn_node), held, owner, kids)
-    tc_er_check_returned_slots(program, fn_node, owner)
+    tc_sp_check_results(program, fn_node, tc_decl_ret_tid(fn_node), owner)
     let rt = resolve_alias_tid(tc_resolve(tc_decl_ret_tid(fn_node)))
     if rt >= 0 && tc_tid_is_no_info(rt) == 0 && tc_tid_kind(rt) == TyKind.Fn {
         let mut vals: List[Int] = []
@@ -71462,16 +71462,7 @@ fn tc_er_report_hidden(v: Int, declared: List[Str], missing: List[Str], at: Int,
     tc_fr_error(v, "{who} does `{shown.get(shown.len() - 1).unwrap()}`, and the declared row is the row of its callback parameter", "write the result type with the effects named: `! ({shown.join(", ")}, _)`", notes)
 }
 
-// A value a fn returns as a slotted type holds the row that type names, and a fn with a `_` of
-// its own may give back only what that `_` brings (§4.15.5).
-fn tc_er_check_returned_slots(program: Int, fn_node: Int, owner: ErOwner) ! TypeCheck.Resolve, Diag.Report {
-    let rt = resolve_alias_tid(tc_resolve(tc_decl_ret_tid(fn_node)))
-    if rt < 0 || tc_slot_decl(rt) < 0 { return }
-    let mut vals: List[Int] = []
-    tc_er_closure_results(fn_node, vals)
-    for v in vals { tc_er_value_fits_slotted(program, v, rt, owner) }
-}
-
+// Reports slotted value `v` when it holds a row that slotted type `t` does not name (§4.15.5).
 fn tc_er_value_fits_slotted(program: Int, v: Int, t: Int, owner: ErOwner) ! TypeCheck.Resolve, Diag.Report {
     if v < 0 || tc_slot_decl(t) < 0 || !tc_er_type_holds_callback(tc_lookup_node_tid(v), 0) { return }
     let have = tc_er_held_row(program, v, owner, Map())
@@ -73096,7 +73087,7 @@ fn tc_fr_text_at(t0: Int, steps: List[Int], sub: Str, depth: Int) -> Str ! State
     let slot = tc_slot_row_of_tid(t)
     if slot.len() > 0 && !slot.contains(FR_ROW_UNKNOWN) {
         let args = if parts.len() == 0 { "" } else { "{parts.join(", ")} " }
-        return "{tc_type_name_shown(tc_tid_struct(t))}[{args}! {slot.join(", ")}]"
+        return "{tc_type_name_shown(tc_tid_struct(t))}[{args}{tc_fr_row_text(slot).trim()}]"
     }
     if n == 0 { return type_to_str(t) }
     if k == TyKind.Tuple { return "({parts.join(", ")})" }
@@ -76378,8 +76369,8 @@ type SlotRead {
     Holds(List[Str])
 }
 
-// A use of a local that puts a value into it (`arg` at child `child`), or gives it to the `mut`
-// parameter `param`.
+// A use of a local that puts a value into it (`arg` at child `child`), or that gives it to `param`,
+// a `mut` parameter or the node of another place, which states type `arg`.
 type SlotTake {
     param: Int
     arg: Int
@@ -76573,6 +76564,13 @@ fn tc_sp_type_param(decl: Int, ann: Int) -> Int {
     -1
 }
 
+// The variant of a user enum that call `v` builds, or -1.
+fn tc_sp_variant_of(v: Int) -> Int ! TypeCheck.Resolve {
+    let k = node_kind(v)
+    if k != NodeKind.Call && k != NodeKind.MethodCall { return -1 }
+    tc_variant_built_by_call(v, resolve_alias_tid(tc_resolve(tc_lookup_node_tid(v))))
+}
+
 // The parts of new value `v` that are at child `step` of its type, or None when `v` is not a
 // literal that shows them.
 fn tc_sp_parts(v: Int, step: Int) -> Option[List[Int]] ! TypeCheck.Resolve {
@@ -76595,8 +76593,17 @@ fn tc_sp_parts(v: Int, step: Int) -> Option[List[Int]] ! TypeCheck.Resolve {
         let made = tc_carrier_variant_of_call(v)
         if made != "" { return Some(if step == (if made == "Err" { 1 } else { 0 }) { [sublist_get(node_args(v), 0)] } else { [] }) }
         let args = node_args(v)
+        if k == NodeKind.MethodCall && node_method(v) == "new" && (args == -1 || sublist_length(args) == 0) && node_kind(node_obj(v)) == NodeKind.Ident && tc_ident_binder_node(node_obj(v)) < 0 && ["Map", "Set", "List"].contains(node_name(node_obj(v))) && tc_call_decl_node(v) < 0 { return Some([]) }
         if k == NodeKind.Call && tc_call_decl_node(v) < 0 && (args == -1 || sublist_length(args) == 0) && node_kind(node_left(v)) == NodeKind.Ident && ["Map", "Set", "List"].contains(node_name(node_left(v))) { return Some([]) }
-        return None
+        let built = tc_sp_variant_of(v)
+        if built < 0 || args == -1 { return None }
+        let mut out: List[Int] = []
+        let mut i = 0
+        while i < sublist_length(args) {
+            if tc_sp_type_param(evar_pool.get(built).unwrap().enum_decl, tc_variant_payload_ann(built, args, i)) == step { out.push(sublist_get(args, i)) }
+            i = i + 1
+        }
+        return if out.is_empty() { None } else { Some(out) }
     }
     if k == NodeKind.Ident && node_name(v) == "None" && tc_ident_binder_node(v) < 0 { return Some([]) }
     None
@@ -76611,16 +76618,36 @@ fn tc_sp_lit_row(program: Int, lit: Int, owner: ErOwner) -> SlotRead ! TypeCheck
     for f in tc_sp_list(node_fields(lit)) {
         if node_kind(f) == NodeKind.SpreadExpr { return SlotRead.Unknown }
         if !tc_slot_field_is_wild(decl, node_name(f)) { continue }
-        for p in tc_sp_wild_places(program, get_struct_field_tid(base, node_name(f))) {
-            reads.push(tc_sp_read(program, node_value(f), p.path, owner))
-        }
+        reads.push(tc_sp_wild_field(program, node_value(f), get_struct_field_tid(base, node_name(f)), owner))
     }
     for f in tc_slot_defaulted_fields(decl, lit) {
-        for p in tc_sp_wild_places(program, get_struct_field_tid(base, node_name(f))) {
-            reads.push(tc_sp_read(program, node_condition(f), p.path, owner))
-        }
+        reads.push(tc_sp_wild_field(program, node_condition(f), get_struct_field_tid(base, node_name(f)), owner))
     }
     tc_sp_join(reads)
+}
+
+// What value `v` of a field of type `t` gives the slot of its struct.
+fn tc_sp_wild_field(program: Int, v: Int, t: Int, owner: ErOwner) -> SlotRead ! TypeCheck.Resolve, Diag.Report {
+    let places = tc_sp_wild_places(program, t)
+    if places.is_empty() || tc_sp_hides_wild(t, false) { return SlotRead.Unknown }
+    let mut reads: List[SlotRead] = []
+    for p in places { reads.push(tc_sp_read(program, v, p.path, owner)) }
+    tc_sp_join(reads)
+}
+
+// Whether the result type of a fn in type `t0` has a `_`. No place shows that one, as in the type
+// of a middleware.
+fn tc_sp_hides_wild(t0: Int, in_result: Bool) -> Bool {
+    let t = resolve_alias_tid(tc_resolve(t0))
+    if tc_tid_is_no_info(t) != 0 { return false }
+    if in_result && tc_row_key_has_wild(ty_pool.get(t).unwrap().row) { return true }
+    if tc_tid_kind(t) == TyKind.Fn { return tc_sp_hides_wild(tc_tid_child(t, 0), true) }
+    let mut i = 0
+    while i < tc_tid_child_count(t) {
+        if tc_sp_hides_wild(tc_tid_child(t, i), in_result) { return true }
+        i = i + 1
+    }
+    false
 }
 
 // The places of field type `t` that hold the slot row of the struct.
@@ -76734,7 +76761,10 @@ fn tc_sp_call_row(program: Int, v: Int, path: List[Int], owner: ErOwner) -> Slot
     let decl = tc_call_decl_node(v)
     if decl >= 0 {
         if node_kind(decl) != NodeKind.FnDef || node_type_ann(decl) == -1 { return SlotRead.Unknown }
-        return match tc_sp_tid_row(program, tc_decl_ret_tid(decl), path, true) {
+        // A call through a bound reaches a method of the trait, which has no signature of its own.
+        let sig = tc_decl_sig(decl)
+        if sig < 0 { return SlotRead.Unknown }
+        return match tc_sp_tid_row(program, fnsig_pool.get(sig).unwrap().ret, path, true) {
             SlotRead.Holds(row) => {
                 if !row.contains("_") { return SlotRead.Holds(row) }
                 tc_sp_bind_wild(row, tc_sp_call_wild(program, v, decl, owner))
@@ -76764,7 +76794,9 @@ fn tc_sp_call_wild(program: Int, v: Int, decl: Int, owner: ErOwner) -> SlotRead 
         let arg = tc_er_param_arg(v, ps, lead, pi)
         pi = pi + 1
         if tc_ann_row_wild_site(node_type_ann(p)) == -1 || arg < 0 { continue }
-        for at in tc_sp_wild_places(program, tc_sp_param_tid(decl, p, pi - 1)) { reads.push(tc_sp_read(program, arg, at.path, owner)) }
+        let pt = tc_sp_param_tid(decl, p, pi - 1)
+        if tc_sp_hides_wild(pt, false) { return SlotRead.Unknown }
+        for at in tc_sp_wild_places(program, pt) { reads.push(tc_sp_read(program, arg, at.path, owner)) }
     }
     if reads.is_empty() { return SlotRead.Unknown }
     tc_sp_join(reads)
@@ -76841,6 +76873,19 @@ fn tc_sp_index() ! TypeCheck.Resolve {
                 t = node_obj(t)
             }
             if in_field && t >= 0 && node_kind(t) == NodeKind.Ident && tc_tm_let_of(t) >= 0 { tc_calls.slot_fields_set.insert(tc_tm_let_of(t)) }
+            // A place with no written type gives a second name, which this check does not follow.
+            let stated = tc_sp_place_tid(node_target(i))
+            if stated >= 0 { tc_sp_note_place(i, node_value(i), stated) }
+        } else if k == NodeKind.LetBinding {
+            if node_target(i) != -1 || node_type_name(i) != "" { tc_sp_note_place(i, node_value(i), tc_lookup_node_tid(i)) }
+        } else if k == NodeKind.StructLit {
+            tc_sp_note_lit_places(i)
+        } else if k == NodeKind.ListLit || k == NodeKind.TupleLit {
+            for x in tc_sp_list(node_elements(i)) { tc_sp_note_place(i, x, -1) }
+        } else if k == NodeKind.FnDef {
+            if node_type_ann(i) != -1 { tc_sp_note_result_places(i, tc_decl_ret_tid(i)) }
+        } else if k == NodeKind.Closure {
+            if node_type_ann(i) != -1 { tc_sp_note_result_places(i, tc_fn_tid_ret(resolve_alias_tid(tc_resolve(tc_lookup_node_tid(i))))) }
         } else if k == NodeKind.MethodCall && tc_call_facts(i).kind == CallReach.BuiltinMethod {
             tc_sp_count_use(node_obj(i), -1)
             if tc_er_slot_write_method(node_method(i)) { tc_sp_note_puts(i) }
@@ -76858,9 +76903,77 @@ fn tc_sp_index() ! TypeCheck.Resolve {
                     if node_is_mut(p) != 0 { tc_sp_note_take(a, SlotTake { param: p, arg: tc_sp_param_tid(decl, p, pi), child: -1 }) }
                     pi = pi + 1
                 }
+            } else {
+                tc_sp_note_payload_places(i)
             }
         }
         i = i + 1
+    }
+}
+
+// Notes that `v` goes into a place of `at` that states type `t`, or -1 when no written type tells
+// the row of the place.
+fn tc_sp_note_place(at: Int, v0: Int, t: Int) {
+    let v = if v0 >= 0 && node_kind(v0) == NodeKind.NamedArg { node_value(v0) } else { v0 }
+    if v < 0 { return }
+    if node_kind(v) == NodeKind.Ident {
+        tc_sp_count_use(v, -1)
+        tc_sp_note_take(v, SlotTake { param: at, arg: t, child: -1 })
+        return
+    }
+    for a in tc_sp_arms(v) { tc_sp_note_place(at, a, t) }
+}
+
+// The rows in a field of a generic type come from inference, so such a field states none.
+fn tc_sp_decl_is_generic(decl: Int) -> Bool { decl < 0 || !tc_sp_list(node_type_params(decl)).is_empty() }
+
+fn tc_sp_note_lit_places(lit: Int) ! TypeCheck.Resolve {
+    let t = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(lit)))
+    let states = tc_tid_is_no_info(t) == 0 && tc_tid_kind(t) == TyKind.Struct && !tc_sp_decl_is_generic(tc_tid_decl_node(t))
+    for f in tc_sp_list(node_fields(lit)) {
+        if node_kind(f) == NodeKind.SpreadExpr { continue }
+        tc_sp_note_place(lit, node_value(f), if states { get_struct_field_tid(t, node_name(f)) } else { -1 })
+    }
+}
+
+fn tc_sp_note_payload_places(call: Int) ! TypeCheck.Resolve {
+    let args = node_args(call)
+    if tc_carrier_variant_of_call(call) != "" {
+        for a in tc_sp_list(args) { tc_sp_note_place(call, a, -1) }
+        return
+    }
+    let made = tc_sp_variant_of(call)
+    if made < 0 || args == -1 { return }
+    let generic = tc_sp_decl_is_generic(evar_pool.get(made).unwrap().enum_decl)
+    let mut i = 0
+    while i < sublist_length(args) {
+        let p = tc_variant_payload(made, args, i)
+        tc_sp_note_place(call, p.value, if generic { -1 } else { p.field })
+        i = i + 1
+    }
+}
+
+fn tc_sp_note_result_places(fn_node: Int, rt: Int) ! TypeCheck.Resolve {
+    if !tc_er_type_holds_callback(rt, 0) { return }
+    let mut vals: List[Int] = []
+    tc_er_closure_results(fn_node, vals)
+    for v in vals { tc_sp_note_place(fn_node, v, rt) }
+}
+
+// The type that fixes the row of container `obj`: its written type, or for an empty local with none,
+// the type of the first place it goes to when nothing is put in it before. -1 when neither is there.
+fn tc_sp_container_tid(obj: Int, owner: ErOwner) -> Int ! TypeCheck.Resolve {
+    let written = tc_sp_place_tid(obj)
+    if written >= 0 { return written }
+    if node_kind(obj) != NodeKind.Ident { return -1 }
+    let l = tc_tm_let_of(obj)
+    if l < 0 || node_target(l) != -1 || node_type_name(l) != "" || node_value(l) < 0 || !(owner.assigns.get(l) ?? []).is_empty() { return -1 }
+    if (tc_sp_parts(node_value(l), 0) ?? [-1]).len() != 0 { return -1 }
+    tc_sp_index()
+    if (tc_calls.slot_uses.get(l) ?? 0) != 0 { return -1 }
+    match (tc_calls.slot_takes.get(l) ?? []).get(0) {
+        Some(t) => if t.param >= 0 { t.arg } else { -1 }
+        None => -1
     }
 }
 
@@ -76889,6 +77002,7 @@ fn tc_sp_note_puts(call: Int) ! TypeCheck.Resolve {
         i = i + 1
         if ot == TyKind.List && args.len() > 1 && i == 1 { continue }
         tc_sp_note_take(node_obj(call), SlotTake { param: -1, arg: a, child: child })
+        tc_sp_note_place(call, a, -1)
     }
 }
 
@@ -77000,7 +77114,7 @@ fn tc_sp_check(program: Int, v0: Int, t: Int, places: List[SlotPlace], fixed: Bo
         tc_er_push_all(named, want)
         tc_er_push_all(named, m.wider)
         tc_fr_error(m.at, "this value has {tc_fr_ticks(m.wider)}, but the type of {what} holds {holds}",
-            "name the row in the type of {what}, such as `[! {named.join(", ")}]`, or use a value with fewer effects",
+            "name the row in the type of {what}, such as `[{tc_fr_row_text(named).trim()}]`, or use a value with fewer effects",
             if want.is_empty() { ["a type that names no row has the empty row (§4.15.5)"] } else { [] })
         return true
     }
@@ -77013,6 +77127,162 @@ fn tc_sp_check(program: Int, v0: Int, t: Int, places: List[SlotPlace], fixed: Bo
     tc_fr_error(m.at, "the slot of this value holds {shown}, but the type of {what} holds {holds}", help,
         ["a write through {what} can put in a value with the row of its type, and a write does not widen a slot (§4.15.5)"])
     true
+}
+
+// The type that place `e` states: the written type of the parameter, `let` or field that it names,
+// or that a `let` with no written type gives a second name.
+// -1 for a place whose type inference gave.
+fn tc_sp_place_tid(e: Int) -> Int ! TypeCheck.Resolve {
+    let k = node_kind(e)
+    if k == NodeKind.Ident {
+        let b = tc_ident_binder_node(e)
+        if b >= 0 && node_kind(b) == NodeKind.Param { return if node_type_ann(b) == -1 { -1 } else { tc_lookup_node_tid(b) } }
+        let l = tc_tm_let_of(e)
+        return if l >= 0 && node_name(l) == node_name(e) { tc_sp_let_tid(l) } else { -1 }
+    }
+    if k != NodeKind.FieldAccess { return -1 }
+    match tc_module_global_decl(e) {
+        Some(l) => return tc_sp_let_tid(l)
+        None => {}
+    }
+    let ot = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(node_obj(e))))
+    if tc_tid_is_no_info(ot) != 0 || tc_tid_kind(ot) != TyKind.Struct { return -1 }
+    if tc_tid_child_count(ot) == 0 { return get_struct_field_tid(ot, node_name(e)) }
+    let stated = tc_sp_place_tid(node_obj(e))
+    if stated < 0 { -1 } else { tc_field_tid_at_instance(resolve_alias_tid(tc_resolve(stated)), node_name(e)) }
+}
+
+fn tc_sp_let_tid(l: Int) -> Int ! TypeCheck.Resolve {
+    if l < 0 { return -1 }
+    if node_target(l) != -1 || node_type_name(l) != "" { return tc_lookup_node_tid(l) }
+    if node_value(l) < 0 { -1 } else { tc_sp_place_tid(node_value(l)) }
+}
+
+// Whether each row in type `t0` is one that a slotted type states.
+fn tc_sp_states_all(program: Int, t0: Int) -> Bool ! TypeCheck.Resolve, Diag.Report {
+    let t = resolve_alias_tid(tc_resolve(t0))
+    if tc_tid_is_no_info(t) != 0 || tc_tid_kind(t) == TyKind.Fn { return false }
+    if tc_slot_decl(t) >= 0 && (tc_sp_own_row(program, t) ?? ["_"]).contains("_") { return false }
+    let mut i = 0
+    while i < tc_tid_child_count(t) {
+        if !tc_sp_states_all(program, tc_tid_child(t, i)) { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Whether tc_sp_miss can read each part of `v0` that place `p` compares, so no miss is a fit.
+fn tc_sp_told(program: Int, v0: Int, p: SlotPlace, from: Int, owner: ErOwner) -> Bool ! TypeCheck.Resolve, Diag.Report {
+    let v = if v0 >= 0 && node_kind(v0) == NodeKind.NamedArg { node_value(v0) } else { v0 }
+    if v < 0 { return false }
+    let k = node_kind(v)
+    let path = p.path.slice(from, p.path.len())
+    let mut parts: List[Int] = []
+    let mut next = from
+    if k == NodeKind.Block || k == NodeKind.IfExpr || k == NodeKind.MatchExpr {
+        parts = tc_sp_arms(v)
+        if parts.is_empty() { return true }
+    } else if !path.is_empty() {
+        // A field that holds the type parameter in another type is no part that tc_sp_parts shows.
+        if k == NodeKind.StructLit || (tc_sp_variant_of(v) >= 0 && tc_carrier_variant_of_call(v) == "") { return false }
+        match tc_sp_parts(v, path.get(0).unwrap()) {
+            Some(xs) => {
+                if xs.is_empty() { return true }
+                parts = xs
+                next = from + 1
+            }
+            None => {}
+        }
+    }
+    if parts.is_empty() { return tc_sp_read(program, v, path, owner) != SlotRead.Unknown }
+    for x in parts { if !tc_sp_told(program, x, p, next, owner) { return false } }
+    true
+}
+
+// Checks value `v0`, which goes into a place that states type `t` and that a later write can reach.
+// True when the value is reported or is known to fit, so no other check of the write is needed.
+fn tc_sp_check_put(program: Int, v0: Int, t: Int, what: Str, owner: ErOwner) -> Bool ! TypeCheck.Resolve, Diag.Report {
+    let v = if v0 >= 0 && node_kind(v0) == NodeKind.NamedArg { node_value(v0) } else { v0 }
+    if v < 0 || !tc_er_type_holds_callback(t, 0) || !tc_er_type_holds_callback(tc_lookup_node_tid(v), 0) { return false }
+    let places = tc_sp_stated(program, t)
+    if places.is_empty() { return false }
+    if tc_sp_check(program, v, t, places, true, what, owner) { return true }
+    if !tc_sp_states_all(program, t) { return false }
+    for p in places { if !tc_sp_told(program, v, p, 0, owner) { return false } }
+    true
+}
+
+// Checks value `v`, which goes into `_` field `place`, against the slot of the struct that has the
+// field. True when the value is reported or is known to fit; a value with more effects is left to
+// the check of the write.
+fn tc_sp_check_slot_put(program: Int, place: Int, v: Int, owner: ErOwner) -> Bool ! TypeCheck.Resolve, Diag.Report {
+    let ot = tc_lookup_node_tid(node_obj(place))
+    if v < 0 || tc_slot_decl(ot) < 0 { return false }
+    let ft = get_struct_field_tid(tc_struct_base_tid(ot), node_name(place))
+    let places = tc_sp_wild_places(program, ft)
+    if places.is_empty() || tc_sp_hides_wild(ft, false) || !tc_sp_stated(program, ft).is_empty() { return false }
+    let slot = tc_sp_read(program, node_obj(place), [], owner)
+    for p in places {
+        let want = match tc_sp_bind_wild(p.row, slot) {
+            SlotRead.Holds(x) => x
+            _ => return false
+        }
+        let at = SlotPlace { row: want, ..p }
+        match tc_sp_miss(program, v, at, 0, true, owner) {
+            Some(m) => {
+                if !m.wider.is_empty() { return false }
+                let shown = if m.row.is_empty() { "no effects" } else { tc_fr_ticks(m.row) }
+                tc_fr_error(m.at, "the slot of this value holds {shown}, but the slot of `{node_name(place)}` holds {tc_fr_ticks(want)}",
+                    "use a new value, or a value whose type names the same row",
+                    ["a write through `{node_name(place)}` can put in a value with the row of its slot, and a write does not widen a slot (§4.15.5)"])
+                return true
+            }
+            None => { if !tc_sp_told(program, v, at, 0, owner) { return false } }
+        }
+    }
+    true
+}
+
+// Checks each value that a new struct or variant takes against the type of its field.
+fn tc_sp_check_lit_fields(program: Int, lit: Int, owner: ErOwner) ! TypeCheck.Resolve, Diag.Report {
+    let t = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(lit)))
+    if tc_tid_is_no_info(t) != 0 { return }
+    let in_struct = tc_tid_kind(t) == TyKind.Struct
+    let made = if in_struct { -1 } else { tc_variant_built_by_brace(lit, t, t) }
+    if !in_struct && made < 0 { return }
+    for f in tc_sp_list(node_fields(lit)) {
+        if node_kind(f) == NodeKind.SpreadExpr { continue }
+        let ft = if in_struct { get_struct_field_tid(t, node_name(f)) } else { lookup_evfield_type_by_name(made, node_name(f)) }
+        let _ = tc_sp_check_put(program, node_value(f), ft, "field `{node_name(f)}`", owner)
+    }
+}
+
+fn tc_sp_check_payloads(program: Int, call: Int, owner: ErOwner) ! TypeCheck.Resolve, Diag.Report {
+    let args = node_args(call)
+    let mut i = 0
+    let mut made = -2
+    while args != -1 && i < sublist_length(args) {
+        let a = sublist_get(args, i)
+        if tc_er_type_holds_callback(tc_lookup_node_tid(if node_kind(a) == NodeKind.NamedArg { node_value(a) } else { a }), 0) {
+            if made == -2 { made = tc_sp_variant_of(call) }
+            if made < 0 { return }
+            let p = tc_variant_payload(made, args, i)
+            let _ = tc_sp_check_put(program, p.value, p.field, "this payload of `{evar_pool.get(made).unwrap().name}`", owner)
+        }
+        i = i + 1
+    }
+}
+
+// Checks each value that `fn_node`, a fn or a closure, gives back against its written result type.
+// The value is new to the caller, which can write through the type.
+fn tc_sp_check_results(program: Int, fn_node: Int, rt: Int, owner: ErOwner) ! TypeCheck.Resolve, Diag.Report {
+    if !tc_er_type_holds_callback(rt, 0) { return }
+    let mut vals: List[Int] = []
+    tc_er_closure_results(fn_node, vals)
+    let t = resolve_alias_tid(tc_resolve(rt))
+    for v in vals {
+        if !tc_sp_check_put(program, v, rt, "the result", owner) && node_kind(fn_node) == NodeKind.FnDef { tc_er_value_fits_slotted(program, v, t, owner) }
+    }
 }
 
 fn tc_sp_param_shown(p: Int) -> Str {
@@ -77061,11 +77331,27 @@ fn tc_sp_callee_type_is_written(node: Int, callee: Int) -> Bool ! TypeCheck.Reso
     b >= 0 && node_kind(b) == NodeKind.Param && node_type_ann(b) != -1
 }
 
+// Checks value `v`, written into `place`, whose stated type is `t` (-1 when it has none). `whole`
+// says that the value replaces what a name holds.
+fn tc_er_check_write(program: Int, place: Int, v: Int, t: Int, what: Str, owner: ErOwner, whole: Bool) ! TypeCheck.Resolve, Diag.Report {
+    if v < 0 || !tc_er_type_holds_callback(tc_lookup_node_tid(v), 0) { return }
+    // A whole value written to a local keeps the slot its first value gave it.
+    let walked = !whole || tc_slot_decl(tc_lookup_node_tid(place)) >= 0
+    if walked && tc_er_callback_leaves_literal(program, place, v, owner) { return }
+    if t >= 0 && tc_sp_check_put(program, v, t, what, owner) { return }
+    if walked { tc_er_write_into(program, place, v, owner, false, whole) }
+}
+
 // Checks each write that node `node` makes into a row slot: an assignment, a built-in method that
 // adds to a place, and a `mut` argument that a callback or a slotted value of the same row is put in.
 fn tc_er_check_slot_writes(program: Int, node: Int, k: NodeKind, owner: ErOwner) ! TypeCheck.Resolve, Diag.Report {
     if k == NodeKind.StructLit {
         tc_er_check_stored_middleware_lit(node, owner)
+        tc_sp_check_lit_fields(program, node, owner)
+        return
+    }
+    if k == NodeKind.Closure {
+        if node_type_ann(node) != -1 { tc_sp_check_results(program, node, tc_fn_tid_ret(resolve_alias_tid(tc_resolve(tc_lookup_node_tid(node)))), owner) }
         return
     }
     if k == NodeKind.Assignment {
@@ -77074,10 +77360,10 @@ fn tc_er_check_slot_writes(program: Int, node: Int, k: NodeKind, owner: ErOwner)
         let tk = node_kind(target)
         if tk == NodeKind.FieldAccess || tk == NodeKind.IndexExpr {
             tc_er_check_stored_middleware(node_value(node), tc_lookup_node_tid(target), "the place it is written into", owner)
-            tc_er_write_into(program, target, node_value(node), owner, false, false)
-        } else if tk == NodeKind.Ident && tc_slot_decl(tc_lookup_node_tid(target)) >= 0 {
-            // A whole value written to a local keeps the slot its first value gave it.
-            tc_er_write_into(program, target, node_value(node), owner, false, true)
+            if tk == NodeKind.FieldAccess && tc_sp_check_slot_put(program, target, node_value(node), owner) { return }
+            tc_er_check_write(program, target, node_value(node), tc_sp_place_tid(target), "`{node_name(target)}`", owner, false)
+        } else if tk == NodeKind.Ident {
+            tc_er_check_write(program, target, node_value(node), tc_sp_place_tid(target), "`{node_name(target)}`", owner, true)
         }
         return
     }
@@ -77093,6 +77379,7 @@ fn tc_er_check_slot_writes(program: Int, node: Int, k: NodeKind, owner: ErOwner)
     if k == NodeKind.MethodCall && f.kind == CallReach.BuiltinMethod {
         if !tc_er_slot_write_method(node_method(node)) { return }
         let args = node_args(node)
+        let stated = resolve_alias_tid(tc_resolve(tc_sp_container_tid(node_obj(node), owner)))
         let mut i = 0
         while args != -1 && i < sublist_length(args) {
             let ot = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(node_obj(node))))
@@ -77103,7 +77390,9 @@ fn tc_er_check_slot_writes(program: Int, node: Int, k: NodeKind, owner: ErOwner)
                     tc_er_check_stored_middleware(sublist_get(args, i), tc_tid_child(ot, ci), "the place it is written into", owner)
                 }
             }
-            tc_er_write_into(program, node_obj(node), sublist_get(args, i), owner, false, false)
+            let ci = if tc_tid_kind(stated) == TyKind.Map { i } else { 0 }
+            let item = if stated >= 0 && ci < tc_tid_child_count(stated) { tc_tid_child(stated, ci) } else { -1 }
+            tc_er_check_write(program, node_obj(node), sublist_get(args, i), item, "the item", owner, false)
             i = i + 1
         }
         return
@@ -77113,6 +77402,7 @@ fn tc_er_check_slot_writes(program: Int, node: Int, k: NodeKind, owner: ErOwner)
         return
     }
     let decl = f.decl
+    if f.kind == CallReach.Variant { tc_sp_check_payloads(program, node, owner) }
     if decl < 0 || node_kind(decl) != NodeKind.FnDef { return }
     let ps = node_params(decl)
     if ps == -1 { return }

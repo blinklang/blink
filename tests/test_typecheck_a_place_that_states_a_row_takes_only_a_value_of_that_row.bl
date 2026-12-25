@@ -1,0 +1,281 @@
+// A place whose type names a row (a field, an enum payload, a result, an assigned place, an item of
+// a container) holds a value of that row, so a value of another row is E0574 where it goes in
+// (sections/04_effects.md 4.15.5). Each line marked `// bad` must give E0574, and no other line may.
+import compile_test_helpers { check_via_cli, e0574_sites_via_cli }
+
+let PRE = "type Hold[! _] \{\n    f: fn() -> () ! _\n\}\n\ntype Pure \{\n    h: Hold\n\}\n\ntype PureList \{\n    hs: List[Hold]\n\}\n\ntype PureOption \{\n    o: Option[Hold]\n\}\n\ntype Named \{\n    h: Hold\n    n: Int\n\}\n\ntype Loud \{\n    h: Hold[! IO.Print]\n\}\n\ntype LoudList \{\n    hs: List[Hold[! IO.Print]]\n\}\n\ntype Tree \{\n    One(h: Hold)\n    Many(hs: List[Hold[! IO.Print]])\n\}\n\nfn quiet() \{\}\n\nfn loud() ! IO.Print \{\n    io.println(\"loud\")\n\}\n\nfn hold(f: fn() -> () ! _) -> Hold[! _] \{\n    Hold \{ f: f \}\n\}\n\ntype Box[T] \{\n    v: T\n\}\n\ntype PureBox \{\n    b: Box[Hold]\n\}\n\ntype LoudBox \{\n    b: Box[List[Hold[! IO.Print]]]\n\}\n\nlet mut SHARED: List[Hold[! IO.Print]] = []\n\n"
+
+fn bad_lines(src: Str) -> List[Int] {
+    let mut at: List[Int] = []
+    let mut n = 1
+    for line in src.split("\n") {
+        if line.contains("// bad") {
+            at.push(n)
+        }
+        n = n + 1
+    }
+    at
+}
+
+fn expect_sites(body: Str, tag: Str) ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    let src = PRE.concat(body)
+    let mut at: List[Int] = []
+    for site in e0574_sites_via_cli(src, "{tag}_{env.pid()}") {
+        at.push((site.split(":").get(0) ?? "").trim().parse_int().unwrap())
+    }
+    assert_eq(at.debug(), bad_lines(src).debug())
+}
+
+fn expect_clean(body: Str, tag: Str) ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    let out = check_via_cli(PRE.concat(body), "{tag}_{env.pid()}")
+    assert(!out.contains("\"severity\":\"error\""))
+}
+
+test "a field of a struct literal takes only a value of its row" {
+    expect_sites(
+        "fn a_field() \{\n    let _ = Pure \{ h: hold(loud) \} // bad\n\}\n\nfn a_list_in_a_field() \{\n    let _ = PureList \{ hs: [hold(loud)] \} // bad\n\}\n\nfn an_option_in_a_field() \{\n    let _ = PureOption \{ o: Some(hold(loud)) \} // bad\n\}\n\nfn a_field_beside_a_spread() \{\n    let a = Named \{ h: hold(quiet), n: 1 \}\n    let _ = Named \{ h: hold(loud), ..a \} // bad\n\}\n\nfn a_shared_list() \{\n    let xs = [hold(quiet)]\n    let _ = LoudList \{ hs: xs \} // bad\n\}\n\nfn a_literal_in_a_list() \{\n    let _ = [Pure \{ h: hold(loud) \}] // bad\n\}\n",
+        "place_field"
+    )
+}
+
+test "a payload of an enum takes only a value of its row" {
+    expect_sites(
+        "fn a_payload() \{\n    let _ = Tree.One(hold(loud)) // bad\n\}\n\nfn a_shared_list() \{\n    let xs = [hold(quiet)]\n    let _ = Tree.Many(xs) // bad\n\}\n",
+        "place_payload"
+    )
+}
+
+test "a result takes only a value of the row that the fn states" {
+    expect_sites(
+        "fn a_shared_list(xs: List[Hold]) -> List[Hold[! IO.Print]] \{\n    xs // bad\n\}\n\nfn an_early_return(xs: List[Hold], b: Bool) -> List[Hold[! IO.Print]] \{\n    if b \{\n        return xs // bad\n    \}\n    []\n\}\n\nfn a_local_that_holds_items() -> List[Hold[! IO.Print]] \{\n    let xs = [hold(quiet)]\n    xs // bad\n\}\n\nfn an_option() -> Option[Hold] \{\n    Some(hold(loud)) // bad\n\}\n\nfn a_tuple() -> (Hold, Int) \{\n    (hold(loud), 1) // bad\n\}\n\nfn a_closure() \{\n    let k = fn() -> Hold \{\n        hold(loud) // bad\n    \}\n    let _ = k()\n\}\n\ntype Maker \{\n    n: Int\n\}\n\ntrait Makes \{\n    fn make(self) -> Option[Hold]\n\}\n\nimpl Makes for Maker \{\n    fn make(self) -> Option[Hold] \{\n        Some(hold(loud)) // bad\n    \}\n\}\n",
+        "place_result"
+    )
+}
+
+test "an assignment takes only a value of the row of its place" {
+    expect_sites(
+        "fn a_local() \{\n    let xs = [hold(quiet)]\n    let mut ys: List[Hold[! IO.Print]] = []\n    ys = xs // bad\n    ys.push(hold(loud))\n\}\n\nfn a_field() \{\n    let xs = [hold(quiet)]\n    let mut c = LoudList \{ hs: [] \}\n    c.hs = xs // bad\n\}\n\nfn a_module_list() ! State \{\n    let xs = [hold(quiet)]\n    SHARED = xs // bad\n\}\n\nfn an_option() \{\n    let mut o: Option[Hold] = None\n    o = Some(hold(loud)) // bad\n    let _ = o\n\}\n",
+        "place_assign"
+    )
+}
+
+test "a container takes only an item of its row" {
+    expect_sites(
+        "fn a_push() \{\n    let mut xs = [hold(quiet)]\n    xs.push(hold(loud)) // bad\n\}\n\nfn a_push_of_a_shared_list() \{\n    let xs = [hold(quiet)]\n    let mut b: List[List[Hold[! IO.Print]]] = []\n    b.push(xs) // bad\n\}\n\nfn an_insert_of_a_shared_list() \{\n    let xs = [hold(quiet)]\n    let mut b: Map[Str, List[Hold[! IO.Print]]] = Map()\n    b.insert(\"a\", xs) // bad\n\}\n",
+        "place_item"
+    )
+}
+
+test "a place takes a shared list of the same row" {
+    expect_clean(
+        "fn a_field() \{\n    let xs = [hold(loud)]\n    let mut c = LoudList \{ hs: xs \}\n    c.hs = xs\n\}\n\nfn a_payload() \{\n    let xs = [hold(loud)]\n    let _ = Tree.Many(xs)\n\}\n\nfn a_result() -> List[Hold[! IO.Print]] \{\n    let mut xs: List[Hold[! IO.Print]] = []\n    xs.push(hold(loud))\n    xs\n\}\n\nfn a_push() \{\n    let xs = [hold(loud)]\n    let mut b: List[List[Hold[! IO.Print]]] = []\n    b.push(xs)\n\}\n\nfn an_insert() \{\n    let xs = [hold(loud)]\n    let mut b: Map[Str, List[Hold[! IO.Print]]] = Map()\n    b.insert(\"a\", xs)\n\}\n",
+        "place_same"
+    )
+}
+
+test "a new container takes the row of its place" {
+    expect_clean(
+        "fn a_field() \{\n    let mut c = LoudList \{ hs: [hold(quiet)] \}\n    c.hs = [hold(quiet)]\n    c.hs = []\n    c.hs.push(hold(loud))\n\}\n\nfn an_empty_local() \{\n    let xs = []\n    let mut c = LoudList \{ hs: xs \}\n    c.hs.push(hold(loud))\n\}\n\nfn a_payload() \{\n    let _ = Tree.Many([])\n    let _ = Tree.Many([hold(quiet)])\n\}\n\nfn a_result() -> List[Hold[! IO.Print]] \{\n    [hold(quiet)]\n\}\n\nfn a_local_filled_by_a_push() -> List[Hold[! IO.Print]] \{\n    let mut xs = []\n    xs.push(hold(loud))\n    xs\n\}\n\nfn a_local() \{\n    let mut ys: List[Hold[! IO.Print]] = []\n    ys = [hold(quiet)]\n    ys.push(hold(loud))\n\}\n\nfn a_push() \{\n    let mut b: List[List[Hold[! IO.Print]]] = []\n    b.push([hold(quiet)])\n\}\n\nfn the_row_of_the_caller(f: fn() -> () ! _) -> List[Hold[! _]] \{\n    [hold(f)]\n\}\n",
+        "place_new"
+    )
+}
+
+test "a pure value goes to a place that names no row" {
+    expect_clean(
+        "fn a_field() \{\n    let _ = Pure \{ h: hold(quiet) \}\n    let _ = PureOption \{ o: Some(hold(quiet)) \}\n\}\n\nfn a_payload() \{\n    let _ = Tree.One(hold(quiet))\n\}\n\nfn a_result() -> (Hold, Int) \{\n    (hold(quiet), 1)\n\}\n",
+        "place_pure"
+    )
+}
+
+test "a set of an item takes only an item of the row of the list" {
+    expect_sites(
+        "fn a_set() \{\n    let mut xs = [hold(quiet)]\n    xs.set(0, hold(loud)) // bad\n\}\n\nfn a_set_of_a_shared_list() \{\n    let xs = [hold(quiet)]\n    let mut b: List[List[Hold[! IO.Print]]] = [[]]\n    b.set(0, xs) // bad\n\}\n\nfn an_insert_of_an_item() \{\n    let mut m = Map()\n    m.insert(\"a\", hold(quiet))\n    m.insert(\"b\", hold(loud)) // bad\n\}\n",
+        "place_set"
+    )
+}
+
+test "a set of an item takes a shared list of the same row and a new list" {
+    expect_clean(
+        "fn a_set() \{\n    let xs = [hold(loud)]\n    let mut b: List[List[Hold[! IO.Print]]] = [[]]\n    b.set(0, xs)\n    b.set(0, [hold(quiet)])\n\}\n",
+        "place_set_same"
+    )
+}
+
+test "a type argument of a field states the row of the value inside" {
+    expect_sites(
+        "fn a_loud_value_to_a_pure_place() \{\n    let _ = PureBox \{ b: Box \{ v: hold(loud) \} \} // bad\n\}\n\nfn a_pure_list_to_a_loud_place() \{\n    let xs = [hold(quiet)]\n    let _ = LoudBox \{ b: Box \{ v: xs \} \} // bad\n\}\n",
+        "place_generic"
+    )
+}
+
+test "a type argument of a field takes a value of the same row and a new list" {
+    expect_clean(
+        "fn a_field() \{\n    let xs = [hold(loud)]\n    let _ = LoudBox \{ b: Box \{ v: xs \} \}\n    let _ = LoudBox \{ b: Box \{ v: [hold(quiet)] \} \}\n    let _ = PureBox \{ b: Box \{ v: hold(quiet) \} \}\n\}\n",
+        "place_generic_same"
+    )
+}
+
+test "a result takes a local list whose annotation names the row" {
+    expect_clean(
+        "fn an_annotated_local() -> List[Hold[! IO.Print]] \{\n    let xs: List[Hold[! IO.Print]] = [hold(quiet)]\n    xs\n\}\n\nfn a_literal() -> List[Hold[! IO.Print]] \{\n    [hold(quiet)]\n\}\n",
+        "place_annotated"
+    )
+}
+
+test "the fix for a result names the annotation, and the fix makes the program pass" {
+    let before = PRE.concat(
+        "fn made() -> List[Hold[! IO.Print]] \{\n    let xs = [hold(quiet)]\n    xs\n\}\n"
+    )
+    let out = check_via_cli(before, "place_fix_before_{env.pid()}")
+    assert(out.contains("let xs: List[Hold[! IO.Print]]"))
+    let after = check_via_cli(
+        before.replace("let xs =", "let xs: List[Hold[! IO.Print]] ="),
+        "place_fix_after_{env.pid()}"
+    )
+    assert(!after.contains("\"severity\":\"error\""))
+}
+
+test "the fix for a result names no annotation for a parameter" {
+    let out = check_via_cli(
+        PRE.concat("fn made(xs: List[Hold]) -> List[Hold[! IO.Print]] \{\n    xs\n\}\n"),
+        "place_fix_none_{env.pid()}"
+    )
+    assert(out.contains("EffectMismatchInFnType"))
+    assert(!out.contains("let xs: "))
+}
+
+// Accepted today; the spec does not yet say if a narrower value may go to a wider place.
+test "a value with fewer effects and no container goes to a place with a row" {
+    expect_clean(
+        "fn a_field(h: Hold) \{\n    let _ = Loud \{ h: h \}\n\}\n\nfn a_result(h: Hold) -> Hold[! IO.Print] \{\n    h\n\}\n",
+        "place_narrow"
+    )
+}
+
+test "a payload of a generic enum takes only a value of the row of its type argument" {
+    let body = "type Maybe[T] \{\n    Yes(T)\n    No\n\}\n\nfn made() -> Maybe[List[Hold]] \{\n    let xs = [hold(loud)]\n    Maybe.Yes(xs) // bad\n\}\n\nfn one() -> Maybe[Hold] \{\n    Maybe.Yes(hold(loud)) // bad\n\}\n\nfn main() \{\}\n"
+    expect_sites(body, "generic_payload_loud")
+}
+
+test "a payload of a generic enum takes a value of the same row and a new list" {
+    let body = "type Maybe[T] \{\n    Yes(T)\n    No\n\}\n\nfn made() -> Maybe[List[Hold[! IO.Print]]] \{\n    let xs = [hold(loud)]\n    Maybe.Yes(xs)\n\}\n\nfn fresh() -> Maybe[List[Hold[! IO.Print]]] \{\n    Maybe.Yes([hold(quiet)])\n\}\n\nfn none() -> Maybe[Hold] \{\n    Maybe.No\n\}\n\nfn main() \{\}\n"
+    expect_clean(body, "generic_payload_same")
+}
+
+test "a second name of a parameter keeps the row that its type states" {
+    let body = "fn whole(xs: List[Hold]) \{\n    let mut ys = xs\n    let zs = [hold(loud)]\n    ys = zs // bad\n\}\n\nfn in_field(b: Box[List[Hold]]) \{\n    let mut c = b\n    let zs = [hold(loud)]\n    c.v = zs // bad\n\}\n\nfn main() \{\}\n"
+    expect_sites(body, "second_name_loud")
+}
+
+test "a write through a second name takes a value of the same row" {
+    let body = "fn whole(xs: List[Hold[! IO.Print]]) \{\n    let mut ys = xs\n    let zs = [hold(loud)]\n    ys = zs\n    ys = [hold(quiet)]\n\}\n\nfn in_field(b: Box[List[Hold[! IO.Print]]]) \{\n    let mut c = b\n    let zs = [hold(loud)]\n    c.v = zs\n\}\n\nfn part(p: (List[Hold], List[Hold[! IO.Print]])) -> Int \{\n    let (mut a, b) = p\n    a = [hold(quiet)]\n    a.len() + b.len()\n\}\n\nfn main() \{\}\n"
+    expect_clean(body, "second_name_same")
+}
+
+test "a list that is filled by a push takes the row of the item to each place" {
+    expect_sites(
+        "type Bag \{\n    Of(List[Hold])\n\}\n\ntype LoudBag \{\n    Of(List[Hold[! IO.Print]])\n\}\n\nfn a_result() -> List[Hold] \{\n    let mut out = []\n    out.push(hold(loud))\n    out // bad\n\}\n\nfn an_early_result(b: Bool) -> List[Hold] \{\n    let mut out = []\n    out.push(hold(loud))\n    if b \{\n        return out // bad\n    \}\n    []\n\}\n\nfn a_field() -> PureList \{\n    let mut out = []\n    out.push(hold(loud))\n    PureList \{ hs: out \} // bad\n\}\n\nfn a_payload() -> Bag \{\n    let mut out = []\n    out.push(hold(loud))\n    Bag.Of(out) // bad\n\}\n\nfn an_assignment() -> List[Hold] \{\n    let mut q: List[Hold] = []\n    let mut out = []\n    out.push(hold(loud))\n    q = out // bad\n    q\n\}\n\nfn a_let() -> List[Hold] \{\n    let mut out = []\n    out.push(hold(loud))\n    let q: List[Hold] = out // bad\n    q\n\}\n\nfn a_wrapped_result() -> Option[List[Hold]] \{\n    let mut out = []\n    out.push(hold(loud))\n    Some(out) // bad\n\}\n\nfn a_map() -> Map[Str, Hold] \{\n    let mut out = Map.new()\n    out.insert(\"a\", hold(loud))\n    out // bad\n\}\n\nfn a_list_in_a_loop(n: Int) -> List[Hold] \{\n    let mut out = []\n    for _ in 0..n \{\n        out.push(hold(loud))\n    \}\n    out // bad\n\}\n",
+        "filled_loud"
+    )
+}
+
+test "a list that is filled by a push goes to a place of the same row" {
+    expect_clean(
+        "type Bag \{\n    Of(List[Hold])\n\}\n\ntype LoudBag \{\n    Of(List[Hold[! IO.Print]])\n\}\n\nfn a_result() -> List[Hold[! IO.Print]] \{\n    let mut out = []\n    out.push(hold(loud))\n    out\n\}\n\nfn an_early_result(b: Bool) -> List[Hold[! IO.Print]] \{\n    let mut out = []\n    out.push(hold(loud))\n    if b \{\n        return out\n    \}\n    []\n\}\n\nfn a_field() -> LoudList \{\n    let mut out = []\n    out.push(hold(loud))\n    LoudList \{ hs: out \}\n\}\n\nfn a_payload() -> LoudBag \{\n    let mut out = []\n    out.push(hold(loud))\n    LoudBag.Of(out)\n\}\n\nfn an_assignment() -> List[Hold[! IO.Print]] \{\n    let mut q: List[Hold[! IO.Print]] = []\n    let mut out = []\n    out.push(hold(loud))\n    q = out\n    q\n\}\n\nfn a_let() -> List[Hold[! IO.Print]] \{\n    let mut out = []\n    out.push(hold(loud))\n    let q: List[Hold[! IO.Print]] = out\n    q\n\}\n\nfn a_wrapped_result() -> Option[List[Hold[! IO.Print]]] \{\n    let mut out = []\n    out.push(hold(loud))\n    Some(out)\n\}\n\nfn a_map() -> Map[Str, Hold[! IO.Print]] \{\n    let mut out = Map.new()\n    out.insert(\"a\", hold(loud))\n    out\n\}\n\nfn a_list_in_a_loop(n: Int) -> List[Hold[! IO.Print]] \{\n    let mut out = []\n    for _ in 0..n \{\n        out.push(hold(loud))\n    \}\n    out\n\}\n",
+        "filled_same"
+    )
+}
+
+test "a push after or before a use of an empty list keeps the row of the use" {
+    expect_sites(
+        "fn add_quiet(mut xs: List[Hold]) \{\n    xs.push(hold(quiet))\n\}\n\nfn a_push_after_a_field() -> PureList \{\n    let mut out = []\n    let p = PureList \{ hs: out \}\n    out.push(hold(loud)) // bad\n    p\n\}\n\nfn a_push_after_a_mut_argument() -> Int \{\n    let mut out = []\n    add_quiet(out)\n    out.push(hold(loud)) // bad\n    out.len()\n\}\n\nfn a_push_before_and_after_a_field() -> PureList \{\n    let mut out = []\n    out.push(hold(loud))\n    let p = PureList \{ hs: out \} // bad\n    out.push(hold(loud))\n    p\n\}\n\nfn a_second_place() -> List[Hold] \{\n    let mut out = []\n    out.push(hold(loud))\n    let _ = LoudList \{ hs: out \}\n    out // bad\n\}\n",
+        "filled_used"
+    )
+}
+
+test "a push of the same row after or before a use of an empty list is accepted" {
+    expect_clean(
+        "fn a_push_after_a_field() -> LoudList \{\n    let mut out = []\n    let p = LoudList \{ hs: out \}\n    out.push(hold(loud))\n    out.push(hold(quiet))\n    p\n\}\n\nfn a_push_before_and_after_a_field() -> LoudList \{\n    let mut out = []\n    out.push(hold(loud))\n    let p = LoudList \{ hs: out \}\n    out.push(hold(loud))\n    p\n\}\n\nfn a_new_list_for_the_name(n: Int) -> List[LoudList] \{\n    let mut all = []\n    let mut out = []\n    for _ in 0..n \{\n        out.push(hold(loud))\n        all.push(LoudList \{ hs: out \})\n        out = []\n    \}\n    all\n\}\n\nfn a_quiet_list_for_a_quiet_place() -> PureList \{\n    let mut out = []\n    let p = PureList \{ hs: out \}\n    out.push(hold(quiet))\n    p\n\}\n",
+        "filled_used_same"
+    )
+}
+
+test "an empty list that goes to a typed name keeps the row of that name at a mut parameter" {
+    expect_sites(
+        "fn a_let_and_a_mut_argument() \{\n    let mut xs = []\n    let ys: List[Hold] = xs\n    fill_loud(xs) // bad\n    let _ = ys\n\}\n\nfn fill_loud(mut xs: List[Hold[! IO.Print]]) \{\n    xs.push(hold(loud))\n\}\n",
+        "two_names"
+    )
+}
+
+test "an empty list that goes to a typed name goes to a mut parameter of the same row" {
+    expect_clean(
+        "fn a_let_and_a_mut_argument() \{\n    let mut xs = []\n    let ys: List[Hold[! IO.Print]] = xs\n    fill_loud(xs)\n    let _ = ys\n\}\n\nfn fill_loud(mut xs: List[Hold[! IO.Print]]) \{\n    xs.push(hold(loud))\n\}\n",
+        "two_names_same"
+    )
+}
+
+test "a slotted field takes a list with the row of the slot" {
+    expect_clean(
+        "type Row[! _] \{\n    hs: List[Hold[! _]]\n\}\n\ntype Rows \{\n    r: Row[! IO.Print]\n\}\n\nfn set_loud(xs: List[Hold[! IO.Print]]) -> Rows \{\n    let mut a = Rows \{ r: Row \{ hs: [] \} \}\n    a.r.hs = xs\n    let hs = a.r.hs\n    a.r.hs = hs\n    a.r.hs = [hold(quiet)]\n    a\n\}\n",
+        "slotted_field"
+    )
+}
+
+test "a slotted field takes no shared list with another row" {
+    expect_sites(
+        "type Row[! _] \{\n    hs: List[Hold[! _]]\n\}\n\ntype Rows \{\n    r: Row[! IO.Print]\n\}\n\nfn a_parameter(xs: List[Hold]) \{\n    let mut a = Rows \{ r: Row \{ hs: [hold(loud)] \} \}\n    a.r.hs = xs // bad\n    a.r.hs.push(hold(loud))\n\}\n\nfn a_local() \{\n    let xs = [hold(quiet)]\n    let mut a = Rows \{ r: Row \{ hs: [] \} \}\n    a.r.hs = xs // bad\n\}\n\nfn a_list_with_more_effects(r: Row, xs: List[Hold[! IO.Print]]) \{\n    let mut a = r\n    a.hs = xs // bad\n\}\n",
+        "slotted_field_other"
+    )
+}
+
+test "the fix for a value with two effects names a row that the parser reads" {
+    let before = PRE.concat(
+        "fn both_named() ! IO.Print, IO.Eprint \{\n    io.println(\"a\")\n    io.eprintln(\"b\")\n\}\n\nfn made() -> List[Hold] \{\n    [hold(both_named)]\n\}\n"
+    )
+    let out = check_via_cli(before, "place_two_before_{env.pid()}")
+    assert(out.contains("[! (IO.Print, IO.Eprint)]"))
+    let after = check_via_cli(
+        before.replace("-> List[Hold]", "-> List[Hold[! (IO.Print, IO.Eprint)]]"),
+        "place_two_after_{env.pid()}"
+    )
+    assert(!after.contains("\"severity\":\"error\""))
+}
+
+test "the help that names the type of a shared list writes two effects as the parser reads them" {
+    let before = PRE.concat(
+        "type Two \{\n    hs: List[Hold[! (IO.Print, IO.Eprint)]]\n\}\n\nfn a_field() \{\n    let xs = [hold(quiet)]\n    let _ = Two \{ hs: xs \}\n\}\n"
+    )
+    let out = check_via_cli(before, "place_list_two_before_{env.pid()}")
+    let named = "let xs: List[Hold[! (IO.Eprint, IO.Print)]]"
+    assert(out.contains(named))
+    let after = check_via_cli(before.replace("let xs", named), "place_list_two_after_{env.pid()}")
+    assert(!after.contains("\"severity\":\"error\""))
+}
+
+test "the help that asks for a value of the same row writes two effects as the parser reads them" {
+    let before = PRE.concat(
+        "type Two \{\n    hs: List[Hold[! (IO.Print, IO.Eprint)]]\n\}\n\nfn a_field(xs: List[Hold]) \{\n    let _ = Two \{ hs: xs \}\n\}\n"
+    )
+    let out = check_via_cli(before, "place_same_two_before_{env.pid()}")
+    let named = "List[Hold[! (IO.Eprint, IO.Print)]]"
+    assert(out.contains("whose type names the same row: `{named}`"))
+    let after = check_via_cli(
+        before.replace("xs: List[Hold]", "xs: {named}"),
+        "place_same_two_after_{env.pid()}"
+    )
+    assert(!after.contains("\"severity\":\"error\""))
+}
+
+test "a value that a trait method gives through a bound has the row of its signature" {
+    expect_sites(
+        "trait Mk \{\n    fn mk(self) -> Hold[! IO.Print]\n    fn quiet_one(self) -> Hold\n    fn list(self) -> List[Hold[! IO.Print]]\n\}\n\ntrait Wrap \{\n    fn wrap(self, f: fn() -> () ! _) -> Hold[! _]\n    fn same(self) -> Self\n\}\n\nfn take(h: Hold) \{\n    (h.f)()\n\}\n\nfn a_field[T: Mk](t: T) -> Pure \{\n    Pure \{ h: t.mk() \} // bad\n\}\n\nfn a_list_field[T: Mk](t: T) -> PureList \{\n    PureList \{ hs: t.list() \} // bad\n\}\n\nfn a_result[T: Mk](t: T) -> Hold \{\n    t.mk() // bad\n\}\n\nfn an_argument[T: Mk](t: T) \{\n    take(t.mk()) // bad\n\}\n\nfn a_qualified_call[T: Mk](t: T) -> Pure \{\n    Pure \{ h: Mk.mk(t) \} // bad\n\}\n",
+        "bound_loud"
+    )
+}
+
+test "a value that a trait method gives through a bound goes to a place of its row" {
+    expect_clean(
+        "trait Mk \{\n    fn mk(self) -> Hold[! IO.Print]\n    fn quiet_one(self) -> Hold\n    fn list(self) -> List[Hold[! IO.Print]]\n\}\n\ntrait Wrap \{\n    fn wrap(self, f: fn() -> () ! _) -> Hold[! _]\n    fn same(self) -> Self\n\}\n\nfn take(h: Hold) \{\n    (h.f)()\n\}\n\nfn a_field[T: Mk](t: T) -> Loud \{\n    Loud \{ h: t.mk() \}\n\}\n\nfn a_pure_field[T: Mk](t: T) -> Pure \{\n    Pure \{ h: t.quiet_one() \}\n\}\n\nfn an_argument[T: Mk](t: T) \{\n    take(t.quiet_one())\n\}\n\nfn a_row_of_the_argument[T: Wrap](t: T) -> Pure \{\n    Pure \{ h: t.wrap(quiet) \}\n\}\n\nfn a_result_of_the_type_parameter[T: Wrap](t: T) -> List[T] \{\n    [t.same()]\n\}\n",
+        "bound_same"
+    )
+}
