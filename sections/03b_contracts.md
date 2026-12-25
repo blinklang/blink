@@ -803,9 +803,10 @@ Each interpolation hole in a template literal becomes one value, by the hole's s
 
 `Display` is not invoked on a hole (§3.6 *Display Format Protocol*). Any other hole type is `error[TemplateHoleType]` (E0534). That includes `Char`, `U64`, `Option[Option[T]]` (`None` and `Some(None)` would both give `Null`, and the handler could not tell them apart), and every struct, enum, tuple and collection. A hole whose type is or contains a type parameter, such as `Option[T]`, is E0534, whatever the bounds. The compiler reports it at typecheck, at the hole, and never at codegen. Each `help:` line is a repair that compiles and keeps the value a parameter:
 
-- the type has `Display`: send its text, `{p.display()}`
+- the type has `Display`: send its text, `{p.display()}`. `Duration` is the one exception, see below
+- `Option[T]`, where the text of `T` is a valid repair: `{done.map(fn(i) { i.display() })}`. `None` stays `TemplateValue.Null`
 - a type parameter `T`: add `T: Display` and send its text, `{x.display()}`, or name a concrete type
-- a struct with fields of a valid type: send a field, `{p.id}`
+- a struct with fields of a valid type: send a field, `{p.id}`. A help never names a field of an opaque type, such as `Instant`
 - `U64`: convert first, `let n = Int.try_from(big)?`, then `{n}`
 - `List[U8]`: send it as bytes, `{Bytes.from_list(xs)}`
 - `Option[Option[T]]`: `match` to one level of `Option` first
@@ -854,6 +855,145 @@ error[TemplateHoleType]: `T` cannot be a Template value
           integers, F32, and Option of these
   = help: with `T: Display`, send its text: `{key.display()}`
   = help: or name a concrete type: `key: Int`
+```
+
+**Times, durations and lists.** `Instant`, `Duration` and `List[T]` are not hole types. A program converts the value at the hole, and the query still gets one parameter:
+
+```blink
+import std.time.{Duration, Instant}
+
+fn send(t: Template[DB]) -> Int { t.values().len() }
+
+fn due(at: Instant) -> Int {
+    send(t"SELECT * FROM jobs WHERE run_at < {at.display()}")
+}
+
+fn finish(done: Instant?) -> Int {
+    send(t"UPDATE jobs SET done_at = {done.map(fn(i) { i.display() })}")    // None sends NULL
+}
+
+fn slow(d: Duration) -> Int {
+    send(t"SELECT * FROM jobs WHERE took_ns > {d.to_nanos()}")    // the column holds nanoseconds
+}
+```
+
+Without the conversion, each hole is an error. `Instant` has a `help:`. `Duration` and `List[T]` have only a `note:`, because the compiler does not know the column or the database, so it has no code that is always right:
+
+```blink
+import std.time.{Duration, Instant}
+
+fn send(t: Template[DB]) -> Int { t.values().len() }
+
+fn due(at: Instant) -> Int {
+    send(t"SELECT * FROM jobs WHERE run_at < {at}")       // error[TemplateHoleType]: help: `{at.display()}`
+}
+
+fn finish(done: Instant?) -> Int {
+    send(t"UPDATE jobs SET done_at = {done}")             // error[TemplateHoleType]: help: `{done.map(fn(i) { i.display() })}`
+}
+
+fn slow(d: Duration) -> Int {
+    send(t"SELECT * FROM jobs WHERE took_ns > {d}")       // error[TemplateHoleType]: a note, no help
+}
+
+fn find(ids: List[Int]) -> Int {
+    send(t"SELECT * FROM jobs WHERE id = ANY({ids})")     // error[TemplateHoleType]: a note, no help
+}
+```
+
+- **`Instant`** has one repair, its text. The text loses nothing: `Instant.parse("{i}") == Ok(i)`. A database can keep less. Postgres rounds a `timestamptz` to a microsecond. Where the query gives a parameter no type, Postgres needs a cast: `SELECT {now.display()}::timestamptz`.
+- **`Duration`** never gets `{d.display()}` as a repair. Postgres reads the text `-1h2m3.5s` as the interval `-00:57:56.5`, with no error. A count has no unit, so it is right only in a column of that unit. `Option[Duration]` gets the same note, with `{d.map(fn(x) { x.to_nanos() })}`:
+
+```
+error[TemplateHoleType]: `Duration` cannot be a Template value
+ --> jobs.bl:14:48
+   |
+14 |     send(t"SELECT * FROM jobs WHERE took_ns > {d}")
+   |                                                ^ `Duration` is not a Template value type
+   |
+   = note: a Duration has no one database form. For an integer column that
+           holds nanoseconds, send `{d.to_nanos()}`. For an interval column,
+           use a function of the database package
+```
+
+- **`List[T]`** is not one value, for any `T`. The exception is `List[U8]`, which has the `Bytes` repair above:
+
+```
+error[TemplateHoleType]: `List[Int]` cannot be a Template value
+ --> jobs.bl:18:47
+   |
+18 |     send(t"SELECT * FROM jobs WHERE id = ANY({ids})")
+   |                                               ^^^ `List[Int]` is not a Template value type
+   |
+   = note: a list is not one value; a database package can have a function
+           that makes one value from a list
+```
+
+**A package function makes the value.** Each database has its own text for a list or an interval, so the package for that database writes it. The function returns a hole type, so the value stays a parameter and needs no `Raw`. This is how a Postgres package can do it. The names are examples:
+
+```blink
+import std.time.{Duration}
+
+/// An element of a Postgres array.
+pub trait ArrayElem {
+    fn array_text(self) -> Str
+}
+
+impl ArrayElem for Int {
+    fn array_text(self) -> Str { self.display() }
+}
+
+impl ArrayElem for Str {
+    // Quotes keep a comma, a brace and the word NULL inside one element.
+    fn array_text(self) -> Str {
+        let escaped = self.replace("\\", "\\\\").replace("\"", "\\\"")
+        "\"{escaped}\""
+    }
+}
+
+/// The text of a Postgres array.
+pub fn array[T: ArrayElem](xs: List[T]) -> Str {
+    let items = xs.map(fn(x) { x.array_text() }).join(",")
+    "\{{items}\}"
+}
+
+/// The text of a Postgres interval. It drops the part below one microsecond.
+pub fn interval(d: Duration) -> Str {
+    "{d.to_nanos() / 1000} microseconds"
+}
+
+fn by_name(names: List[Str]) -> Template[DB] {
+    t"SELECT * FROM users WHERE name = ANY({array(names)})"
+}
+
+fn slow(d: Duration) -> Template[DB] {
+    t"SELECT * FROM jobs WHERE took > {interval(d)}::interval"
+}
+
+test "a list is one parameter" {
+    let t = by_name(["Ann", "Lee, Bo"])
+    assert_eq(t.parts(), ["SELECT * FROM users WHERE name = ANY(", ")"])
+    assert_eq(t.values(), [TemplateValue.Str("\{\"Ann\",\"Lee, Bo\"\}")])
+    assert_eq(array([1, 2, 3]), "\{1,2,3\}")
+    let none: List[Int] = []
+    assert_eq(array(none), "\{\}")
+}
+```
+
+One hole is one parameter, so the query uses `= ANY(...)` and not `IN (...)`. Postgres compares `name IN ({array(names)})` with the whole array text, which is false for each ordinary name and gives no error. A program does not join the items itself: `names.join(",")` makes two items of `Lee, Bo`.
+
+The package decides which element types it takes, and what an empty list, a `None` element, a nested list and a rounded value give. In the example above, a nested list does not compile, because `List[Int]` has no `ArrayElem`:
+
+```blink
+trait ArrayElem {
+    fn array_text(self) -> Str
+}
+
+fn array[T: ArrayElem](xs: List[T]) -> Str {
+    xs.map(fn(x) { x.array_text() }).join(",")
+}
+
+fn nested() -> Str { array([[1, 2], [3]]) }    // error[TraitBoundNotSatisfied]
 ```
 
 #### The Context Parameter `C` (normative)
@@ -1080,9 +1220,34 @@ Each context defines its own reassembly strategy. The developer writes the same 
 
 **Why opaque (not a struct with fields):** A `values` field would need a type for "any interpolated value", and Blink has no surface top type (§3.4 *Under-Determined Types*). The closed `TemplateValue` enum is the type instead: it keeps each value's kind, so an `Int` reaches the driver as an integer, and a handler's `match` over it is exhaustive. Public fields would also let code build a template without a template literal, which is the one construction path the injection rule depends on.
 
-**Why a `Bytes` variant:** A `Str` must be valid UTF-8 and a `Bytes` need not be, so no existing variant carries a binary value without loss. Database drivers bind a BLOB as its own kind (`sqlite3_bind_blob`, libpq binary parameters). Without the variant, the repair users find, `{b.to_hex()}`, compiles and stores text in a BLOB column. A context with no use for bytes, such as Shell or HTML, rejects them in a named arm.
+**Why a `Bytes` variant:** A `Str` must be valid UTF-8 and a `Bytes` need not be, so a program must encode a binary value, for example as hex, to send it as text. SQLite and MySQL do not decode that text: a BLOB column then holds the hex digits and not the bytes. Database drivers bind a BLOB as its own kind (`sqlite3_bind_blob`, libpq binary parameters). Without the variant, the repair users find, `{b.to_hex()}`, compiles and stores text in a BLOB column. A context with no use for bytes, such as Shell or HTML, rejects them in a named arm.
 
-**When a variant is admitted:** The enum is closed by a rule, not by habit. A new kind becomes a variant only if (a) a value of that kind has no lossless map into an existing variant, and (b) a driver we ship binds it as its own kind. A kind that fails (a), such as a timestamp that a driver sends as an integer or as text, stays a conversion at the hole. Each later vote on a variant applies this test. (Panel vote: 6-0. See [TemplateValue Bytes rationale](../decisions/template-value-bytes.md).)
+**When a variant is admitted:** The enum is closed by a rule, not by habit. A new kind can become a variant only if at least two independent databases each:
+
+1. bind the kind as its own kind, and
+2. read no lossless form of it, in an existing variant, as that kind.
+
+Only a database whose driver takes a query as text with parameters counts, because only such a driver reads a `Template`. MongoDB has its own list type, but it takes no text query, so it does not count. For a database that has a text query and another interface, look at the text query only.
+
+A type cast in the query, such as `$1::interval`, is allowed in point 2. A function that decodes, such as `unhex(?)`, is not. A loss in the column, such as Postgres rounding to a microsecond, is not a loss in the form. Two databases are independent when neither is a fork of the other and neither copies the other's protocol: CockroachDB speaks the Postgres protocol, so Postgres and CockroachDB count as one.
+
+| Kind | Databases that meet both points | Passes the test? |
+|---|---|---|
+| `Bytes` | SQLite and MySQL (both measured) keep hex text as text. Postgres does not count, because it reads the text `\x4869` as a `bytea` | yes, and a vote made it a variant |
+| `Instant` | none known. Postgres reads its text as a `timestamptz`, and Cassandra (from its documentation) takes an `Int` of milliseconds as a `timestamp` | no |
+| `Duration` | at most Cassandra. Postgres reads `-3723500000 microseconds` as an `interval` | no |
+| `List[T]` | at most Cassandra. Postgres reads `{1,2,3}` as an array | no |
+| a SQLite pointer (`sqlite3_bind_pointer`) | SQLite only | no |
+
+A kind that passes gets a vote, not a variant. If a second database made `List[T]` pass, these reasons against the variant would stay:
+
+- A `List` is a shared cell (§3.6), and no Template value type is one. A template would have to copy the list and each list in it.
+- The enum would become recursive, so each driver would have to refuse mixed lists such as `[1, "a"]` at run time.
+- An empty list does not carry its element type.
+- `t"rm {ids}"` in a Shell context has no single meaning. Today it is an error at the hole.
+- A package function already sends a list as one parameter, with no `Raw`.
+
+A vote must also look at the read side, because a variant is the type of a `Row` cell too (§4.4.13): a `timestamptz` cell can hold `infinity`, and no `Instant` has that value. (Panel vote: 6-0. See [Template hole values for databases](../decisions/template-hole-database-values.md), which replaces the earlier test in [TemplateValue Bytes rationale](../decisions/template-value-bytes.md).)
 
 **Cross-language precedent:**
 
