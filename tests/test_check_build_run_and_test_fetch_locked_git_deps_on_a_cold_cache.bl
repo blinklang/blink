@@ -1,0 +1,344 @@
+// A git dependency that blink.lock names and the cache does not hold is fetched at the locked
+// revision. Each repository is a local one and HOME is a scratch dir, so no run reads the
+// network or ~/.blink.
+
+import std.process.{ProcessResult}
+import std.testing.{cleanup}
+import compile_test_helpers
+// The blink binary under test may carry an older lib/pkg, so the tests of the lock writer call
+// this tree's.
+import pkg.gitdeps.{git_fetch, git_get_checkout_path, git_get_content_hash, sanitize_url}
+
+fn sh(cmd: Str) -> Str ! Process.Spawn {
+    let r = process.run("sh", ["-c", cmd]).unwrap()
+    if !r.success() { panic("`{cmd}`: {r.out}{r.err_out}") }
+    r.out.trim()
+}
+
+fn commit_repo(repo: Str) ! Process.Spawn {
+    let _ = sh("cd {repo} && git init -q && git add -A && git -c user.name=t -c user.email=t@t commit -q -m init")
+}
+
+// Runs the blink under test in `dir` with HOME in `root` and `path_prefix` first on PATH.
+fn blink_at(root: Str, dir: Str, path_prefix: Str, args: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", "B=$(pwd)/build/blink; cd {dir} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE HOME={root}/home PATH={path_prefix}$PATH timeout 300 $B {args}"]).unwrap()
+}
+
+fn blink(root: Str, args: Str) -> ProcessResult ! Process.Spawn {
+    blink_at(root, "{root}/app", "", args)
+}
+
+// app depends on acme/lib, which depends on acme/inner. blink.lock is current and the cache
+// is empty.
+fn project(tag: Str) -> Str ! Process.Spawn, FS.Write, Env.Read {
+    let root = "{compile_test_helpers.scratch_root()}/{tag}"
+    let _ = sh("rm -rf {root} && mkdir -p {root}/home {root}/inner/src {root}/lib/src {root}/app/src {root}/app/tests")
+    fs.write("{root}/inner/blink.toml", "[package]\nname = \"acme/inner\"\nversion = \"0.1.0\"\n").unwrap()
+    fs.write("{root}/inner/src/inner.bl", "pub fn word() -> Str \{ \"inner\" \}\n").unwrap()
+    commit_repo("{root}/inner")
+    fs.write("{root}/lib/blink.toml", "[package]\nname = \"acme/lib\"\nversion = \"0.1.0\"\n\n[dependencies]\n\"acme/inner\" = \{ git = \"file://{root}/inner\" \}\n").unwrap()
+    fs.write("{root}/lib/src/lib.bl", "import acme.inner\n\npub fn words() -> Str \{ \"lib+\{inner.word()\}\" \}\n").unwrap()
+    commit_repo("{root}/lib")
+    fs.write("{root}/app/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\"acme/lib\" = \{ git = \"file://{root}/lib\" \}\n").unwrap()
+    fs.write("{root}/app/src/main.bl", "import acme.lib\n\nfn main() \{\n    io.println(lib.words())\n\}\n").unwrap()
+    fs.write("{root}/app/tests/test_words.bl", "import acme.lib\n\ntest \"words\" \{\n    assert_eq(lib.words(), \"lib+inner\")\n\}\n").unwrap()
+    let r = blink(root, "update")
+    if !r.success() { panic("update: {r.out}{r.err_out}") }
+    // Equal or older mtimes on a fresh clone are not an edit of blink.toml.
+    let _ = sh("touch {root}/app/blink.lock && cp {root}/app/blink.toml {root}/toml.before && cp {root}/app/blink.lock {root}/lock.before && rm -rf {root}/home/.blink")
+    root
+}
+
+fn empty_cache(root: Str) ! Process.Spawn {
+    let _ = sh("rm -rf {root}/home/.blink/cache/git")
+}
+
+// Each dir below a cached repository: its checkouts, and what a fetch left behind.
+fn cached(root: Str) -> List[Str] ! Process.Spawn {
+    sh("find {root}/home/.blink/cache/git -mindepth 2 -maxdepth 2 2>/dev/null; true").split("\n").filter(fn(s: Str) -> Bool { s != "" })
+}
+
+fn unchanged(root: Str) ! Process.Spawn {
+    let _ = sh("cmp {root}/app/blink.toml {root}/toml.before && cmp {root}/app/blink.lock {root}/lock.before")
+}
+
+fn expect_ok(label: Str, r: ProcessResult) {
+    assert(r.success(), "{label}: {r.end}\n{r.out}\n{r.err_out}")
+}
+
+fn expect_failure(label: Str, r: ProcessResult, parts: List[Str]) {
+    assert(!r.success(), "{label} passed:\n{r.out}")
+    for part in parts {
+        assert(r.err_out.contains(part), "{label}: no `{part}` in:\n{r.err_out}")
+    }
+}
+
+test "check, build, run and test each fill a cold cache and change no project file" {
+    let root = project("cold")
+    cleanup(fn() { let _ = sh("rm -rf {root}") })
+    expect_ok("check", blink(root, "check src/main.bl"))
+    unchanged(root)
+    assert_eq(cached(root).len(), 2)
+    empty_cache(root)
+    expect_ok("build", blink(root, "build src/main.bl"))
+    unchanged(root)
+    empty_cache(root)
+    let ran = blink(root, "run src/main.bl")
+    expect_ok("run", ran)
+    assert_eq(ran.out.trim(), "lib+inner")
+    unchanged(root)
+    empty_cache(root)
+    expect_ok("test", blink(root, "test tests/test_words.bl"))
+    unchanged(root)
+}
+
+test "check from outside the project fetches what the lock beside the source names" {
+    let root = project("outside")
+    cleanup(fn() { let _ = sh("rm -rf {root}") })
+    expect_ok("check", blink_at(root, root, "", "check app/src/main.bl"))
+    assert_eq(cached(root).len(), 2)
+    unchanged(root)
+}
+
+test "a warm cache runs no git process" {
+    let root = project("warm")
+    cleanup(fn() { let _ = sh("rm -rf {root}") })
+    expect_ok("first check", blink(root, "check src/main.bl"))
+    let _ = sh("mkdir {root}/bin && printf '#!/bin/sh\\ntouch {root}/git-ran\\nexit 1\\n' > {root}/bin/git && chmod +x {root}/bin/git")
+    expect_ok("warm check", blink_at(root, "{root}/app", "{root}/bin:", "check src/main.bl"))
+    expect_ok("warm run", blink_at(root, "{root}/app", "{root}/bin:", "run src/main.bl"))
+    assert_eq(sh("ls {root}/git-ran 2>/dev/null; true"), "")
+}
+
+test "a locked revision the remote no longer has stops the check and names it" {
+    let root = project("gone")
+    cleanup(fn() { let _ = sh("rm -rf {root}") })
+    let locked = sh("git -C {root}/lib rev-parse HEAD")
+    let _ = sh("cd {root}/lib && git -c user.name=t -c user.email=t@t commit -q --amend -m rewritten && git reflog expire --expire=now --all && git gc -q --prune=now")
+    expect_failure("check", blink(root, "check src/main.bl"), [locked, "acme/lib", "file://{root}/lib"])
+    assert_eq(cached(root).filter(fn(p: Str) -> Bool { p.contains(locked) || p.contains("fetch.") }).len(), 0)
+    unchanged(root)
+}
+
+test "a tree whose hash is not the locked one is an error and does not stay in the cache" {
+    let root = project("badhash")
+    cleanup(fn() { let _ = sh("rm -rf {root}") })
+    let zeros = "0000000000000000000000000000000000000000000000000000000000000000"
+    let _ = sh("sed -i 's/^hash = \".*\"/hash = \"{zeros}\"/' {root}/app/blink.lock && cp {root}/app/blink.lock {root}/lock.before")
+    expect_failure("check", blink(root, "check src/main.bl"), ["hash mismatch", "acme/lib", zeros])
+    assert_eq(cached(root), [])
+    unchanged(root)
+}
+
+test "two processes that fill one cold cache both succeed" {
+    let root = project("race")
+    cleanup(fn() { let _ = sh("rm -rf {root}") })
+    let out = sh("B=$(pwd)/build/blink; cd {root}/app && export HOME={root}/home && unset BLINK_ROOT BLINK_COMPILER_ARCHIVE BLINK_PER_MODULE BLINK_SKIP_MODULES BLINK_ONLY_MODULE; pids=; for i in 1 2 3 4; do timeout 300 $B check src/main.bl > {root}/race.$i 2>&1 & pids=\"$pids $!\"; done; bad=0; for p in $pids; do wait $p || bad=1; done; [ $bad = 0 ] || cat {root}/race.*; echo $bad")
+    assert_eq(out, "0")
+    assert_eq(cached(root).len(), 2)
+    unchanged(root)
+}
+
+test "a checkout an interrupted fetch left partial is fetched again" {
+    let root = project("partial")
+    cleanup(fn() { let _ = sh("rm -rf {root}") })
+    expect_ok("first check", blink(root, "check src/main.bl"))
+    let locked = sh("git -C {root}/lib rev-parse HEAD")
+    let checkout = sh("ls -d {root}/home/.blink/cache/git/*/{locked}")
+    // A clone that stopped before its checkout.
+    let _ = sh("rm -rf {checkout} && git clone -q --no-checkout file://{root}/lib {checkout}")
+    expect_ok("check", blink(root, "check src/main.bl"))
+    let _ = sh("test -f {checkout}/src/lib.bl")
+    unchanged(root)
+}
+
+// A host with no sha256sum wrote empty hashes. No tree can match one, so it must not stop the build.
+test "a lock entry with no hash is fetched and reported as not verified" {
+    let root = project("nohash")
+    cleanup(fn() { let _ = sh("rm -rf {root}") })
+    let _ = sh("sed -i 's/^hash = \".*\"/hash = \"\"/' {root}/app/blink.lock && cp {root}/app/blink.lock {root}/lock.before")
+    let r = blink(root, "check src/main.bl")
+    expect_ok("check", r)
+    assert(r.err_out.contains("not verified"), r.err_out)
+    assert_eq(cached(root).len(), 2)
+    unchanged(root)
+}
+
+// What `blink update` records for url's HEAD when the cache is root's, or "" when the fetch
+// fails. It does not assert, so a caller can restore its environment first.
+fn locked_hash(root: Str, url: Str) -> Str ! State, Process.Spawn, IO, FS.Read, Env.Read, Env.Write {
+    let home = env.var("HOME") ?? ""
+    env.set_var("HOME", "{root}/home")
+    let rc = git_fetch(url, "HEAD")
+    env.set_var("HOME", home)
+    if rc == 0 { git_get_content_hash() } else { "" }
+}
+
+test "a checkout an interrupted update left partial is not locked" {
+    let root = project("interrupted-update")
+    cleanup(fn() { let _ = sh("rm -rf {root}") })
+    let url = "file://{root}/lib"
+    let whole = locked_hash(root, url)
+    assert(whole != "", "the first fetch failed")
+    let checkout = git_get_checkout_path()
+    let _ = sh("rm -rf {checkout} && git clone -q --no-checkout {url} {checkout}")
+    assert_eq(locked_hash(root, url), whole)
+}
+
+test "the hash of a tree with a space in a file name is the one a fetch verifies" {
+    let root = project("spaced")
+    cleanup(fn() { let _ = sh("rm -rf {root}") })
+    fs.write("{root}/lib/src/two words.bl", "// notes\n").unwrap()
+    commit_repo("{root}/lib")
+    expect_ok("update", blink(root, "update"))
+    let hash = locked_hash(root, "file://{root}/lib")
+    let old = sh("sed -n '/acme.lib/,$p' {root}/app/blink.lock | grep -m1 '^hash' | cut -d'\"' -f2")
+    let _ = sh("sed -i 's/{old}/{hash}/' {root}/app/blink.lock && touch {root}/app/blink.lock")
+    empty_cache(root)
+    expect_ok("check", blink(root, "check src/main.bl"))
+}
+
+test "a relative git path is read from the directory of the lock" {
+    let root = project("relative")
+    cleanup(fn() { let _ = sh("rm -rf {root}") })
+    fs.write("{root}/app/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\"acme/inner\" = \{ git = \"../inner\" \}\n").unwrap()
+    fs.write("{root}/app/src/main.bl", "import acme.inner\n\nfn main() \{\n    io.println(inner.word())\n\}\n").unwrap()
+    let _ = sh("rm {root}/app/blink.lock")
+    expect_ok("update", blink(root, "update"))
+    let _ = sh("touch {root}/app/blink.lock")
+    empty_cache(root)
+    expect_ok("check", blink_at(root, root, "", "check app/src/main.bl"))
+}
+
+// A repository that stands for the one a git hook runs in, with a change staged.
+fn user_repo(root: Str) -> Str ! Process.Spawn {
+    let repo = "{root}/user"
+    let _ = sh("mkdir -p {repo} && echo one > {repo}/f")
+    commit_repo(repo)
+    let _ = sh("cd {repo} && echo two > f && git add f")
+    repo
+}
+
+fn repo_state(repo: Str) -> Str ! Process.Spawn {
+    sh("cd {repo} && cat .git/HEAD && git for-each-ref && sha256sum .git/index .git/config && cat f")
+}
+
+// A git hook runs with GIT_DIR set to the user's own repository.
+test "a fetch leaves the repository that GIT_DIR names alone" {
+    let root = project("hook")
+    cleanup(fn() { let _ = sh("rm -rf {root}") })
+    let repo = user_repo(root)
+    let before = repo_state(repo)
+    let r = sh("B=$(pwd)/build/blink; cd {root}/app && HOME={root}/home GIT_DIR={repo}/.git GIT_WORK_TREE={repo} GIT_INDEX_FILE={repo}/.git/index timeout 300 $B check src/main.bl 2>&1; echo \"exit $?\"")
+    assert(r.ends_with("exit 0"), r)
+    assert_eq(repo_state(repo), before)
+}
+
+test "a package with a pending resolve does not fetch from a parent's lock" {
+    let root = project("nested")
+    cleanup(fn() { let _ = sh("rm -rf {root}") })
+    let _ = sh("mkdir -p {root}/app/tool/src")
+    fs.write("{root}/app/tool/blink.toml", "[package]\nname = \"tool\"\nversion = \"0.1.0\"\n").unwrap()
+    fs.write("{root}/app/tool/src/main.bl", "fn main() \{\n    io.println(\"tool\")\n\}\n").unwrap()
+    let _ = sh("rm -rf {root}/lib {root}/inner")
+    expect_ok("build", blink_at(root, "{root}/app/tool", "", "build src/main.bl"))
+}
+
+test "the resolver leaves the repository that GIT_DIR names alone" {
+    let root = project("hook-update")
+    cleanup(fn() { let _ = sh("rm -rf {root}") })
+    let repo = user_repo(root)
+    let before = repo_state(repo)
+    let url = "file://{root}/inner"
+    let clean = locked_hash(root, url)
+    env.set_var("GIT_DIR", "{repo}/.git")
+    env.set_var("GIT_WORK_TREE", repo)
+    env.set_var("GIT_INDEX_FILE", "{repo}/.git/index")
+    // The first call clones, the second fetches into the clone and checks out again.
+    let _ = sh("rm -rf {root}/home/.blink")
+    let cloned = locked_hash(root, url)
+    let _ = sh("rm -rf {git_get_checkout_path()}")
+    let fetched = locked_hash(root, url)
+    env.remove_var("GIT_DIR")
+    env.remove_var("GIT_WORK_TREE")
+    env.remove_var("GIT_INDEX_FILE")
+    assert(clean != "", "the clean fetch failed")
+    assert_eq(cloned, clean)
+    assert_eq(fetched, clean)
+    assert_eq(repo_state(repo), before)
+}
+
+// Holds the lock of the cache directory of url for two seconds, then makes `released`.
+fn hold_cache_lock(root: Str, url: Str) ! Process.Spawn {
+    let dir = "{root}/home/.blink/cache/git/{sanitize_url(url)}"
+    let _ = sh("mkdir -p {dir} && \{ flock -o {dir} sh -c 'touch {root}/held; sleep 2; touch {root}/released' >/dev/null 2>&1 & \}; while [ ! -f {root}/held ]; do sleep 0.05; done")
+}
+
+test "a fetch swaps a checkout in only under the lock of its cache directory" {
+    let root = project("locked-fetch")
+    cleanup(fn() { let _ = sh("rm -rf {root}") })
+    hold_cache_lock(root, "file://{root}/lib")
+    expect_ok("check", blink(root, "check src/main.bl"))
+    let _ = sh("test -f {root}/released")
+}
+
+test "the resolver swaps a checkout in only under the lock of its cache directory" {
+    let root = project("locked-update")
+    cleanup(fn() { let _ = sh("rm -rf {root}") })
+    let url = "file://{root}/lib"
+    hold_cache_lock(root, url)
+    assert(locked_hash(root, url) != "", "the fetch failed")
+    let _ = sh("test -f {root}/released")
+}
+
+test "the lock of a killed process does not block a fetch" {
+    let root = project("killed-holder")
+    cleanup(fn() { let _ = sh("rm -rf {root}") })
+    let dir = "{root}/home/.blink/cache/git/{sanitize_url("file://{root}/lib")}"
+    let _ = sh("mkdir -p {dir} && \{ flock -o {dir} sleep 30 >/dev/null 2>&1 & p=$!; sleep 0.3; kill -9 $p; \}")
+    expect_ok("check", blink(root, "check src/main.bl"))
+}
+
+// Users have this value in blink.lock: a tree whose file names need no quoting keeps it.
+let PLAIN_TREE_HASH = "27c2c74f2c3ac5c43fb63807e6c24f51f118750431c1800c3816b140a8b48cc4"
+
+test "the hash of a tree with plain file names does not change" {
+    let root = project("pinned")
+    cleanup(fn() { let _ = sh("rm -rf {root}") })
+    let _ = sh("rm -rf {root}/inner && mkdir -p {root}/inner/src && printf '[package]\\nname = \"acme/inner\"\\nversion = \"0.1.0\"\\n' > {root}/inner/blink.toml && echo 'pub fn word() -> Str \{ \"inner\" \}' > {root}/inner/src/inner.bl && echo '// b' > {root}/inner/src/z.bl")
+    commit_repo("{root}/inner")
+    assert_eq(locked_hash(root, "file://{root}/inner"), PLAIN_TREE_HASH)
+}
+
+test "a stage that a killed update left is removed by the next one" {
+    let root = project("killed-update-stage")
+    cleanup(fn() { let _ = sh("rm -rf {root}") })
+    let url = "file://{root}/lib"
+    assert(locked_hash(root, url) != "", "the first fetch failed")
+    let dir = "{root}/home/.blink/cache/git/{sanitize_url(url)}"
+    let _ = sh("rm -rf {git_get_checkout_path()} && mkdir -p {dir}/resolve.dead00/tree")
+    assert(locked_hash(root, url) != "", "the second fetch failed")
+    let _ = sh("test ! -e {dir}/resolve.dead00")
+}
+
+// A PATH with no flock tool sends the resolver to perl. Its `mv` kills a perl that waits on
+// the swap, then asks whether the lock is still held.
+test "without a flock tool the resolver's lock lasts as long as its swap" {
+    let root = project("no-flock-tool")
+    cleanup(fn() { let _ = sh("rm -rf {root}") })
+    let url = "file://{root}/lib"
+    let dir = "{root}/home/.blink/cache/git/{sanitize_url(url)}"
+    let _ = sh("mkdir -p {root}/bin && for t in sh perl git env rm cat ls mktemp find sort tr xargs sha256sum shasum cut mkdir; do p=$(command -v $t) && ln -s \"$p\" {root}/bin/$t; done; true")
+    let flock = sh("command -v flock")
+    let sed = sh("command -v sed")
+    let cat = sh("command -v cat")
+    let mv = sh("command -v mv")
+    fs.write("{root}/bin/mv", "#!/bin/sh\nabove=$({sed} -n 's/^PPid:[[:space:]]*//p' /proc/$PPID/status 2>/dev/null)\nif [ \"$({cat} /proc/$above/comm 2>/dev/null)\" = perl ]; then kill -9 \"$above\"; fi\nif {flock} -n {dir} true; then echo free; else echo held; fi >> {root}/lockstate\nexec {mv} \"$@\"\n")
+    let _ = sh("chmod +x {root}/bin/mv")
+    let path = env.var("PATH") ?? ""
+    env.set_var("PATH", "{root}/bin")
+    let hash = locked_hash(root, url)
+    env.set_var("PATH", path)
+    assert_eq(sh("cat {root}/lockstate").trim(), "held")
+    assert(hash != "", "the fetch failed")
+}

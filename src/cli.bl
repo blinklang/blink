@@ -61,6 +61,7 @@ import ir.{ir_track_sources, ir_sources_read}
 import build_compiler_archive.{build_compiler_archive, compiler_archive_env, compiler_archive_link_args, compiler_archive_of_unit, compiler_archive_skip_keys}
 import build_stdlib.{build_stdlib_archive, build_stdlib_archive_in, list_stdlib_module_keys, resolve_runtime_h, stdlib_rebuild_forced, std_kept_of}
 import build_fs
+import dep_fetch.{package_of_source, lock_above, fetch_locked_deps}
 import native_link.{linked_entries, native_flag_tokens, link_line, is_elf_target}
 import native_dep_toml.{NativeToml, native_toml_of, native_key_site, native_field_site}
 import build_objcache
@@ -532,6 +533,22 @@ fn deps_resolved() -> Bool ! Diag.Report, IO, FS.Read, FS.Write, Process.Spawn, 
         }
     }
     true
+}
+
+// Fetches what the locks of sources name and the cache lacks. Each caller resolves first, so
+// no lock read here is about to be replaced. False when a fetch failed.
+fn locked_deps_fetched(sources: List[Str]) -> Bool ! State, IO, FS.Read, FS.Write, FS.Delete, Process.Spawn, Env.Read, Rand {
+    let mut seen: List[Str] = []
+    let mut ok = true
+    for source in sources {
+        let package = package_of_source(source)
+        if package == "" { continue }
+        let lock = lock_above(package)
+        if lock == "" || seen.contains(lock) { continue }
+        seen.push(lock)
+        if !fetch_locked_deps(lock) { ok = false }
+    }
+    ok
 }
 
 // resolve_and_lock, with each name fault of a dependency reported through diag at its key.
@@ -5373,6 +5390,10 @@ fn cmd_build(p: ArgParser, a: Args) ! Lex.Tokenize, Parse, Parse.Build, Diag.Rep
         io.eprintln("error: `blink build --trace` takes no filters; set BLINK_TRACE=<filters> when the built program runs")
         env.exit(1)
     }
+    ensure_deps_resolved()
+    if !locked_deps_fetched([args_positional(a, 0)]) {
+        env.exit(1)
+    }
     if build_through_daemon(a, "build") {
         return
     }
@@ -5505,6 +5526,10 @@ fn cmd_run(p: ArgParser, a: Args) ! Lex.Tokenize, Parse, Parse.Build, Diag.Repor
     exit_if_run_has_no_entry(a)
     let trace_note = run_trace_env_note(a)
     if trace_note != "" { io.eprintln(trace_note) }
+    ensure_deps_resolved()
+    if !locked_deps_fetched([args_positional(a, 0)]) {
+        env.exit(1)
+    }
     if build_through_daemon(a, "run") {
         run_built(a, run_output_path(a))
         return
@@ -6292,6 +6317,9 @@ fn cmd_test(_p: ArgParser, a: Args) ! Lex.Tokenize, Parse, Parse.Build, Diag.Rep
     }
 
     ensure_deps_resolved()
+    if !locked_deps_fetched(test_files) {
+        env.exit(1)
+    }
     // A forced rebuild compiles the stdlib in process ahead of the program. It lands in
     // the cwd build/ so it never replaces the archive that concurrent builds link.
     if stdlib_rebuild_forced() && !resolve_archive_dir().ends_with("share/blink") {
@@ -6735,7 +6763,7 @@ fn cmd_check(p: ArgParser, a: Args) ! Lex.Tokenize, Parse, Parse.Build, Diag.Rep
     set_strict_struct_layout(strict_struct_layout_flag)
 
     trace_mode = args_get(a, "blink-trace")
-    if !deps_resolved() {
+    if !deps_resolved() || !locked_deps_fetched([source_path]) {
         check_failed_exit(source_path, json_output)
     }
     if json_output != 0 {
@@ -6762,7 +6790,7 @@ fn cmd_check(p: ArgParser, a: Args) ! Lex.Tokenize, Parse, Parse.Build, Diag.Rep
 // machine-applicable when it names the span it replaces; one without a span is help only.
 // Prints a line for each edit it applied, then each diagnostic it did not fix as `check` prints
 // it, and exits as `check` would on those alone.
-fn cmd_fix(p: ArgParser, a: Args) ! Lex.Tokenize, Parse, Parse.Build, Diag.Report, TypeCheck, IO, FS.Read, FS.Write, Env.Exit, Env.Read, Process.Spawn, Time {
+fn cmd_fix(p: ArgParser, a: Args) ! Lex.Tokenize, Parse, Parse.Build, Diag.Report, TypeCheck, IO, FS.Read, FS.Write, FS.Delete, Env.Exit, Env.Read, Process.Spawn, Time, Rand {
     let source_path = args_positional(a, 0)
     if source_path == "" {
         io.eprintln("error: no source file specified")
@@ -6773,7 +6801,7 @@ fn cmd_fix(p: ArgParser, a: Args) ! Lex.Tokenize, Parse, Parse.Build, Diag.Repor
         io.eprintln("error: file not found: {source_path}")
         env.exit(1)
     }
-    if !deps_resolved() {
+    if !deps_resolved() || !locked_deps_fetched([source_path]) {
         env.exit(1)
     }
     diag_set_abort_status_line(check_status_line(source_path, 0, 0, 1, 0, 0))

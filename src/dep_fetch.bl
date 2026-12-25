@@ -1,0 +1,193 @@
+// Fills the dependency cache with what a current blink.lock names (§8.9.6). The lock is the
+// only input: nothing here resolves a version or writes a project file.
+
+import std.path.{path_join}
+import pkg.gitdeps.{sanitize_url}
+import pkg.lockfile.{lockfile_load, lockfile_clear, lock_pkg_names, lock_pkg_sources, lock_pkg_hashes}
+import compiler.{manifest_above}
+import build_fs
+
+fn parent_of(path: Str) -> Str {
+    let mut end = path.byte_len()
+    while end > 0 && path.byte_at(end - 1) != 47 { end = end - 1 }
+    if end == 0 { return "" }
+    if end == 1 { return "/" }
+    path.byte_slice(0, end - 1)
+}
+
+// The resolved directory of the package that holds source_path, or "".
+pub fn package_of_source(source_path: Str) -> Str ! State, FS.Read {
+    let spelled = parent_of(source_path)
+    let manifest = manifest_above(if spelled == "" { "." } else { spelled })
+    if manifest == "" { return "" }
+    let package = parent_of(manifest)
+    build_fs.real_path(if package == "" { "." } else { package }) ?? ""
+}
+
+// The lock a compile in package reads: the nearest one at or above it. "" when there is none.
+pub fn lock_above(package: Str) -> Str ! FS.Read {
+    let mut dir = package
+    while dir != "" {
+        let lock = path_join(dir, "blink.lock")
+        if build_fs.path_exists(lock) { return lock }
+        if dir == "/" { break }
+        dir = parent_of(dir)
+    }
+    ""
+}
+
+// A checkout that a stopped fetch left behind has no files, or a git HEAD that is not yet at
+// the commit. A tree with no .git was put there whole.
+fn is_complete(checkout: Str, commit: Str) -> Bool ! FS.Read {
+    if !build_fs.path_is_dir(checkout) { return false }
+    if build_fs.path_exists(path_join(checkout, ".git")) {
+        return build_fs.read_or_empty(path_join(checkout, ".git/HEAD")).trim().starts_with(commit)
+    }
+    build_fs.list_or_empty(checkout).len() > 0
+}
+
+// A commit is hex, so a lock cannot pass git an option or name a path outside the cache.
+fn is_commit(text: Str) -> Bool {
+    if text.byte_len() < 7 || text.byte_len() > 64 { return false }
+    let mut i = 0
+    while i < text.byte_len() {
+        let c = text.byte_at(i)
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false }
+        i = i + 1
+    }
+    true
+}
+
+// The hashes of a tree, one for each file order a lock may have been written in: byte order,
+// and the collation of the locale that wrote it.
+fn tree_hashes(dir: Str) -> List[Str] ! Process.Spawn {
+    let script = "h() \{ if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi; \}; for l in '' C en_US.UTF-8; do if [ -n \"$l\" ]; then s=\"env LC_ALL=$l sort\"; else s=sort; fi; find \"$1\" -name '*.bl' -type f | $s | tr '\\n' '\\0' | xargs -0 cat | h | cut -c1-64; done"
+    match process.run("sh", ["-c", script, "sh", dir]) {
+        Ok(r) => r.out.trim().split("\n").filter(fn(h: Str) -> Bool { h.byte_len() == 64 })
+        Err(_) => []
+    }
+}
+
+// git's messages when it failed, or None when it exited 0. The variables that point git at a
+// repository are unset: a hook sets them to the user's own.
+fn git_failure(args: List[Str]) -> Option[Str] ! Process.Spawn {
+    let mut argv: List[Str] = []
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR"] {
+        argv.push("-u")
+        argv.push(name)
+    }
+    argv.push("git")
+    for arg in args { argv.push(arg) }
+    match process.run("env", argv) {
+        Ok(r) => if r.success() { None } else { Some(r.err_out.trim()) }
+        Err(e) => Some("{e}")
+    }
+}
+
+// Clones url into tree and checks commit out. A relative path in url starts at base.
+// None on success, else git's messages.
+fn checkout_into(base: Str, url: Str, commit: Str, tree: Str) -> Option[Str] ! Process.Spawn {
+    let clone = git_failure(["-C", base, "clone", "--quiet", "--no-checkout", "--", url, tree])
+    if clone.is_some() { return clone }
+    let checkout = ["-C", tree, "checkout", "--quiet", "--detach", commit]
+    if git_failure(checkout).is_none() { return None }
+    // A commit that no branch or tag reaches is not part of a clone.
+    let by_name = git_failure(["-C", tree, "fetch", "--quiet", "origin", commit])
+    if by_name.is_some() { return by_name }
+    git_failure(checkout)
+}
+
+// Puts the tree of url at commit into dep_dir, or leaves dep_dir without it.
+fn fetch_checkout(base: Str, name: Str, url: Str, commit: Str, hash: Str, dep_dir: Str) -> Bool ! State, IO, FS.Read, FS.Write, FS.Delete, Process.Spawn, Rand {
+    if !build_fs.mkdir_p(dep_dir) {
+        io.eprintln("error: cannot make the directory {dep_dir}")
+        return false
+    }
+    build_fs.reap_dead(dep_dir, ["fetch"])
+    let stage = build_fs.private_dir(dep_dir, "fetch")
+    if stage == "" {
+        io.eprintln("error: cannot make a directory in {dep_dir}")
+        return false
+    }
+    io.eprintln("fetching `{name}` at {commit}...")
+    let ok = fill_from_stage(base, name, url, commit, hash, build_fs.real_path(stage) ?? stage, path_join(dep_dir, commit))
+    let _ = build_fs.remove_tree(stage)
+    ok
+}
+
+fn fill_from_stage(base: Str, name: Str, url: Str, commit: Str, hash: Str, stage: Str, final_dir: Str) -> Bool ! State, IO, FS.Read, FS.Write, FS.Delete, Process.Spawn {
+    let tree = path_join(stage, "tree")
+    match checkout_into(base, url, commit, tree) {
+        Some(why) => {
+            io.eprintln("error: cannot fetch `{name}`: no revision {commit} from {url}\n{why}")
+            io.eprintln("  help: blink.lock names this revision; run `blink update` to lock one that exists")
+            return false
+        }
+        None => {}
+    }
+    let hashes = tree_hashes(tree)
+    let locked = if hash.starts_with("sha256:") { hash.byte_slice(7, hash.byte_len()) } else { hash }
+    if locked == "" {
+        io.eprintln("warning: blink.lock has no hash for `{name}`, so the fetched tree is not verified")
+    } else if !hashes.contains(locked) {
+        io.eprintln("error: hash mismatch for `{name}`: blink.lock has `{locked}`, but {url} at {commit} hashes to `{hashes.get(0) ?? ""}`")
+        return false
+    }
+    swap_in(name, commit, stage, final_dir)
+}
+
+// Puts the staged tree at final_dir unless a whole checkout is there. The test and the swap are
+// made under the lock of the dependency's directory, which `blink update` takes too.
+fn swap_in(name: Str, commit: Str, stage: Str, final_dir: Str) -> Bool ! IO, FS.Read, FS.Write {
+    let lock = build_fs.lock_dir(parent_of(final_dir))
+    if lock < 0 {
+        io.eprintln("error: cannot lock {parent_of(final_dir)}")
+        return false
+    }
+    let mut placed = is_complete(final_dir, commit)
+    if !placed {
+        if build_fs.path_exists(final_dir) {
+            let _ = build_fs.rename(final_dir, path_join(stage, "old"))
+        }
+        placed = build_fs.rename(path_join(stage, "tree"), final_dir)
+    }
+    build_fs.unlock_dir(lock)
+    if !placed { io.eprintln("error: cannot move the fetched `{name}` to {final_dir}") }
+    placed
+}
+
+// Fetches each git package of the lock at lockfile that the cache does not hold whole. False
+// when one could not be fetched, with each fault on stderr. A lock that does not read is left
+// for the compile to report.
+pub fn fetch_locked_deps(lockfile: Str) -> Bool ! State, IO, FS.Read, FS.Write, FS.Delete, Process.Spawn, Env.Read, Rand {
+    let home = env.var("HOME") ?? ""
+    if home == "" || fs.read(lockfile).is_err() { return true }
+    if lockfile_load(lockfile) != 0 {
+        lockfile_clear()
+        return true
+    }
+    let names = lock_pkg_names
+    let sources = lock_pkg_sources
+    let hashes = lock_pkg_hashes
+    lockfile_clear()
+    let cache = path_join(home, ".blink/cache/git")
+    let mut ok = true
+    for i in 0..sources.len() {
+        let source = sources.get(i) ?? ""
+        if !source.starts_with("git:") { continue }
+        let parts = source.byte_slice(4, source.byte_len()).split("#")
+        if parts.len() < 2 { continue }
+        let commit = parts.get(parts.len() - 1) ?? ""
+        let url = source.byte_slice(4, source.byte_len() - commit.byte_len() - 1)
+        let name = names.get(i) ?? ""
+        if !is_commit(commit) {
+            io.eprintln("error: blink.lock names `{commit}` as the revision of `{name}`, which is not a commit hash")
+            ok = false
+            continue
+        }
+        let dep_dir = path_join(cache, sanitize_url(url))
+        if is_complete(path_join(dep_dir, commit), commit) { continue }
+        if !fetch_checkout(parent_of(lockfile), name, url, commit, hashes.get(i) ?? "", dep_dir) { ok = false }
+    }
+    ok
+}
