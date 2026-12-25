@@ -1,0 +1,128 @@
+// An effect operation written `! _` runs what its arguments carry (sections/04_effects.md
+// 4.12). A call is charged that row on top of the effect that holds the op, so no local
+// variable, struct slot, method value or generic wrapper hides the row. A `_` with no
+// source is E0551; any other row on an operation is a parse error; a handler clause for such
+// an operation writes the same `! _`.
+
+import compile_test_helpers
+
+fn base_src() -> Str {
+    #"type Job[! _] {
+    run: fn() -> () ! _
+}
+effect Queue {
+    effect Run {
+        fn start(job: Job[! _]) ! _
+        fn call(f: fn() -> () ! _) ! _
+        fn twice(f: fn() -> () ! _) ! _ {
+            f()
+            f()
+        }
+    }
+}
+fn noisy() ! IO.Print { io.println("n") }
+fn quiet() { }
+"#
+}
+
+fn with_base(body: Str) -> Str {
+    "{base_src()}{body}"
+}
+
+fn count(text: Str, part: Str) -> Int {
+    text.split(part).len() - 1
+}
+
+fn e0500(body: Str, tag: Str) -> Int ! FS.Write, Process.Spawn, FS.Delete, Env.Read, FS.Read {
+    let out = compile_test_helpers.compile_and_capture(with_base(body), tag)
+    count(out, "\"code\":\"E0500\"")
+}
+
+test "a noisy callback passed to a wild op is charged to a caller that declares only the effect" {
+    assert_eq(e0500(#"fn hourly() ! Queue { queue.call(noisy) }
+fn main() { }
+"#, "wild_op_direct"), 1)
+    assert_eq(e0500(#"fn hourly() ! Queue { queue.call(fn() { io.println("a") }) }
+fn main() { }
+"#, "wild_op_lambda"), 1)
+    assert_eq(e0500(#"fn hourly() ! Queue { queue.twice(noisy) }
+fn main() { }
+"#, "wild_op_default_body"), 1)
+}
+
+test "a caller that declares the callback row is accepted" {
+    let out = compile_test_helpers.compile_and_capture(with_base(#"fn nightly() ! Queue, IO.Print { queue.call(noisy) }
+fn quiet_run() ! Queue { queue.call(quiet) }
+fn main() { }
+"#), "wild_op_ok")
+    assert_eq(count(out, "\"severity\":\"error\""), 0)
+}
+
+test "no local, struct slot, method value or wrapper hides the row" {
+    assert_eq(e0500(#"fn a() ! Queue {
+    let f = noisy
+    let g = f
+    queue.call(g)
+}
+fn main() { }
+"#, "wild_op_local"), 1)
+    assert_eq(e0500(#"fn a() ! Queue {
+    let j = Job { run: noisy }
+    queue.start(j)
+}
+fn main() { }
+"#, "wild_op_slot"), 1)
+    assert_eq(e0500(#"fn a() ! Queue {
+    let g = if true { noisy } else { quiet }
+    queue.call(g)
+}
+fn main() { }
+"#, "wild_op_if"), 1)
+    assert_eq(e0500(#"fn wrap[T](x: T, f: fn() -> () ! _) ! Queue, _ { queue.call(f) }
+fn a() ! Queue { wrap(1, noisy) }
+fn main() { }
+"#, "wild_op_generic"), 1)
+    assert_eq(e0500(#"fn pass(f: fn() -> () ! _) ! Queue, _ { queue.call(f) }
+fn a() ! Queue { pass(noisy) }
+fn main() { }
+"#, "wild_op_forward"), 1)
+}
+
+test "a wild op row with no source is E0551" {
+    let out = compile_test_helpers.compile_and_capture(#"effect E { effect S { fn bad(n: Int) ! _ } }
+fn main() { }
+"#, "wild_op_unsourced")
+    compile_test_helpers.expect_error(out, "E0551", "bad has no source for _")
+    compile_test_helpers.expect_contains(out, "`_` in the row of `bad` has no source", "the message names the op")
+}
+
+test "a row other than _ on an operation is rejected" {
+    let out = compile_test_helpers.compile_and_capture(#"effect E { effect S { fn bad(f: fn() -> () ! _) ! IO.Print } }
+fn main() { }
+"#, "wild_op_named_row")
+    compile_test_helpers.expect_contains(out, "an effect operation has no row of its own", "the message")
+}
+
+test "a handler clause for a wild op must write the same row" {
+    let missing = compile_test_helpers.compile_and_capture(with_base(#"fn main() ! IO.Print {
+    with handler Queue {
+        fn call(f: fn() -> ()) { f() }
+        fn start(job: Job[! _]) ! _ { (job.run)() }
+    } {
+        queue.call(noisy)
+    }
+}
+"#), "wild_op_clause_missing")
+    compile_test_helpers.expect_error(missing, "E0548", "the clause lacks the row")
+    compile_test_helpers.expect_contains(missing, "lacks the row `! _`", "the message")
+    let ok = compile_test_helpers.compile_and_capture(with_base(#"fn main() ! IO.Print {
+    with handler Queue {
+        fn call(f: fn() -> () ! _) ! _ { f() }
+        fn start(job: Job[! _]) ! _ { (job.run)() }
+    } {
+        queue.call(noisy)
+    }
+}
+"#), "wild_op_clause_ok")
+    assert_eq(count(ok, "\"severity\":\"error\""), 0)
+}

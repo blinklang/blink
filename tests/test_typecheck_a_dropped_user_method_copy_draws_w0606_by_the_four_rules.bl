@@ -1,0 +1,116 @@
+// A statement that drops the result of a user method draws W0606 when the method takes `self`
+// and no `mut` param, has an empty row at this call, and returns the receiver's own type
+// (sections/03_types.md 3.2.2, "Discarded copies"). A row slot on the result does not count.
+
+import compile_test_helpers
+
+fn base_src() -> Str {
+    #"type Box { n: Int }
+type Srv[! _] { n: Int }
+trait Chain {
+    fn bump(self) -> Self
+    fn bump_mut(mut self) -> Self
+    fn fill(self, mut out: List[Int]) -> Self
+    fn with_cb(self, f: fn() -> () ! _) -> Self ! _
+    fn size(self) -> Int
+    fn show(self) -> Self ! IO.Print
+}
+impl Chain for Box {
+    fn bump(self) -> Self { Box { n: self.n + 1 } }
+    fn bump_mut(mut self) -> Self {
+        self
+    }
+    fn fill(self, mut out: List[Int]) -> Self {
+        out.push(self.n)
+        self
+    }
+    fn with_cb(self, f: fn() -> () ! _) -> Self ! _ {
+        f()
+        self
+    }
+    fn size(self) -> Int { self.n }
+    fn show(self) -> Self ! IO.Print {
+        io.println("{self.n}")
+        self
+    }
+}
+trait SrvOps {
+    fn get(self, path: Str) -> Srv[! _]
+}
+impl SrvOps for Srv {
+    fn get(self, path: Str) -> Srv[! _] {
+        io.println(path)
+        self
+    }
+}
+fn noisy() ! IO.Print { io.println("x") }
+fn quiet() { }
+"#
+}
+
+fn warns(body: Str, tag: Str) -> Int ! FS.Write, Process.Spawn, FS.Delete, Env.Read, FS.Read {
+    let out = compile_test_helpers.compile_and_capture(base_src().concat(body), tag)
+    out.split("\"code\":\"W0606\"").len() - 1
+}
+
+test "a dropped self method that returns the receiver's type warns" {
+    assert_eq(warns(#"fn main() {
+    let b = Box { n: 1 }
+    b.bump()
+}
+"#, "w0606_user_plain"), 1)
+}
+
+test "mut self, a mut param, a result of another type and a printing row do not warn" {
+    assert_eq(warns(#"fn main() ! IO.Print {
+    let mut m = Box { n: 1 }
+    let mut out: List[Int] = []
+    m.bump_mut()
+    m.fill(out)
+    m.size()
+    m.show()
+}
+"#, "w0606_user_quiet"), 0)
+}
+
+test "the row at this call decides, not the row of the declaration" {
+    assert_eq(warns(#"fn main() ! IO.Print {
+    let b = Box { n: 1 }
+    b.with_cb(quiet)
+    b.with_cb(noisy)
+}
+"#, "w0606_user_call_row"), 1)
+}
+
+test "a row slot on the result does not stop the warning" {
+    assert_eq(warns(#"fn main() ! IO.Print {
+    let s = Srv { n: 1 }
+    s.get("/a")
+}
+"#, "w0606_user_slot"), 1)
+}
+
+test "a generic receiver and a branch tail warn, and let _ and a used result do not" {
+    assert_eq(warns(#"fn go[T: Chain](t: T) { t.bump() }
+fn main() {
+    let b = Box { n: 1 }
+    if true { b.bump() } else { b.bump() }
+    let _ = b.bump()
+    let c = b.bump()
+    let mut d = b
+    d = d.bump()
+    go(c)
+    go(d)
+}
+"#, "w0606_user_generic_branch"), 3)
+}
+
+test "the message names the method and the type and gives two help lines" {
+    let out = compile_test_helpers.compile_and_capture(base_src().concat(#"fn main() {
+    let b = Box { n: 1 }
+    b.bump()
+}
+"#), "w0606_user_message")
+    compile_test_helpers.expect_contains(out, "`.bump` gives a new `Box`, and this statement drops it", "the message")
+    compile_test_helpers.expect_contains(out, "or assign it: `b = b.bump()`, with `let mut b`", "the second help")
+}

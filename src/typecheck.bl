@@ -17086,9 +17086,31 @@ fn tc_clause_header_fault(h: ClauseHeader, m: Int) -> ClauseFault ! TypeCheck.Re
         j = j + 1
     }
     let got = tc_closure_declared_ret(m)
-    if tc_tid_is_no_info(got) != 0 || tc_tid_is_no_info(sig.ret) != 0 || tc_tid_same_type(got, sig.ret) { return no_clause_fault() }
-    let at = if node_type_ann(m) != -1 { node_type_ann(m) } else { m }
-    clause_fault_at(at, "handler clause `{op}` returns `{type_to_str(got)}`, but `{call}` returns `{type_to_str(sig.ret)}`")
+    if tc_tid_is_no_info(got) == 0 && tc_tid_is_no_info(sig.ret) == 0 && !tc_tid_same_type(got, sig.ret) {
+        let at = if node_type_ann(m) != -1 { node_type_ann(m) } else { m }
+        return clause_fault_at(at, "handler clause `{op}` returns `{type_to_str(got)}`, but `{call}` returns `{type_to_str(sig.ret)}`")
+    }
+    // The row of an operation is `! _` or none (§4.12), and its clause writes the same.
+    let want_wild = tc_sig_row_has_wild(sig)
+    let got_wild = tc_er_fn_row(m).contains("_")
+    if want_wild && !got_wild { return clause_fault_at(m, "handler clause `{op}` lacks the row `! _` that `{call}` has") }
+    if got_wild && !want_wild { return clause_fault_at(m, "handler clause `{op}` writes the row `! _`, but `{call}` has no row") }
+    no_clause_fault()
+}
+
+fn tc_sig_row_has_wild(sig: FnSigEntry) -> Bool {
+    let mut i = 0
+    while i < sig.effects_count {
+        if fnsig_effect_names.get(sig.effects_start + i).unwrap() == "_" { return true }
+        i = i + 1
+    }
+    false
+}
+
+// A clause of an operation written `! _` runs the callbacks its caller passes, and the caller
+// already pays their row (§4.12), so the clause body holds `_`.
+fn tc_clause_held(clause: Int) -> List[Str] {
+    if tc_er_fn_row(clause).contains("_") { ["_"] } else { [] }
 }
 
 // One E0548 for the first part of the clause `m` that differs from `h`.
@@ -39516,6 +39538,9 @@ type MethodCallFacts {
     // than the tail of a block that gives its value, the tail of a fn with no result type,
     // and the value of `let _` with no type. Marked before the statement is checked.
     dropped: Map[Int, Int]
+    // A method call that drops its result and may be a user method returning its receiver's type. The
+    // effect-row pass decides it, as only that pass knows the row the call runs under.
+    discarded: Map[Int, Int]
     // The helper calls given a fix, by the call's node. Only the effect-row pass knows the row
     // the call runs under, and it drops the fix where that row lacks an effect of the helper.
     helper_fixes: Map[Int, HelperFix]
@@ -39551,7 +39576,7 @@ type HelperFix {
 let mut tc_method_calls: MethodCallFacts = new_method_call_facts()
 
 fn new_method_call_facts() -> MethodCallFacts {
-    MethodCallFacts { unresolved: [], hard: Map(), receiver_failed: Map(), seeded_expected: Map(), expected_place: Map(), seed_place_site: -1, seed_place_kind: PlaceKind.Other, dropped: Map(), helper_fixes: Map(), type_qualified: Map(), type_qualified_module: Map(), let_value_first_walk: false, unannotated_let_values: Map(), fixed_by: Map(), sealed_heads: Map() }
+    MethodCallFacts { unresolved: [], hard: Map(), receiver_failed: Map(), seeded_expected: Map(), expected_place: Map(), seed_place_site: -1, seed_place_kind: PlaceKind.Other, dropped: Map(), discarded: Map(), helper_fixes: Map(), type_qualified: Map(), type_qualified_module: Map(), let_value_first_walk: false, unannotated_let_values: Map(), fixed_by: Map(), sealed_heads: Map() }
 }
 
 // Mark a method call the inference pass could not type and did not report on: the name
@@ -60021,7 +60046,10 @@ fn tc_check_discarded_copy(val: Int) ! Diag.Report {
     let recv_t = resolve_alias_tid(recv)
     let k = type_kind(recv_t)
     let method = node_method(val)
-    if !tc_collection_ops_row(k, method) { return }
+    if !tc_collection_ops_row(k, method) {
+        if tc_tid_without_row(tc_resolve(tc_lookup_node_tid(val))) == tc_tid_without_row(recv_t) { tc_method_calls.discarded.insert(val, 1) }
+        return
+    }
     if tc_is_mutating_collection_method(k, method) { return }
     if resolve_alias_tid(tc_resolve(tc_lookup_node_tid(val))) != recv_t { return }
     let what = if k == TyKind.Set { "set" } else if k == TyKind.Map { "map" } else { "list" }
@@ -67769,11 +67797,54 @@ fn tc_report_call_row_unknown() ! Diag.Report {
         "this is a compiler defect, not a program error")
 }
 
+// W0606 for a user method (sections/03_types.md 3.2.2): `self` is not `mut`, no param is `mut`,
+// the row is empty at this call and the result has the receiver's type, so a statement that
+// drops it changes nothing the program sees.
+fn tc_er_warn_discarded_copy(program: Int, node: Int, f: ReachedCall, owner: ErOwner) ! TypeCheck.Resolve, Diag.Report {
+    tc_method_calls.discarded.insert(node, 2)
+    if f.kind != CallReach.Fn && f.kind != CallReach.TraitImpl && f.kind != CallReach.TraitBound { return }
+    let decl = f.decl
+    if decl < 0 || node_kind(decl) != NodeKind.FnDef || !tc_fn_decl_takes_self(decl) || tc_decl_has_mut_self(decl) { return }
+    let params = node_params(decl)
+    let mut i = 0
+    while i < sublist_length(params) {
+        if node_is_mut(sublist_get(params, i)) != 0 { return }
+        i = i + 1
+    }
+    for req in tc_call_row(node, f) {
+        if req != "_" { return }
+        if tc_er_call_wild_row(program, node, decl, owner, Map()).len() > 0 { return }
+    }
+    if f.kind == CallReach.Fn {
+        for req in tc_er_fn_row(decl) {
+            if req != "_" { return }
+            if tc_er_call_wild_row(program, node, decl, owner, Map()).len() > 0 { return }
+        }
+    }
+    let obj = node_obj(node)
+    let shown = tc_type_str(tc_tid_without_row(tc_resolve(tc_lookup_node_tid(node))))
+    let call = unparse_expr(node)
+    let mut help = "use the result: `let changed = {call}`"
+    let mut label = "the receiver does not change"
+    if node_kind(obj) == NodeKind.Ident {
+        let name = node_name(obj)
+        label = "`{name}` does not change"
+        help = "chain the call, or bind it: `let changed = {call}`"
+        diag_warn_label_at_notes("DiscardedCollectionCopy", DISCARDED_COLLECTION_COPY,
+            "`.{node_method(node)}` gives a new `{shown}`, and this statement drops it", node, label, help, [])
+        diag_add_help_line(diag_entries.len() - 1, "or assign it: `{name} = {call}`, with `let mut {name}`")
+        return
+    }
+    diag_warn_label_at_notes("DiscardedCollectionCopy", DISCARDED_COLLECTION_COPY,
+        "`.{node_method(node)}` gives a new `{shown}`, and this statement drops it", node, label, help, [])
+}
+
 fn tc_er_check_call(program: Int, node: Int, held: List[Str], mut owner: ErOwner) ! TypeCheck.Resolve, Diag.Report {
     tc_er_charge_call(program, node, held, owner, tc_call_facts(node))
 }
 
 fn tc_er_charge_call(program: Int, node: Int, held: List[Str], mut owner: ErOwner, f: ReachedCall) ! TypeCheck.Resolve, Diag.Report {
+    if !owner.collect && (tc_method_calls.discarded.get(node) ?? 0) == 1 { tc_er_warn_discarded_copy(program, node, f, owner) }
     match f.kind {
         CallReach.DefaultOp => {
             // `default` is the handler in force at the install, so its op is performed outside
@@ -67795,6 +67866,8 @@ fn tc_er_charge_call(program: Int, node: Int, held: List[Str], mut owner: ErOwne
         CallReach.UserOp => {
             let ed = tc_call_user_effect(node)
             tc_er_require(program, node, held, owner, "{node_name(ed)}.{node_name(f.decl)}", tc_er_op_effect(ed, f.decl))
+            // An op written `! _` also runs what its arguments carry (§4.12), whichever handler answers.
+            if f.decl >= 0 { tc_er_require_sig_row(program, node, held, owner, f.decl, -1) }
         }
         CallReach.TraitImpl => {
             if tc_er_charge_stmt_op(program, node, held, owner, f) { return }
@@ -69004,7 +69077,9 @@ fn tc_er_walk(program: Int, node: Int, held: List[Str], mut owner: ErOwner, mut 
         if ms != -1 {
             let mut i = 0
             while i < sublist_length(ms) {
-                tc_er_walk(program, node_body(sublist_get(ms, i)), row, owner, kids)
+                let mut clause_row = row
+                for e in tc_clause_held(sublist_get(ms, i)) { clause_row.push(e) }
+                tc_er_walk(program, node_body(sublist_get(ms, i)), clause_row, owner, kids)
                 i = i + 1
             }
         }
@@ -69940,9 +70015,10 @@ fn tc_check_effect_rows(program: Int, msg_ran: Set[Int], hook: Int) ! TypeCheck.
     tc_su_check(program, assigns)
     // A derived body runs at the call site, and that call needs only the effect that declares
     // the operation, so the body holds that effect and nothing more.
+    for op in effect_ops(program) { tc_er_check_wild_source(op) }
     for op in effect_derived_ops(program) {
         match tc_ue.op_root.get(op) {
-            Some(ed) => tc_er_walk(program, node_body(op), [tc_er_op_effect(ed, op)], ErOwner { sources: false, name: "{tc_er_op_effect(ed, op)}.{node_name(op)}", decl: -1, default_body: false, msg_ran: msg_ran, assigns: assigns, root: false, hook: hook, collect: false, missed: [], misses: [] }, kids)
+            Some(ed) => tc_er_walk(program, node_body(op), tc_er_row_with(tc_clause_held(op), tc_er_op_effect(ed, op)), ErOwner { sources: false, name: "{tc_er_op_effect(ed, op)}.{node_name(op)}", decl: -1, default_body: false, msg_ran: msg_ran, assigns: assigns, root: false, hook: hook, collect: false, missed: [], misses: [] }, kids)
             None => {}
         }
     }
@@ -70487,7 +70563,7 @@ fn tc_fr_atom_row(program: Int, node: Int) -> List[Str] ! TypeCheck.Resolve, Dia
         let ms = node_methods(node)
         let mut i = 0
         while ms != -1 && i < sublist_length(ms) {
-            tc_er_walk(program, node_body(sublist_get(ms, i)), [], owner, kids)
+            tc_er_walk(program, node_body(sublist_get(ms, i)), tc_clause_held(sublist_get(ms, i)), owner, kids)
             i = i + 1
         }
         // An omitted primitive op forwards to the handler in force at the install (§4.7.1).
