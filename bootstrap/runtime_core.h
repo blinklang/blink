@@ -185,6 +185,7 @@ typedef struct {
     void* state;                    /* points at the per-type bh/cl state struct */
     void (*run)(void* state, int ok); /* per-type thunk → <Type>_exit / <Type>_close */
     int* done;                      /* set to 1 once run, by whichever path runs first */
+    int restore;                    /* restores thread state, so an uncaught panic runs it too */
 } __blink_panic_cleanup_entry;
 
 #ifdef BLINK_USE_EXTERN_RUNTIME_STORAGE
@@ -199,6 +200,7 @@ typedef struct {
     __thread int __blink_cleanup_inert = 0;
     __thread int __blink_unwinding = 0;
     __thread jmp_buf __blink_cleanup_thunk_jmp;
+    __thread size_t __blink_cleanup_thunk_mark = 0;
     __thread char __blink_cleanup_warnings[BLINK_CLEANUP_WARN_MAX][BLINK_CLEANUP_WARN_MSG_SIZE];
     __thread int __blink_cleanup_warning_count = 0;
     __thread char __blink_other_panics[BLINK_OTHER_PANIC_MAX][BLINK_OTHER_PANIC_MSG_SIZE];
@@ -221,6 +223,7 @@ typedef struct {
     extern __thread int __blink_cleanup_inert;
     extern __thread int __blink_unwinding;
     extern __thread jmp_buf __blink_cleanup_thunk_jmp;
+    extern __thread size_t __blink_cleanup_thunk_mark;
     extern __thread char __blink_cleanup_warnings[BLINK_CLEANUP_WARN_MAX][BLINK_CLEANUP_WARN_MSG_SIZE];
     extern __thread int __blink_cleanup_warning_count;
     extern __thread char __blink_other_panics[BLINK_OTHER_PANIC_MAX][BLINK_OTHER_PANIC_MSG_SIZE];
@@ -247,6 +250,7 @@ static __thread int __blink_cleanup_inert = 0;
    unwind from a normal one. */
 static __thread int __blink_unwinding = 0;
 static __thread jmp_buf __blink_cleanup_thunk_jmp;
+static __thread size_t __blink_cleanup_thunk_mark = 0;
 static __thread char __blink_cleanup_warnings[BLINK_CLEANUP_WARN_MAX][BLINK_CLEANUP_WARN_MSG_SIZE];
 static __thread int __blink_cleanup_warning_count = 0;
 static __thread char __blink_other_panics[BLINK_OTHER_PANIC_MAX][BLINK_OTHER_PANIC_MSG_SIZE];
@@ -311,18 +315,42 @@ BLINK_RT_FN void __blink_panic_frame_leave(__blink_panic_frame* f) {
 }
 #endif
 
-/* Push a cleanup entry. Only called from emitted with/Closeable setup when
- * __blink_panic_armed is nonzero. Silently drops past the cap (the cap is far
- * beyond any real test's nesting; overflow would only under-clean on a
- * pathological body and never corrupts memory). */
+/* Push a cleanup entry for an exit()/close() (`push`), or for the restore of a handler,
+ * arena or panic hook (`push_restore`). Emitted `with` setup calls these every time; an
+ * entry is kept only where an unwind can leave the frame by longjmp: under an armed frame,
+ * or on a thread that runs tests. Past the cap an entry is dropped with no report: its
+ * exit does not run on an unwind, and a restore stays undone unless an entry below the cap
+ * covers the same state. */
+BLINK_RT_FN void __blink_cleanup_push_entry(void* state, void (*run)(void*, int), int* done, int restore);
 BLINK_RT_FN void __blink_cleanup_push(void* state, void (*run)(void*, int), int* done);
+BLINK_RT_FN void __blink_cleanup_push_restore(void* state, void (*run)(void*, int));
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN void __blink_cleanup_push(void* state, void (*run)(void*, int), int* done) {
+BLINK_RT_FN void __blink_cleanup_push_entry(void* state, void (*run)(void*, int), int* done, int restore) {
+    if (!__blink_panic_armed && __blink_panic_test_hook == NULL) { return; }
     if (__blink_panic_cleanup_top >= BLINK_PANIC_CLEANUP_MAX) { return; }
     __blink_panic_cleanup_stack[__blink_panic_cleanup_top].state = state;
     __blink_panic_cleanup_stack[__blink_panic_cleanup_top].run = run;
     __blink_panic_cleanup_stack[__blink_panic_cleanup_top].done = done;
+    __blink_panic_cleanup_stack[__blink_panic_cleanup_top].restore = restore;
     __blink_panic_cleanup_top++;
+}
+BLINK_RT_FN void __blink_cleanup_push(void* state, void (*run)(void*, int), int* done) {
+    __blink_cleanup_push_entry(state, run, done, 0);
+}
+BLINK_RT_FN void __blink_cleanup_push_restore(void* state, void (*run)(void*, int)) {
+    __blink_cleanup_push_entry(state, run, NULL, 1);
+}
+#endif
+
+/* The drain of a panic that no frame catches: it bypasses exit() and close() (spec 4.7.2),
+ * but the handlers, arena and hook of the abandoned frames must not reach the next test. */
+BLINK_RT_FN void __blink_cleanup_restore_to(size_t mark);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN void __blink_cleanup_restore_to(size_t mark) {
+    while (__blink_panic_cleanup_top > mark) {
+        __blink_panic_cleanup_entry* e = &__blink_panic_cleanup_stack[--__blink_panic_cleanup_top];
+        if (e->restore) { e->run(e->state, 0); }
+    }
 }
 #endif
 
@@ -355,6 +383,7 @@ BLINK_RT_FN void __blink_cleanup_run_to(size_t mark) {
     memcpy(__prev_thunk_jmp, __blink_cleanup_thunk_jmp, sizeof(jmp_buf));
     __blink_in_cleanup_drain = 1;
     int __prev_inert = __blink_cleanup_inert;
+    size_t __prev_thunk_mark = __blink_cleanup_thunk_mark;
     __blink_unwinding++;
     while (__blink_panic_cleanup_top > mark) {
         __blink_panic_cleanup_top--;
@@ -373,6 +402,7 @@ BLINK_RT_FN void __blink_cleanup_run_to(size_t mark) {
          * frame; `done` was already set, so we never re-run it; the loop then
          * proceeds to the next handler (continue-drain). */
         if (e->run) {
+            __blink_cleanup_thunk_mark = __blink_panic_cleanup_top;
             if (setjmp(__blink_cleanup_thunk_jmp) == 0) {
                 e->run(e->state, 0);
             } else {
@@ -382,6 +412,7 @@ BLINK_RT_FN void __blink_cleanup_run_to(size_t mark) {
     }
     __blink_unwinding--;
     __blink_in_cleanup_drain = __prev_in_drain;
+    __blink_cleanup_thunk_mark = __prev_thunk_mark;
     memcpy(__blink_cleanup_thunk_jmp, __prev_thunk_jmp, sizeof(jmp_buf));
 }
 #endif
@@ -466,6 +497,9 @@ BLINK_RT_FN void blink_scopes_abandon(const char* msg);
 BLINK_RT_FN void __blink_panic_dispatch(const char* msg) {
     if (__builtin_expect(__blink_in_cleanup_drain, 0)) {
         __blink_cleanup_warn_push(msg);
+        /* What the thunk pushed leaves now, while its frames are alive: after the longjmp
+           those entries would point into dead stack. */
+        __blink_cleanup_run_to(__blink_cleanup_thunk_mark);
         longjmp(__blink_cleanup_thunk_jmp, 1);
     }
     __blink_test_note_fail_time();
@@ -3912,8 +3946,8 @@ BLINK_RT_FN void __blink_panic_hook_leave_run(void* frame, int ok) {
 #endif
 
 /* Every exit from the body of the `with` runs this, so a panic after it gets the default
-   report. The cleanup stack holds the hook too while an assert_panics is armed, and the
-   attribute cleanup pops it on every way out but a panic, as a resource guard does. */
+   report. The cleanup stack holds the hook too, for a longjmp past the body, and the
+   attribute cleanup pops it on every other way out, as a resource guard does. */
 BLINK_RT_FN void __blink_panic_hook_leave(__blink_panic_hook_frame* frame);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN void __blink_panic_hook_leave(__blink_panic_hook_frame* frame) {

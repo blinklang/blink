@@ -1,0 +1,250 @@
+// A test that ends by a failed assertion, a panic or a skip must leave no `with` state
+// behind. A failed assertion and a skip run close() and exit(false); a panic that no
+// frame catches runs neither (spec §4.7.2). Each `test.failing` row ends early on
+// purpose, and the row after it reads what was left.
+
+import std.testing
+import std.time.{Duration, Monotonic}
+import std.testing.{stdin_from}
+import std.arena.{bytes_used}
+
+let mut events: List[Str] = []
+
+type Res { name: Str }
+
+impl Closeable for Res {
+    fn close(self) ! State {
+        events.push("close {self.name}")
+    }
+}
+
+type Lease { name: Str }
+
+impl BlockHandler for Lease {
+    type Context = Str
+
+    fn enter(self) -> Str ! State {
+        self.name
+    }
+
+    fn exit(self, ok: Bool) ! State {
+        events.push("exit {self.name} {ok}")
+    }
+}
+
+// Writes over the stack a dead frame held.
+fn smash(n: Int) -> Int {
+    let a = n * 3
+    let b = n * 5
+    let c = n * 7
+    if n == 0 {
+        return a + b + c
+    }
+    smash(n - 1) + a + b + c
+}
+
+type Deep { name: Str }
+
+impl Closeable for Deep {
+    fn close(self) ! State {
+        assert(smash(40) > 0)
+        events.push("close {self.name}")
+    }
+}
+
+type PanicsInside {}
+
+impl Closeable for PanicsInside {
+    fn close(self) ! State {
+        with Deep { name: "a" } as _a {
+            with Deep { name: "b" } as _b {
+                panic("inside close")
+            }
+        }
+    }
+}
+
+// Its body panics while a task of its own scope still loops. The loop is finite so that a
+// scope that joins without a stop ends too, only late.
+type ScopeInside {}
+
+impl Closeable for ScopeInside {
+    fn close(self) ! IO, Time.Sleep, Async {
+        async.scope {
+            async.spawn(fn() {
+                let mut turns = 0
+                while turns < 1000 {
+                    time.sleep(Duration.ms(10))
+                    turns += 1
+                }
+            })
+            panic("inside close")
+        }
+    }
+}
+
+let mut cleanup_began: Option[Monotonic] = None
+
+fn assert_clean_state() ! IO, Arena {
+    let input = io.read_all()
+    assert(!input.contains("LEAKED"), "a handler stayed installed: {input}")
+    assert_eq(bytes_used(), 0)
+}
+
+fn fill_arena() -> Int ! Arena {
+    let mut xs: List[Int] = []
+    xs.push(1)
+    bytes_used()
+}
+
+test.failing("a failed assertion inside a handler", reason: "the test ends early on purpose") {
+    with stdin_from("LEAKED") {
+        assert(false, "stop here")
+    }
+}
+
+test "the handler is gone after a failed assertion" {
+    assert_clean_state()
+}
+
+test.failing("a panic inside a handler", reason: "the test ends early on purpose") {
+    with stdin_from("LEAKED") {
+        panic("stop here")
+    }
+}
+
+test "the handler is gone after a panic" {
+    assert_clean_state()
+}
+
+test.failing("a failed assertion inside nested blocks", reason: "the test ends early on purpose") {
+    events = []
+    with stdin_from("LEAKED outer") {
+        with Res { name: "a" } as _a {
+            with arena {
+                with Lease { name: "b" } {
+                    with stdin_from("LEAKED inner") {
+                        assert(fill_arena() < 0, "stop here")
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a failed assertion runs the cleanups inner first and restores the rest" {
+    assert_eq(events.join(", "), "exit b false, close a")
+    assert_clean_state()
+}
+
+test.failing("a panic inside nested blocks", reason: "the test ends early on purpose") {
+    events = []
+    with stdin_from("LEAKED outer") {
+        with Res { name: "a" } as _a {
+            with arena {
+                with Lease { name: "b" } {
+                    with stdin_from("LEAKED inner") {
+                        if fill_arena() > 0 {
+                            panic("stop here")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a panic runs no cleanup and still restores handlers and the arena" {
+    assert_eq(events.join(", "), "")
+    assert_clean_state()
+}
+
+test "a skip inside nested blocks" {
+    events = []
+    with stdin_from("LEAKED outer") {
+        with Res { name: "a" } as _a {
+            with arena {
+                with Lease { name: "b" } {
+                    testing.skip("on purpose")
+                }
+            }
+        }
+    }
+}
+
+test "a skip runs the cleanups and restores the rest" {
+    assert_eq(events.join(", "), "exit b false, close a")
+    assert_clean_state()
+}
+
+test.failing("first of three failures in a row", reason: "the test ends early on purpose") {
+    events = []
+    with stdin_from("LEAKED one") {
+        with Res { name: "one" } as _r {
+            assert_eq(1, 2)
+        }
+    }
+}
+
+test.failing("second of three failures in a row", reason: "the test ends early on purpose") {
+    with arena {
+        with stdin_from("LEAKED two") {
+            with Res { name: "two" } as _r {
+                let xs: List[Int] = []
+                io.println("{xs.get(3).unwrap()}")
+            }
+        }
+    }
+}
+
+test.failing("third of three failures in a row", reason: "the test ends early on purpose") {
+    with stdin_from("LEAKED three") {
+        with Lease { name: "three" } {
+            assert_ne(1, 1)
+        }
+    }
+}
+
+test "three failures in a row leave nothing behind" {
+    assert_eq(events.join(", "), "close one, exit three false")
+    assert_clean_state()
+}
+
+test.failing("a failed assertion in a scope body", reason: "the test ends early on purpose") {
+    events = []
+    with Res { name: "outer" } as _o {
+        async.scope {
+            with Res { name: "inner" } as _i {
+                let h = async.spawn(fn() { 1 })
+                assert_eq(h.await, 2)
+            }
+        }
+    }
+}
+
+test "the cleanups around and inside a scope ran" {
+    assert_eq(events.join(", "), "close inner, close outer")
+}
+
+test.failing("a cleanup that panics inside its own blocks", reason: "the test ends early on purpose") {
+    events = []
+    with PanicsInside {} as _p {
+        assert(false, "stop here")
+    }
+}
+
+test "the blocks inside the panicking cleanup closed once, inner first" {
+    assert_eq(events.join(", "), "close b, close a")
+}
+
+test.failing("a cleanup whose own scope fails", reason: "the test ends early on purpose") {
+    cleanup_began = Some(time.monotonic())
+    with ScopeInside {} as _s {
+        assert(false, "stop here")
+    }
+}
+
+test "the scope inside the failing cleanup stopped its task" {
+    let waited = time.monotonic().since(cleanup_began.unwrap()).to_ms()
+    assert(waited < 5000, "the scope waited {waited} ms")
+}

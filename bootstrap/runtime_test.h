@@ -484,6 +484,7 @@ BLINK_UNUSED static void __blink_test_note_panic(const char* msg) {
  * the next test. */
 BLINK_UNUSED static void __blink_test_panic_handler(const char* msg) {
     __blink_test_note_panic(msg);
+    __blink_cleanup_restore_to(__blink_test_jmp_mark);
     longjmp(__blink_test_jmp, 1);
 }
 
