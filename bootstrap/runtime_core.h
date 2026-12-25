@@ -137,18 +137,26 @@ typedef struct blink_arena_t {
     blink_arena_chunk* head;
     int64_t default_chunk_size;
     struct blink_arena_t* parent;
+    int64_t depth; /* 1 when `parent` is NULL, else one more than the parent's */
 } blink_arena_t;
+
+/* blink_arenas_open counts the open arenas of all threads (blink_rehome_keeps). A panic past
+   BLINK_PANIC_CLEANUP_MAX cleanups leaves it too high, which is safe: a store then only makes
+   copies that it does not need. */
 
 #ifdef BLINK_USE_EXTERN_RUNTIME_STORAGE
   #ifdef BLINK_RUNTIME_STORAGE_DEFINE
     __thread blink_arena_t* __blink_current_arena = NULL;
+    int64_t blink_arenas_open = 0;
     uint64_t blink_map_seed = 0;
   #else
     extern __thread blink_arena_t* __blink_current_arena;
+    extern int64_t blink_arenas_open;
     extern uint64_t blink_map_seed;
   #endif
 #else
 static __thread blink_arena_t* __blink_current_arena = NULL;
+static int64_t blink_arenas_open = 0;
 static uint64_t blink_map_seed = 0;
 #endif
 
@@ -637,9 +645,31 @@ BLINK_RT_FN blink_arena_t* blink_arena_create(int64_t chunk_size) {
     a->default_chunk_size = chunk_size > 0 ? chunk_size : BLINK_ARENA_DEFAULT_CHUNK_SIZE;
     a->head = blink_arena_chunk_new(a->default_chunk_size);
     a->parent = __blink_current_arena;
+    a->depth = a->parent ? a->parent->depth + 1 : 1;
+    __atomic_fetch_add(&blink_arenas_open, 1, __ATOMIC_RELAXED);
     return a;
 }
 #endif
+
+BLINK_RT_FN int64_t blink_arena_open_count(void);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN int64_t blink_arena_open_count(void) {
+    return __atomic_load_n(&blink_arenas_open, __ATOMIC_RELAXED);
+}
+#endif
+
+/* Each way out of an arena's block calls this once: after blink_arena_destroy, or in place of
+   it when a panic jumps out. A panic leaves the memory to the collector, because a task may
+   still read it, and from then on a box there lives as long as a box on the heap. A count
+   that is too low lets a store keep a box that ends before its container, so it is fatal.
+   Inline in every TU, so a --debug build has the check. */
+static inline void blink_arena_ended(void) {
+    int64_t before = __atomic_fetch_sub(&blink_arenas_open, 1, __ATOMIC_RELAXED);
+    (void)before;
+#ifdef BLINK_DEBUG
+    if (before <= 0) __blink_fatal("blink: internal error: an arena ended twice");
+#endif
+}
 
 BLINK_RT_FN void blink_arena_destroy(blink_arena_t* a);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
@@ -707,8 +737,8 @@ BLINK_RT_FN void* blink_arena_alloc(blink_arena_t* a, int64_t size) {
 }
 #endif
 
-/* Arena memory is never GC-scanned, so the atomic distinction is meaningless
-   here. Kept for API symmetry with GC_MALLOC / GC_MALLOC_ATOMIC. */
+/* The collector scans every arena chunk, so an arena has no atomic memory. Kept for API
+   symmetry with GC_MALLOC / GC_MALLOC_ATOMIC. */
 BLINK_RT_FN void* blink_arena_alloc_atomic(blink_arena_t* a, int64_t size);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN void* blink_arena_alloc_atomic(blink_arena_t* a, int64_t size) {
@@ -786,6 +816,18 @@ BLINK_RT_FN GC_descr blink_gc_descr_init(blink_gc_descr_cell* cell, int64_t size
 static inline GC_descr blink_gc_descr_get(blink_gc_descr_cell* cell, int64_t size, const int64_t* spans, int64_t n) {
     if (__builtin_expect(__atomic_load_n(&cell->ready, __ATOMIC_ACQUIRE), 1)) return cell->descr;
     return blink_gc_descr_init(cell, size, spans, n);
+}
+
+/* Where this thread allocates for a container that `owner` holds: that arena when it is open
+   on this thread, else the GC heap (NULL). An arena has no lock, so a task does not allocate
+   in the arena of another task. The collector scans arena memory, so a block there may point
+   to the heap. */
+static inline blink_arena_t* blink_arena_here(blink_arena_t* owner) {
+    if (owner == NULL) return NULL;
+    for (blink_arena_t* a = __blink_current_arena; a != NULL; a = a->parent) {
+        if (a == owner) return owner;
+    }
+    return NULL;
 }
 
 /* A typed allocation in a named arena, or on the GC heap when owner is NULL, whatever
@@ -888,6 +930,20 @@ BLINK_RT_FN void* blink_alloc_in(blink_arena_t* owner, int64_t size) {
     void* p = GC_MALLOC((size_t)size);
     if (!p) { fprintf(stderr, "blink: out of memory\n"); exit(1); }
     return p;
+}
+#endif
+
+/* The growth of a container's storage. When its arena is not open on this thread, the storage
+   moves to the GC heap and stays there, so `owner` becomes NULL. The heap block is scanned,
+   because the container does not record whether its slots hold pointers. */
+BLINK_RT_FN void* blink_grow_in(blink_arena_t** owner, void* ptr, int64_t old_size, int64_t new_size);
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN void* blink_grow_in(blink_arena_t** owner, void* ptr, int64_t old_size, int64_t new_size) {
+    if (blink_arena_here(*owner) == *owner) return blink_realloc_in(*owner, ptr, old_size, new_size);
+    void* np = blink_alloc_in(NULL, new_size);
+    memcpy(np, ptr, (size_t)old_size);
+    *owner = NULL;
+    return np;
 }
 #endif
 
@@ -1217,6 +1273,32 @@ struct blink_rehome_work {
     blink_rehome_item first[BLINK_REHOME_INLINE_ITEMS];
 };
 
+/* Whether a value this thread stores can keep its boxes when the store's home is `home`. A
+   live box is on the GC heap or in an open arena. When this thread opened every open arena,
+   each one outlives `home`, the innermost. Another thread's arena can end first, and a
+   captured or received value can have boxes there, so one such arena makes each store copy
+   the boxes that blink_rehome_home_has does not find.
+   A relaxed load is enough, because the operation that passes the value orders the two
+   threads: the mutex of the channel (send, then recv), of the pool queue (spawn, then the
+   start of the task) or of the handle (the end of the task, then await). The maker counted
+   its arena before that operation and lowers the count only when the arena ends, so the
+   load sees the arena. An await that runs the task inline is one thread: the waiter's
+   arenas stay counted while the task runs with none of its own. */
+static inline int blink_rehome_keeps(blink_arena_t* home) {
+    return home == __blink_current_arena
+        && __atomic_load_n(&blink_arenas_open, __ATOMIC_RELAXED) == (home ? home->depth : 0);
+}
+
+/* Whether a box that holds no box of its own is in the used part of the newest chunk of the
+   store's home. Such a box lives as long as the home, so the store keeps it. A box in an
+   older chunk is not found, and the store copies it. Only the thread that owns the home may
+   ask, because an arena has no lock and that thread moves `head` and `used`. A home that is
+   not the calling thread's arrives here as NULL (blink_arena_here). */
+static inline int blink_rehome_home_has(const blink_rehome_work* work, const void* box) {
+    const blink_arena_chunk* c = work->home ? work->home->head : NULL;
+    return c && (uintptr_t)box - (uintptr_t)c->data < (uintptr_t)c->used;
+}
+
 BLINK_RT_FN void blink_rehome_later(blink_rehome_work* work, blink_rehome_fixer fix, void* place);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN void blink_rehome_later(blink_rehome_work* work, blink_rehome_fixer fix, void* place) {
@@ -1465,7 +1547,7 @@ BLINK_RT_FN void blink_list_push(blink_list* l, void* item) {
     if (l->len >= l->cap) {
         int64_t old_cap = l->cap;
         l->cap *= 2;
-        l->items = (void**)blink_realloc_in(l->owner, l->items,
+        l->items = (void**)blink_grow_in(&l->owner, l->items,
             sizeof(void*) * (size_t)old_cap,
             sizeof(void*) * (size_t)l->cap);
     }
@@ -1834,6 +1916,8 @@ BLINK_RT_FN void blink_map_rebuild(blink_map* m) {
     void** old_values = m->values;
     uint8_t* old_states = m->states;
     size_t stride = blink_kops_stride(k);
+    blink_arena_t* old_owner = m->owner;
+    m->owner = blink_arena_here(old_owner);
     m->cap = (m->len * 10 >= old_cap * 4) ? old_cap * 2 : old_cap;
     int64_t mask = m->cap - 1;
     m->keys = blink_alloc_in(m->owner, (int64_t)(stride * (size_t)m->cap));
@@ -1856,7 +1940,7 @@ BLINK_RT_FN void blink_map_rebuild(blink_map* m) {
     }
     m->used = m->len;
     /* A GC_FREE of arena memory would free a chunk the arena still owns. */
-    if (m->owner == NULL) {
+    if (old_owner == NULL) {
         GC_FREE(old_keys);
         GC_FREE(old_values);
         GC_FREE(old_states);
@@ -2225,6 +2309,8 @@ BLINK_RT_FN void blink_set_rebuild(blink_set* s) {
     void* old_items = s->items;
     uint8_t* old_states = s->states;
     size_t stride = blink_kops_stride(k);
+    blink_arena_t* old_owner = s->owner;
+    s->owner = blink_arena_here(old_owner);
     s->cap = (s->len * 10 >= old_cap * 4) ? old_cap * 2 : old_cap;
     int64_t mask = s->cap - 1;
     s->items = blink_alloc_in(s->owner, (int64_t)(stride * (size_t)s->cap));
@@ -2245,7 +2331,7 @@ BLINK_RT_FN void blink_set_rebuild(blink_set* s) {
     }
     s->used = s->len;
     /* A GC_FREE of arena memory would free a chunk the arena still owns. */
-    if (s->owner == NULL) {
+    if (old_owner == NULL) {
         GC_FREE(old_items);
         GC_FREE(old_states);
     }
@@ -2442,21 +2528,12 @@ static inline blink_bytes* blink_bytes_share(blink_bytes* p) {
     return p;
 }
 
-/* Whether this thread can allocate in the arena that holds `b`: it is open here, or `b` is
-   on the GC heap. A task does not allocate in an arena of the thread that spawned it. */
-static inline int blink_bytes_grows_here(const blink_bytes* b) {
-    blink_arena_t* a = __blink_current_arena;
-    if (b->owner == NULL) return 1;
-    while (a != NULL && a != b->owner) a = a->parent;
-    return a != NULL;
-}
-
 /* The header a writer may write through: `b` itself when no second name reads it and its
    storage can grow on this thread, else a copy. The copy lives where `b` lives, so it lasts
    as long as the name that takes it, or on the GC heap when `b` cannot grow here. */
 static inline blink_bytes* blink_bytes_unshare(blink_bytes* b) {
     if (b == NULL) return b;
-    return __atomic_load_n(&b->shared, __ATOMIC_RELAXED) || b->lent > 0 || !blink_bytes_grows_here(b) ? blink_bytes_copy(b) : b;
+    return __atomic_load_n(&b->shared, __ATOMIC_RELAXED) || b->lent > 0 || b->owner != blink_arena_here(b->owner) ? blink_bytes_copy(b) : b;
 }
 
 /* An argument whose caller reads it after the call. blink_bytes_give_back takes the same
@@ -2489,7 +2566,7 @@ static inline void blink_bytes_unpin(blink_bytes* b) {
 }
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN blink_bytes* blink_bytes_copy(const blink_bytes* b) {
-    blink_arena_t* owner = blink_bytes_grows_here(b) ? b->owner : NULL;
+    blink_arena_t* owner = blink_arena_here(b->owner);
     blink_bytes* out = (blink_bytes*)blink_alloc_in(owner, (int64_t)sizeof(blink_bytes));
     out->owner = owner;
     out->shared = 0;
@@ -3144,7 +3221,7 @@ BLINK_RT_FN void blink_sb_write_n(blink_sb* sb, const char* s, int64_t slen) {
         int64_t new_cap = sb->cap * 2;
         while (new_cap < needed) new_cap *= 2;
         sb->cap = new_cap;
-        sb->data = (char*)blink_realloc_in(sb->owner, sb->data, (size_t)old_cap, (size_t)sb->cap);
+        sb->data = (char*)blink_grow_in(&sb->owner, sb->data, (size_t)old_cap, (size_t)sb->cap);
     }
     memcpy(sb->data + sb->len, s, (size_t)slen);
     sb->len += slen;

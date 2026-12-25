@@ -9,9 +9,11 @@
 // heap), all the way down. A string, container, closure or handle inside the value is a
 // reference, not a box of the value, and stays as it is.
 //
-// A live value's boxes are in the current arena or in one that outlives it. So a store
-// whose home is the current arena keeps every box where it is, and the walker returns at
-// once: a program outside every arena pays one compare per store.
+// The boxes of a value made on this thread are in the current arena or in one that outlives
+// it. So a store whose home is the current arena keeps every box where it is, and the walker
+// returns at once. The exception is a value that came from another thread, by capture or by
+// channel: its boxes can be in an arena of that thread, which can end first. While another
+// thread has an arena open, each store copies. The runtime decides (blink_rehome_keeps).
 //
 // A walker copies the value and hands the copy to its type's fixer, `blink_rehomefix_<T>`,
 // which copies each box the value holds and leaves the copy's own boxes to a work list the
@@ -52,8 +54,6 @@ let REHOME_HOME = "home"
 // A fixer's parameters: the address of the copy it fixes, and the store's work list.
 let FIX_PLACE = "place"
 let FIX_WORK = "work"
-// The thread's current arena, which the runtime keeps; NULL outside every arena.
-let CURRENT_ARENA = "__blink_current_arena"
 
 // `value` with each box inside it moved to the arena `home` names (an ArenaTarget), or
 // `value` itself when its type holds no box. -1 after a refusal.
@@ -129,7 +129,7 @@ fn build_walker(tid: Int, symbol: Str, span: Int) -> Bool ! Diag.Report {
     let rec = layout_of(tid, Position.Local)
     let out = c_mint_local("out")
     let home = ir_arena_target(span, REHOME_HOME)
-    let here = ir_binary(TYPE_BOOL, span, bools(), "==", home, ir_arena_target(span, CURRENT_ARENA))
+    let here = ir_call_runtime(TYPE_BOOL, span, bools(), "blink_rehome_keeps", SlotForm.InlineWord, [home])
     let out_at = ir_unary(tid, span, pointer_spelling(rec.c_spelling), "&",
         ir_var_ref(tid, span, rec.c_spelling, out, rec.slot_form))
     let body = ir_block(span, [
@@ -208,14 +208,24 @@ fn member_ref(w: Fixer, mtid: Int, mrec: LayoutRecord, path: Str) -> Int {
 
 // The member is a pointer to its value, or a word that holds one when it embeds its owner.
 // The fresh box takes the old one's place before it waits, so the collector reaches it.
+// A box that holds no box stays where it is when that is already the home. One that holds
+// boxes always moves: an inner one can be in another thread's arena, and to change it in a
+// box that a task also reads would be a race.
 fn add_box_fix(w: Fixer, mtid: Int, mrec: LayoutRecord, path: Str, mut out: List[Int]) -> Bool ! Diag.Report {
     let span = w.span
     let held = layout_of(mtid, Position.Local)
     let ptr = pointer_spelling(held.c_spelling)
     let old = ir_unbox(mtid, span, held.c_spelling, held.slot_form, ir_cast(mtid, span, ptr, member_ref(w, mtid, mrec, path)))
     let fresh = ir_box_in(mtid, span, ptr, held.c_spelling, old, ir_rehome_home(span, work_ref(w)))
-    out.push(ir_assign(span, member_ref(w, mtid, mrec, path), ir_cast(mtid, span, mrec.c_spelling, fresh)))
-    if !tid_holds_box(mtid) { return true }
+    let move_box = ir_assign(span, member_ref(w, mtid, mrec, path), ir_cast(mtid, span, mrec.c_spelling, fresh))
+    if !tid_holds_box(mtid) {
+        let box = ir_cast(mtid, span, container_slot_spelling(), member_ref(w, mtid, mrec, path))
+        let kept = ir_call_runtime(TYPE_BOOL, span, bools(), "blink_rehome_home_has", SlotForm.InlineWord, [work_ref(w), box])
+        let not_kept = ir_unary(TYPE_BOOL, span, bools(), "!", kept)
+        out.push(ir_if(span, not_kept, ir_block(span, [move_box]), -1))
+        return true
+    }
+    out.push(move_box)
     let fixer = rehome_fixer(mtid, span)
     if fixer == "" { return false }
     let place = ir_cast(mtid, span, container_slot_spelling(), member_ref(w, mtid, mrec, path))

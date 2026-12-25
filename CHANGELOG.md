@@ -224,6 +224,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **A failed assertion prints `?` after its operand.** `debug_assert(f()? == 2)` printed `debug_assert(?f() == 2)`.
 
+- **A task that fills a `List`, `Map`, `Set` or `StringBuilder` made in another task's `with arena` block no longer allocates in that arena (section 5.2).** Two tasks that did so at the same time could corrupt the arena and crash. The storage now moves to the GC heap at its first growth in the task, and an element that the container keeps in a box goes there too. A container also keeps its own copy of a boxed element that another task made in that task's arena; before, the element broke when that arena closed. The checks have a cost: a program that opens an arena per request and makes 200 boxed stores in it took 20% more cycles with 12 threads and 5% more with one.
+
 ## What's New (unreleased)
 
 - **`server.stop_on(ch)` stops an HTTP server from the program (section 4.4.2).** It returns a new `Server`. A value on `ch`, or its close, starts the same drain as SIGTERM. `ch` is a `Channel[T]` of any `T`, so `server.stop_on(trap.channel())` gives a server the signals of a trap. The server writes a line to stderr when a drain starts, at its deadline, and when it ends, with the counts of 408, 413 and 431 answers.

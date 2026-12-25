@@ -1,0 +1,279 @@
+// The runtime counts the open arenas of all threads. A store into a container keeps the
+// boxes of a value only when no other thread has an arena open. A count that is too low
+// keeps a box that ends before its container, and a count that is too high copies for ever.
+import std.testing
+import std.time.{Duration}
+
+@ffi("c", "blink_arena_open_count")
+@trusted(audit: "TEST-ARENA-OPEN-COUNT")
+fn open_arenas() -> Int ! Arena {}
+
+@ffi("pthread_self", header: "pthread.h")
+@trusted(audit: "TEST-PTHREAD-SELF")
+fn this_thread() -> U64 ! Async {}
+
+type Wide { a: Int, b: Int, c: Int }
+
+fn some_wide(v: Int) -> Option[Wide] { Some(Wide { a: v, b: v + 1, c: v + 2 }) }
+
+fn wide_options() -> List[Option[Wide]] { [some_wide(0)] }
+
+fn first_sum(l: List[Option[Wide]]) -> Int {
+    let w = l.get(0).unwrap().unwrap()
+    w.a + w.b + w.c
+}
+
+// Takes the memory that the last arena gave back and writes over it.
+fn reuse_arena_memory() -> Int {
+    with arena {
+        let mut l = wide_options()
+        for i in 0..20 { l.push(some_wide(i)) }
+        l.len()
+    }
+}
+
+test "an arena counts while its block runs and not after its end" {
+    assert_eq(open_arenas(), 0)
+    let (one, two, back) = with arena {
+        let one = open_arenas()
+        let two = with arena { open_arenas() }
+        (one, two, open_arenas())
+    }
+    assert_eq((one, two, back), (1, 2, 1))
+    assert_eq(open_arenas(), 0)
+}
+
+fn returns_from_two(n: Int) -> Int {
+    with arena {
+        with arena {
+            if n > 0 { return open_arenas() }
+        }
+    }
+    -1
+}
+
+fn leaves_on_none(v: Option[Int]) -> Option[Int] {
+    with arena {
+        let got = v?
+        return Some(got + open_arenas())
+    }
+}
+
+test "a return ends each arena it leaves once" {
+    assert_eq(returns_from_two(1), 2)
+    assert_eq(open_arenas(), 0)
+    assert_eq(returns_from_two(0), -1)
+    assert_eq(open_arenas(), 0)
+}
+
+test "a question mark ends the arena it leaves once" {
+    assert_eq(leaves_on_none(None), None)
+    assert_eq(open_arenas(), 0)
+    assert_eq(leaves_on_none(Some(4)), Some(5))
+    assert_eq(open_arenas(), 0)
+}
+
+test "a break and a continue end the arenas they leave once" {
+    let mut seen = 0
+    for i in 0..6 {
+        with arena {
+            if i == 1 { continue }
+            with arena {
+                if i == 2 { continue }
+                seen = seen + open_arenas()
+                if i == 4 { break }
+            }
+        }
+    }
+    assert_eq(seen, 6)
+    assert_eq(open_arenas(), 0)
+}
+
+test "a caught panic ends the arena it leaves once" {
+    for _ in 0..3 {
+        assert_panics(matching: "out") {
+            with arena { panic("out") }
+        }
+        assert_eq(open_arenas(), 0)
+    }
+}
+
+test "a panic that passes two nested arenas ends each once" {
+    assert_panics(matching: "out") {
+        with arena {
+            with arena { panic("out") }
+        }
+    }
+    assert_eq(open_arenas(), 0)
+}
+
+test "a panic caught inside an arena leaves that arena counted" {
+    let (inside, after) = with arena {
+        assert_panics(matching: "out") {
+            with arena { panic("out") }
+        }
+        (open_arenas(), with arena { open_arenas() })
+    }
+    assert_eq((inside, after), (1, 2))
+    assert_eq(open_arenas(), 0)
+}
+
+type Noisy { fails: Bool }
+
+impl Closeable for Noisy {
+    fn close(self) ! State {
+        with arena {
+            with arena {
+                if self.fails { panic("inside close") }
+            }
+        }
+    }
+}
+
+test "an arena that a cleanup opens during a panic ends once" {
+    assert_panics(matching: "out") {
+        with arena {
+            with Noisy { fails: false } as _n { panic("out") }
+        }
+    }
+    assert_eq(open_arenas(), 0)
+}
+
+test "a cleanup that panics in its own arena during a panic ends each arena once" {
+    assert_panics(matching: "out") {
+        with arena {
+            with Noisy { fails: true } as _n { panic("out") }
+        }
+    }
+    assert_eq(open_arenas(), 0)
+}
+
+test "a cleanup that panics in its own arena after a normal end ends each arena once" {
+    assert_panics(matching: "inside") {
+        with arena {
+            with Noisy { fails: true } as _n { open_arenas() }
+        }
+    }
+    assert_eq(open_arenas(), 0)
+}
+
+test "a panic in the arena of a task ends it once" {
+    assert_panics(matching: "out") {
+        async.scope {
+            async.spawn(fn() {
+                with arena {
+                    with arena { panic("out") }
+                }
+            })
+        }
+    }
+    assert_eq(open_arenas(), 0)
+}
+
+test "a task that a stop ends in its arena ends the arena once" {
+    for _ in 0..5 {
+        assert_panics(matching: "out") {
+            async.scope {
+                let ready = channel.new[Int](buffer: 4)
+                for _ in 0..4 {
+                    async.spawn(fn() {
+                        with arena {
+                            with arena {
+                                ready.send(1)
+                                time.sleep(Duration.ms(5000))
+                            }
+                        }
+                    })
+                }
+                for _ in 0..4 { ready.recv() }
+                panic("out")
+            }
+        }
+        assert_eq(open_arenas(), 0)
+    }
+}
+
+test "a task that ends in its arena and one that returns from it leave none open" {
+    async.scope {
+        for i in 0..50 {
+            async.spawn(fn() { returns_from_two(i % 2) })
+        }
+    }
+    assert_eq(open_arenas(), 0)
+}
+
+test "a skip inside two arenas" {
+    with arena {
+        with arena { testing.skip("on purpose") }
+    }
+}
+
+test "a skip ends the arenas it leaves once" {
+    assert_eq(open_arenas(), 0)
+}
+
+test "a skip in the arena of a task" {
+    async.scope {
+        async.spawn(fn() {
+            with arena { testing.skip("on purpose") }
+        })
+    }
+}
+
+test "a skip in a task ends the arena of the task once" {
+    assert_eq(open_arenas(), 0)
+}
+
+test.failing("a panic that no frame catches inside two arenas", reason: "the test ends early on purpose") {
+    with arena {
+        with arena { panic("out") }
+    }
+}
+
+test "a panic that no frame catches ends each arena it leaves once" {
+    assert_eq(open_arenas(), 0)
+}
+
+fn spin(n: Int) -> Int {
+    let mut x = 1
+    for i in 0..n { x = (x * 31 + i) % 1000003 }
+    x
+}
+
+fn put_first(mut l: List[Option[Wide]], w: Option[Wide]) -> Int {
+    l.set(0, w)
+    first_sum(l)
+}
+
+// The queue is long, so the task that this thread awaits has not started and runs here.
+fn store_from_an_inline_task(outer: List[Option[Wide]], v: Int) -> (Bool, Int, Int) ! Async {
+    let waiter = this_thread()
+    with arena {
+        async.scope {
+            let w = some_wide(v)
+            let c = channel.new[List[Option[Wide]]](buffer: 1)
+            c.send(outer)
+            for i in 0..400 { async.spawn(fn() { spin(20000 + i) }) }
+            let t = async.spawn(fn() {
+                let seen = put_first(c.recv().unwrap(), w)
+                (this_thread() == waiter, seen, open_arenas())
+            })
+            t.await
+        }
+    }
+}
+
+test "a value from the waiter's arena that an inline task stores lives after that arena" {
+    let mut inline_runs = 0
+    for i in 0..20 {
+        let outer = wide_options()
+        let (inline_run, seen, open) = store_from_an_inline_task(outer, i)
+        reuse_arena_memory()
+        assert_eq(seen, 3 * i + 3)
+        assert_eq(first_sum(outer), 3 * i + 3)
+        assert_eq(open, 1)
+        if inline_run { inline_runs = inline_runs + 1 }
+    }
+    assert(inline_runs > 0, "no task ran on the thread that waits for it")
+    assert_eq(open_arenas(), 0)
+}

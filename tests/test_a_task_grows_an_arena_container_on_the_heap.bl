@@ -1,0 +1,805 @@
+// An arena is used by one thread with no lock. A task that receives a container made in
+// the arena of another task must not grow it there: two threads would hand out the same
+// bytes. The storage moves to the GC heap at its first growth instead, and so does each
+// element that the container keeps behind a pointer.
+import std.arena.{bytes_used}
+
+const GROWTH = 20000
+// More than the parent uses to spawn and await, and less than one grown container.
+const SLACK = 8000
+
+@ffi("GC_gcollect", header: "gc.h")
+@trusted(audit: "TEST-GC-COLLECT")
+fn t_gc_collect() -> () ! State {}
+
+fn one_item() -> List[Int] {
+    let mut l: List[Int] = []
+    l.push(-1)
+    l
+}
+
+fn one_key() -> Map[Int, Int] {
+    let mut m: Map[Int, Int] = Map()
+    m.insert(-1, -1)
+    m
+}
+
+fn one_member() -> Set[Int] {
+    let mut s: Set[Int] = Set()
+    s.insert(-1)
+    s
+}
+
+fn one_char() -> StringBuilder {
+    let mut b = StringBuilder.new()
+    b.write("x")
+    b
+}
+
+fn wrong_list(mut l: List[Int], v: Int, n: Int) -> Int {
+    for _i in 0..n { l.push(v) }
+    let mut wrong = 0
+    for i in 1..l.len() { if (l.get(i) ?? -7) != v { wrong = wrong + 1 } }
+    if l.len() != n + 1 || (l.get(0) ?? -7) != -1 { wrong = wrong + 1 }
+    wrong
+}
+
+fn wrong_map(mut m: Map[Int, Int], v: Int, n: Int) -> Int {
+    for i in 0..n { m.insert(i, v) }
+    let mut wrong = 0
+    for i in 0..n { if (m.get(i) ?? -7) != v { wrong = wrong + 1 } }
+    if m.len() != n + 1 || (m.get(-1) ?? -7) != -1 { wrong = wrong + 1 }
+    wrong
+}
+
+fn wrong_set(mut s: Set[Int], v: Int, n: Int) -> Int {
+    for i in 0..n { s.insert(i * v) }
+    let mut wrong = 0
+    for i in 0..n { if !s.contains(i * v) { wrong = wrong + 1 } }
+    if s.len() != n + 1 || !s.contains(-1) { wrong = wrong + 1 }
+    wrong
+}
+
+fn wrong_builder(mut b: StringBuilder, v: Int, n: Int) -> Int {
+    for _i in 0..n { b.write("{v}") }
+    let mut want = "x"
+    let mut run = "{v}"
+    let mut left = n
+    while left > 0 {
+        if left % 2 == 1 { want = want.concat(run) }
+        run = run.concat(run)
+        left = left / 2
+    }
+    if b.to_str() == want { 0 } else { 1 }
+}
+
+test "a List that a task grows takes nothing from the arena of its maker" {
+    let (wrong, taken) = with arena {
+        async.scope {
+            let c = channel.new[List[Int]](buffer: 1)
+            c.send(one_item())
+            let before = bytes_used()
+            let t = async.spawn(fn() { wrong_list(c.recv().unwrap(), 3, GROWTH) })
+            let w = t.await
+            (w, bytes_used() - before)
+        }
+    }
+    assert_eq(wrong, 0)
+    assert(taken < SLACK)
+}
+
+test "a Map that a task grows takes nothing from the arena of its maker" {
+    let (wrong, taken) = with arena {
+        async.scope {
+            let c = channel.new[Map[Int, Int]](buffer: 1)
+            c.send(one_key())
+            let before = bytes_used()
+            let t = async.spawn(fn() { wrong_map(c.recv().unwrap(), 3, GROWTH) })
+            let w = t.await
+            (w, bytes_used() - before)
+        }
+    }
+    assert_eq(wrong, 0)
+    assert(taken < SLACK)
+}
+
+test "a Set that a task grows takes nothing from the arena of its maker" {
+    let (wrong, taken) = with arena {
+        async.scope {
+            let c = channel.new[Set[Int]](buffer: 1)
+            c.send(one_member())
+            let before = bytes_used()
+            let t = async.spawn(fn() { wrong_set(c.recv().unwrap(), 3, GROWTH) })
+            let w = t.await
+            (w, bytes_used() - before)
+        }
+    }
+    assert_eq(wrong, 0)
+    assert(taken < SLACK)
+}
+
+test "a StringBuilder that a task grows takes nothing from the arena of its maker" {
+    let (wrong, taken) = with arena {
+        async.scope {
+            let c = channel.new[StringBuilder](buffer: 1)
+            c.send(one_char())
+            let before = bytes_used()
+            let t = async.spawn(fn() { wrong_builder(c.recv().unwrap(), 3, GROWTH) })
+            let w = t.await
+            (w, bytes_used() - before)
+        }
+    }
+    assert_eq(wrong, 0)
+    assert(taken < SLACK)
+}
+
+type Wide {
+    a: Int
+    b: Int
+    c: Int
+}
+
+fn wide(v: Int) -> Wide { Wide { a: v, b: v + 1, c: v + 2 } }
+
+fn sum(w: Wide) -> Int { w.a + w.b + w.c }
+
+fn one_wide() -> List[Wide] { [wide(0)] }
+
+fn one_wide_entry() -> Map[Int, Wide] {
+    let mut m: Map[Int, Wide] = Map()
+    m.insert(0, wide(0))
+    m
+}
+
+type Nest {
+    Leaf(value: Int)
+    Node(inner: Nest)
+}
+
+fn nested(v: Int) -> Nest { Nest.Node(Nest.Node(Nest.Leaf(v))) }
+
+fn one_nested() -> List[Nest] { [nested(0)] }
+
+fn depth_value(n: Nest) -> Int {
+    match n {
+        Nest.Leaf(v) => v
+        Nest.Node(inner) => depth_value(inner)
+    }
+}
+
+test "a struct that a task stores in an arena List takes nothing from that arena" {
+    let (last, taken) = with arena {
+        async.scope {
+            let c = channel.new[List[Wide]](buffer: 1)
+            c.send(one_wide())
+            let before = bytes_used()
+            let t = async.spawn(fn() {
+                let mut l = c.recv().unwrap()
+                for i in 0..GROWTH { l.set(0, wide(i)) }
+                sum(l.get(0).unwrap())
+            })
+            let n = t.await
+            (n, bytes_used() - before)
+        }
+    }
+    assert_eq(last, 3 * GROWTH)
+    assert(taken < SLACK)
+}
+
+test "a struct that a task stores in an arena Map takes nothing from that arena" {
+    let (last, taken) = with arena {
+        async.scope {
+            let c = channel.new[Map[Int, Wide]](buffer: 1)
+            c.send(one_wide_entry())
+            let before = bytes_used()
+            let t = async.spawn(fn() {
+                let mut got = c.recv().unwrap()
+                for i in 0..GROWTH { got.insert(0, wide(i)) }
+                sum(got.get(0).unwrap())
+            })
+            let n = t.await
+            (n, bytes_used() - before)
+        }
+    }
+    assert_eq(last, 3 * GROWTH)
+    assert(taken < SLACK)
+}
+
+test "each box inside a value that a task stores in an arena List stays out of that arena" {
+    let (last, taken) = with arena {
+        async.scope {
+            let c = channel.new[List[Nest]](buffer: 1)
+            c.send(one_nested())
+            let before = bytes_used()
+            let t = async.spawn(fn() {
+                let mut l = c.recv().unwrap()
+                for i in 0..GROWTH { l.set(0, nested(i)) }
+                depth_value(l.get(0).unwrap())
+            })
+            let n = t.await
+            (n, bytes_used() - before)
+        }
+    }
+    assert_eq(last, GROWTH - 1)
+    assert(taken < SLACK)
+}
+
+test "the maker still grows its own container in the arena" {
+    let taken = with arena {
+        let mut l = one_item()
+        let before = bytes_used()
+        assert_eq(wrong_list(l, 3, GROWTH), 0)
+        bytes_used() - before
+    }
+    assert(taken > GROWTH * 8)
+}
+
+test "a task that opens its own arena does not grow a received List in either arena" {
+    let (wrong, taken, own) = with arena {
+        async.scope {
+            let c = channel.new[List[Int]](buffer: 1)
+            c.send(one_item())
+            let before = bytes_used()
+            let t = async.spawn(fn() {
+                with arena {
+                    let start = bytes_used()
+                    let w = wrong_list(c.recv().unwrap(), 3, GROWTH)
+                    (w, bytes_used() - start)
+                }
+            })
+            let (w, in_task) = t.await
+            (w, bytes_used() - before, in_task)
+        }
+    }
+    assert_eq(wrong, 0)
+    assert(taken < SLACK)
+    assert(own < SLACK)
+}
+
+fn text_list(n: Int) -> List[Str] {
+    let mut l: List[Str] = []
+    for i in 0..n { l.push("item {i}") }
+    l
+}
+
+fn add_texts(mut l: List[Str], from: Int, to: Int) -> List[Str] {
+    for i in from..to { l.push("item {i}") }
+    l
+}
+
+test "a List that a task grew keeps its text through later growth and collections" {
+    let wrong = with arena {
+        async.scope {
+            let c = channel.new[List[Str]](buffer: 1)
+            c.send(text_list(3))
+            let t = async.spawn(fn() { add_texts(c.recv().unwrap(), 3, 3000) })
+            let l = add_texts(t.await, 3000, 9000)
+            let churn = async.spawn(fn() {
+                let mut total = 0
+                for i in 0..200000 { total = total + "churn {i}".len() }
+                total
+            })
+            let churned = churn.await
+            assert(churned > 0)
+            t_gc_collect()
+            let mut bad = 0
+            for i in 0..9000 { if (l.get(i) ?? "") != "item {i}" { bad = bad + 1 } }
+            bad
+        }
+    }
+    assert_eq(wrong, 0)
+}
+
+test "two tasks and the maker that grow arena Lists do not meet" {
+    let wrong = with arena {
+        async.scope {
+            let c = channel.new[List[Int]](buffer: 64)
+            let work = fn() -> Int {
+                let mut bad = 0
+                for mut l in c { bad = bad + wrong_list(l, 5, 200) }
+                bad
+            }
+            let one = async.spawn(work)
+            let two = async.spawn(work)
+            let mut own = 0
+            for _i in 0..5000 {
+                c.send(one_item())
+                own = own + wrong_list(one_item(), 7, 200)
+            }
+            c.close()
+            own + one.await + two.await
+        }
+    }
+    assert_eq(wrong, 0)
+}
+
+test "two tasks and the maker that grow arena Maps do not meet" {
+    let wrong = with arena {
+        async.scope {
+            let c = channel.new[Map[Int, Int]](buffer: 64)
+            let work = fn() -> Int {
+                let mut bad = 0
+                for mut m in c { bad = bad + wrong_map(m, 5, 200) }
+                bad
+            }
+            let one = async.spawn(work)
+            let two = async.spawn(work)
+            let mut own = 0
+            for _i in 0..3000 {
+                c.send(one_key())
+                own = own + wrong_map(one_key(), 7, 200)
+            }
+            c.close()
+            own + one.await + two.await
+        }
+    }
+    assert_eq(wrong, 0)
+}
+
+test "two tasks and the maker that grow arena Sets do not meet" {
+    let wrong = with arena {
+        async.scope {
+            let c = channel.new[Set[Int]](buffer: 64)
+            let work = fn() -> Int {
+                let mut bad = 0
+                for mut s in c { bad = bad + wrong_set(s, 5, 200) }
+                bad
+            }
+            let one = async.spawn(work)
+            let two = async.spawn(work)
+            let mut own = 0
+            for _i in 0..3000 {
+                c.send(one_member())
+                own = own + wrong_set(one_member(), 7, 200)
+            }
+            c.close()
+            own + one.await + two.await
+        }
+    }
+    assert_eq(wrong, 0)
+}
+
+test "two tasks and the maker that grow arena StringBuilders do not meet" {
+    let wrong = with arena {
+        async.scope {
+            let c = channel.new[StringBuilder](buffer: 64)
+            let work = fn() -> Int {
+                let mut bad = 0
+                for mut b in c { bad = bad + wrong_builder(b, 5, 200) }
+                bad
+            }
+            let one = async.spawn(work)
+            let two = async.spawn(work)
+            let mut own = 0
+            for _i in 0..3000 {
+                c.send(one_char())
+                own = own + wrong_builder(one_char(), 7, 200)
+            }
+            c.close()
+            own + one.await + two.await
+        }
+    }
+    assert_eq(wrong, 0)
+}
+
+fn some_wide(v: Int) -> Option[Wide] { Some(wide(v)) }
+
+fn wide_options() -> List[Option[Wide]] { [some_wide(0)] }
+
+fn wide_option_map() -> Map[Int, Option[Wide]] { Map() }
+
+fn first_sum(l: List[Option[Wide]]) -> Int { sum(l.get(0).unwrap().unwrap()) }
+
+fn map_sum(m: Map[Int, Option[Wide]]) -> Int { sum(m.get(0).unwrap().unwrap()) }
+
+fn put_first(mut l: List[Option[Wide]], w: Option[Wide]) -> Int {
+    l.set(0, w)
+    first_sum(l)
+}
+
+fn put_in_map(mut m: Map[Int, Option[Wide]], w: Option[Wide]) -> Int {
+    m.insert(0, w)
+    map_sum(m)
+}
+
+fn add_twenty(mut l: List[Option[Wide]]) -> Int {
+    for i in 0..20 { l.push(some_wide(i)) }
+    l.len()
+}
+
+@derive(Eq, Hash)
+type Key {
+    End(Int)
+    Then(Key)
+}
+
+fn key(v: Int) -> Key { Key.Then(Key.Then(Key.End(v))) }
+
+fn key_set() -> Set[Key] { Set() }
+
+fn put_key(mut s: Set[Key], k: Key) -> Bool {
+    s.insert(k)
+    s.contains(k)
+}
+
+fn store_key(outer: Set[Key], v: Int) -> Bool ! Async {
+    with arena {
+        async.scope {
+            let k = key(v)
+            let c = channel.new[Set[Key]](buffer: 1)
+            c.send(outer)
+            async.spawn(fn() { put_key(c.recv().unwrap(), k) }).await
+        }
+    }
+}
+
+// A block that takes the chunks the last arena gave back and writes over them.
+fn reuse_arena_memory() -> Int {
+    with arena {
+        let mut l = wide_options()
+        add_twenty(l)
+    }
+}
+
+// A task stores a value that this block builds; the arena of the block ends on return.
+fn store_in_list(outer: List[Option[Wide]], v: Int) -> Int ! Async {
+    with arena {
+        async.scope {
+            let w = some_wide(v)
+            let c = channel.new[List[Option[Wide]]](buffer: 1)
+            c.send(outer)
+            async.spawn(fn() { put_first(c.recv().unwrap(), w) }).await
+        }
+    }
+}
+
+fn store_in_map(outer: Map[Int, Option[Wide]], v: Int) -> Int ! Async {
+    with arena {
+        async.scope {
+            let w = some_wide(v)
+            let c = channel.new[Map[Int, Option[Wide]]](buffer: 1)
+            c.send(outer)
+            async.spawn(fn() { put_in_map(c.recv().unwrap(), w) }).await
+        }
+    }
+}
+
+fn store_from_an_inner_task(outer: List[Option[Wide]], v: Int) -> Int ! Async {
+    with arena {
+        async.scope {
+            let w = some_wide(v)
+            let c = channel.new[List[Option[Wide]]](buffer: 1)
+            c.send(outer)
+            let t = async.spawn(fn() {
+                async.scope { async.spawn(fn() { put_first(c.recv().unwrap(), w) }).await }
+            })
+            t.await
+        }
+    }
+}
+
+fn store_received(outer: List[Option[Wide]], v: Int) -> Int ! Async {
+    with arena {
+        async.scope {
+            let c = channel.new[List[Option[Wide]]](buffer: 1)
+            let values = channel.new[Option[Wide]](buffer: 1)
+            c.send(outer)
+            values.send(some_wide(v))
+            async.spawn(fn() { put_first(c.recv().unwrap(), values.recv().unwrap()) }).await
+        }
+    }
+}
+
+fn put_nested(mut l: List[Nest], n: Nest) -> Int {
+    l.set(0, n)
+    depth_value(l.get(0).unwrap())
+}
+
+fn store_nested(outer: List[Nest], v: Int) -> Int ! Async {
+    with arena {
+        async.scope {
+            let c = channel.new[List[Nest]](buffer: 1)
+            let values = channel.new[Nest](buffer: 1)
+            c.send(outer)
+            values.send(nested(v))
+            async.spawn(fn() { put_nested(c.recv().unwrap(), values.recv().unwrap()) }).await
+        }
+    }
+}
+
+fn key_map() -> Map[Key, Int] { Map() }
+
+fn put_map_key(mut m: Map[Key, Int], k: Key, v: Int) -> Int {
+    m.insert(k, v)
+    m.get(k) ?? -1
+}
+
+fn store_map_key(outer: Map[Key, Int], v: Int) -> Int ! Async {
+    with arena {
+        async.scope {
+            let k = key(v)
+            let c = channel.new[Map[Key, Int]](buffer: 1)
+            c.send(outer)
+            async.spawn(fn() { put_map_key(c.recv().unwrap(), k, v) }).await
+        }
+    }
+}
+
+test "a value that a task stores in an outer arena List lives after the inner arena" {
+    let (seen, later) = with arena {
+        let outer = wide_options()
+        let seen = store_in_list(outer, 5)
+        reuse_arena_memory()
+        (seen, first_sum(outer))
+    }
+    assert_eq(seen, 18)
+    assert_eq(later, 18)
+}
+
+test "a value that a task stores in an outer arena Map lives after the inner arena" {
+    let (seen, later) = with arena {
+        let outer = wide_option_map()
+        let seen = store_in_map(outer, 5)
+        reuse_arena_memory()
+        (seen, map_sum(outer))
+    }
+    assert_eq(seen, 18)
+    assert_eq(later, 18)
+}
+
+test "a value that a task stores in a List on the heap lives after the inner arena" {
+    let outer = wide_options()
+    let seen = store_in_list(outer, 5)
+    reuse_arena_memory()
+    assert_eq(seen, 18)
+    assert_eq(first_sum(outer), 18)
+}
+
+test "a value that a task stores in a List that a task grew lives after the inner arena" {
+    let (seen, later) = with arena {
+        let outer = wide_options()
+        async.scope {
+            let c = channel.new[List[Option[Wide]]](buffer: 1)
+            c.send(outer)
+            async.spawn(fn() { add_twenty(c.recv().unwrap()) }).await
+        }
+        let seen = store_in_list(outer, 5)
+        reuse_arena_memory()
+        (seen, first_sum(outer))
+    }
+    assert_eq(seen, 18)
+    assert_eq(later, 18)
+}
+
+test "a value that a task of a task stores lives after the inner arena" {
+    let outer = wide_options()
+    let seen = store_from_an_inner_task(outer, 5)
+    reuse_arena_memory()
+    assert_eq(seen, 18)
+    assert_eq(first_sum(outer), 18)
+}
+
+test "a key that a task stores in an outer Set lives after the inner arena" {
+    let (seen, later) = with arena {
+        let outer = key_set()
+        let seen = store_key(outer, 5)
+        reuse_arena_memory()
+        (seen, outer.contains(key(5)))
+    }
+    assert(seen)
+    assert(later)
+}
+
+test "a value that a task receives and stores lives after the arena of its maker" {
+    let outer = wide_options()
+    let seen = store_received(outer, 5)
+    reuse_arena_memory()
+    assert_eq(seen, 18)
+    assert_eq(first_sum(outer), 18)
+}
+
+test "each box of a recursive value that a task receives and stores lives after the arena of its maker" {
+    let (seen, later) = with arena {
+        let outer = one_nested()
+        let seen = store_nested(outer, 5)
+        reuse_arena_memory()
+        (seen, depth_value(outer.get(0).unwrap()))
+    }
+    assert_eq(seen, 5)
+    assert_eq(later, 5)
+}
+
+test "a key that a task stores in an outer Map lives after the inner arena" {
+    let (seen, later) = with arena {
+        let outer = key_map()
+        let seen = store_map_key(outer, 5)
+        reuse_arena_memory()
+        (seen, outer.get(key(5)) ?? -1)
+    }
+    assert_eq(seen, 5)
+    assert_eq(later, 5)
+}
+
+fn store_one(c: Channel[List[Option[Wide]]], values: Channel[Option[Wide]], stored: Channel[Int]) ! Async {
+    stored.send(put_first(c.recv().unwrap(), values.recv().unwrap()))
+}
+
+// Sends a value from an arena that stays open until the other side has stored it.
+fn send_until_stored(values: Channel[Option[Wide]], stored: Channel[Int], v: Int) -> Int ! Async {
+    with arena {
+        values.send(some_wide(v))
+        stored.recv().unwrap()
+    }
+}
+
+// The task starts before the arena that makes its value opens.
+fn store_a_later_value(outer: List[Option[Wide]], v: Int) -> Int ! Async {
+    async.scope {
+        let c = channel.new[List[Option[Wide]]](buffer: 1)
+        let values = channel.new[Option[Wide]](buffer: 1)
+        let stored = channel.new[Int](buffer: 1)
+        c.send(outer)
+        async.spawn(fn() { store_one(c, values, stored) })
+        send_until_stored(values, stored, v)
+    }
+}
+
+fn store_a_later_value_from_an_inner_task(outer: List[Option[Wide]], v: Int) -> Int ! Async {
+    async.scope {
+        let c = channel.new[List[Option[Wide]]](buffer: 1)
+        let values = channel.new[Option[Wide]](buffer: 1)
+        let stored = channel.new[Int](buffer: 1)
+        c.send(outer)
+        async.spawn(fn() {
+            async.scope { async.spawn(fn() { store_one(c, values, stored) }).await }
+        })
+        send_until_stored(values, stored, v)
+    }
+}
+
+fn store_in_own_arena(values: Channel[Option[Wide]], stored: Channel[Int], ended: Channel[Int]) -> Int ! Async {
+    with arena {
+        let mut l = wide_options()
+        stored.send(put_first(l, values.recv().unwrap()))
+        ended.recv().unwrap()
+        first_sum(l)
+    }
+}
+
+test "a value sent to a task after its spawn lives in a List on the heap after the arena of its maker" {
+    let outer = wide_options()
+    let seen = store_a_later_value(outer, 5)
+    reuse_arena_memory()
+    assert_eq(seen, 18)
+    assert_eq(first_sum(outer), 18)
+}
+
+test "a value sent to a task after its spawn lives in an outer arena List after the arena of its maker" {
+    let (seen, later) = with arena {
+        let outer = wide_options()
+        let seen = store_a_later_value(outer, 5)
+        reuse_arena_memory()
+        (seen, first_sum(outer))
+    }
+    assert_eq(seen, 18)
+    assert_eq(later, 18)
+}
+
+test "a value sent to a task of a task after both spawns lives after the arena of its maker" {
+    let outer = wide_options()
+    let seen = store_a_later_value_from_an_inner_task(outer, 5)
+    reuse_arena_memory()
+    assert_eq(seen, 18)
+    assert_eq(first_sum(outer), 18)
+}
+
+test "a value that the spawner receives from the arena of a task lives after that arena" {
+    let mut outer = wide_options()
+    let seen = async.scope {
+        let values = channel.new[Option[Wide]](buffer: 1)
+        let stored = channel.new[Int](buffer: 1)
+        let t = async.spawn(fn() { send_until_stored(values, stored, 5) })
+        stored.send(put_first(outer, values.recv().unwrap()))
+        t.await
+    }
+    reuse_arena_memory()
+    assert_eq(seen, 18)
+    assert_eq(first_sum(outer), 18)
+}
+
+test "a value that a task stores in its own arena lives after the arena of its maker" {
+    let later = async.scope {
+        let values = channel.new[Option[Wide]](buffer: 1)
+        let stored = channel.new[Int](buffer: 1)
+        let ended = channel.new[Int](buffer: 1)
+        let t = async.spawn(fn() { store_in_own_arena(values, stored, ended) })
+        send_until_stored(values, stored, 5)
+        reuse_arena_memory()
+        ended.send(1)
+        t.await
+    }
+    assert_eq(later, 18)
+}
+
+type Named { name: Str, a: Int, b: Int }
+
+fn named(v: Int) -> Option[Named] { Some(Named { name: "value number {v}", a: v, b: v + 1 }) }
+
+fn named_options() -> List[Option[Named]] { [named(0)] }
+
+fn put_named(mut l: List[Option[Named]], n: Option[Named]) -> Str {
+    l.set(0, n)
+    let got = l.get(0).unwrap().unwrap()
+    "{got.name} {got.b}"
+}
+
+fn renamed(name: Str) -> Option[Named] { Some(Named { name: name, a: 1, b: 2 }) }
+
+// Holds an arena open on another thread, and sends one value from it, until `ended` has one.
+fn hold_an_arena(values: Channel[Option[Wide]], names: Channel[Option[Named]], ended: Channel[Int]) -> Int ! Async {
+    with arena {
+        values.send(some_wide(5))
+        names.send(named(5))
+        ended.recv().unwrap()
+    }
+}
+
+// The arena bytes that one store of `w` takes.
+fn bytes_of_store(mut l: List[Option[Wide]], w: Option[Wide]) -> Int ! Arena {
+    let before = bytes_used()
+    l.set(0, w)
+    bytes_used() - before
+}
+
+const WIDE_BOX = 32
+
+test "a store in an arena copies only the boxes that are not in its newest chunk while another thread has an arena" {
+    let (alone, newest, older, other, sums) = with arena {
+        let mut l = wide_options()
+        let alone = bytes_of_store(l, some_wide(1))
+        async.scope {
+            let values = channel.new[Option[Wide]](buffer: 1)
+            let names = channel.new[Option[Named]](buffer: 1)
+            let ended = channel.new[Int](buffer: 1)
+            let t = async.spawn(fn() { hold_an_arena(values, names, ended) })
+            let received = values.recv().unwrap()
+            let newest = bytes_of_store(l, some_wide(2))
+            let sum_newest = first_sum(l)
+            let old_box = some_wide(3)
+            let mut filler = wide_options()
+            for i in 0..4000 { filler.push(some_wide(i)) }
+            let older = bytes_of_store(l, old_box)
+            let sum_older = first_sum(l)
+            let other = bytes_of_store(l, received)
+            ended.send(1)
+            t.await
+            reuse_arena_memory()
+            (alone, newest, older, other, (sum_newest, sum_older, first_sum(l)))
+        }
+    }
+    assert_eq(newest, alone)
+    assert_eq(older, alone + WIDE_BOX)
+    assert_eq(other, alone + WIDE_BOX)
+    assert_eq(sums, (9, 12, 18))
+}
+
+// The box moves and the Str in it does not, as for each reference in a stored value.
+test "a stored box in the newest chunk keeps a Str that another task's arena holds" {
+    let (from_there, built_here) = with arena {
+        let mut l = named_options()
+        async.scope {
+            let values = channel.new[Option[Wide]](buffer: 1)
+            let names = channel.new[Option[Named]](buffer: 1)
+            let ended = channel.new[Int](buffer: 1)
+            let t = async.spawn(fn() { hold_an_arena(values, names, ended) })
+            let received = names.recv().unwrap()
+            let built_here = put_named(l, renamed(received.unwrap().name))
+            let from_there = put_named(l, received)
+            ended.send(1)
+            t.await
+            (from_there, built_here)
+        }
+    }
+    assert_eq(from_there, "value number 5 6")
+    assert_eq(built_here, "value number 5 2")
+}
