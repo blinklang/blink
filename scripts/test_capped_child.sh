@@ -432,8 +432,29 @@ if command -v systemd-run >/dev/null 2>&1 &&
     # each test binary, is the command's to report. The command moves itself
     # out first, as the Blink runtime does: a cgroup with processes in it
     # cannot pass controllers down.
-    printf '%s' 'd=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); mkdir "$d/self" "$d/sub" && echo 0 > "$d/self/cgroup.procs" && echo "+memory +pids" > "$d/cgroup.subtree_control" && echo 32M > "$d/sub/memory.max" && echo 0 > "$d/sub/memory.swap.max" && bash -c '\''echo 0 > "$1/cgroup.procs" && exec bash "$2"'\'' _ "$d/sub" '"$WORK/hog"'; echo "sub rc=$?"' > "$WORK/own_sub"
-    out=$(gate -- '"$CAPPED" --own-cgroup bash '"$WORK/own_sub")
+    # The cut and the mkdir that the probe forked in its cgroup can count there
+    # for a short time after they are gone, so the kernel says EBUSY to the
+    # controller write. As in capped.sh, only that error gets a short retry.
+    cat > "$WORK/own_sub" <<'EOF'
+d=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
+pass_down() {
+    local err tries=40
+    while :; do
+        err=$(LC_ALL=C; echo "+memory +pids" 2>&1 > "$d/cgroup.subtree_control") && return 0
+        tries=$((tries - 1))
+        case "$err" in
+            *"Device or resource busy"*) [ "$tries" -gt 0 ] && { sleep 0.05; continue; } ;;
+        esac
+        echo "$err" >&2
+        return 1
+    done
+}
+mkdir "$d/self" "$d/sub" && echo 0 > "$d/self/cgroup.procs" && pass_down &&
+    echo 32M > "$d/sub/memory.max" && echo 0 > "$d/sub/memory.swap.max" &&
+    bash -c 'echo 0 > "$1/cgroup.procs" && exec bash "$2"' _ "$d/sub" "$1"
+echo "sub rc=$?"
+EOF
+    out=$(gate -- '"$CAPPED" --own-cgroup bash '"$WORK/own_sub $WORK/hog")
     if [ "$out" = "sub rc=137" ] && ! grep -q '^capped.sh:' "$WORK/err"; then
         pass "a kill at a cap below an --own-cgroup command gives no line"
     else
