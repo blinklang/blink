@@ -3,8 +3,8 @@
 # scripts/link_opt.sh names, and stop when it is empty. The Taskfile expands an
 # undefined name to nothing, and cc with no -O links a compiler that works but is slow.
 # A Linux release link must also ask for a build-id: with none, blink works but hashes its
-# whole binary in each process. The links of build/blink and gen1 take -flto from
-# scripts/lto_opt.sh where cc has it, and run without it where cc does not.
+# whole binary in each process. The links of build/blink, build/blinkc and gen1 take -flto
+# from scripts/lto_opt.sh where cc has it, and run without it where cc does not.
 set -u
 cd "$(dirname "$0")/.."
 unset BLINK_LINK_OPT BLINK_GEN1_LINK_OPT
@@ -19,7 +19,7 @@ chmod +x "$WORK"/*/cc
 
 # expand SETTING LINE: the words of a link line after link_opt.sh, with nothing run.
 expand() {
-    env ${1:+"$1"} bash -c '. scripts/link_opt.sh; eval "echo $1"' _ "$2" 2>&1
+    env ROOT_DIR="$PWD" ${1:+"$1"} bash -c '. scripts/link_opt.sh; eval "echo $1"' _ "$2" 2>&1
 }
 
 # check WANT NAME LINE
@@ -71,6 +71,7 @@ done <<< "$lines"
 line=$(grep 'cc_unit\.sh.* cc .*blinkc_gen1\.c' bootstrap/bootstrap.sh | sed 's/ *\\$//; s/"//g')
 check -O2 bootstrap/bootstrap.sh "$line"
 refuses bootstrap/bootstrap.sh "$line"
+lto bootstrap/bootstrap.sh "$line"
 
 # Each of these lines runs in a shell of its own, so it must source link_opt.sh itself: the
 # line runs as it stands here, with an echo of the link in place of the link.

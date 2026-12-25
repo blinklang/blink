@@ -71,7 +71,7 @@ echo "Self-compiling blinkc (Gen 1)..."
 "$GEN0_BLINKC" --link-archive "$BUILD_DIR/libblink_std.h" \
     "$ROOT_DIR/src/blinkc_main.bl" "$BUILD_DIR/blinkc_gen1.c"
 . "$ROOT_DIR/scripts/link_opt.sh"
-"$ROOT_DIR/scripts/cc_unit.sh" "$GEN0_BLINKC" cc ${BLINK_LINK_OPT:?is empty} -I"$BUILD_DIR" -- "$BUILD_DIR/blinkc_gen1.c" -- \
+"$ROOT_DIR/scripts/cc_unit.sh" "$GEN0_BLINKC" cc ${BLINK_LINK_OPT:?is empty} $("$ROOT_DIR/scripts/lto_opt.sh") -I"$BUILD_DIR" -- "$BUILD_DIR/blinkc_gen1.c" -- \
     -o "$BUILD_DIR/blinkc_gen1" "$BUILD_DIR/libblink_std.a" -lm -lgc -pthread -Wl,--gc-sections
 
 echo "Self-compiling blinkc (Gen 2)..."
