@@ -8,8 +8,8 @@
 //
 // An assignment changes only what later reads of the name give, so it makes a new version of the
 // variable, and each read names the version that reaches it. Where paths meet, after a branch or at
-// the head of a loop, a new version joins the ones of the paths. A variable that a closure
-// names has one version, because the closure can run at any time.
+// the head of a loop, a new version joins the ones of the paths. A closure can run at any time, so
+// a read in it reads a join of every version, and a variable that it assigns has one version.
 //
 // A Reach has one byte for each level. Byte 0 is the value's own memory and byte i what it holds
 // i levels down, so `[ext]` is in the arena and its element is not. Byte 5 also stands for
@@ -164,6 +164,8 @@ type FlowStep { act: FlowAct, depth: Int }
 // entry is outside it. holds: what each binder may hold. puts: the part of it that was put in
 // through the binder, which each other name of the same container sees too. fields: for a `let`
 // of a struct or tuple literal, the node of each field in the literal, which has a reach of its own.
+// body_depths: the block depth at the start of each open function, closure and handler. in_block: the
+// binders that a function makes in an arena block of its own, and not at that depth.
 // readers: the steps that read each binder. read and grown: the binders that the step at hand
 // reads, and those whose reach it raises. A version of a variable is a binder of its own here.
 pub type ArenaFlow {
@@ -176,6 +178,8 @@ pub type ArenaFlow {
     read: List[Int]
     grown: List[Int]
     storage: Map[Int, Storage]
+    body_depths: List[Int]
+    in_block: Set[Int]
     versions: Versions
 }
 
@@ -184,12 +188,16 @@ let FIRST_JOIN = 0x100000000000
 
 type Rebind { binder: Int, before: Int }
 
+type Made { binder: Int, version: Int }
+
 type LoopVar { binder: Int, head: Int, exit: Int }
 
 // at: the version that each name reads, if it is not the one of the declaration. current: the
 // version of each variable at the point that the collection has reached. rebinds: the changes of
 // `current`, so that the next arm of a branch can start from the state before it. loops: the
 // variables that each open loop assigns. joins: the variable of each version that joins paths.
+// made: each version that an assignment makes. guards: for each open `match`, the version that each
+// arm starts with of a variable that a guard assigns. captured: the names in a closure or a handler.
 // single: the variables with one version. stopped: one item, true when the code at this point
 // cannot run, after a `break`, a `continue`, a `return` or a call that never returns.
 type Versions {
@@ -198,6 +206,9 @@ type Versions {
     rebinds: List[Rebind]
     loops: List[List[LoopVar]]
     joins: List[Int]
+    made: List[Made]
+    guards: List[Map[Int, Int]]
+    captured: List[Int]
     single: Map[Int, Bool]
     stopped: List[Bool]
 }
@@ -207,11 +218,15 @@ type Versions {
 pub fn arena_flow_of(with_node: Int) -> ArenaFlow ! State {
     let mut flow = ArenaFlow {
         home: Map(), holds: Map(), puts: Map(), fields: Map(), steps: [], readers: Map(), read: [],
-        grown: [], storage: Map(),
-        versions: Versions { at: Map(), current: Map(), rebinds: [], loops: [], joins: [], single: Map(), stopped: [false] },
+        grown: [], storage: Map(), body_depths: [0], in_block: Set(),
+        versions: Versions {
+            at: Map(), current: Map(), rebinds: [], loops: [], joins: [], made: [], guards: [], captured: [],
+            single: Map(), stopped: [false],
+        },
     }
-    find_single_versions(with_node, false, false, flow)
+    find_captured(with_node, false, flow)
     collect(with_node, 0, flow)
+    join_captured(flow)
     let mut waiting: List[Int] = []
     let mut is_waiting: List[Bool] = []
     for i in 0..flow.steps.len() {
@@ -335,8 +350,12 @@ fn collect(node: Int, depth: Int, mut flow: ArenaFlow) {
     }
     if collect_control(node, k, depth, flow) { return }
     let stopped = is_stopped(flow)
+    if runs_apart(k) { flow.body_depths.push(depth) }
     for child in node_value_child_ids(node) { collect(child, depth, flow) }
-    if runs_apart(k) { set_stopped(stopped, flow) }
+    if runs_apart(k) {
+        let _ = flow.body_depths.pop()
+        set_stopped(stopped, flow)
+    }
     if (k == NodeKind.Call || k == NodeKind.MethodCall) && tc_is_never_value(tc_lookup_node_tid(node)) { set_stopped(true, flow) }
     if k == NodeKind.Ident {
         match flow.versions.current.get(tc_ident_binder_node(node)) {
@@ -372,7 +391,16 @@ fn collect_control(node: Int, k: NodeKind, depth: Int, mut flow: ArenaFlow) -> B
         if depth > 0 {
             for arm in arms { bind_pattern(node_pattern(arm), subject, 0, Taken.Itself, depth, flow) }
         }
+        enter_guards(arms, depth, flow)
         collect_paths(arms, depth, flow)
+        let _ = flow.versions.guards.pop()
+    } else if k == NodeKind.MatchArm {
+        for child in node_value_child_ids(node) {
+            collect(child, depth, flow)
+            if child == node_guard(node) { reach_next_arm(depth, flow) }
+        }
+    } else if k == NodeKind.AssertPanics {
+        collect_assert_panics(node, depth, flow)
     } else if k == NodeKind.ForIn {
         collect(node_iterable(node), depth, flow)
         if depth > 0 { bind_loop_names(node, depth, flow) }
@@ -428,7 +456,7 @@ fn operands_that_run(call: Int) -> Int {
 
 // A `return` in these leaves the node and not the code around it.
 fn runs_apart(k: NodeKind) -> Bool {
-    k == NodeKind.Closure || k == NodeKind.FnDef || k == NodeKind.HandlerExpr || k == NodeKind.AssertPanics
+    k == NodeKind.Closure || k == NodeKind.FnDef || k == NodeKind.HandlerExpr
 }
 
 fn may_skip_right(op: Str) -> Bool { op == "&&" || op == "||" || op == "??" }
@@ -455,6 +483,7 @@ fn collect_store(node: Int, depth: Int, mut flow: ArenaFlow) {
     let before = version_now(binder, flow)
     if version != binder {
         flow.home.insert(version, flow.home.get(binder) ?? 0)
+        flow.versions.made.push(Made { binder: binder, version: version })
         rebind(binder, version, flow)
     }
     if root == target {
@@ -475,6 +504,19 @@ fn version_now(binder: Int, flow: ArenaFlow) -> Int { flow.versions.current.get(
 
 fn version_read(ident: Int, flow: ArenaFlow) -> Int {
     flow.versions.at.get(ident) ?? tc_ident_binder_node(ident)
+}
+
+// Whether `node` names a variable that an assignment has given a value since its declaration. The
+// flow then judges the read, because the declared value counts only where it still can reach.
+pub fn arena_flow_reassigned(node: Int, flow: ArenaFlow) -> Bool ! State {
+    node_kind(node) == NodeKind.Ident && version_read(node, flow) != tc_ident_binder_node(node)
+}
+
+// Whether `node` is a variable, or a field or an item of one, that a function makes in an arena
+// block of its own. Such a value is in place before a closure or a handler in the block runs.
+pub fn arena_flow_names_block_value(node: Int, flow: ArenaFlow) -> Bool ! State {
+    let root = place_root(node)
+    root != -1 && node_kind(root) == NodeKind.Ident && flow.in_block.contains(tc_ident_binder_node(root))
 }
 
 fn rebind(binder: Int, version: Int, mut flow: ArenaFlow) {
@@ -534,7 +576,7 @@ fn enter_loop(node: Int, depth: Int, mut flow: ArenaFlow) {
     find_assigned(node, assigned)
     let mut vars: List[LoopVar] = []
     for (binder, _) in assigned {
-        if !flow.home.contains(binder) || flow.versions.single.contains(binder) { continue }
+        if !has_versions(binder, flow) { continue }
         let head = join_version(binder, flow)
         merge(head, version_now(binder, flow), depth, flow)
         rebind(binder, head, flow)
@@ -559,6 +601,58 @@ fn leave_loop(depth: Int, mut flow: ArenaFlow) {
     for v in flow.versions.loops.pop() ?? [] { rebind(v.binder, v.exit, flow) }
 }
 
+// A guard that fails has run, so an arm starts with what the guard of another arm assigns.
+fn enter_guards(arms: List[Int], depth: Int, mut flow: ArenaFlow) {
+    let mut assigned: Map[Int, Bool] = Map()
+    for arm in arms {
+        if node_guard(arm) != -1 { find_assigned(node_guard(arm), assigned) }
+    }
+    let mut starts: Map[Int, Int] = Map()
+    for (binder, _) in assigned {
+        if !has_versions(binder, flow) { continue }
+        let start = join_version(binder, flow)
+        merge(start, version_now(binder, flow), depth, flow)
+        rebind(binder, start, flow)
+        starts.insert(binder, start)
+    }
+    flow.versions.guards.push(starts)
+}
+
+fn reach_next_arm(depth: Int, mut flow: ArenaFlow) {
+    if is_stopped(flow) { return }
+    for (binder, start) in flow.versions.guards.last() ?? Map() { merge(start, version_now(binder, flow), depth, flow) }
+}
+
+// The body of `assert_panics` can stop at any point, and the code after it runs. So a variable that
+// the body assigns has after it the value from before, or the one of any assignment in it.
+fn collect_assert_panics(node: Int, depth: Int, mut flow: ArenaFlow) {
+    let mut assigned: Map[Int, Bool] = Map()
+    find_assigned(node, assigned)
+    let mut exits: Map[Int, Int] = Map()
+    for (binder, _) in assigned {
+        if !has_versions(binder, flow) { continue }
+        let exit = join_version(binder, flow)
+        merge(exit, version_now(binder, flow), depth, flow)
+        exits.insert(binder, exit)
+    }
+    let stopped = is_stopped(flow)
+    let mark = flow.versions.made.len()
+    for child in node_value_child_ids(node) { collect(child, depth, flow) }
+    set_stopped(stopped, flow)
+    for i in mark..flow.versions.made.len() {
+        let made = flow.versions.made.get(i).unwrap()
+        match exits.get(made.binder) {
+            Some(exit) => merge(exit, made.version, depth, flow)
+            None => {}
+        }
+    }
+    for (binder, exit) in exits { rebind(binder, exit, flow) }
+}
+
+fn has_versions(binder: Int, flow: ArenaFlow) -> Bool {
+    flow.home.contains(binder) && !flow.versions.single.contains(binder)
+}
+
 fn find_assigned(node: Int, mut out: Map[Int, Bool]) {
     if node_kind(node) == NodeKind.Assignment {
         let root = place_root(node_target(node))
@@ -567,25 +661,32 @@ fn find_assigned(node: Int, mut out: Map[Int, Bool]) {
     for child in node_value_child_ids(node) { find_assigned(child, out) }
 }
 
-// Finds the variables that a closure or a handler names, and those that are assigned where the code
-// can stop before its end: in the body of an effect handler or of `assert_panics`, or in a guard.
-fn find_single_versions(node: Int, in_closure: Bool, may_stop: Bool, mut flow: ArenaFlow) {
+// Finds the names in a closure or a handler, and the variables that one assigns.
+fn find_captured(node: Int, in_closure: Bool, mut flow: ArenaFlow) {
     let k = node_kind(node)
-    if in_closure && k == NodeKind.Ident { flow.versions.single.insert(tc_ident_binder_node(node), true) }
-    if may_stop && k == NodeKind.Assignment { find_assigned(node, flow.versions.single) }
-    let closure = in_closure || k == NodeKind.Closure || k == NodeKind.FnDef || k == NodeKind.HandlerExpr
-    let guard = if k == NodeKind.MatchArm { node_guard(node) } else { -1 }
-    let stops = may_stop || k == NodeKind.AssertPanics || (k == NodeKind.WithBlock && installs_handler(node))
-    for child in node_value_child_ids(node) {
-        find_single_versions(child, closure, stops || child == guard, flow)
-    }
+    if in_closure && k == NodeKind.Ident { flow.versions.captured.push(node) }
+    if in_closure && k == NodeKind.Assignment { find_assigned(node, flow.versions.single) }
+    for child in node_value_child_ids(node) { find_captured(child, in_closure || runs_apart(k), flow) }
 }
 
-fn installs_handler(with_node: Int) -> Bool {
-    for item in items(node_handlers(with_node)) {
-        if !opens_arena(item) && node_kind(item) != NodeKind.WithResource { return true }
+// Gives each name in a closure or a handler a version that joins every version of its variable.
+fn join_captured(mut flow: ArenaFlow) {
+    let mut every: Map[Int, Int] = Map()
+    for name in flow.versions.captured { every.insert(tc_ident_binder_node(name), -1) }
+    for made in flow.versions.made {
+        let known = every.get(made.binder) ?? 0
+        if known == 0 { continue }
+        let version = if known == -1 { join_version(made.binder, flow) } else { known }
+        if known == -1 {
+            every.insert(made.binder, version)
+            merge(version, made.binder, 0, flow)
+        }
+        merge(version, made.version, 0, flow)
     }
-    false
+    for name in flow.versions.captured {
+        let version = every.get(tc_ident_binder_node(name)) ?? 0
+        if version > 0 { flow.versions.at.insert(name, version) }
+    }
 }
 
 fn collect_put(node: Int, depth: Int, mut flow: ArenaFlow) {
@@ -607,6 +708,7 @@ fn collect_put(node: Int, depth: Int, mut flow: ArenaFlow) {
 
 fn bind(binder: Int, source: Int, levels: Int, taken: Taken, depth: Int, mut flow: ArenaFlow) {
     flow.home.insert(binder, depth)
+    if depth > flow.body_depths.last().unwrap() { flow.in_block.insert(binder) }
     flow.steps.push(FlowStep { act: FlowAct.Bind(binder, source, levels, taken), depth: depth })
 }
 

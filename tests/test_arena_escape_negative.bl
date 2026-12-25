@@ -908,3 +908,218 @@ fn main() {
     assert_eq(out.split("via function argument").len(), 2, out)
     assert_eq(out.split("via global assignment").len(), 2, out)
 }
+
+test "a write that a closure, a handler or a failed guard makes reaches the read after it" {
+    assert_program_escapes_at_marks("write_beside", #"effect Note { effect Put { fn put(s: Str) } }
+
+fn work() ! Note.Put { note.put("w") }
+
+fn main() {
+    let n = 7
+    let mut s = ""
+    with arena {
+        let mut a = "static"
+        let write = fn() { a = "item {n}" }
+        write()
+        s = a // out
+
+        let mut c = ["static"]
+        c = ["other"]
+        let add = fn() { c.push("item {n}") } // out
+        add()
+        s = c.get(0).unwrap() // out
+
+        let mut d = "static"
+        with handler Note.Put { fn put(_s: Str) { d = "item {n}" } } {
+            work()
+            s = d // out
+        }
+
+        let mut e = "static"
+        with handler Note.Put { fn put(_s: Str) { } } {
+            e = "item {n}"
+            work()
+        }
+        s = e // out
+
+        let mut f = "static"
+        match n {
+            x if { f = "item {x}"
+                x > 100 } => {}
+            _ => {
+                s = f // out
+            }
+        }
+
+        let mut g = "static"
+        match n {
+            x if { g = "item {x}"
+                x > 100 } => {}
+            _ => {}
+        }
+        s = g // out
+    }
+    io.println(s)
+}
+"#)
+}
+
+test "a write in assert_panics reaches the read after it, also when a later write replaces it" {
+    assert_program_escapes_at_marks("write_in_assert_panics", #"fn fail(n: Int) { if n > 3 { panic("stop") } }
+
+test "outer" {
+    let n = 7
+    let mut s = ""
+    with arena {
+        let mut a = "static"
+        assert_panics {
+            a = "item {n}"
+            fail(n)
+            a = "static"
+        }
+        s = a // out
+
+        let mut b = "static"
+        assert_panics {
+            if n > 3 { b = "item {n}"
+                fail(n) }
+            b = "static"
+            fail(n)
+        }
+        s = b // out
+    }
+    io.println(s)
+}
+"#)
+}
+
+fn assert_handler_rows(tag: Str, body: Str) ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
+    let head = #"effect Note { effect Put { fn put(s: Str) } }
+type Label { text: Str, size: Int }
+fn work() ! Note.Put { note.put("w") }
+fn main() {
+    let n = 7
+    let mut s = ""
+    let mut ls: List[Str] = []
+    with arena {
+"#
+    let tail = #"
+    }
+    io.println("{s} {ls.len()}")
+}
+"#
+    assert_program_escapes_at_marks(tag, "{head}{body}{tail}")
+}
+
+test "a handler clause may not assign out an arena value that a variable got after its declaration" {
+    assert_handler_rows("handler_reassigned", #"
+        let mut a = "x {n}"
+        a = "y {n}"
+        with handler Note.Put {
+            fn put(_s: Str) {
+                s = a // out
+            }
+        } { work() }
+        let mut b = "static"
+        b = "y {n}"
+        with handler Note.Put {
+            fn put(_s: Str) {
+                s = b // out
+            }
+        } { work() }
+        let mut c = ["x {n}"]
+        c = ["y {n}"]
+        with handler Note.Put {
+            fn put(_s: Str) {
+                ls = c // out
+            }
+        } { work() }
+"#)
+}
+
+test "a write after a handler is made does not make its assignment legal" {
+    assert_handler_rows("handler_write_after", #"
+        let mut a = "x {n}"
+        with handler Note.Put {
+            fn put(_s: Str) {
+                s = a // out
+            }
+        } {
+            work()
+            a = "static"
+        }
+        let mut b = "x {n}"
+        let h = handler Note.Put {
+            fn put(_s: Str) {
+                s = b // out
+            }
+        }
+        with h { work() }
+        b = "static"
+"#)
+}
+
+test "a handler clause may not assign out what a method or a field of the block gave a name" {
+    assert_handler_rows("handler_names", #"
+        let a = "x {n} ".trim()
+        let p = Label { text: "x {n}", size: n }
+        with handler Note.Put {
+            fn put(_s: Str) {
+                s = a // out
+                s = p.text // out
+            }
+        } { work() }
+        let run = fn() {
+            with arena {
+                let mut d = "static"
+                d = "x {n}"
+                with handler Note.Put {
+                    fn put(_s: Str) {
+                        s = d // out
+                    }
+                } { work() }
+            }
+        }
+        run()
+"#)
+}
+
+test "the assignment in a closure is an error of its own beside the one for the capture" {
+    let src = #"fn main() {
+    let n = 7
+    let mut s = ""
+    with arena {
+        let mut d = "item {n}"
+        let read = fn() { s = d }
+        read()
+        d = "static"
+        io.println(d)
+    }
+    io.println(s)
+}
+"#
+    let out = compile_test_helpers.compile_and_capture(src, "_arena_closure_assignment_error")
+    assert(out.contains("escapes via global assignment"), out)
+}
+
+test "an arena value that a variable starts with reaches the reads that no write cuts off" {
+    assert_escapes_at_marks("declared_value_reaches", #"
+        let mut a = "item {n}"
+        if n > 100 { a = "static" }
+        s = a // out
+        let mut b = "item {n}"
+        while n > 100 { b = "static" }
+        s = b // out
+        let mut c = "item {n}"
+        let quiet = n > 100 && { c = "static"
+            true }
+        s = c // out
+        let mut d = "item {n}"
+        let read = fn() {
+            s = d // out
+        }
+        read()
+        d = "static"
+        if quiet { io.println(d) }
+"#)
+}
