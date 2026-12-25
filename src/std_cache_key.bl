@@ -31,9 +31,10 @@ pub fn sha256_of_file_first(path: Str) -> Str ! State, IO, FS.Read, Net.Connect,
     return sha256_file_hex(path) ?? ""
 }
 
-// What a cache key and the archive stamp call the compiler binary at path: "buildid:<40 hex>",
-// or "sha256:<64 hex>" of the whole file; "" when it cannot be read. The mark in front keeps the
-// two kinds apart. Every writer and reader of the stamp's compiler field asks here.
+// What a cache key and the archive stamp call the compiler binary at path: "buildid:<40 hex>" of
+// an ELF file, "uuid:<32 hex>" of a Mach-O file, or "sha256:<64 hex>" of the whole file; "" when
+// it cannot be read. The mark in front keeps the kinds apart. Every writer and reader of the
+// stamp's compiler field asks here.
 //
 // A stale identity links an archive that another compiler emitted, so a build-id counts only
 // when the linker made it from the content. The note does not name its style, but its length
@@ -42,12 +43,15 @@ pub fn sha256_of_file_first(path: Str) -> Str ! State, IO, FS.Read, Net.Connect,
 pub fn compiler_identity(path: Str) -> Str ! State, IO, FS.Read, Net.Connect, Net.Listen {
     trace.log("blink.build.compiler_id", "read {path}")
     match elf_sha1_build_id(path) {
-        Some(id) => "buildid:{id}"
-        None => {
-            let sha = sha256_of_file_first(path)
-            if sha == "" { "" } else { "sha256:{sha}" }
-        }
+        Some(id) => return "buildid:{id}"
+        None => {}
     }
+    match zig_mach_o_uuid(path) {
+        Some(id) => return "uuid:{id}"
+        None => {}
+    }
+    let sha = sha256_of_file_first(path)
+    if sha == "" { "" } else { "sha256:{sha}" }
 }
 
 // The build-id of a whole 64-bit little-endian ELF file, read from its headers and notes alone;
@@ -107,6 +111,58 @@ fn add_build_ids(notes: Bytes, seg_align: Int, mut ids: List[Str]) -> Bool {
         at = round_up(desc_at + desc_len, align)
     }
     true
+}
+
+// The UUID of a whole 64-bit little-endian Mach-O file that zig linked; None for any other file.
+//
+// zig's linker makes the UUID from every byte up to the code signature, and has no flag for
+// another kind. The other linkers give no such promise: Apple's is closed source, and ld64 leaves
+// the debug symbols out and can write a random UUID. So the one tool that the file names must be
+// zig, which writes tool 5. Apple's header gives 5 no name.
+fn zig_mach_o_uuid(path: Str) -> Option[Str] ! State, IO, FS.Read, Net.Connect, Net.Listen {
+    if path == "" { return None }
+    let head = build_fs.read_span(path, 0, 32)?
+    // The magic of a fat file, a 32-bit one and a big-endian one all differ from this.
+    if head.slice(0, 4).to_hex() != "cffaedfe" { return None }
+    let count = le_int(head, 16, 4)
+    let commands_len = le_int(head, 20, 4)
+    let size = build_fs.file_size(path)
+    if commands_len > 65536 || 32 + commands_len > size { return None }
+    let commands = build_fs.read_span(path, 32, commands_len)?
+    let mut uuid = ""
+    let mut zig = false
+    let mut file_end = -1
+    let mut at = 0
+    let mut i = 0
+    while i < count {
+        i = i + 1
+        if at + 8 > commands_len { return None }
+        let kind = le_int(commands, at, 4)
+        let len = le_int(commands, at + 4, 4)
+        if len < 8 || at + len > commands_len { return None }
+        // LC_UUID, LC_BUILD_VERSION and LC_SEGMENT_64.
+        if kind == 27 {
+            if len != 24 || uuid != "" { return None }
+            uuid = commands.slice(at + 8, at + 24).to_hex()
+        } else if kind == 50 {
+            if len != 32 || zig || le_int(commands, at + 20, 4) != 1 || le_int(commands, at + 24, 4) != 5 { return None }
+            zig = true
+        } else if kind == 25 {
+            if len < 72 { return None }
+            // "__LINKEDIT", which every linker puts at the end of the file.
+            if commands.slice(at + 8, at + 24).to_hex() == "5f5f4c494e4b45444954000000000000" {
+                let off = le_int(commands, at + 40, 8)
+                let bytes = le_int(commands, at + 48, 8)
+                if file_end != -1 || off < 0 || off > size || bytes < 0 || bytes > size { return None }
+                file_end = off + bytes
+            }
+        }
+        at = at + len
+    }
+    // A file that was cut, or that has bytes after its end, does not end with __LINKEDIT.
+    if at != commands_len || file_end != size { return None }
+    if !zig || uuid == "" || uuid == "00000000000000000000000000000000" { return None }
+    Some(uuid)
 }
 
 fn round_up(n: Int, align: Int) -> Int { (n + align - 1) / align * align }

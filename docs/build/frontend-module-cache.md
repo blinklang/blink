@@ -153,7 +153,7 @@ A key must cover each input that can change the result. The table is a design. E
 | module bytes | SHA-256 of the source | byte compare with the archive copy (exists) | SHA-256 |
 | import closure | not needed: a parse reads only its own bytes and the annotations handed to it (`parse_source`, `src/compiler.bl:1890`) | the archive's closure covers it | interface text of every module in the program, since impls cross (point 3) |
 | the entry and other modules | not needed | a guard, below | interface text of every module |
-| compiler identity | `compiler_identity` of the running blink binary (its linker build-id, else its SHA), read once per process | the stdlib `.archive-id` already holds the compiler identity | the same identity |
+| compiler identity | `compiler_identity` of the running blink binary (its linker build-id, or the UUID of a macOS binary that zig linked, else its SHA), read once per process | the stdlib `.archive-id` already holds the compiler identity | the same identity |
 | flags | the parser flags that change nodes: interface text wanted or deferred, `parse_desugar_enabled` | strict, test build, debug: only diagnostics differ, so record the archive's flags and compare | every flag that the front end reads |
 | target | the parser reads no env and no target (`rg 'env\.var'` in parser.bl, lexer.bl, comment_attach.bl finds none) **[code]** | codegen only | every probe answer (`CheckedInputs`, `src/check_pipeline.bl:48`) |
 | prelude | each prelude source is a module with its own key; embedded sources come with the compiler identity | same | same |

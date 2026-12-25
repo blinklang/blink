@@ -1,0 +1,206 @@
+// compiler_identity takes the LC_UUID of a Mach-O file only when zig's linker wrote it, as that
+// linker makes it from the bytes of the file. Apple's linker is closed source, ld64 leaves the
+// debug symbols out of its UUID, and a flag can ask for a random one. Every other Mach-O file, and
+// every one that is not whole, is named by the hash of all its bytes. The files here are made by
+// hand or linked by zig, so nothing needs a Mac.
+
+import compile_test_helpers
+import std_cache_key.{compiler_identity}
+
+fn sh(cmd: Str) -> Str ! Process.Spawn {
+    let r = process.run("sh", ["-c", cmd]).unwrap()
+    assert(r.success(), "{cmd}\n{r.out}{r.err_out}")
+    r.out.trim()
+}
+
+fn probe_dir(name: Str) -> Str ! Process.Spawn, Env.Read {
+    let dir = "{compile_test_helpers.scratch_root()}/_mach_o_identity_{name}_{env.pid()}"
+    sh("rm -rf {dir} && mkdir -p {dir}")
+    dir
+}
+
+fn full_hash(path: Str) -> Str ! Process.Spawn {
+    "sha256:{sh("(sha256sum || shasum -a 256) < {path} 2>/dev/null | cut -c1-64")}"
+}
+
+// The n little-endian bytes of v, as escapes for printf.
+fn le(v: Int, n: Int) -> Str {
+    let mut out = ""
+    let mut rest = v
+    let mut i = 0
+    while i < n {
+        let b = rest % 256
+        out = out.concat("\\{b / 64}{b / 8 % 8}{b % 8}")
+        rest = rest / 256
+        i = i + 1
+    }
+    out
+}
+
+fn bytes_in(escapes: Str) -> Int { escapes.byte_len() / 4 }
+
+const ZIG: Int = 5
+
+const LD: Int = 3
+
+const LLD: Int = 4
+
+// LC_SEGMENT_64 of __LINKEDIT, which the linker puts at the end of the file.
+fn linkedit(off: Int, size: Int) -> Str {
+    let name = "\\137\\137\\114\\111\\116\\113\\105\\104\\111\\124"
+    "{le(25, 4)}{le(72, 4)}{name}{le(0, 6)}{le(0, 16)}{le(off, 8)}{le(size, 8)}{le(0, 16)}"
+}
+
+// LC_BUILD_VERSION for macOS 15 with one tool.
+fn build_version(tool: Int) -> Str {
+    "{le(50, 4)}{le(32, 4)}{le(1, 4)}{le(983040, 4)}{le(983040, 4)}{le(1, 4)}{le(tool, 4)}{le(0, 4)}"
+}
+
+// LC_UUID with the bytes first, first + 1 and so on.
+fn uuid(first: Int) -> Str {
+    let mut out = "{le(27, 4)}{le(24, 4)}"
+    let mut i = 0
+    while i < 16 {
+        out = out.concat(le(first + i, 1))
+        i = i + 1
+    }
+    out
+}
+
+// An arm64 executable: header, load commands, 16 bytes of __LINKEDIT.
+fn write_mach_o(path: Str, commands: List[Str]) ! Process.Spawn {
+    let body = commands.join("")
+    let head = "{le(4277009103, 4)}{le(16777228, 4)}{le(0, 4)}{le(2, 4)}{le(commands.len(), 4)}{le(bytes_in(body), 4)}{le(0, 8)}"
+    sh("printf '{head}{body}{le(0, 16)}' > {path}")
+}
+
+// The file that each edit starts from. The segment is at byte 32, the build version at 104, the
+// UUID at 136 and __LINKEDIT from 160 to 176.
+fn write_whole(path: Str) ! Process.Spawn {
+    write_mach_o(path, [linkedit(160, 16), build_version(ZIG), uuid(1)])
+}
+
+const WHOLE_ID: Str = "uuid:0102030405060708090a0b0c0d0e0f10"
+
+// The names of the files at paths that compiler_identity does not name by their full hash.
+fn not_hashed(dir: Str, names: List[Str]) -> Str ! State, IO, FS.Read, Net.Connect, Net.Listen, Process.Spawn {
+    let mut wrong: List[Str] = []
+    for name in names {
+        let got = compiler_identity("{dir}/{name}")
+        if got != full_hash("{dir}/{name}") { wrong.push("{name}: {got}") }
+    }
+    wrong.join(", ")
+}
+
+test "a whole Mach-O file that zig linked is named by its UUID" {
+    let dir = probe_dir("whole")
+    write_whole("{dir}/a")
+    write_mach_o("{dir}/b", [linkedit(160, 16), build_version(ZIG), uuid(2)])
+    let a = compiler_identity("{dir}/a")
+    let b = compiler_identity("{dir}/b")
+    sh("rm -rf {dir}")
+    assert_eq(a, WHOLE_ID)
+    assert_eq(b, "uuid:02030405060708090a0b0c0d0e0f1011")
+}
+
+test "a Mach-O file that another linker made is named by its full hash" {
+    let dir = probe_dir("tool")
+    write_mach_o("{dir}/ld", [linkedit(160, 16), build_version(LD), uuid(1)])
+    write_mach_o("{dir}/lld", [linkedit(160, 16), build_version(LLD), uuid(1)])
+    write_mach_o("{dir}/no_tool", [linkedit(128, 16), uuid(1)])
+    write_mach_o("{dir}/zig_and_ld", [linkedit(192, 16), build_version(ZIG), build_version(LD), uuid(1)])
+    let wrong = not_hashed(dir, ["ld", "lld", "no_tool", "zig_and_ld"])
+    sh("rm -rf {dir}")
+    assert_eq(wrong, "")
+}
+
+test "a Mach-O file with no UUID, a zero one or two of them is named by its full hash" {
+    let dir = probe_dir("uuid")
+    let zero = "{le(27, 4)}{le(24, 4)}{le(0, 16)}"
+    write_mach_o("{dir}/none", [linkedit(136, 16), build_version(ZIG)])
+    write_mach_o("{dir}/zero", [linkedit(160, 16), build_version(ZIG), zero])
+    write_mach_o("{dir}/two", [linkedit(184, 16), build_version(ZIG), uuid(1), uuid(1)])
+    let wrong = not_hashed(dir, ["none", "zero", "two"])
+    sh("rm -rf {dir}")
+    assert_eq(wrong, "")
+}
+
+test "a Mach-O file cut short or with bytes after its end is named by its full hash" {
+    let dir = probe_dir("cut")
+    write_whole("{dir}/a")
+    let mut names = ["longer", "no_linkedit"]
+    for keep in [0, 3, 4, 20, 31, 32, 60, 104, 159, 160, 175] {
+        sh("head -c {keep} {dir}/a > {dir}/cut_{keep}")
+        names.push("cut_{keep}")
+    }
+    sh("cp {dir}/a {dir}/longer && printf x >> {dir}/longer")
+    write_mach_o("{dir}/no_linkedit", [build_version(ZIG), uuid(1)])
+    let wrong = not_hashed(dir, names)
+    sh("rm -rf {dir}")
+    assert_eq(wrong, "")
+}
+
+// Each edit is the offset of a byte and its new value in octal.
+test "a Mach-O file with an odd header or load command is named by its full hash" {
+    let dir = probe_dir("odd")
+    write_whole("{dir}/a")
+    let mut names: List[Str] = []
+    // 0 is the magic (316 is the 32-bit one), 16 the command count, 20 the size of the commands.
+    let header = ["0 316", "0 312", "3 377", "16 000", "16 002", "16 004", "19 377", "20 000", "20 170", "20 210", "23 377"]
+    // 36 is the size of the segment command, 40 its name, 72 the offset of its bytes and 80 their
+    // count.
+    let segment = ["36 000", "36 004", "36 107", "36 377", "39 377", "40 101", "72 000", "79 377", "80 017", "80 021", "87 377"]
+    // 108 is the size of the build version, 124 its tool count. 140 is the size of the UUID
+    // command, which is the last one, so a larger size runs past the commands.
+    let rest = ["108 030", "111 377", "124 000", "124 002", "127 377", "140 000", "140 020", "140 040", "140 377", "143 377"]
+    for edits in [header, segment, rest] {
+        for edit in edits {
+            let at = edit.split(" ").get(0).unwrap()
+            let octal = edit.split(" ").get(1).unwrap()
+            let name = "byte_{at}_{octal}"
+            sh("cp {dir}/a {dir}/{name} && printf '\\{octal}' | dd of={dir}/{name} bs=1 seek={at} conv=notrunc 2>/dev/null")
+            names.push(name)
+        }
+    }
+    let wrong = not_hashed(dir, names)
+    sh("rm -rf {dir}")
+    assert_eq(names.len(), 32)
+    assert_eq(wrong, "")
+}
+
+// A fat file holds one Mach-O file for each arch, so no one UUID names it.
+test "a fat Mach-O file is named by its full hash" {
+    let dir = probe_dir("fat")
+    write_whole("{dir}/a")
+    // cafebabe, one arch, then its cpu type, subtype, offset 32, size 176 and alignment, all
+    // big-endian.
+    let head = "\\312\\376\\272\\276\\000\\000\\000\\001\\001\\000\\000\\014\\000\\000\\000\\000\\000\\000\\000\\040\\000\\000\\000\\260\\000\\000\\000\\000\\000\\000\\000\\000"
+    sh("(printf '{head}'; cat {dir}/a) > {dir}/fat")
+    let wrong = not_hashed(dir, ["fat"])
+    sh("rm -rf {dir}")
+    assert_eq(wrong, "")
+}
+
+// The reader trusts what zig's linker does, so this fails if another zig version does not make
+// the UUID from the content. Both programs have the same source path and output path, and -s
+// leaves out the path and time of the object file, so only the byte of data can differ.
+test "zig gives two macOS programs that differ in one byte of data different UUIDs" {
+    let dir = probe_dir("zig")
+    let mut wrong: List[Str] = []
+    for target in ["aarch64-macos", "x86_64-macos"] {
+        let mut ids: List[Str] = []
+        for n in ["1", "2", "1"] {
+            fs.write("{dir}/prog.c", "volatile char table[4096] = \{ 7, {n} };\nint main(void) \{ return table[1]; }\n").unwrap()
+            sh("cd {dir} && zig cc -O2 -s -target {target} prog.c -Wl,-dead_strip -o prog")
+            ids.push(compiler_identity("{dir}/prog"))
+        }
+        let first = ids.get(0).unwrap()
+        let other = ids.get(1).unwrap()
+        let again = ids.get(2).unwrap()
+        if !first.starts_with("uuid:") || first == other || first != again {
+            wrong.push("{target}: {first} {other} {again}")
+        }
+    }
+    sh("rm -rf {dir}")
+    assert_eq(wrong.join(", "), "")
+}

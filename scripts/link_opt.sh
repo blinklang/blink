@@ -11,7 +11,8 @@ BLINK_GEN1_LINK_OPT="${BLINK_GEN1_LINK_OPT--O1}"
 # compiler_identity (src/std_cache_key.bl) takes this build-id in place of a hash of the whole
 # binary. The style is named here, as a cc may ask for none or a linker default to a shorter
 # one. The macOS linker has no such flag, so a cross link to Linux names BLINK_ELF_BUILD_ID_OPT,
-# and a link for the host names BLINK_BUILD_ID_OPT.
+# and a link for the host names BLINK_BUILD_ID_OPT. compiler_identity takes the UUID of a macOS
+# binary that zig linked, and hashes one that another linker made.
 BLINK_ELF_BUILD_ID_OPT="-Wl,--build-id=sha1"
 BLINK_BUILD_ID_OPT=""
 if [ "$(uname -s)" = Linux ]; then BLINK_BUILD_ID_OPT="$BLINK_ELF_BUILD_ID_OPT"; fi
