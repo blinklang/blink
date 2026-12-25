@@ -68267,7 +68267,12 @@ fn tc_er_charge_call(program: Int, node: Int, held: List[Str], mut owner: ErOwne
                     // assignment that widens it is already E0574 there, and must not widen this
                     // row and report again, where the closure is passed or here. The values the
                     // callee may hold only give the notes for the effects of that row.
-                    let row = tc_fr_type_row_read(program, tc_fr_callee_tid(node))
+                    let mut row = tc_fr_type_row_read(program, tc_fr_callee_tid(node))
+                    if node_kind(node) == NodeKind.Call {
+                        let mut leaves: List[Int] = []
+                        let _ = tc_tm_value_walk([node_left(node)], owner.assigns, leaves)
+                        for leaf in leaves { tc_er_push_all(row, tc_er_coalesce_row(program, leaf, owner, Set())) }
+                    }
                     // A `_` in the type row is the row of the args this call gives the `! _`
                     // params (§4.15.2), which only the values the callee holds can resolve.
                     let wild = row.contains("_")
@@ -68410,6 +68415,69 @@ type ErRunMiss {
     holder: Str
 }
 
+// The type of `a ?? b` is the type of `a`, so only the values `b` may be give its row. What `a`
+// itself holds is in that type, or is E0574 where it went in, so of `a` only a `??` inside adds.
+fn tc_er_coalesce_row(program: Int, leaf: Int, owner: ErOwner, mut seen: Set[Int]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
+    let mut row: List[Str] = []
+    if seen.contains(leaf) { return row }
+    seen.insert(leaf)
+    if node_kind(leaf) == NodeKind.BinOp && node_op(leaf) == "??" {
+        tc_er_push_all(row, tc_er_coalesce_default_row(program, node_right(leaf), owner, seen))
+        tc_er_push_all(row, tc_er_coalesce_inside_row(program, node_left(leaf), owner, seen))
+    } else if node_kind(leaf) == NodeKind.Call && tc_carrier_variant_of_call(leaf) == "Some" {
+        let args = node_args(leaf)
+        let mut i = 0
+        while i < sublist_length(args) {
+            tc_er_push_all(row, tc_er_coalesce_inside_row(program, sublist_get(args, i), owner, seen))
+            i = i + 1
+        }
+    }
+    row
+}
+
+fn tc_er_coalesce_inside_row(program: Int, v: Int, owner: ErOwner, mut seen: Set[Int]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
+    let mut leaves: List[Int] = []
+    let _ = tc_tm_value_walk([v], owner.assigns, leaves)
+    let mut row: List[Str] = []
+    for leaf in leaves { tc_er_push_all(row, tc_er_coalesce_row(program, leaf, owner, seen)) }
+    row
+}
+
+// The row of the values the right side `v` may be. One that meets a stated row is judged there,
+// as E0574, and adds nothing here.
+fn tc_er_coalesce_default_row(program: Int, v: Int, owner: ErOwner, mut seen: Set[Int]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
+    let none: List[Str] = []
+    if v == -1 { return none }
+    match tc_calls.fn_row_flows.get(v) {
+        Some(want) => {
+            let w = resolve_alias_tid(tc_resolve(want))
+            if w >= 0 && tc_tid_kind(w) == TyKind.Fn && !tc_row_key_has_wild(ty_pool.get(w).unwrap().row) { return none }
+        }
+        None => {}
+    }
+    let k = node_kind(v)
+    // A stated row reaches the value inside a `Some`, not the `Some`.
+    if k == NodeKind.Call && tc_carrier_variant_of_call(v) == "Some" { return tc_er_coalesce_default_row(program, sublist_get(node_args(v), 0), owner, seen) }
+    if k == NodeKind.Block { return tc_er_coalesce_default_row(program, tc_value_tail_of(v), owner, seen) }
+    if k == NodeKind.IfExpr {
+        let mut row = tc_er_coalesce_default_row(program, node_then_body(v), owner, seen)
+        tc_er_push_all(row, tc_er_coalesce_default_row(program, node_else_body(v), owner, seen))
+        return row
+    }
+    if k == NodeKind.MatchExpr {
+        let arms = node_arms(v)
+        let mut row: List[Str] = []
+        let mut i = 0
+        while i < sublist_length(arms) {
+            tc_er_push_all(row, tc_er_coalesce_default_row(program, tc_arm_body_value(sublist_get(arms, i)), owner, seen))
+            i = i + 1
+        }
+        return row
+    }
+    if k == NodeKind.BinOp && node_op(v) == "??" { return tc_er_coalesce_row(program, v, owner, seen) }
+    tc_er_held_row(program, v, owner, Map())
+}
+
 // The row a run of the fn values `exprs` needs: the row of each named fn and closure they may
 // be, and for any other value, its fn type's row. A closure's row is read through its row atom,
 // which is cached and guards against a closure that reaches itself. `call` is the call that runs
@@ -68447,7 +68515,9 @@ fn tc_er_run_misses(program: Int, exprs: List[Int], owner: ErOwner, call: Int) -
         // the slot row of that value (§4.15.5), not the row of the caller.
         let slot_bound = tc_er_binder_reads_a_value(leaf)
         let held = if slot_bound { tc_er_held_row(program, leaf, owner, Map()) } else { [] }
-        for e in tc_fr_type_row_read(program, resolve_alias_tid(tc_resolve(tc_lookup_node_tid(leaf)))) {
+        let mut row = tc_fr_type_row_read(program, resolve_alias_tid(tc_resolve(tc_lookup_node_tid(leaf))))
+        tc_er_push_all(row, tc_er_coalesce_row(program, leaf, owner, Set()))
+        for e in row {
             if slot_bound && e == "_" {
                 for h in held { out.push(ErRunMiss { eff: h, site: -1, what: "", holder: "" }) }
             } else if e == "_" && (node_kind(leaf) == NodeKind.Call || node_kind(leaf) == NodeKind.MethodCall) {
