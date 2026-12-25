@@ -281,6 +281,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **A method of a subtrait impl can use the supertrait's associated type (section 3.6).** With `trait Has { type Item }` and `trait Mid: Has { fn mid(self) -> Self.Item }`, an `impl Mid for A` whose `mid` returns the `Item` of `impl Has for A` was `TraitContractReturnMismatch`, `expected Self.Item`. The check now reads `Item` from the impl of `Has`, also for a parameter, a method bound and a generic impl. If two supertraits give an `Item`, the error stays.
 
+- **`<<` and `~` on an 8-bit or a 16-bit integer drop the bits above its width (section 3.2).** With `y: U8 = 122`, `(y << 4) == 160` and `~y == 133` were false, `(y << 4).to_int()` was 1952, and `"{~y}"` printed 18446744073709551493. The value was right only after a store, such as a `let` or a call argument. Now it is right in each position: a comparison, a conversion, a string hole, an operand and a constant.
+
 - **The order of the arguments does not change whether a closure gets its type (section 3.3).** With `fn two[U](g: fn(U) -> Int, f: fn() -> U) -> Int`, the call `two(fn(s) { s.len() }, fn() { "abc" })` was `CannotInferType`, or stopped the compiler with an internal error, because the closure that gives `U` its type is second. It now works, as it did with the two parameters in the other order. This is also true of a closure in a list, a tuple, `Some(..)`, `Ok(..)` or a variant.
 
 - **A bounded call in a `let` of an impl method finds the impl (section 3.3).** In `impl[T: Eq] Ck for Hd[T]`, with `impl[T: Eq] Same for List[T]`, the line `let a = all_same([self.v])` was `E0306` for `List[?]`, while the same call as the last expression of the method worked. Both work now.
