@@ -834,3 +834,305 @@ test "a fn type that differs in shape and row is a type mismatch only" {
     must_hold(out, "\"code\":\"E0300\"", "the shape mismatch")
     assert(!out.contains("E0574"), "no row report on a shape mismatch: {out}")
 }
+
+fn method_row_src(rest: Str) -> Str {
+    #"trait Loud {
+    fn loud(self) -> Int ! IO.Log
+    fn quiet(self) -> Int
+    fn twice(self) -> Int ! IO.Log { self.loud() + self.loud() }
+    fn make() -> Int ! IO.Log
+    fn spare() -> Int ! IO.Log { io.log("spare")
+        4 }
+    fn still() -> Int { 5 }
+}
+
+type A { n: Int }
+
+impl Loud for A {
+    fn loud(self) -> Int ! IO.Log { io.log("loud")
+        self.n }
+    fn quiet(self) -> Int { self.n }
+    fn make() -> Int ! IO.Log { io.log("make")
+        3 }
+}
+
+fn take(f: fn(A) -> Int) -> Int { f(A { n: 1 }) }
+
+fn wild(f: fn(A) -> Int ! _) -> Int ! _ { f(A { n: 1 }) }
+
+fn id[T](t: T) -> T { t }
+
+"#.concat(rest)
+}
+
+fn must_be_undeclared(rest: Str, fns: List[Str], tag: Str) ! FS, Process.Spawn, Env.Read {
+    let out = compile_test_helpers.compile_and_capture(method_row_src(rest), tag)
+    for f in fns {
+        // A fn whose own `! _` param takes the value is named in the report.
+        let said = out.contains("`{f}` may not perform `IO.Log`") || out.contains("needs effect `IO.Log`, which `{f}` does not declare")
+        assert(said, "{tag}: no report for `{f}` in {out}")
+    }
+    assert_eq(count(out, "\"severity\":\"error\""), fns.len(), "{tag}: one error for each fn, got {out}")
+    assert_eq(count(out, "\"code\":\"E0500\""), fns.len(), out)
+}
+
+test "a call of a trait method value is charged with the row of the method" {
+    must_be_undeclared(#"fn by_let(a: A) -> Int { let f = Loud.loud
+    f(a) }
+
+fn by_default_body(a: A) -> Int { let f = Loud.twice
+    f(a) }
+
+fn by_list(a: A) -> Int { let fs = [Loud.loud]
+    fs.get(0).unwrap()(a) }
+
+fn by_generic(a: A) -> Int { id(Loud.loud)(a) }
+
+fn by_builtin(xs: List[A]) -> List[Int] { xs.map(Loud.loud) }
+
+fn by_wild() -> Int { wild(Loud.loud) }
+
+fn main() {
+    let a = A { n: 1 }
+    let _ = by_let(a) + by_default_body(a) + by_list(a) + by_generic(a) + by_builtin([a]).len() + by_wild()
+}
+"#, ["by_let", "by_default_body", "by_list", "by_generic", "by_builtin", "by_wild"], "fn_row_method_value_call")
+}
+
+test "a call of an associated fn value is charged with the row of the fn" {
+    must_be_undeclared(#"fn by_list() -> Int { let fs = [A.make]
+    fs.get(0).unwrap()() }
+
+fn by_generic() -> Int { id(A.make)() }
+
+fn default_by_list() -> Int { let fs = [A.spare]
+    fs.get(0).unwrap()() }
+
+fn default_by_generic() -> Int { id(A.spare)() }
+
+fn main() { let _ = by_list() + by_generic() + default_by_list() + default_by_generic() }
+"#, ["by_list", "by_generic", "default_by_list", "default_by_generic"], "fn_row_assoc_value_call")
+}
+
+test "an effectful trait method value in a pure fn type is E0574" {
+    let out = compile_test_helpers.compile_and_capture(method_row_src(#"fn main() ! IO.Log {
+    let _ = take(Loud.loud)
+    let g: fn(A) -> Int = Loud.loud
+    let h: fn() -> Int = A.make
+    let k: fn() -> Int = A.spare
+    let _ = g(A { n: 1 }) + h() + k()
+}
+"#), "fn_row_method_value_flow")
+    assert_eq(count(out, "\"code\":\"E0574\""), 4, out)
+    assert_eq(count(out, "\"severity\":\"error\""), 4, out)
+}
+
+test "a trait method value inside its row, and a pure one anywhere, is clean" {
+    let out = compile_test_helpers.compile_and_capture(method_row_src(#"fn pure_uses(a: A, xs: List[A]) -> Int {
+    let f = Loud.quiet
+    let s: fn() -> Int = A.still
+    f(a) + take(Loud.quiet) + wild(Loud.quiet) + xs.map(Loud.quiet).len() + id(Loud.quiet)(a) + s() + id(A.still)()
+}
+
+fn shows(xs: List[Int]) -> List[Str] { xs.map(Display.display) }
+
+fn main() ! IO.Log {
+    let a = A { n: 1 }
+    let f: fn(A) -> Int ! IO.Log = Loud.loud
+    let g: fn() -> Int ! IO.Log = A.make
+    let _ = f(a) + g() + wild(Loud.loud) + [a].map(Loud.twice).len() + pure_uses(a, [a]) + shows([1]).len()
+}
+"#), "fn_row_method_value_clean")
+    must_be_clean(out, "a method value inside its row")
+}
+
+// The impl chooses the `_` of `shut` and `run`: `A` is quiet and `L` logs (§4.15.3).
+fn wild_method_src(rest: Str) -> Str {
+    #"trait Shut { fn shut(self) -> Int ! _ }
+
+trait Mw { fn run(self, f: fn() -> Int ! _) -> Int ! _ }
+
+type A { n: Int }
+
+type L { n: Int }
+
+impl Shut for A { fn shut(self) -> Int { self.n } }
+
+impl Shut for L { fn shut(self) -> Int ! IO.Log { io.log("shut")
+    self.n } }
+
+impl Mw for A { fn run(self, f: fn() -> Int ! _) -> Int ! _ { f() } }
+
+impl Mw for L { fn run(self, f: fn() -> Int ! _) -> Int ! _, IO.Log { io.log("run")
+    f() } }
+
+fn say() -> Int ! IO.Log { io.log("say")
+    1 }
+
+fn one() -> Int { 1 }
+
+fn on_a(f: fn(A) -> Int ! _, a: A) -> Int ! _ { f(a) }
+
+fn on_l(f: fn(L) -> Int ! _, l: L) -> Int ! _ { f(l) }
+
+"#.concat(rest)
+}
+
+test "a method value whose impl chooses the row is charged with the row of that impl" {
+    let out = compile_test_helpers.compile_and_capture(wild_method_src(#"fn by_let(l: L) -> Int { let f = Shut.shut
+    f(l) }
+
+fn by_builtin(l: L) -> List[Int] { [l].map(Shut.shut) }
+
+fn by_list(l: L) -> Int { [Shut.shut].get(0).unwrap()(l) }
+
+fn by_wild(l: L) -> Int { on_l(Shut.shut, l) }
+
+fn by_arg(a: A) -> Int { let f = Mw.run
+    f(a, say) }
+
+fn by_impl(l: L) -> Int { let f = Mw.run
+    f(l, one) }
+
+fn main() {
+    let a = A { n: 1 }
+    let l = L { n: 1 }
+    let _ = by_let(l) + by_builtin(l).len() + by_list(l) + by_wild(l) + by_arg(a) + by_impl(l)
+}
+"#), "fn_row_wild_method_charged")
+    for f in ["by_let", "by_builtin", "by_list", "by_wild", "by_arg", "by_impl"] {
+        let said = out.contains("`{f}` may not perform `IO.Log`") || out.contains("needs effect `IO.Log`, which `{f}` does not declare")
+        assert(said, "no report for `{f}` in {out}")
+    }
+    assert_eq(count(out, "\"severity\":\"error\""), 6, out)
+}
+
+test "a method value of a type parameter keeps the row that its impl chooses open" {
+    let out = compile_test_helpers.compile_and_capture(wild_method_src(#"fn open[T: Shut](t: T) -> Int { let f = Shut.shut
+    f(t) }
+
+fn main() { let _ = open(A { n: 1 }) }
+"#), "fn_row_wild_method_open")
+    assert(out.contains("`open` may not perform `_`"), out)
+    assert_eq(count(out, "\"severity\":\"error\""), 1, out)
+}
+
+test "a method value in a pure fn type is E0574 only for an impl with a row" {
+    let out = compile_test_helpers.compile_and_capture(wild_method_src(#"fn main() {
+    let quiet: fn(A) -> Int = Shut.shut
+    let loud: fn(L) -> Int = Shut.shut
+    let _ = quiet(A { n: 1 }) + loud(L { n: 1 })
+}
+"#), "fn_row_wild_method_flow")
+    assert_eq(count(out, "\"code\":\"E0574\""), 1, out)
+    assert_eq(count(out, "\"severity\":\"error\""), 1, out)
+}
+
+test "a method value whose impl has no row is clean in a pure fn" {
+    let out = compile_test_helpers.compile_and_capture(wild_method_src(#"fn quiet(a: A) -> Int {
+    let f = Shut.shut
+    let g = Mw.run
+    f(a) + g(a, one) + [a].map(Shut.shut).len() + on_a(Shut.shut, a) + [Shut.shut].get(0).unwrap()(a)
+}
+
+fn open[T: Shut](t: T) -> Int ! _ { let f = Shut.shut
+    f(t) }
+
+fn loud(l: L) -> Int ! IO.Log {
+    let f = Shut.shut
+    f(l) + [l].map(Shut.shut).len() + on_l(Shut.shut, l) + open(l)
+}
+
+fn main() ! IO.Log {
+    let a = A { n: 1 }
+    let _ = quiet(a) + open(a) + loud(L { n: 1 })
+}
+"#), "fn_row_wild_method_clean")
+    must_be_clean(out, "a method value of a quiet impl")
+}
+
+// The impl for `Q` drops the effect that the trait allows, and the impl for `L` keeps it. A
+// closure over the call `q.fix()` is pure, so `Trait.m` for `Q` is pure too (§3.4).
+fn narrow_method_src(rest: Str) -> Str {
+    #"trait Fix {
+    fn fix(self) -> Int ! IO.Log
+    fn part(self) -> Int ! IO.Log, _ {
+        io.log("part")
+        1
+    }
+    fn make() -> Int ! IO.Log
+}
+
+type Q { n: Int }
+
+type L { n: Int }
+
+impl Fix for Q {
+    fn fix(self) -> Int { self.n }
+    fn part(self) -> Int { self.n }
+    fn make() -> Int { 3 }
+}
+
+impl Fix for L {
+    fn fix(self) -> Int ! IO.Log { io.log("fix")
+        self.n }
+    fn make() -> Int ! IO.Log { io.log("make")
+        3 }
+}
+
+"#.concat(rest)
+}
+
+test "a method value has the row of an impl that drops an effect of the trait" {
+    let out = compile_test_helpers.compile_and_capture(narrow_method_src(#"fn calls(q: Q) -> Int { q.fix() + q.part() + Fix.fix(q) + Fix.part(q) + Q.make() }
+
+fn values(q: Q) -> Int {
+    let f = Fix.fix
+    let g = Fix.part
+    let h: fn(Q) -> Int = Fix.fix
+    let k: fn(Q) -> Int = Fix.part
+    let m: fn() -> Int = Q.make
+    f(q) + g(q) + h(q) + k(q) + m() + [q].map(Fix.fix).len() + [q].map(Fix.part).len() + [Fix.fix].get(0).unwrap()(q)
+}
+
+fn noted(q: Q) {
+    let f = Fix.fix
+    trace.log("c", "{f(q)}")
+}
+
+fn main() {
+    let _ = calls(Q { n: 1 }) + values(Q { n: 1 })
+    noted(Q { n: 1 })
+}
+"#), "fn_row_narrow_method_clean")
+    must_be_clean(out, "a method value of an impl with no row")
+}
+
+test "a method value has the effect that its impl keeps, and a type parameter has the trait's" {
+    let out = compile_test_helpers.compile_and_capture(narrow_method_src(#"fn by_fix(l: L) -> Int { let f = Fix.fix
+    f(l) }
+
+fn by_default(l: L) -> Int { let f = Fix.part
+    f(l) }
+
+fn by_bound[T: Fix](t: T) -> Int { let f = Fix.fix
+    f(t) }
+
+fn bound_row[T: Fix](t: T) -> Int ! IO.Log, _ {
+    let f = Fix.fix
+    let g = Fix.part
+    f(t) + g(t)
+}
+
+fn main() ! IO.Log {
+    let l = L { n: 1 }
+    let g: fn(L) -> Int = Fix.fix
+    let _ = by_fix(l) + by_default(l) + by_bound(l) + bound_row(l) + g(l)
+}
+"#), "fn_row_narrow_method_kept")
+    for f in ["by_fix", "by_default", "by_bound"] {
+        must_hold(out, "`{f}` may not perform `IO.Log`", f)
+    }
+    assert_eq(count(out, "\"code\":\"E0574\""), 1, out)
+    assert_eq(count(out, "\"severity\":\"error\""), 4, out)
+}

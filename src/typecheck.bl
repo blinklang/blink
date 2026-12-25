@@ -8774,7 +8774,7 @@ fn tc_fn_value_type_at(node: Int, fn_sig: Int, head_type: Int, head_help: Str) -
     if tc_value_decl_poisoned(fs.decl) { return tc_error_recovery_tid() }
     // Naming a deprecated function uses it as a call does.
     check_deprecated_fn(tc_written_callee(node), fs.decl, node)
-    let decl_tid = tc_fn_value_row_tid(tc_sig_fn_tid(fn_sig), fs.decl)
+    let decl_tid = tc_sig_fn_tid(fn_sig)
     if fs.type_params_count == 0 { return tc_fn_value_holds_head(node, decl_tid, head_type, head_help) }
     // A generic function's NAME is a value, and its binders are open at the reference:
     // `apply(identity, 3)` and `let f = identity` name the same value, and what fixes T
@@ -8804,9 +8804,10 @@ fn tc_fn_value_holds_head(node: Int, val_tid: Int, head_type: Int, head_help: St
     val_tid
 }
 
-// The declared type of a signature as a function type, `fn(P1, ..., Pn) -> R`.
+// The type of a signature's fn as a value, `fn(P1, ..., Pn) -> R` with the row of the fn.
 fn tc_sig_fn_tid(sig: Int) -> Int {
-    tc_fs_fn_tid(fnsig_pool.get(sig).unwrap())
+    let fs = fnsig_pool.get(sig).unwrap()
+    tc_fn_value_row_tid(tc_fs_fn_tid(fs), fs.decl)
 }
 
 fn tc_fs_fn_tid(fs: FnSigEntry) -> Int {
@@ -27224,8 +27225,10 @@ fn tc_register_trait_method_sig(key: Str, m: Int, ptids: List[Int], ret: Int) ->
             tp_count = tp_count + 1
         }
     }
+    let eff_start = fnsig_effect_names.len()
+    for e in tc_er_fn_row(m) { fnsig_effect_names.push(e) }
     let sig = fnsig_pool.len()
-    fnsig_pool.push(FnSigEntry { name: key, ret: ret, params_start: start, params_count: count, type_params_start: tp_start, type_params_count: tp_count, effects_start: fnsig_effect_names.len(), effects_count: 0, decl: m , made_method: false })
+    fnsig_pool.push(FnSigEntry { name: key, ret: ret, params_start: start, params_count: count, type_params_start: tp_start, type_params_count: tp_count, effects_start: eff_start, effects_count: fnsig_effect_names.len() - eff_start, decl: m , made_method: false })
     sig
 }
 
@@ -41738,10 +41741,7 @@ fn tc_left_out_static_value(node: Int, head_type: Int, owner: Str, qual: Str, na
     nr_note_fn_value_decl(node, decl)
     tc_record_instance_trait(node, tm.trait_name, lo.trait_args)
     tc_calls.where_heads.insert(node, recv)
-    let fs = fnsig_pool.get(tm.sig).unwrap()
-    let mut params: List[Int] = []
-    for i in 0..fs.params_count { params.push(fnsig_param_list.get(fs.params_start + i).unwrap()) }
-    let decl_tid = substitute_typevar_tid(make_fn_type(fs.ret, params), lo.binds)
+    let decl_tid = substitute_typevar_tid(tc_sig_fn_tid(tm.sig), lo.binds)
     let val_tid = if tc_decl_has_own_type_params(decl) != 0 { tc_generic_fn_value_tid(node, tm.sig, decl_tid) } else { decl_tid }
     if tc_construct_hint >= 0 {
         let want = resolve_alias_tid(tc_construct_hint)
@@ -42067,7 +42067,7 @@ fn tc_method_value_ref(node: Int, written: Str, trait_key: Str, name: Str) -> In
     let mut fn_tid = -1
     if tm_idx < 0 {
         // The sealed `display` has no declaration: it is `fn(Self) -> Str`.
-        fn_tid = make_fn_type(TYPE_STR, [self_mv])
+        fn_tid = make_fn_type_with_row(TYPE_STR, [self_mv], FN_ROW_PURE)
     } else {
         let tm = tc_tmsig_pool.get(tm_idx).unwrap()
         for k in 0..tm.tparams_count {
@@ -42083,7 +42083,11 @@ fn tc_method_value_ref(node: Int, written: Str, trait_key: Str, name: Str) -> In
         let fs = fnsig_pool.get(tm.sig).unwrap()
         let mut params: List[Int] = [self_mv]
         for i in 1..fs.params_count { params.push(fnsig_param_list.get(fs.params_start + i).unwrap()) }
-        let sig_tid = make_fn_type(fs.ret, params)
+        // The impl of `Self` may drop an effect of the trait and chooses a `_` that no argument
+        // gives, so the reference names the row, which is read once inference has fixed `Self`
+        // (tc_er_method_value_row).
+        let own_row = !tc_er_fn_row(fs.decl).is_empty() && !tc_er_takes_wild_param(fs.decl)
+        let sig_tid = if own_row { make_fn_type_with_row(fs.ret, params, tc_fr_atom(node)) } else { tc_fn_value_row_tid(make_fn_type(fs.ret, params), fs.decl) }
         tc_fresh_method_binders(sig_tid, binds, binders)
         fn_tid = substitute_typevar_tid(sig_tid, binds)
     }
@@ -60212,7 +60216,7 @@ fn tc_tm_row_why(node: Int, f: ReachedCall) -> Str ! TypeCheck.Resolve, Diag.Rep
 // The declared row of `decl`, with `_` read off these binds.
 fn tc_tm_decl_row(decl: Int, binds: Map[Str, Int]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
     let mut out: List[Str] = []
-    let idx = fnsig_decls.fns.get(decl) ?? -1
+    let idx = tc_decl_sig(decl)
     if idx < 0 { return tc_er_fn_row(decl) }
     let fs = fnsig_pool.get(idx).unwrap()
     let mut i = 0
@@ -60587,7 +60591,7 @@ fn tc_tm_fold_init(call: Int) -> Int {
 // nothing either, but its own error stands, so it says nothing of the row.
 fn tc_tm_callback_row(call: Int, fndef: Int, binds: Map[Str, Int]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
     let mut row = tc_tm_decl_row(fndef, binds)
-    let idx = fnsig_decls.fns.get(fndef) ?? -1
+    let idx = tc_decl_sig(fndef)
     if idx < 0 || row.contains("_") { return row }
     let fs = fnsig_pool.get(idx).unwrap()
     let mut wild = false
@@ -60862,6 +60866,13 @@ fn tc_tm_touch_row_parts(call: Int, parts: List[Str], binds: Map[Str, Int], dept
     for p in parts {
         if !tc_fr_is_atom(p) { continue }
         let c = tc_fr_atom_node(p)
+        if tc_calls.method_values.contains(c) {
+            for m in tc_er_method_value_impls(c) {
+                if tc_er_fn_row(m).contains("State") { stated = true }
+                tc_tm_touch_fn(m, tc_tm_callback_binds(call, m, binds), depth, w.seen, w.todo)
+            }
+            continue
+        }
         if tc_er_fn_row(c).contains("State") { stated = true }
         if node_kind(c) == NodeKind.FnDef {
             tc_tm_touch_fn(c, tc_tm_callback_binds(call, c, binds), depth, w.seen, w.todo)
@@ -69293,9 +69304,8 @@ fn tc_er_charge_call(program: Int, node: Int, held: List[Str], mut owner: ErOwne
             for req in tc_call_row(node, f) { tc_er_require(program, node, held, owner, node_name(f.decl), req) }
         }
         CallReach.TraitBound => {
-            // A call through a bound reaches the trait's own declaration, which registers no row
-            // in its signature, so the row is read off the declaration. `_` there is opaque:
-            // the type parameter stands for every impl (§4.15.3).
+            // A call through a bound reaches the trait's own declaration. A `_` in its row is
+            // opaque: the type parameter stands for every impl (§4.15.3).
             let shown = "{tc_er_receiver_shown(node, tc_method_block.get(f.decl) ?? -1)}.{node_name(f.decl)}"
             for req in tc_call_row(node, f) {
                 tc_er_require(program, node, held, owner, shown, req)
@@ -69403,7 +69413,7 @@ fn tc_decl_shown_name(decl: Int) -> Str {
 // Charge `node` with the signature row of `decl`, called directly when `value` is -1, or run
 // through the fn value `value`, whose type gives the type arguments of a `_`.
 fn tc_er_require_sig_row(program: Int, node: Int, held: List[Str], mut owner: ErOwner, decl: Int, value: Int) ! TypeCheck.Resolve, Diag.Report {
-    let idx = fnsig_decls.fns.get(decl) ?? -1
+    let idx = tc_decl_sig(decl)
     if idx < 0 { return }
     let fs = fnsig_pool.get(idx).unwrap()
     let mut i = 0
@@ -69450,6 +69460,68 @@ fn tc_er_sig_row_has_wild(decl: Int) -> Bool {
         i = i + 1
     }
     false
+}
+
+// Whether a parameter of `decl` is a `! _` fn or a `T[! _]`, whose argument gives the `_` of `decl`.
+fn tc_er_takes_wild_param(decl: Int) -> Bool {
+    let ps = node_params(decl)
+    let mut i = 0
+    while ps != -1 && i < sublist_length(ps) {
+        let p = sublist_get(ps, i)
+        if tc_er_param_is_wild_fn(p) || tc_er_param_is_wild_slot(p) { return true }
+        i = i + 1
+    }
+    false
+}
+
+// The row of `Trait.m` at `value`, a reference with no call: the row of the impl of the `Self`
+// that inference fixed, as a closure over the call `x.m()` has (§3.4). A type parameter stands
+// for every impl, so the value has the row the trait declares, `_` included (§4.15.3).
+fn tc_er_method_value_row(value: Int, assigns: Map[Int, List[Int]]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
+    let mut out: List[Str] = []
+    let r = match tc_calls.method_values.get(value) {
+        Some(m) => m
+        None => return out
+    }
+    let tm = tc_trait_method_decl(r.trait_key, r.name)
+    if tm < 0 { return out }
+    let self_tid = resolve_alias_tid(tc_resolve(r.binders.get(0).unwrap()))
+    let impls = tc_er_method_value_impls(value)
+    if impls.is_empty() {
+        let open = self_tid >= 0 && tc_tid_kind(self_tid) == TyKind.Typevar
+        for e in tc_er_fn_row(tm) {
+            if e != "_" || open { tc_er_push_all(out, [e]) }
+        }
+        return out
+    }
+    let mut want: List[Int] = []
+    for a in r.trait_args { want.push(tc_method_value_fixed(a)) }
+    if want.contains(-1) { want = [] }
+    tc_er_push_all(out, tc_er_impl_row(self_tid, tm, want, 0))
+    for decl in impls {
+        // A `_` that comes from a type parameter of the method is fixed by the type of the value.
+        let idx = tc_decl_sig(decl)
+        if idx >= 0 && tc_er_fn_row(decl).contains("_") {
+            tc_er_push_all(out, tc_er_wild_row(decl, tc_er_fn_value_binds(value, fnsig_pool.get(idx).unwrap()), 0))
+        }
+        if tc_tm_node_touches(decl, assigns) { tc_er_push_all(out, ["State"]) }
+    }
+    out
+}
+
+// The impl methods that `Trait.m` at `value` may run; none when `Self` is a type parameter.
+fn tc_er_method_value_impls(value: Int) -> List[Int] ! TypeCheck.Resolve, Diag.Report {
+    let r = match tc_calls.method_values.get(value) {
+        Some(m) => m
+        None => return []
+    }
+    let tm = tc_trait_method_decl(r.trait_key, r.name)
+    let self_tid = tc_method_value_fixed(r.binders.get(0).unwrap())
+    if tm < 0 || self_tid < 0 || tc_tid_kind(self_tid) == TyKind.Typevar { return [] }
+    let mut want: List[Int] = []
+    for a in r.trait_args { want.push(tc_method_value_fixed(a)) }
+    if want.contains(-1) { want = [] }
+    tc_er_impl_decls(self_tid, tm, want)
 }
 
 fn tc_er_fn_value_binds(value: Int, fs: FnSigEntry) -> Map[Str, Int] {
@@ -69563,6 +69635,17 @@ fn tc_er_binder_reads_a_value(v: Int) -> Bool {
     node_kind(b) == NodeKind.ForIn || (tc_local_binder.match_scrutinee.get(b) ?? -1) >= 0
 }
 
+// The row call `call` runs through `Trait.m` at `value`: its own, and the row of each fn value the
+// call gives a `! _` parameter.
+fn tc_er_method_value_call_row(program: Int, call: Int, value: Int, owner: ErOwner) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
+    let mut out = tc_er_method_value_row(value, owner.assigns)
+    if node_kind(call) != NodeKind.Call || call == value { return out }
+    let tm = tc_trait_method_decl(tc_calls.method_values.get(value).unwrap().trait_key, tc_calls.method_values.get(value).unwrap().name)
+    tc_er_push_all(out, tc_er_slot_arg_rows(program, call, tm, owner, Map()))
+    for v in tc_tm_wild_fn_args(call, tm) { tc_er_push_all(out, tc_er_held_row(program, v, owner, Map())) }
+    out
+}
+
 fn tc_er_run_misses(program: Int, exprs: List[Int], owner: ErOwner, call: Int) -> List[ErRunMiss] ! TypeCheck.Resolve, Diag.Report {
     let mut out: List[ErRunMiss] = []
     if exprs.is_empty() { return out }
@@ -69589,6 +69672,8 @@ fn tc_er_run_misses(program: Int, exprs: List[Int], owner: ErOwner, call: Int) -
         for e in row {
             if slot_bound && e == "_" {
                 for h in held { out.push(ErRunMiss { eff: h, site: -1, what: "", holder: "" }) }
+            } else if e == "_" && tc_calls.method_values.contains(leaf) {
+                for h in tc_er_method_value_call_row(program, call, leaf, owner) { out.push(ErRunMiss { eff: h, site: -1, what: "", holder: "" }) }
             } else if e == "_" && (node_kind(leaf) == NodeKind.Call || node_kind(leaf) == NodeKind.MethodCall) {
                 for h in tc_er_chain_wild_row(program, leaf, owner, Map()) { out.push(ErRunMiss { eff: h, site: -1, what: "", holder: "" }) }
             } else {
@@ -72127,7 +72212,7 @@ fn tc_fr_atom_row(program: Int, node: Int) -> List[Str] ! TypeCheck.Resolve, Dia
     tc_calls.fn_row_atoms_open.insert(node)
     let mut row: List[Str] = []
     if node_kind(node) == NodeKind.FnDef {
-        let idx = fnsig_decls.fns.get(node) ?? -1
+        let idx = tc_decl_sig(node)
         if idx < 0 { row.push(FR_ROW_UNKNOWN) }
         if idx >= 0 {
             let fs = fnsig_pool.get(idx).unwrap()
@@ -72168,6 +72253,8 @@ fn tc_fr_atom_row(program: Int, node: Int) -> List[Str] ! TypeCheck.Resolve, Dia
         // A closure that touches module state has State in the row of its type (§4.16.1).
         if !row.contains("State") && tc_tm_node_touches(node, t.assigns) { row.push("State") }
         tc_calls.fn_row_atom_misses.insert(node, owner.misses)
+    } else if tc_calls.method_values.contains(node) {
+        row = tc_er_method_value_row(node, t.assigns)
     } else {
         row.push(FR_ROW_UNKNOWN)
     }
@@ -72827,7 +72914,18 @@ fn tc_fr_value_row(program: Int, v: Int, msg_ran: Set[Int], assigns: Map[Int, Li
     let mut owner = ErOwner { sources: false, name: "", decl: -1, default_body: false, msg_ran: msg_ran, assigns: assigns, root: false, hook: hook, collect: true, missed: [], misses: [] }
     let cs = tc_tm_closures_of([v], assigns)
     if cs.len() == 0 {
-        for e in tc_fr_type_row_read(program, resolve_alias_tid(tc_resolve(tc_lookup_node_tid(v)))) { tc_fr_note_missed(owner, e, v, "") }
+        let mut leaves: List[Int] = []
+        let _ = tc_tm_value_walk([v], assigns, leaves)
+        let methods = !leaves.is_empty() && leaves.all(fn(x: Int) -> Bool { tc_calls.method_values.contains(x) })
+        for e in tc_fr_type_row_read(program, resolve_alias_tid(tc_resolve(tc_lookup_node_tid(v)))) {
+            if e == "_" && methods {
+                for x in leaves {
+                    for h in tc_er_method_value_row(x, assigns) { tc_fr_note_missed(owner, h, v, "") }
+                }
+            } else {
+                tc_fr_note_missed(owner, e, v, "")
+            }
+        }
         return owner
     }
     for c in cs {
@@ -73775,6 +73873,11 @@ fn tc_er_held_row_of_parts(program: Int, v: Int, owner: ErOwner, mut memo: Map[S
         return out
     }
     if tc_slot_decl(tc_lookup_node_tid(v)) >= 0 { return tc_er_slot_field_row(program, v, "", owner, memo) }
+    if tc_calls.method_values.contains(v) && vt >= 0 && tc_tid_kind(vt) == TyKind.Fn {
+        let key = ty_pool.get(vt).unwrap().row
+        if tc_row_key_has_wild(key) { return tc_er_method_value_row(v, owner.assigns) }
+        return tc_er_key_parts(program, key, owner)
+    }
     if k == NodeKind.FieldAccess {
         let read = tc_er_wild_field_read_row(program, v, owner, memo)
         if read.is_some() { return read.unwrap() }
