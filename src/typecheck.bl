@@ -62897,6 +62897,7 @@ type PatternFault {
     NoVariants(shown: Str, noun: Str)
     WrongType(named: Str, tid: Int)
     OnScalar(enum_qual: Str)
+    PayloadForm(owner: VariantOwner, name: Str)
 }
 
 fn tc_carrier_owner(k: TyKind) -> VariantOwner {
@@ -63160,6 +63161,106 @@ fn tc_pattern_fault(pat: Int, hint: Int) -> PatternFault ! TypeCheck.Resolve, Di
     if hk == TyKind.Struct { return if tc_struct_base_tid(h) == named { PatternFault.Clean } else { PatternFault.WrongType(tname, named) } }
     if tc_settled_without_variants(h) { return PatternFault.WrongType(tname, named) }
     PatternFault.Clean
+}
+
+// A payload that does not have the form its variant declares, on a pattern that
+// tc_pattern_fault accepted. A head with no payload is not judged here.
+fn tc_payload_form_fault(pat: Int, hint: Int) -> PatternFault {
+    let k = node_kind(pat)
+    if k != NodeKind.EnumPattern && k != NodeKind.StructPattern { return PatternFault.Clean }
+    let got = tc_pattern_payload_form(pat)
+    if got == 0 { return PatternFault.Clean }
+    let qualified = k == NodeKind.EnumPattern && node_type_name(pat) != ""
+    let name = if k == NodeKind.StructPattern || qualified { node_type_name(pat) } else { node_name(pat) }
+    let h = if hint < 0 { -1 } else { resolve_alias_tid(tc_tid_resolved(hint)) }
+    let mut owner = if qualified && is_import_module_name(node_name(pat)) == 0 { tc_qualifier_owner(node_name(pat)) } else { tc_variant_owner_of(h) }
+    // A carrier pattern fixes an open type to its carrier, so it is judged before that.
+    if owner.is_none() && !qualified && h >= 0 && tc_is_unbound_metavar(h) != 0 {
+        match tc_bare_carrier_pattern(name, pat) {
+            Some(c) => owner = Some(tc_carrier_owner(c))
+            None => {}
+        }
+    }
+    match owner {
+        Some(o) => {
+            if !tc_owner_has_variant(o, name) { return PatternFault.Clean }
+            let declared = tc_owner_variant_form(o, name)
+            // A brace pattern fits every variant that has a payload.
+            let fits = match declared {
+                0 => false
+                1 => got == 2 || tc_pattern_arity(pat) == tc_owner_field_count(o, name)
+                2 => got == 2
+                _ => true
+            }
+            if fits { PatternFault.Clean } else { PatternFault.PayloadForm(o, name) }
+        }
+        None => PatternFault.Clean
+    }
+}
+
+fn tc_pattern_arity(pat: Int) -> Int {
+    let flds = node_fields(pat)
+    if flds == -1 { 0 } else { sublist_length(flds) }
+}
+
+fn tc_owner_field_count(o: VariantOwner, name: Str) -> Int {
+    if o.base < 0 { return if name == "None" { 0 } else { 1 } }
+    variant_field_count(get_variant_by_name(o.base, name))
+}
+
+// The note of a payload form error: the fields of the variant in order.
+fn tc_payload_fields_note(o: VariantOwner, name: Str, hint: Int) -> Str {
+    let shown = "{tc_owner_shown(o)}.{name}"
+    let none = "fields of `{shown}`, in order: (none)"
+    if o.base >= 0 {
+        let fields = tc_variant_field_nodes(get_variant_by_name(o.base, name))
+        return if fields.len() == 0 { none } else { tc_fields_given_note(shown, fields, 0, []) }
+    }
+    if name == "None" { return none }
+    let h = if hint < 0 { -1 } else { resolve_alias_tid(tc_tid_resolved(hint)) }
+    let mut field = if name == "Err" { "E" } else { "T" }
+    if h >= 0 && (type_kind(h) == TyKind.Option || type_kind(h) == TyKind.Result) {
+        let carrier = ty_pool.get(h).unwrap()
+        let inner = if name == "Err" { carrier.inner2 } else { carrier.inner1 }
+        if inner >= 0 && tc_tid_is_no_info(inner) == 0 && tc_tid_has_unbound_metavar(inner) == 0 { field = type_to_str(inner) }
+    }
+    "fields of `{shown}`, in order: {field}"
+}
+
+// E0300 with the caret on the payload, from its `(` or `{` to the end of the pattern.
+fn tc_report_payload_form(pat: Int, o: VariantOwner, name: Str, hint: Int) ! Diag.Report {
+    // An enum its module declares twice (E1016) may have meant the other's variants.
+    if tc_type_decl_poisoned(tc_owner_decl(o)) { return }
+    let got = tc_pattern_payload_form(pat)
+    let declared = tc_owner_variant_form(o, name)
+    let qualified = node_kind(pat) == NodeKind.EnumPattern && node_type_name(pat) != ""
+    let head = if qualified { "{node_name(pat)}.{name}" } else { name }
+    let every = "to match every `{name}`, write `{head} \{ .. }`"
+    let mut msg = "variant `{name}` has no payload, and the pattern has one"
+    let mut help = if got == 2 { "remove the braces" } else { "remove the parentheses" }
+    if declared == 2 {
+        msg = "variant `{name}` is declared with braces, and the pattern uses parentheses"
+        help = every
+    } else if declared == 1 {
+        let count = tc_owner_field_count(o, name)
+        let fields = if count == 1 { "1 field" } else { "{count} fields" }
+        msg = "variant `{name}` has {fields}, and the pattern has {tc_pattern_arity(pat)}"
+        let mut blanks: List[Str] = []
+        let mut i = 0
+        while i < count {
+            blanks.push("_")
+            i = i + 1
+        }
+        help = "{every}\nto name each field, write `{head}({blanks.join(", ")})`"
+    }
+    let note = tc_payload_fields_note(o, name, hint)
+    let open = tc_open_col_after_head(pat, if got == 2 { 123 } else { 40 })
+    let end_line = node_end_line(pat)
+    if open == -1 || end_line <= 0 {
+        diag_error_at_notes("TypeError", TYPE_ERROR, msg, pat, help, [note])
+    } else {
+        diag_error_in_file_label_notes("TypeError", TYPE_ERROR, msg, diag_file_for_node(pat), node_line(pat), open, end_line, node_end_col(pat), "", help, [note])
+    }
 }
 
 // The column `name` starts at in `qual.name` (or `qual . name`) on the node's line, so a span
@@ -63437,6 +63538,7 @@ fn tc_report_pattern_fault(pat: Int, fault: PatternFault, hint: Int, subject: St
     let bare = !qualified || is_import_module_name(qual) != 0
     match fault {
         PatternFault.Clean => {}
+        PatternFault.PayloadForm(owner, variant) => tc_report_payload_form(pat, owner, variant, hint)
         PatternFault.UnknownQualifier => {
             let before = diag_entry_count()
             diag_error_span_at_notes("UnknownType", UNKNOWN_TYPE, "unknown type `{qual}`", pat, line, node_col(pat), node_col(pat) + qual.byte_len(),
@@ -63566,7 +63668,15 @@ fn tc_check_pattern_types(node: Int, subject: Str, poisoned: Bool, refutable: Bo
     }
     // A pattern under a faulted one is not judged: its types are poison, and the one error
     // already covers it.
-    let fault = if poisoned || refused { PatternFault.Clean } else { tc_pattern_fault(node, tc_pattern_binding_type) }
+    let mut fault = if poisoned || refused { PatternFault.Clean } else { tc_pattern_fault(node, tc_pattern_binding_type) }
+    // The form is judged only on a head that names its variant (§3.5 *The payload form of a
+    // variant pattern*).
+    if !poisoned && !refused {
+        match fault {
+            PatternFault.Clean => fault = tc_payload_form_fault(node, tc_pattern_binding_type)
+            _ => {}
+        }
+    }
     let faulted = match fault {
         PatternFault.Clean => false
         _ => true
@@ -63579,6 +63689,7 @@ fn tc_check_pattern_types(node: Int, subject: Str, poisoned: Bool, refutable: Bo
         PatternFault.NoSuchVariant(_) => true
         PatternFault.NoVariants(_, _) => true
         PatternFault.WrongType(_, _) => true
+        PatternFault.PayloadForm(_, _) => true
         _ => false
     }
     if kind == NodeKind.IdentPattern { return covers_nothing || open_head }

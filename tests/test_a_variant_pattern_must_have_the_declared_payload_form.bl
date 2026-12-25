@@ -1,0 +1,146 @@
+// A variant pattern has the payload form that its variant declares (sections/03_types.md §3.5
+// *The payload form of a variant pattern*). A payload on a unit variant, empty or not, a paren
+// pattern with the wrong number of sub-patterns, and a paren pattern on a variant declared with
+// braces are each E0300 on the payload, in every pattern position. The arm is a bad arm and its
+// binders are poison, so each mistake gives one error.
+
+import std.process.{ProcessResult, ChildEnd}
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/variant_pattern_payload_form"
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn blink_in_dir(args: Str) -> ProcessResult ! Process.Spawn {
+    sh("B=$(pwd)/build/blink; cd {DIR} && timeout 120 $B {args}")
+}
+
+// The body of `f` starts on line 9.
+fn program(body: List[Str]) -> Str {
+    let mut src = [
+        "type Shape \{",
+        "    Circle(Int)",
+        "    Rect(w: Int, h: Int)",
+        "    At \{ x: Int, y: Int }",
+        "    Dot",
+        "}",
+        "",
+        "fn f(s: Shape, o: Option[Int], r: Result[(), Str], os: Option[Shape]) -> Int \{",
+    ]
+    for line in body { src.push(line) }
+    src.push("}")
+    src.push("")
+    src.push("fn main() \{")
+    src.push("    io.println(\"\{f(Shape.Dot, None, Ok(()), None)}\")")
+    src.push("}")
+    src.join("\n").concat("\n")
+}
+
+fn matching(subject: Str, arm: Str) -> List[Str] {
+    ["    match {subject} \{", "        {arm}", "        _ => 0", "    }"]
+}
+
+// Checks the program and answers what differs from one E0300 at `line`:`col` with `message`
+// and `help`, or "".
+fn one_error(name: Str, body: List[Str], line: Int, col: Int, message: Str, help: Str) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", program(body)).unwrap()
+    let res = blink_in_dir("check --json {name}.bl")
+    let mut rows: List[Str] = []
+    for row in res.err_out.trim().split("\n") {
+        if row.contains("\"severity\":\"error\"") || row.contains("\"severity\":\"ice\"") { rows.push(row) }
+    }
+    if res.end != ChildEnd.Exited(1) || rows.len() != 1 {
+        return "{name}: want exit 1 and one error, got {res.end}:\n{res.err_out}\n"
+    }
+    let row = rows.get(0).unwrap()
+    let mut problems = ""
+    for want in ["\"code\":\"E0300\"", "\"line\":{line},\"col\":{col}", "\"message\":\"{message}\"", help] {
+        if !row.contains(want) { problems = problems.concat("{name}: want {want} in {row}\n") }
+    }
+    problems
+}
+
+fn unit(name: Str) -> Str {
+    "variant `{name}` has no payload, and the pattern has one"
+}
+
+test "an empty payload on a unit variant is an error, bare, qualified and on a carrier" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let parens = "remove the parentheses"
+    let braces = "remove the braces"
+    let mut p = ""
+    p = p.concat(one_error("bare_parens", matching("s", "Dot() => 1"), 10, 12, unit("Dot"), parens))
+    p = p.concat(one_error("qual_parens", matching("s", "Shape.Dot() => 1"), 10, 18, unit("Dot"), parens))
+    p = p.concat(one_error("bare_braces", matching("s", "Dot \{ } => 1"), 10, 13, unit("Dot"), braces))
+    p = p.concat(one_error("qual_braces", matching("s", "Shape.Dot \{ } => 1"), 10, 19, unit("Dot"), braces))
+    p = p.concat(one_error("rest", matching("s", "Dot \{ .. } => 1"), 10, 13, unit("Dot"), braces))
+    p = p.concat(one_error("none_parens", matching("o", "None() => 1"), 10, 13, unit("None"), parens))
+    p = p.concat(one_error("none_braces", matching("o", "Option.None \{ } => 1"), 10, 21, unit("None"), braces))
+    let _ = sh("rm -rf {DIR}")
+    assert_eq(p, "")
+}
+
+test "a sub-pattern on a unit variant is an error, and its binder reports nothing more" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let mut p = ""
+    p = p.concat(one_error("binder", matching("s", "Dot(x) => x + 1"), 10, 12, unit("Dot"), "remove the parentheses"))
+    p = p.concat(one_error("none_binder", matching("o", "None(z) => z"), 10, 13, unit("None"), "remove the parentheses"))
+    let _ = sh("rm -rf {DIR}")
+    assert_eq(p, "")
+}
+
+test "the payload form is checked at every depth and in every pattern position" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let help = "remove the parentheses"
+    let mut p = ""
+    p = p.concat(one_error("nested", matching("os", "Some(Dot()) => 1"), 10, 17, unit("Dot"), help))
+    p = p.concat(one_error("or_alt", matching("s", "Circle(_) | Dot() => 1"), 10, 24, unit("Dot"), help))
+    p = p.concat(one_error("tuple", matching("(s, 1)", "(Shape.Dot(), _) => 1"), 10, 19, unit("Dot"), help))
+    p = p.concat(one_error("closure", ["    let g = fn(v) \{", "        match v \{", "            Shape.Dot() => 1", "            _ => 0", "        }", "    }", "    g(s)"], 11, 22, unit("Dot"), help))
+    let _ = sh("rm -rf {DIR}")
+    assert_eq(p, "")
+}
+
+test "a paren pattern has one sub-pattern for each field" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let mut p = ""
+    p = p.concat(one_error("ok_empty", matching("r", "Ok() => 1"), 10, 11, "variant `Ok` has 1 field, and the pattern has 0", "write `Ok(_)`"))
+    p = p.concat(one_error("some_two", matching("o", "Some(a, b) => a"), 10, 13, "variant `Some` has 1 field, and the pattern has 2", "write `Some \{ .. }`"))
+    p = p.concat(one_error("circle_empty", matching("s", "Circle() => 1"), 10, 15, "variant `Circle` has 1 field, and the pattern has 0", "write `Circle(_)`"))
+    p = p.concat(one_error("rect_one", matching("s", "Shape.Rect(w) => w"), 10, 19, "variant `Rect` has 2 fields, and the pattern has 1", "write `Shape.Rect(_, _)`"))
+    let _ = sh("rm -rf {DIR}")
+    assert_eq(p, "")
+}
+
+test "a paren pattern on a variant declared with braces is an error" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let got = one_error("at", matching("s", "At(a, b) => a + b"), 10, 11, "variant `At` is declared with braces, and the pattern uses parentheses", "write `At \{ .. }`")
+    let _ = sh("rm -rf {DIR}")
+    assert_eq(got, "")
+}
+
+test "the declared forms stay legal" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    fs.write("{DIR}/ok.bl", program([
+        "    let a = match s \{",
+        "        Circle(r) => r",
+        "        Rect \{ .. } => 1",
+        "        At \{ x, y } => x + y",
+        "        Shape.Dot => 3",
+        "    }",
+        "    let b = match o \{",
+        "        Some(_) => 1",
+        "        None => 0",
+        "    }",
+        "    let c = match r \{",
+        "        Ok(_) => 1",
+        "        Err \{ .. } => 0",
+        "    }",
+        "    a + b + c",
+    ])).unwrap()
+    let res = blink_in_dir("run ok.bl")
+    let _ = sh("rm -rf {DIR}")
+    assert_eq(res.out.trim(), "4")
+}
