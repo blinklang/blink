@@ -71,8 +71,31 @@ fn assert_stops_every_build_path(source: Str, label: Str, line: Int) ! FS.Write,
     assert_eq(built, "")
 }
 
-test "a Ptr to a mirror of a different struct than the header names stops the build with E0861" {
-    assert_stops_every_build_path(POLL, "poll", 4)
+// One project goes through each command in turn. A later build can take its units from the emit
+// of the one before; it must still run the test. The last build tests the fixed declaration,
+// not the one the builds before it refused.
+test "a Ptr to a mirror of a different struct than the header names stops each build with E0861 until it is fixed" {
+    let dir = project(POLL)
+    let first = blink_in(dir, "build --per-module src/main.bl")
+    let second = blink_in(dir, "build src/main.bl")
+    let one = blink_in(dir, "build --no-per-module src/main.bl")
+    let run = blink_in(dir, "run src/main.bl")
+    let json = blink_in(dir, "build --json src/main.bl")
+    let built = sh("test -e {dir}/build/main && echo yes").out.trim()
+    fs.write("{dir}/src/main.bl", POLL.replace("fds: Ptr[SockIn], n", "fds: Ptr[Void], n")).unwrap()
+    let fixed = blink_in(dir, "run src/main.bl")
+    let _ = sh("rm -rf {dir}")
+    assert_eq(prototype_stop_error(first, "poll build --per-module", 4), "")
+    assert_eq(prototype_stop_error(second, "poll second build", 4), "")
+    assert_eq(prototype_stop_error(one, "poll build --no-per-module", 4), "")
+    assert_eq(prototype_stop_error(run, "poll run", 4), "")
+    assert_eq(built, "")
+    assert_eq(json.end, ChildEnd.Exited(1), diag(json))
+    assert(json.err_out.contains("\"code\":\"E0861\""), diag(json))
+    assert(json.err_out.contains("\"name\":\"ForeignPrototypeMismatch\""), diag(json))
+    assert(!json.err_out.contains("I0017"), diag(json))
+    assert_eq(fixed.end, ChildEnd.Exited(0), diag(fixed))
+    assert_eq(fixed.out.trim(), "0", diag(fixed))
 }
 
 test "a Ptr to a mirror where the header takes a scalar pointer stops the build with E0861" {
@@ -130,38 +153,6 @@ test "of two declarations only the one the header refuses gets E0861" {
     let _ = sh("rm -rf {dir}")
     assert_eq(prototype_stop_error(r, "two declarations", 4), "")
     assert_eq(r.err_out.split("error[ForeignPrototypeMismatch]").len(), 2, diag(r))
-}
-
-// The second build can take its units from the first one's emit; it must still run the test.
-test "a second build of a refused declaration stops with E0861 again" {
-    let dir = project(POLL)
-    let first = blink_in(dir, "build src/main.bl")
-    let second = blink_in(dir, "build src/main.bl")
-    let _ = sh("rm -rf {dir}")
-    assert_eq(prototype_stop_error(first, "first build", 4), "")
-    assert_eq(prototype_stop_error(second, "second build", 4), "")
-}
-
-// A second build tests the fixed declaration, not the one the first build refused.
-test "a build after the declaration is fixed passes" {
-    let dir = project(POLL)
-    let bad = blink_in(dir, "build src/main.bl")
-    fs.write("{dir}/src/main.bl", POLL.replace("fds: Ptr[SockIn], n", "fds: Ptr[Void], n")).unwrap()
-    let fixed = blink_in(dir, "run src/main.bl")
-    let _ = sh("rm -rf {dir}")
-    assert_eq(prototype_stop_error(bad, "before the fix", 4), "")
-    assert_eq(fixed.end, ChildEnd.Exited(0), diag(fixed))
-    assert_eq(fixed.out.trim(), "0", diag(fixed))
-}
-
-test "under json the stop is one E0861 row" {
-    let dir = project(POLL)
-    let r = blink_in(dir, "build --json src/main.bl")
-    let _ = sh("rm -rf {dir}")
-    assert_eq(r.end, ChildEnd.Exited(1), diag(r))
-    assert(r.err_out.contains("\"code\":\"E0861\""), diag(r))
-    assert(r.err_out.contains("\"name\":\"ForeignPrototypeMismatch\""), diag(r))
-    assert(!r.err_out.contains("I0017"), diag(r))
 }
 
 test "blink test gives the file the one E0861 diagnostic" {
@@ -295,6 +286,36 @@ fn main() {
         let why = prototype_stop_error(r, path, 2)
         if why != "" { fails.push(why) }
         if built.contains("main-") { fails.push("{path}: a target linked before the test of the next: {built}") }
+    }
+    let _ = sh("rm -rf {dir}")
+    assert_eq(fails.join("\n"), "")
+}
+
+// A refused call stops the build with one target as it does with two: no native dependency
+// compiles first, so a build with `--target` does not compile the gc sources to reach it.
+test "a refused declaration stops the build before a native dependency compiles" {
+    let dir = project(#"
+@ffi("ops", "ops_n", header: "ops.h")
+@trusted(audit: "test")
+fn c_n() -> I32 ! ()
+
+fn main() {
+    io.println("{c_n()}")
+}
+"#)
+    vendor(dir, "int ops_n(int x) \{ return x; }\n", [("ops.h", "int ops_n(int x);\n")])
+    let mut targets = [""]
+    if sh("command -v zig").out.trim() != "" { targets.push("--target x86_64-linux-musl ") }
+    let mut fails: List[Str] = []
+    for target in targets {
+        for path in ["--per-module", "--no-per-module"] {
+            let _ = sh("rm -rf {dir}/build")
+            let r = blink_in(dir, "build {path} {target}src/main.bl")
+            let objects = sh("find {dir}/build -path '*/native-cache/*' -name '*.o'").out.trim()
+            let why = prototype_stop_error(r, "{path} {target}", 2)
+            if why != "" { fails.push(why) }
+            if objects != "" { fails.push("{path} {target}: compiled {objects}") }
+        }
     }
     let _ = sh("rm -rf {dir}")
     assert_eq(fails.join("\n"), "")
