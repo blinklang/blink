@@ -1641,13 +1641,19 @@ fn dev_archive_runtime_h_current(arc_dir: Str, stamp_rt_sha: Str) -> Bool ! IO, 
 // Returns 0 when the link may proceed (dev archive, or matching installed
 // stamp), 1 when an installed archive is incompatible or unstamped (a
 // diagnostic is emitted and the caller must not produce a binary).
-fn verify_installed_archive(arc_dir: Str) -> Int ! Diag.Report, IO, FS.Read, Env.Read, Net.Connect, Net.Listen {
+//
+// headers is what installed_header_shas gave this build. It says what the headers held when
+// they were hashed, not what cc read later, so a build that compiled against them asks
+// installed_headers_unchanged before it stores or links the result.
+fn verify_installed_archive(arc_dir: Str, headers: Map[Str, Str]) -> Int ! Diag.Report, IO, FS.Read, Env.Read, Net.Connect, Net.Listen {
     if !arc_dir.ends_with("share/blink") {
         return 0
     }
     let stamp_path = path_join(arc_dir, ".archive-id")
-    let cur_rt_sha = sha256_of_file_first(resolve_runtime_h())
-    let cur_hdr_sha = sha256_of_file_first(path_join(arc_dir, "libblink_std.h"))
+    let rt = resolve_runtime_h()
+    let hdr = path_join(arc_dir, "libblink_std.h")
+    let cur_rt_sha = headers.get(rt) ?? ""
+    let cur_hdr_sha = headers.get(hdr) ?? ""
     if !build_fs.path_exists(stamp_path) {
         diag_error_no_loc("IncompatibleStdlibArchive", INCOMPATIBLE_STDLIB_ARCHIVE, "installed stdlib archive is missing its identity stamp ({stamp_path})", "reinstall: task install   (or rebuild against the current toolchain)")
         diag_flush()
@@ -1666,6 +1672,36 @@ fn verify_installed_archive(arc_dir: Str) -> Int ! Diag.Report, IO, FS.Read, Env
     diag_error_no_loc("IncompatibleStdlibArchive", INCOMPATIBLE_STDLIB_ARCHIVE, "installed stdlib archive is incompatible with this compiler\n  archive built by blink {arc_ver} (compiler {short_compiler_id(arc_bc_id)}, runtime {sha8(arc_rt_sha)}, header {sha8(arc_hdr_sha)}), current blink is {blink_cli_version} (compiler {short_compiler_id(cur_bc_id)}, runtime {sha8(cur_rt_sha)}, header {sha8(cur_hdr_sha)})", "reinstall: task install   (or rebuild against the current toolchain)")
     diag_flush()
     1
+}
+
+// The sha of each header of an installed archive, by path; empty for a dev archive, which is
+// rebuilt when it is stale. known holds the hashes this build put in its unit keys, so the
+// check and the keys name the same bytes. It must come from this build: a hash kept from an
+// earlier build in the process could name bytes that cc no longer reads.
+fn installed_header_shas(arc_dir: Str, known: Map[Str, Str]) -> Map[Str, Str] ! IO, FS.Read, Env.Read, Net.Connect, Net.Listen {
+    let mut headers: Map[Str, Str] = Map()
+    if arc_dir.ends_with("share/blink") {
+        for path in [resolve_runtime_h(), path_join(arc_dir, "libblink_std.h")] {
+            headers.insert(path, known.get(path) ?? sha256_of_file_first(path))
+        }
+    }
+    headers
+}
+
+// Whether each header still holds the bytes installed_header_shas hashed; false after E0840
+// is printed. An object compiled from other bytes must not go in the cache, whose keys name
+// the first ones, nor in a binary with the archive.
+fn installed_headers_unchanged(headers: Map[Str, Str]) -> Bool ! Diag.Report, IO, FS.Read, Net.Connect, Net.Listen {
+    for path in headers.keys() {
+        let was = headers.get(path) ?? ""
+        let now = sha256_of_file_first(path)
+        if now != was {
+            diag_error_no_loc("IncompatibleStdlibArchive", INCOMPATIBLE_STDLIB_ARCHIVE, "installed stdlib archive changed during this build: {path} was {sha8(was)}, and is now {sha8(now)}", "build again when the install is complete; if the error stays, reinstall: task install")
+            diag_flush()
+            return false
+        }
+    }
+    true
 }
 
 // Whether monolith.c in arc_dir, whose sha is mono_sha, is the one the archive was built
@@ -1692,8 +1728,9 @@ fn installed_monolith_matches(arc_dir: Str, mono: Str, mono_sha: Str) -> Bool ! 
 // cross link takes one zig built for target from the archive's monolith.c: the archive in
 // arc_dir holds host-arch objects, built against the host's libc, whose symbols zig's libc
 // for the same arch can lack. It is cached under build/ beside the cross-built gc, since
-// share/blink may be read-only. "" after an error is printed.
-fn ensure_target_archive(arc_dir: Str, target: Str) -> Str ! Diag.Report, IO, FS.Write, FS.Read, FS.Delete, Process.Spawn, Env.Exit, Env.Read, Net.Connect, Net.Listen, Rand {
+// share/blink may be read-only. headers is what installed_header_shas gave this build. ""
+// after an error is printed.
+fn ensure_target_archive(arc_dir: Str, target: Str, headers: Map[Str, Str]) -> Str ! Diag.Report, IO, FS.Write, FS.Read, FS.Delete, Process.Spawn, Env.Exit, Env.Read, Net.Connect, Net.Listen, Rand {
     if target == "" {
         return "{arc_dir}/libblink_std.a"
     }
@@ -1764,6 +1801,10 @@ fn ensure_target_archive(arc_dir: Str, target: Str) -> Str ! Diag.Report, IO, FS
     if rc != 0 {
         let _ = build_fs.remove_tree(stage)
         io.eprintln("error: zig cc failed building the stdlib archive for {target} (rc={rc})")
+        return ""
+    }
+    if !installed_headers_unchanged(headers) {
+        let _ = build_fs.remove_tree(stage)
         return ""
     }
     match process.run("zig", ["ar", "rcs", "{stage}/libblink_std.a", "{stage}/monolith.o"]) {
@@ -1865,12 +1906,13 @@ fn do_link_target(out: Str, c_path: Str, c_source: Str, link_flags: Str, obj_fil
         includes = " {include_flags}{vendored_map_flags(debug_mode, vendored_dirs_in(include_flags), target)}"
     }
     let arc_dir = resolve_archive_dir()
-    let vrc = verify_installed_archive(arc_dir)
+    let headers = installed_header_shas(arc_dir, Map())
+    let vrc = verify_installed_archive(arc_dir, headers)
     if vrc != 0 {
         return vrc
     }
     // A build with no link reads only the archive's header, so it does not build the archive.
-    let std_archive = if link { ensure_target_archive(arc_dir, target) } else { "" }
+    let std_archive = if link { ensure_target_archive(arc_dir, target, headers) } else { "" }
     if link && std_archive == "" {
         return 1
     }
@@ -3939,12 +3981,13 @@ pub fn declared_guard_flags(c_file: Str, target: Str, includes: Str, debug_mode:
 // against the archive.
 fn link_units(out: Str, work: Str, units_dir: Str, units: List[emit_record.EmittedUnit], shas: Option[Map[Str, Str]], link_flags: Str, obj_files: List[Str], include_flags: Str, debug_mode: Int, release_mode: Int, target: Str, unit_jobs: Int, test_build: Bool, ffi_note: Str, link: Bool) -> Int ! Diag.Report, IO, FS.Write, FS.Read, FS.Delete, Process.Spawn, Env.Exit, Env.Read, Time.Read, Net.Connect, Net.Listen, Rand, Time.Sleep {
     let arc_dir = resolve_archive_dir()
-    let vrc = verify_installed_archive(arc_dir)
+    let headers = installed_header_shas(arc_dir, shas ?? Map())
+    let vrc = verify_installed_archive(arc_dir, headers)
     if vrc != 0 {
         return vrc
     }
     // A build with no link reads only the archive's header, so it does not build the archive.
-    let std_archive = if link { ensure_target_archive(arc_dir, target) } else { "" }
+    let std_archive = if link { ensure_target_archive(arc_dir, target, headers) } else { "" }
     if link && std_archive == "" {
         return 1
     }
@@ -4145,6 +4188,12 @@ fn link_units(out: Str, work: Str, units_dir: Str, units: List[emit_record.Emitt
             dropped = true
         }
         results.set(idx, UnitCompile { idx: idx, exit_code: a.exit_code, out: a.out, err_out: a.err_out, used_pch: false })
+    }
+    // A build that compiled nothing read no header, so it does not pay for the second hash.
+    if misses.len() > 0 && !installed_headers_unchanged(headers) {
+        let _ = finish_pch(run)
+        drop_link_holds(hold, [], [])
+        return 1
     }
     let mut failed = 0
     let mut failed_units: List[Str] = []

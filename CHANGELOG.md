@@ -208,7 +208,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **A `skip()` in a task is no longer lost (section 4.13).** The test that opened the scope could pass, about 1 time in 40, because the scope could see that the task was done before it saw the skip. A task that calls `skip()` has no value, so an `await` on it from outside its scope panics as for any stopped task. A failed assertion and a panic were not lost.
 
-- **Only a `-T` build checks the installed `monolith.c` (E0840).** A build for the host does not use this file, but it hashed all of it at each link and stopped when it did not match the archive's stamp. A `-T` build of a program with a `fn main` compiles it, and still stops with E0840. Each build still checks the headers and the compiler.
+- **Only a `-T` build checks the installed `monolith.c` (E0840).** A build for the host does not use this file, but it hashed all of it at each link and stopped when it did not match the archive's stamp. A `-T` build of a program with a `fn main` compiles it, and still stops with E0840. Each build checks the installed headers and the compiler once before it compiles, and a build that compiles a unit or `monolith.c` checks the headers again after. A header that changes during the build stops it with E0840, and the build caches no object it compiled.
 
 ## What's New (unreleased)
 

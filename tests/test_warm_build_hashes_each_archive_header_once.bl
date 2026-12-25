@@ -1,0 +1,83 @@
+// A build names runtime.h and libblink_std.h by sha twice: in its unit keys, and in the check
+// that an installed archive matches its stamp. Both take one hash of each file. The check
+// still refuses a header that changed since the build before, and a build that compiled an
+// object looks at both headers again, since the object holds what cc read.
+
+import compile_test_helpers
+import std.process.{ChildEnd, ProcessResult}
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+// An installed tree, bin/ and share/blink/, of this tree's blink and archive files.
+fn installed_tree(name: Str) -> Str ! IO, FS.Read, FS.Write, Env.Read, Process.Spawn {
+    let tree = "{compile_test_helpers.scratch_root()}/_{name}_{env.pid()}"
+    let made = sh("rm -rf {tree} && mkdir -p {tree}/bin {tree}/share/blink && cp -L build/blink {tree}/bin/blink && cp -L build/libblink_std.a build/libblink_std.h build/skip_modules.txt build/runtime.h build/.archive-id {tree}/share/blink/")
+    assert(made.success(), "cannot lay out {tree}:\n{made.err_out}")
+    fs.write("{tree}/hello.bl", "fn main() \{\n    io.println(\"hello\")\n\}\n").unwrap()
+    // blink names its files by their real path.
+    sh("cd {tree} && pwd -P").out.trim()
+}
+
+fn build_in(tree: Str) -> ProcessResult ! Process.Spawn {
+    sh("cd {tree} && PATH={tree}:$PATH CCACHE_DISABLE=1 env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE BLINK_CACHE_DIR={tree}/objcache BLINK_TRACE_CHANNELS=blink.build.sha256,blink.build.units {tree}/bin/blink build hello.bl -o {tree}/hello")
+}
+
+// A cc for build_in, first on PATH, that adds a line to the archive header name before the
+// first unit compile. ccache could answer a compile without it, so a build with it runs none.
+fn tear_on_compile(tree: Str, name: Str) ! FS.Write, Process.Spawn {
+    let cc = sh("command -v cc").out.trim()
+    fs.write("{tree}/cc", "#!/bin/sh\ncase \" $* \" in *\" -c \"*\" -MMD \"*) if mkdir {tree}/tore 2>/dev/null; then echo '/* torn */' >> {tree}/share/blink/{name}; fi ;; esac\nexec {cc} \"$@\"\n").unwrap()
+    let _ = sh("chmod +x {tree}/cc")
+}
+
+fn hashes_of(r: ProcessResult, path: Str) -> Int {
+    r.err_out.split("[trace:blink.build.sha256] read {path}\n").len() - 1
+}
+
+test "a warm build with an installed archive hashes each archive header once" {
+    let tree = installed_tree("warm_header_hash")
+    let cold = build_in(tree)
+    assert(cold.success(), "the cold build ended with {cold.end}:\n{cold.err_out}")
+    let warm = build_in(tree)
+    let _ = sh("rm -rf {tree}")
+    assert(warm.success(), "the warm build ended with {warm.end}:\n{warm.err_out}")
+    assert(warm.err_out.contains("[trace:blink.build.units] reuse emit"), "the second build took no unit:\n{warm.err_out}")
+    assert_eq(hashes_of(warm, "{tree}/share/blink/runtime.h"), 1)
+    assert_eq(hashes_of(warm, "{tree}/share/blink/libblink_std.h"), 1)
+}
+
+test "a warm build refuses an archive header that changed after the build before it" {
+    for name in ["runtime.h", "libblink_std.h"] {
+        let tree = installed_tree("torn_header")
+        let cold = build_in(tree)
+        assert(cold.success(), "the cold build ended with {cold.end}:\n{cold.err_out}")
+        let _ = sh("echo '/* torn */' >> {tree}/share/blink/{name}")
+        let warm = build_in(tree)
+        let _ = sh("rm -rf {tree}")
+        assert_eq(warm.end, ChildEnd.Exited(1))
+        assert(warm.err_out.contains("IncompatibleStdlibArchive"), "{name}: expected IncompatibleStdlibArchive:\n{warm.err_out}")
+    }
+}
+
+test "a header that changes while the units compile stops the build and caches no object" {
+    for name in ["runtime.h", "libblink_std.h"] {
+        let tree = installed_tree("header_torn_mid_build")
+        let _ = sh("cp {tree}/share/blink/{name} {tree}/whole.h")
+        tear_on_compile(tree, name)
+        let torn = build_in(tree)
+        let tore = sh("test -d {tree}/tore").success()
+        let cached = sh("cd {tree}/objcache && find . -name '*.o'").out.trim()
+        let built = sh("test -e {tree}/hello").success()
+        let _ = sh("cp {tree}/whole.h {tree}/share/blink/{name}")
+        let whole = build_in(tree)
+        let _ = sh("rm -rf {tree}")
+        assert(tore, "{name}: no unit compile ran the cc of this test:\n{torn.err_out}")
+        assert_eq(torn.end, ChildEnd.Exited(1))
+        assert(torn.err_out.contains("IncompatibleStdlibArchive"), "{name}: expected IncompatibleStdlibArchive:\n{torn.err_out}")
+        assert_eq(cached, "")
+        assert(!built, "{name}: the build left a binary")
+        assert(whole.success(), "{name}: the build with the header put back ended with {whole.end}:\n{whole.err_out}")
+    }
+}
