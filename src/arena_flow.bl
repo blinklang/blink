@@ -1,0 +1,847 @@
+// Where the memory of a value lies while `with arena { }` blocks are open: outside every
+// block, or in the arena of the block at some depth. The escape pass asks this for each store
+// (§5.2.1).
+//
+// One pass collects each binding and each put of a body, and every put is joined into its
+// container before any take is judged. So a take reads what a later pass of a loop puts in, and
+// what only one branch puts in. No branch is decided: a value that one arm gives counts.
+//
+// A Reach packs one depth in each byte, 0 for outside. Byte 0 is the value's own memory and byte
+// i what it holds i levels down, so `[ext]` is in the arena and its element is not. Byte 5 also
+// stands for everything deeper. Byte 6 is the keys of a Map; byte 1 is its values.
+
+import ast.{NodeKind}
+import builtin_methods.{
+    BuiltinArgFlow, BuiltinMethod, ReceiverReach, builtin_builds_in_arena, builtin_method_row,
+    builtin_result_arg_flow, builtin_result_receiver_reach,
+}
+import free_names.{closure_read_idents}
+import layout.{tid_holds_box}
+import parser.{
+    node_args, node_arms, node_body, node_elements, node_else_body, node_fields, node_for_binder,
+    node_handlers, node_is_mut, node_iterable, node_kind, node_left, node_method, node_name,
+    node_obj, node_op, node_pattern, node_right, node_scrutinee, node_stmts, node_str_val,
+    node_target, node_then_body, node_value, node_value_child_ids, sublist_get, sublist_length,
+}
+import typecheck.{
+    Decl, TyKind, tc_call_decl_is_fn, tc_call_decl_node, tc_decl_of, tc_declared_field_tids,
+    tc_ident_binder_node, tc_is_builtin_head_call, tc_lookup_node_tid, tc_member_tid_at_instance,
+    tc_node_is_empty_ctor, tc_qualified_carrier, tc_resolve, tc_tid_child, tc_tid_child_count,
+    tc_tid_decl_grows, tc_tid_decl_node, tc_tid_has_bare_typevar, tc_tid_kind,
+}
+
+let OWN = 0xFF
+let HELD = 0xFF00
+let DEEPEST = 0xFF0000000000
+let LEVELS = 0xFFFFFFFFFFFF
+let EVERY_LEVEL = 0x01010101010101
+
+fn join(a: Int, b: Int) -> Int {
+    if a == b || b == 0 { return a }
+    if a == 0 { return b }
+    let mut out = 0
+    let mut mask = OWN
+    for _i in 0..7 {
+        out = out | (if (a & mask) > (b & mask) { a & mask } else { b & mask })
+        mask = mask << 8
+    }
+    out
+}
+
+// `r` with no level deeper than `depth`: a binder of an outer block that was given a deeper value
+// has its own error, so the reads of it give no second one.
+fn clamp(r: Int, depth: Int) -> Int {
+    let most = depth * EVERY_LEVEL
+    let mut out = 0
+    let mut mask = OWN
+    for _i in 0..7 {
+        out = out | (if (r & mask) < (most & mask) { r & mask } else { most & mask })
+        mask = mask << 8
+    }
+    out
+}
+
+fn deepest_level(r: Int) -> Int {
+    let mut left = r
+    let mut most = 0
+    while left > 0 {
+        if (left & OWN) > most { most = left & OWN }
+        left = left >> 8
+    }
+    most
+}
+
+// What a value of reach `r` holds: an element, a field or a payload. That may be a Map, whose
+// keys `holding` put with its values.
+fn held_by(r: Int) -> Int {
+    let down = ((r & LEVELS) >> 8) | (r & DEEPEST)
+    down | (((down & HELD) >> 8) << 48)
+}
+
+fn keys_of(r: Int) -> Int { (r >> 48) & OWN }
+
+// The reach of a value that holds one of reach `r` and has no memory of its own yet.
+fn holding(r: Int) -> Int {
+    let down = join((r & (LEVELS >> 8)) * 256, r & DEEPEST)
+    join(down, keys_of(r) * 0x10000)
+}
+
+fn holding_times(r: Int, times: Int) -> Int {
+    let mut out = r
+    for _i in 0..times { out = holding(out) }
+    out
+}
+
+// The contents of `r`, without its own memory.
+fn contents(r: Int) -> Int { r - (r & OWN) }
+
+// What the elements of `r` hold. A copy of a container shares only this with it.
+fn below_elements(r: Int) -> Int { r & (LEVELS - HELD - OWN) }
+
+// What a loop over a Map binds: a pair of a key and a value.
+fn map_entry(r: Int) -> Int { join(r & (LEVELS - OWN), keys_of(r) * 256) }
+
+// What a binding reads of its source: the value, or, of a Map, a pair or one side of it.
+type Taken {
+    Itself
+    MapPair
+    MapKey
+    MapValue
+}
+
+fn taken_of(taken: Taken, r: Int) -> Int {
+    match taken {
+        Taken.Itself => r
+        Taken.MapPair => map_entry(r)
+        Taken.MapKey => keys_of(r) * EVERY_LEVEL
+        Taken.MapValue => held_by(r)
+    }
+}
+
+// Bind(binder, source, levels): `binder` may name what lies `levels` down in what it takes of
+// `source`. Put(place, value) and PutKey(place, key): `place` holds the
+// value. SetField(place, value): a field of `place` is the value; a struct is a copy, so no
+// other name of it sees that.
+type FlowAct {
+    Bind(binder: Int, source: Int, levels: Int, taken: Taken)
+    Put(place: Int, value: Int)
+    PutKey(place: Int, key: Int)
+    SetField(place: Int, value: Int)
+}
+
+type FlowStep { act: FlowAct, depth: Int }
+
+// home: the block depth of each binder made inside the outermost arena block. A binder with no
+// entry is outside it. holds: what each binder may hold. puts: the part of it that was put in
+// through the binder, which each other name of the same container sees too. fields: for a `let`
+// of a struct or tuple literal, the node of each field in the literal, which has a reach of its own.
+// readers: the steps that read each binder. read and grown: the binders that the step at hand
+// reads, and those whose reach it raises.
+pub type ArenaFlow {
+    home: Map[Int, Int]
+    holds: Map[Int, Int]
+    puts: Map[Int, Int]
+    fields: Map[Int, Map[Str, Int]]
+    steps: List[FlowStep]
+    readers: Map[Int, List[Int]]
+    read: List[Int]
+    grown: List[Int]
+    storage: Map[Int, Storage]
+}
+
+// The flow of one outermost `with arena { }` block. Each step runs once, and again when a binder
+// that it reads grows. A reach only grows and has few levels, so this ends.
+pub fn arena_flow_of(with_node: Int) -> ArenaFlow ! State {
+    let mut flow = ArenaFlow {
+        home: Map(), holds: Map(), puts: Map(), fields: Map(), steps: [], readers: Map(), read: [],
+        grown: [], storage: Map(),
+    }
+    collect(with_node, 0, flow)
+    let mut waiting: List[Int] = []
+    let mut is_waiting: List[Bool] = []
+    for i in 0..flow.steps.len() {
+        waiting.push(i)
+        is_waiting.push(true)
+    }
+    let mut at = 0
+    while at < waiting.len() {
+        let i = waiting.get(at).unwrap()
+        is_waiting.set(i, false)
+        flow.read.clear()
+        run_step(flow.steps.get(i).unwrap(), flow)
+        // The first `steps.len()` runs are the first run of each step. A later run reads the same.
+        if at < flow.steps.len() {
+            for binder in flow.read { add_reader(flow, binder, i) }
+        }
+        at = at + 1
+        for binder in flow.grown {
+            for reader in flow.readers.get(binder) ?? [] {
+                if is_waiting.get(reader).unwrap() { continue }
+                is_waiting.set(reader, true)
+                waiting.push(reader)
+            }
+        }
+        flow.grown.clear()
+    }
+    flow
+}
+
+fn add_reader(mut flow: ArenaFlow, binder: Int, step: Int) {
+    let mut readers = flow.readers.get(binder) ?? []
+    if readers.is_empty() { flow.readers.insert(binder, readers) }
+    if readers.last() != Some(step) { readers.push(step) }
+}
+
+// The deepest arena that `node`, read at block depth `depth`, may point into. 0 is outside, or a
+// value whose place the pass does not know.
+pub fn arena_flow_depth(node: Int, depth: Int, mut flow: ArenaFlow) -> Int ! State {
+    deepest_level(reach_of(node, depth, false, flow))
+}
+
+// The block depth of the variable that `target` names or whose field it names.
+pub fn arena_flow_home(target: Int, flow: ArenaFlow) -> Int ! State {
+    flow.home.get(tc_ident_binder_node(place_root(target))) ?? 0
+}
+
+pub fn place_root(target: Int) -> Int ! State {
+    let mut root = target
+    while root != -1 && (node_kind(root) == NodeKind.FieldAccess || node_kind(root) == NodeKind.IndexExpr) {
+        root = node_obj(root)
+    }
+    root
+}
+
+fn items(sl: Int) -> List[Int] {
+    let mut out: List[Int] = []
+    let mut i = 0
+    while sl != -1 && i < sublist_length(sl) {
+        out.push(sublist_get(sl, i))
+        i = i + 1
+    }
+    out
+}
+
+fn argument(call: Int, i: Int) -> Int {
+    let args = node_args(call)
+    if args == -1 || i >= sublist_length(args) { return -1 }
+    sublist_get(args, i)
+}
+
+// ── Collection ──────────────────────────────────────────────────────
+
+fn collect(node: Int, depth: Int, mut flow: ArenaFlow) {
+    if node == -1 { return }
+    let k = node_kind(node)
+    if k == NodeKind.WithBlock {
+        // The items open in order, so a resource after `arena` is made in it.
+        let mut at = depth
+        for item in items(node_handlers(node)) {
+            if opens_arena(item) { at = depth + 1 }
+            collect(item, at, flow)
+            if node_kind(item) == NodeKind.WithResource && at > 0 {
+                bind(item, node_value(item), 0, Taken.Itself, at, flow)
+            }
+        }
+        collect(node_body(node), at, flow)
+        return
+    }
+    for child in node_value_child_ids(node) { collect(child, depth, flow) }
+    if depth == 0 { return }
+    if k == NodeKind.LetBinding {
+        let value = node_value(node)
+        bind(node, value, 0, Taken.Itself, depth, flow)
+        bind_pattern(node_elements(node), value, 0, Taken.Itself, depth, flow)
+        if let_of_record_lit(node) { bind_fields(node, value, depth, flow) }
+    } else if k == NodeKind.ForIn {
+        let source = node_iterable(node)
+        let of_map = kind_of(source) == TyKind.Map
+        let taken = if of_map { Taken.MapPair } else { Taken.Itself }
+        let levels = if of_map { 0 } else { 1 }
+        let from = if of_map || is_builtin_sequence(kind_of(source)) { source } else { -1 }
+        bind(node, from, levels, taken, depth, flow)
+        bind_pattern(node_for_binder(node), from, levels, taken, depth, flow)
+        bind_pattern(node_elements(node), from, levels, taken, depth, flow)
+    } else if k == NodeKind.MatchExpr {
+        for arm in items(node_arms(node)) {
+            bind_pattern(node_pattern(arm), node_scrutinee(node), 0, Taken.Itself, depth, flow)
+        }
+    } else if k == NodeKind.Assignment {
+        collect_store(node, depth, flow)
+    } else if k == NodeKind.MethodCall {
+        collect_put(node, depth, flow)
+    }
+}
+
+fn collect_store(node: Int, depth: Int, mut flow: ArenaFlow) {
+    let target = node_target(node)
+    let root = place_root(target)
+    if root == -1 || node_kind(root) != NodeKind.Ident { return }
+    let binder = tc_ident_binder_node(root)
+    if !flow.home.contains(binder) { return }
+    let act = if root == target {
+        FlowAct.Bind(binder, node_value(node), 0, Taken.Itself)
+    } else {
+        FlowAct.SetField(target, node_value(node))
+    }
+    flow.steps.push(FlowStep { act: act, depth: depth })
+}
+
+fn collect_put(node: Int, depth: Int, mut flow: ArenaFlow) {
+    let place = node_obj(node)
+    let value = match builtin_method_of(node) {
+        Some(BuiltinMethod.ListPush) => argument(node, 0)
+        Some(BuiltinMethod.SetInsert) => argument(node, 0)
+        Some(BuiltinMethod.ChannelSend) => argument(node, 0)
+        Some(BuiltinMethod.ListInsert) => argument(node, 1)
+        Some(BuiltinMethod.ListSet) => argument(node, 1)
+        Some(BuiltinMethod.MapInsert) => {
+            flow.steps.push(FlowStep { act: FlowAct.PutKey(place, argument(node, 0)), depth: depth })
+            argument(node, 1)
+        }
+        _ => return
+    }
+    flow.steps.push(FlowStep { act: FlowAct.Put(place, value), depth: depth })
+}
+
+fn bind(binder: Int, source: Int, levels: Int, taken: Taken, depth: Int, mut flow: ArenaFlow) {
+    flow.home.insert(binder, depth)
+    if source == -1 { return }
+    flow.steps.push(FlowStep { act: FlowAct.Bind(binder, source, levels, taken), depth: depth })
+}
+
+fn bind_pattern(pat: Int, source: Int, levels: Int, taken: Taken, depth: Int, mut flow: ArenaFlow) {
+    if pat < 0 { return }
+    let k = node_kind(pat)
+    if k == NodeKind.Ident || k == NodeKind.IdentPattern {
+        bind(pat, source, levels, taken, depth, flow)
+    } else if k == NodeKind.AsPattern {
+        bind(pat, source, levels, taken, depth, flow)
+        bind_pattern(node_pattern(pat), source, levels, taken, depth, flow)
+    } else if k == NodeKind.StructLitField {
+        if node_pattern(pat) < 0 { bind(pat, source, levels, taken, depth, flow) }
+        bind_pattern(node_pattern(pat), source, levels, taken, depth, flow)
+    } else if k == NodeKind.OrPattern {
+        for alternative in items(node_elements(pat)) {
+            bind_pattern(alternative, source, levels, taken, depth, flow)
+        }
+        join_alternatives(pat, depth, flow)
+    } else if k == NodeKind.TuplePattern && levels == 0 && taken == Taken.Itself && pairs_with_tuple(pat, source) {
+        let values = items(node_elements(source))
+        for (i, part) in items(node_elements(pat)).enumerate() {
+            bind_pattern(part, values.get(i).unwrap(), 0, Taken.Itself, depth, flow)
+        }
+    } else if k == NodeKind.TuplePattern && levels == 0 && taken == Taken.MapPair {
+        for (i, part) in items(node_elements(pat)).enumerate() {
+            bind_pattern(part, source, 0, if i == 0 { Taken.MapKey } else { Taken.MapValue }, depth, flow)
+        }
+    } else {
+        for part in node_value_child_ids(pat) { bind_pattern(part, source, levels + 1, taken, depth, flow) }
+    }
+}
+
+// `Ok(x) | Err(x)` binds one `x`. A read of it names the binder of one alternative, so each
+// takes what the others hold.
+fn join_alternatives(pat: Int, depth: Int, mut flow: ArenaFlow) {
+    let mut binders: List[Int] = []
+    pattern_binders(pat, binders)
+    let mut first: Map[Str, Int] = Map()
+    for binder in binders {
+        match first.get(node_name(binder)) {
+            Some(other) => {
+                flow.steps.push(FlowStep { act: FlowAct.Bind(other, binder, 0, Taken.Itself), depth: depth })
+                flow.steps.push(FlowStep { act: FlowAct.Bind(binder, other, 0, Taken.Itself), depth: depth })
+            }
+            None => { first.insert(node_name(binder), binder) }
+        }
+    }
+}
+
+fn pattern_binders(pat: Int, mut out: List[Int]) {
+    let k = node_kind(pat)
+    let names = k == NodeKind.Ident || k == NodeKind.IdentPattern || k == NodeKind.AsPattern
+    if names || (k == NodeKind.StructLitField && node_pattern(pat) < 0) { out.push(pat) }
+    for part in node_value_child_ids(pat) { pattern_binders(part, out) }
+}
+
+fn pairs_with_tuple(pat: Int, source: Int) -> Bool {
+    if source == -1 || node_kind(source) != NodeKind.TupleLit { return false }
+    items(node_elements(pat)).len() == items(node_elements(source)).len()
+}
+
+// A `let` of a struct or tuple literal keeps one reach for each field, so `h.name` does not take
+// the place of the field beside it. The key is the node of the field in the literal.
+fn let_of_record_lit(binder: Int) -> Bool {
+    if node_is_mut(binder) != 0 { return false }
+    let value = node_value(binder)
+    value != -1 && (node_kind(value) == NodeKind.StructLit || node_kind(value) == NodeKind.TupleLit)
+}
+
+fn bind_fields(binder: Int, literal: Int, depth: Int, mut flow: ArenaFlow) {
+    let mut fields: Map[Str, Int] = Map()
+    if node_kind(literal) == NodeKind.TupleLit {
+        for (i, part) in items(node_elements(literal)).enumerate() {
+            fields.insert("{i}", part)
+            bind(part, part, 0, Taken.Itself, depth, flow)
+        }
+    } else {
+        for f in items(node_fields(literal)) {
+            if node_kind(f) != NodeKind.StructLitField { continue }
+            fields.insert(node_name(f), f)
+            bind(f, node_value(f), 0, Taken.Itself, depth, flow)
+        }
+    }
+    flow.fields.insert(binder, fields)
+}
+
+fn literal_field_of(access: Int, flow: ArenaFlow) -> Int {
+    let obj = node_obj(access)
+    if obj == -1 || node_kind(obj) != NodeKind.Ident { return -1 }
+    match flow.fields.get(tc_ident_binder_node(obj)) {
+        Some(fields) => fields.get(node_name(access)) ?? -1
+        None => -1
+    }
+}
+
+// ── Solving ─────────────────────────────────────────────────────────
+
+fn run_step(step: FlowStep, mut flow: ArenaFlow) {
+    let depth = step.depth
+    match step.act {
+        FlowAct.Bind(binder, source, levels, taken) => {
+            let mut r = taken_of(taken, reach_of(source, depth, false, flow))
+            for _i in 0..levels { r = held_by(r) }
+            raise(flow, flow.holds, binder, r)
+            flow.read.push(binder)
+            let put = holding_times(contents(flow.puts.get(binder) ?? 0), levels)
+            match taken {
+                Taken.Itself | Taken.MapPair => put_into(source, put, flow)
+                Taken.MapValue => put_into(source, holding(put), flow)
+                Taken.MapKey => {}
+            }
+        }
+        FlowAct.Put(place, value) => {
+            put_into(place, holding(reach_of(value, depth, false, flow)), flow)
+            put_into(value, held_by(reach_of(place, depth, true, flow)), flow)
+        }
+        FlowAct.PutKey(place, key) => {
+            put_into(place, deepest_level(reach_of(key, depth, false, flow)) << 48, flow)
+        }
+        FlowAct.SetField(place, value) => {
+            let mut r = reach_of(value, depth, false, flow)
+            let mut at = place
+            while node_kind(at) != NodeKind.Ident {
+                r = holding(r)
+                at = node_obj(at)
+            }
+            raise(flow, flow.holds, tc_ident_binder_node(at), r)
+            put_into(value, reach_of(place, depth, true, flow), flow)
+        }
+    }
+}
+
+fn raise(mut flow: ArenaFlow, mut table: Map[Int, Int], binder: Int, r: Int) {
+    let old = table.get(binder) ?? 0
+    let new = join(old, clamp(r, flow.home.get(binder) ?? 0))
+    if new == old { return }
+    table.insert(binder, new)
+    flow.grown.push(binder)
+}
+
+// Joins `r`, what was put in the value of `place`, into each variable whose container that value
+// is or holds.
+fn put_into(place: Int, r0: Int, mut flow: ArenaFlow) {
+    let r = contents(r0)
+    if r == 0 || place == -1 { return }
+    let k = node_kind(place)
+    if k == NodeKind.Ident {
+        let binder = tc_ident_binder_node(place)
+        raise(flow, flow.puts, binder, r)
+        raise(flow, flow.holds, binder, r)
+    } else if k == NodeKind.FieldAccess {
+        put_into(node_obj(place), holding(r), flow)
+    } else if k == NodeKind.UnaryOp && node_op(place) == "?" {
+        put_into(node_left(place), holding(r), flow)
+    } else if k == NodeKind.BinOp && node_op(place) == "??" {
+        put_into(node_left(place), holding(r), flow)
+        put_into(node_right(place), r, flow)
+    } else if k == NodeKind.NamedArg || k == NodeKind.ExprStmt {
+        put_into(node_value(place), r, flow)
+    } else if gives_a_result(k) {
+        for result in results_of(place) { put_into(result, r, flow) }
+    } else if k == NodeKind.ListLit || k == NodeKind.TupleLit || k == NodeKind.StructLit {
+        for part in items(if k == NodeKind.StructLit { node_fields(place) } else { node_elements(place) }) {
+            let pk = node_kind(part)
+            let value = if pk == NodeKind.StructLitField || pk == NodeKind.SpreadExpr { node_value(part) } else { part }
+            put_into(value, if pk == NodeKind.SpreadExpr { below_elements(r) } else { held_by(r) }, flow)
+        }
+    } else if call_builds_variant(place) {
+        for a in items(node_args(place)) { put_into(a, held_by(r), flow) }
+    } else {
+        match builtin_method_of(place) {
+            Some(id) => put_through_method(place, id, r, flow)
+            None => {}
+        }
+    }
+}
+
+fn put_through_method(call: Int, id: BuiltinMethod, r: Int, mut flow: ArenaFlow) {
+    let obj = node_obj(call)
+    // A new list has its own cells, so only a put in what an element holds is seen elsewhere.
+    let through = if makes_new(call, id) { below_elements(r) } else { r }
+    match builtin_result_receiver_reach(id) {
+        ReceiverReach.TakenWhole => put_into(obj, through, flow)
+        ReceiverReach.TakenArg(_) => put_into(obj, holding(r), flow)
+        ReceiverReach.TakenArgIn(i) => { if i == 1 { put_into(obj, through, flow) } }
+        ReceiverReach.TakenEntries | ReceiverReach.TakenEnumerated => put_into(obj, below_pair(r), flow)
+        ReceiverReach.TakenZipped => {
+            put_into(obj, below_pair(r), flow)
+            put_into(argument(call, 0), below_pair(r), flow)
+        }
+        ReceiverReach.TakenSameArg(_) => put_into(obj, r, flow)
+        ReceiverReach.Untaken => {}
+    }
+    for (i, a) in items(node_args(call)).enumerate() {
+        match builtin_result_arg_flow(id, i) {
+            BuiltinArgFlow.Whole => put_into(a, through, flow)
+            _ => {}
+        }
+    }
+}
+
+// A put in a part of a pair, seen from the list that gave the pair its part.
+fn below_pair(r: Int) -> Int {
+    below_elements(held_by(r))
+}
+
+// ── Reading ─────────────────────────────────────────────────────────
+
+// With `puts_only`, the part of the reach that comes from puts through a name.
+fn reach_of(node: Int, depth: Int, puts_only: Bool, mut flow: ArenaFlow) -> Int {
+    if node == -1 { return 0 }
+    match storage_of(tc_lookup_node_tid(node), flow) {
+        Storage.Plain => 0
+        Storage.InPlace => contents(raw_reach(node, depth, puts_only, flow))
+        Storage.Own => raw_reach(node, depth, puts_only, flow)
+    }
+}
+
+fn raw_reach(node: Int, depth: Int, puts_only: Bool, mut flow: ArenaFlow) -> Int {
+    let k = node_kind(node)
+    let own = if puts_only { 0 } else { depth }
+    if k == NodeKind.Ident {
+        let binder = tc_ident_binder_node(node)
+        flow.read.push(binder)
+        return (if puts_only { flow.puts.get(binder) } else { flow.holds.get(binder) }) ?? 0
+    }
+    if k == NodeKind.InterpString { return if interp_is_pure_literal(node) != 0 { 0 } else { own } }
+    if k == NodeKind.FieldAccess {
+        let field = literal_field_of(node, flow)
+        if field >= 0 && !puts_only {
+            let binder = tc_ident_binder_node(node_obj(node))
+            flow.read.push(field)
+            flow.read.push(binder)
+            return join(flow.holds.get(field) ?? 0, held_by(flow.puts.get(binder) ?? 0))
+        }
+        return held_by(reach_of(node_obj(node), depth, puts_only, flow))
+    }
+    if k == NodeKind.UnaryOp && node_op(node) == "?" { return held_by(reach_of(node_left(node), depth, puts_only, flow)) }
+    if k == NodeKind.BinOp && node_op(node) == "??" {
+        let left = held_by(reach_of(node_left(node), depth, puts_only, flow))
+        return join(left, reach_of(node_right(node), depth, puts_only, flow))
+    }
+    if k == NodeKind.NamedArg || k == NodeKind.ExprStmt { return reach_of(node_value(node), depth, puts_only, flow) }
+    // The result of an inner block is copied into the arena that is open around it.
+    if k == NodeKind.WithBlock && with_opens_arena(node) { return own * EVERY_LEVEL }
+    if gives_a_result(k) {
+        let mut r = 0
+        for result in results_of(node) { r = join(r, reach_of(result, depth, puts_only, flow)) }
+        return r
+    }
+    if k == NodeKind.Closure { return if captures_a_binding(node) { own } else { 0 } }
+    if k == NodeKind.ListLit || k == NodeKind.TupleLit || k == NodeKind.StructLit {
+        let mut r = own
+        for part in items(if k == NodeKind.StructLit { node_fields(node) } else { node_elements(node) }) {
+            let pk = node_kind(part)
+            let value = if pk == NodeKind.StructLitField || pk == NodeKind.SpreadExpr { node_value(part) } else { part }
+            let given = reach_of(value, depth, puts_only, flow)
+            r = join(r, if pk == NodeKind.SpreadExpr { contents(given) } else { holding(given) })
+        }
+        return r
+    }
+    if call_builds_variant(node) {
+        let mut r = own
+        for a in items(node_args(node)) { r = join(r, holding(reach_of(a, depth, puts_only, flow))) }
+        return r
+    }
+    if is_container_ctor(node) {
+        let mut held = 0
+        for a in items(node_args(node)) {
+            held = join(held, deepest_level(contents(reach_of(a, depth, puts_only, flow))) * (EVERY_LEVEL - 1))
+        }
+        return join(own, held)
+    }
+    if tc_is_builtin_head_call(node) {
+        let made = kind_of(node)
+        return if made == TyKind.Bytes || made == TyKind.StringBuilder { own } else { 0 }
+    }
+    match builtin_method_of(node) {
+        Some(id) => method_reach(node, id, depth, puts_only, flow)
+        None => 0
+    }
+}
+
+// An iterator is a new value that the active arena holds, whatever it reads.
+fn makes_new(call: Int, id: BuiltinMethod) -> Bool {
+    let iterates = kind_of(call) == TyKind.Iterator && id != BuiltinMethod.IteratorIntoIter
+    iterates || builtin_builds_in_arena(id)
+}
+
+fn captures_a_binding(closure: Int) -> Bool {
+    for read in closure_read_idents(closure) {
+        if tc_ident_binder_node(read) >= 0 { return true }
+    }
+    false
+}
+
+fn method_reach(call: Int, id: BuiltinMethod, depth: Int, puts_only: Bool, mut flow: ArenaFlow) -> Int {
+    let own = if puts_only { 0 } else { depth }
+    let builds = makes_new(call, id)
+    if id == BuiltinMethod.StrSplit || id == BuiltinMethod.StrLines { return join(own, own * 256) }
+    let reach = builtin_result_receiver_reach(id)
+    let whole = builds || is_wrapper(kind_of(call))
+    let mut r = 0
+    match reach {
+        ReceiverReach.Untaken => {
+            if id == BuiltinMethod.MapMapValues { r = keys_of(reach_of(node_obj(call), depth, puts_only, flow)) << 48 }
+        }
+        _ => {
+            let from = reach_of(node_obj(call), depth, puts_only, flow)
+            r = match reach {
+                ReceiverReach.TakenWhole => if whole { contents(from) } else { from }
+                // One level stands for both sides of a Result.
+                ReceiverReach.TakenSameArg(_) => contents(from)
+                ReceiverReach.TakenArg(_) => held_by(from)
+                ReceiverReach.TakenArgIn(i) => if i == 1 { from & (LEVELS - OWN) } else { (keys_of(from) * (EVERY_LEVEL - 1)) & LEVELS }
+                ReceiverReach.TakenEntries => join(own * 256, holding(contents(map_entry(from))))
+                ReceiverReach.TakenEnumerated => join(own * 256, holding(contents(from)))
+                ReceiverReach.TakenZipped => {
+                    let other = reach_of(argument(call, 0), depth, puts_only, flow)
+                    join(own * 256, holding(contents(join(from, other))))
+                }
+                _ => 0
+            }
+        }
+    }
+    for (i, a) in items(node_args(call)).enumerate() {
+        match builtin_result_arg_flow(id, i) {
+            BuiltinArgFlow.Whole => {
+                let given = reach_of(a, depth, puts_only, flow)
+                r = join(r, if builds { contents(given) } else { given })
+            }
+            _ => {}
+        }
+    }
+    if builds { return join(r, own) }
+    // `xs.get(i)` gives an Option of the cell in the list.
+    if whole { join(r, (r & HELD) >> 8) } else { r }
+}
+
+fn gives_a_result(k: NodeKind) -> Bool {
+    let branches = k == NodeKind.IfExpr || k == NodeKind.MatchExpr
+    branches || k == NodeKind.Block || k == NodeKind.AsyncScope || k == NodeKind.WithBlock
+}
+
+// The expressions whose value `node` takes.
+fn results_of(node: Int) -> List[Int] {
+    let k = node_kind(node)
+    if k == NodeKind.IfExpr { return [node_then_body(node), node_else_body(node)] }
+    if k == NodeKind.MatchExpr {
+        let mut out: List[Int] = []
+        for arm in items(node_arms(node)) { out.push(node_body(arm)) }
+        return out
+    }
+    if k == NodeKind.Block { return [block_tail_node(node)] }
+    if k == NodeKind.WithBlock && with_opens_arena(node) { return [] }
+    [node_body(node)]
+}
+
+// ── Types ───────────────────────────────────────────────────────────
+
+fn kind_of(node: Int) -> TyKind {
+    let tid = tc_lookup_node_tid(node)
+    if tid < 0 { TyKind.Unknown } else { tc_tid_kind(tc_resolve(tid)) }
+}
+
+fn is_builtin_sequence(k: TyKind) -> Bool {
+    k == TyKind.List || k == TyKind.Set || k == TyKind.Iterator || k == TyKind.Channel
+}
+
+fn is_wrapper(k: TyKind) -> Bool { k == TyKind.Option || k == TyKind.Result }
+
+// Where a value of a type keeps its memory: nowhere that an arena frees, only in what it holds
+// (a struct lies in the variable itself), or in memory of its own.
+type Storage {
+    Plain
+    InPlace
+    Own
+}
+
+fn storage_of(tid: Int, mut flow: ArenaFlow) -> Storage {
+    if tid < 0 { return Storage.Own }
+    match flow.storage.get(tid) {
+        Some(known) => return known
+        None => {}
+    }
+    let r = tc_resolve(tid)
+    let mut seen: Map[Int, Bool] = Map()
+    let found = if !memory_walk(r, seen) { Storage.Plain } else if lies_in_place(r) { Storage.InPlace } else { Storage.Own }
+    flow.storage.insert(tid, found)
+    found
+}
+
+fn lies_in_place(r: Int) -> Bool {
+    let k = tc_tid_kind(r)
+    let record = k == TyKind.Struct || k == TyKind.Enum || k == TyKind.Tuple || is_wrapper(k)
+    record && tc_tid_has_bare_typevar(r) == 0 && !tid_holds_box(r)
+}
+
+// Whether a value of type `r` can point to memory that an arena frees. A type that is not known
+// yet can.
+fn memory_walk(r: Int, mut seen: Map[Int, Bool]) -> Bool {
+    if r < 0 { return true }
+    if seen.contains(r) { return false }
+    seen.insert(r, true)
+    match tc_tid_kind(r) {
+        TyKind.Int | TyKind.Float | TyKind.Bool | TyKind.Void | TyKind.Char | TyKind.Never | TyKind.Range | TyKind.F32 => false
+        TyKind.I8 | TyKind.I16 | TyKind.I32 | TyKind.U8 | TyKind.U16 | TyKind.U32 | TyKind.U64 => false
+        TyKind.Struct | TyKind.Enum => {
+            if tc_tid_decl_grows(r) || tc_tid_has_bare_typevar(r) != 0 || tid_holds_box(r) { return true }
+            for f in tc_declared_field_tids(r) {
+                if memory_walk(tc_resolve(tc_member_tid_at_instance(f, r)), seen) { return true }
+            }
+            false
+        }
+        TyKind.Option | TyKind.Result | TyKind.Tuple => {
+            if tc_tid_has_bare_typevar(r) != 0 || tid_holds_box(r) { return true }
+            let mut i = 0
+            while i < tc_tid_child_count(r) {
+                if memory_walk(tc_resolve(tc_tid_child(r, i)), seen) { return true }
+                i = i + 1
+            }
+            false
+        }
+        _ => true
+    }
+}
+
+// ── Shapes the escape pass reads too ────────────────────────────────
+
+pub fn with_opens_arena(with_node: Int) -> Bool ! State {
+    for item in items(node_handlers(with_node)) {
+        if opens_arena(item) { return true }
+    }
+    false
+}
+
+fn opens_arena(item: Int) -> Bool { node_kind(item) == NodeKind.Ident && node_name(item) == "arena" }
+
+// `Some(f)`, `Err(f)` and `Shape.Circle(f)` build their value from the arguments written
+// here, so what they hold came from those arguments, not from a function body.
+pub fn call_builds_variant(node: Int) -> Bool ! State {
+    let k = node_kind(node)
+    if k == NodeKind.Call {
+        let callee = node_left(node)
+        if callee == -1 || node_kind(callee) != NodeKind.Ident { return false }
+        if tc_call_decl_is_fn(node) { return false }
+        let name = node_name(callee)
+        if tc_ident_binder_node(callee) >= 0 { return false }
+        if name == "Some" || name == "Ok" || name == "Err" { return true }
+        let decl = tc_call_decl_node(node)
+        if decl >= 0 && node_kind(decl) == NodeKind.TypeVariant { return true }
+        return result_enum_declares(node, name)
+    }
+    if k == NodeKind.MethodCall {
+        let obj = node_obj(node)
+        if obj == -1 || node_kind(obj) != NodeKind.Ident { return false }
+        if tc_ident_binder_node(obj) >= 0 { return false }
+        if tc_qualified_carrier(node_name(obj), node_method(node)).is_some() { return true }
+        return result_enum_declares(node, node_method(node))
+    }
+    false
+}
+
+pub fn result_enum_declares(node: Int, variant: Str) -> Bool ! State {
+    let tid = tc_lookup_node_tid(node)
+    if tid < 0 { return false }
+    let r = tc_resolve(tid)
+    if tc_tid_kind(r) != TyKind.Enum { return false }
+    let decl = tc_tid_decl_node(r)
+    if decl < 0 { return false }
+    let vars = node_fields(decl)
+    let mut i = 0
+    while vars != -1 && i < sublist_length(vars) {
+        let v = sublist_get(vars, i)
+        if node_kind(v) == NodeKind.TypeVariant && node_name(v) == variant { return true }
+        i = i + 1
+    }
+    false
+}
+
+// True when an InterpString node is a pure (non-interpolated) string literal —
+// every element is a literal text chunk, with no expression parts. Such a node
+// codegens to a static C string constant (codegen_expr.bl `all_literal` fast
+// path), not an arena allocation, so it must not be classified as an arena
+// value. The discriminator mirrors codegen exactly: a literal text chunk is an
+// Ident part whose str_val equals its name. An empty element list is the empty
+// string, also a pure literal.
+pub fn interp_is_pure_literal(node: Int) -> Int ! State {
+    let parts_sl = node_elements(node)
+    if parts_sl == -1 { return 1 }
+    let mut i = 0
+    while i < sublist_length(parts_sl) {
+        let part = sublist_get(parts_sl, i)
+        if node_kind(part) != NodeKind.Ident { return 0 }
+        if node_str_val(part) != node_name(part) { return 0 }
+        i = i + 1
+    }
+    1
+}
+
+// `Map()`, `Set()` and a built-in static such as `List.with_capacity(n)` build a new container in
+// the active arena, as `[]` does, so a binding made from one is arena-local and a value the
+// block builds may go into it. Any other call may hand back a table from outside the block.
+pub fn is_container_ctor(node: Int) -> Bool ! State {
+    let k = node_kind(node)
+    let ctor = (k == NodeKind.Call && tc_node_is_empty_ctor(node)) || tc_is_builtin_head_call(node)
+    if !ctor { return false }
+    let tid = tc_lookup_node_tid(node)
+    if tid < 0 { return false }
+    let tk = tc_tid_kind(tc_resolve(tid))
+    tk == TyKind.Map || tk == TyKind.Set || tk == TyKind.List
+}
+
+pub fn builtin_method_of(node: Int) -> Option[BuiltinMethod] ! State {
+    if node_kind(node) != NodeKind.MethodCall { return None }
+    match tc_decl_of(node) {
+        Some(Decl.Row(index)) => match builtin_method_row(index) {
+            Some(row) => Some(row.id)
+            None => None
+        }
+        _ => None
+    }
+}
+
+// The tail expression node of a `with`-block body, or -1. Mirrors codegen's
+// emit_block_then_capture tail selection: the last statement's value (for an
+// ExprStmt) or the statement itself.
+pub fn block_tail_node(body: Int) -> Int ! State {
+    if body == -1 { return -1 }
+    if node_kind(body) != NodeKind.Block { return -1 }
+    let sl = node_stmts(body)
+    if sl == -1 { return -1 }
+    let n = sublist_length(sl)
+    if n == 0 { return -1 }
+    let last = sublist_get(sl, n - 1)
+    if node_kind(last) == NodeKind.ExprStmt { return node_value(last) }
+    last
+}

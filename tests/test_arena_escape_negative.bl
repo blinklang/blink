@@ -86,7 +86,11 @@ fn main() {
     io.println("{s} {o.is_some()} {ls.len()} {li.len()} {lp.len()} {le.len()} {st.len()} {m.len()} {ms.len()} {num} {b} {ext.len()}")
 }
 "#
-    let src = "{head}{body}{tail}"
+    assert_program_escapes_at_marks(tag, "{head}{body}{tail}")
+}
+
+// The same for a whole program.
+fn assert_program_escapes_at_marks(tag: Str, src: Str) ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
     let out = compile_test_helpers.compile_and_capture(src, "_arena_marks_{tag}")
     let mut got: List[Str] = []
     for record in out.split("\n") {
@@ -183,9 +187,279 @@ test "a list made in a nested arena may not be assigned to a variable of the out
 "#)
 }
 
-// Each line without a mark is safe, or puts in the container a value that the check cannot see.
-test "an assignment stays legal when the method result may come from outside the arena" {
-    assert_escapes_at_marks("unknown", #"
+// A take reads every put of the block, whatever the order of the two and whichever branch the put
+// is in, so each marked line may give a value of the arena.
+test "a value out of a container that gets arena and outside values may not be assigned out" {
+    assert_escapes_at_marks("mixed", #"
+        let mut mixed: Map[Str, List[Str]] = Map.new()
+        mixed.insert("a", ["v{n}"])
+        mixed.insert("b", ext)
+        ls = mixed.get("b").unwrap() // out
+        let mut branch: List[Str] = []
+        if n > 3 { branch.push("v{n}") }
+        s = branch.get(0) ?? "none" // out
+        let mut looped: List[Str] = ["v{n}"]
+        for w in ext { looped.push(w) }
+        s = looped.last().unwrap() // out
+        let mut later = ["text"]
+        for _i in 0..2 {
+            s = later.last().unwrap() // out
+            later.push("v{n}")
+        }
+        let mut popped = ["text"]
+        popped.push("v{n}")
+        popped.push("w{n}")
+        let _ = popped.pop()
+        s = popped.last().unwrap() // out
+        let mut first = ["text"]
+        let mut second = first
+        second.insert(0, "v{n}")
+        s = first.get(0).unwrap() // out
+        let mut alias: List[List[Str]] = [["v{n}"]]
+        let mut same = alias
+        same.push(ext)
+        ls = alias.last().unwrap() // out
+        let mut again: List[List[Str]] = [["v{n}"]]
+        again = [ext]
+        ls = again.last().unwrap() // out
+        let mut reset: List[List[Str]] = [["v{n}"]]
+        reset.set(0, ext)
+        ls = reset.last().unwrap() // out
+        let mut gone: Map[Str, Str] = Map.new()
+        gone.insert("k", "v{n}")
+        let _ = gone.remove("k")
+        s = gone.get("k") ?? "none" // out
+"#)
+}
+
+// This program is safe: the list is empty in the arm that reads it. The check does not decide
+// which arm runs, so it refuses the assignment.
+test "a put in one arm counts for a take in the other arm" {
+    assert_escapes_at_marks("other_arm", #"
+        let mut xs: List[Str] = []
+        if n > 9 {
+            xs.push("v{n}")
+        } else {
+            s = xs.get(0) ?? "none" // out
+        }
+"#)
+}
+
+test "an arena value may not be assigned out through the name that a binding gives it" {
+    assert_escapes_at_marks("bindings", #"
+        let xs = ["k{n}", "v{n}"]
+        for x in xs { s = x } // out
+        for (_i, x) in xs.enumerate() {
+            s = x // out
+        }
+        let (a, _count) = ("v{n}", 1)
+        s = a // out
+        let mut t: Map[Str, Str] = Map.new()
+        t.insert("k{n}", "text")
+        for (k, v) in t {
+            s = k // out
+            s = v
+        }
+        for k in t.keys() {
+            s = k // out
+        }
+        match xs.get(0) {
+            Some(x) => {
+                s = x // out
+            }
+            None => {}
+        }
+        let picked = match xs.get(0) {
+            Some(x) => x
+            None => "none"
+        }
+        s = picked // out
+        let one = xs.get(1).unwrap()
+        s = if n > 3 { one } else { "text" } // out
+        let mut turned = ext.get(0).unwrap()
+        turned = "v{n}"
+        s = turned // out
+"#)
+}
+
+test "a field of a value made in the arena may not be assigned out" {
+    let src = #"type Label { text: Str, count: Int }
+type Shape {
+    Named(name: Str)
+    Sized(size: Int, name: Str)
+}
+fn main() {
+    let n = 7
+    let mut s = ""
+    let mut num = 0
+    with arena {
+        let made = Label { text: "v{n}", count: n }
+        s = made.text // out
+        num = made.count
+        let mut held = Label { text: "text", count: n }
+        held.text = "v{n}"
+        s = held.text // out
+        match Shape.Sized(n, "v{n}") {
+            Named(x) | Sized(_, x) => {
+                s = x // out
+            }
+        }
+    }
+    io.println("{s} {num}")
+}
+"#
+    assert_program_escapes_at_marks("field_of_made", src)
+}
+
+test "a value of an outer arena may not be assigned out of both from the inner one" {
+    assert_escapes_at_marks("from_inner", #"
+        let xs = ["v{n}"]
+        let first = xs.get(0).unwrap()
+        let mut near = "text"
+        with arena {
+            s = xs.get(0).unwrap() // out
+            s = first // out
+            near = first
+            with arena {
+                let made = ["w{n}"]
+                near = made.get(0).unwrap() // out
+                near = first
+            }
+        }
+        num = near.len()
+"#)
+}
+
+// The result of an inner arena block is copied into the outer arena, a value from outside too.
+test "the result of a nested arena block is a value of the outer arena" {
+    assert_escapes_at_marks("nested_result", #"
+        let copied = with arena { ext.get(0).unwrap() }
+        s = copied // out
+"#)
+}
+
+test "a name in an inner block does not take the place of the outer name" {
+    assert_escapes_at_marks("shadow", #"
+        let x = "v{n}"
+        if n > 3 {
+            let x = ext.get(0).unwrap()
+            s = x
+        }
+        s = x // out
+        let y = ext.get(0).unwrap()
+        if n > 3 {
+            let y = ["v{n}"]
+            s = y.get(0).unwrap() // out
+        }
+        s = y
+"#)
+}
+
+test "an assignment before a break or a return out of the block is checked" {
+    let src = #"fn first(n: Int) -> Int {
+    let mut s = ""
+    while true {
+        with arena {
+            let xs = ["v{n}"]
+            for x in xs {
+                s = x // out
+                break
+            }
+        }
+        break
+    }
+    with arena {
+        let ys = ["w{n}"]
+        s = ys.get(0) ?? "" // out
+        return s.len()
+    }
+    0
+}
+fn main() { io.println("{first(7)}") }
+"#
+    assert_program_escapes_at_marks("leaves_block", src)
+}
+
+// A Map keeps its keys apart from its values, also when another value holds the Map.
+test "a key of a map that another value holds may not be assigned out" {
+    assert_escapes_at_marks("held_keys", #"
+        let mut m: Map[Str, Str] = Map.new()
+        m.insert("k{n}", "text")
+        s = m.map_values(fn(_k, v) { v }).keys().get(0).unwrap() // out
+        let held = [m]
+        s = held.get(0).unwrap().keys().get(0).unwrap() // out
+        let pair = (m, 1)
+        s = pair.0.keys().get(0).unwrap() // out
+        let mut by_name: Map[Str, Map[Str, Str]] = Map.new()
+        by_name.insert("a", m)
+        for (name, inner) in by_name {
+            s = name
+            for (k, _v) in inner {
+                s = k // out
+            }
+        }
+"#)
+}
+
+test "bytes, a builder, an iterator and a closure made in the arena may not be assigned out" {
+    assert_program_escapes_at_marks("made_values", #"fn main() {
+    let n = 7
+    let ext = ["outer"]
+    let mut by = Bytes.new()
+    let mut sb = StringBuilder.new()
+    let mut it = ext.into_iter()
+    let mut g = fn() { n }
+    let outer = fn() { n + 2 }
+    with arena {
+        by = Bytes.new() // out
+        sb = StringBuilder.new() // out
+        it = ext.into_iter() // out
+        let lazy = ext.into_iter()
+        it = lazy.take(1) // out
+        g = fn() { n + 1 } // out
+        let f = fn() { n + 1 }
+        g = f // out
+        g = outer
+    }
+    io.println("{by.len()} {sb.to_str()} {it.collect().len()} {g()}")
+}
+"#)
+}
+
+test "what a resource, a channel or an Err gives may not be assigned out when the arena made it" {
+    assert_program_escapes_at_marks("given_values", #"type Res { name: Str }
+impl Closeable for Res {
+    fn close(self) { assert(self.name != "") }
+}
+fn main() {
+    let n = 7
+    let mut s = ""
+    with arena {
+        with Res { name: "r{n}" } as r {
+            let q = r.name
+            s = q // out
+        }
+        let c = channel.new[Str](buffer: 2)
+        c.send("c{n}") // out
+        s = c.recv().unwrap() // out
+        let bad: Result[Int, Str] = Err("e{n}")
+        s = bad.map(fn(x) { x + 1 }).unwrap_err() // out
+    }
+    with arena, Res { name: "r{n}" } as after {
+        let q = after.name
+        s = q // out
+    }
+    with Res { name: "r{n}" } as before, arena {
+        let q = before.name
+        s = q
+    }
+    io.println(s)
+}
+"#)
+}
+
+test "an assignment stays legal when the value comes from outside the arena" {
+    assert_escapes_at_marks("outside", #"
         let xs = ["k{n}", "v{n}"]
         num = xs.len()
         b = xs.contains("k7")
@@ -193,39 +467,56 @@ test "an assignment stays legal when the method result may come from outside the
         num = ns.get(0).unwrap()
         num = ns.fold(0, fn(a, x) { a + x })
         num = xs.map(fn(x) { x.len() }).len()
+        for (i, x) in xs.enumerate() { num = i + x.len() }
         let mut near: List[Str] = []
         near = xs.map(fn(x) { x })
         num = near.len()
+        let mut text = ""
+        text = "v{n}"
+        if n > 3 { text = "w{n}" }
+        num = text.len()
         s = ext.get(0).unwrap()
         s = ext.filter(fn(x) { x != "" }).get(0).unwrap()
+        for x in ext { s = x }
+        for (_i, x) in ext.enumerate() { s = x }
+        let (kept, _made) = (ext.get(1).unwrap(), "v{n}")
+        s = kept
+        let sides = ("text", "v{n}")
+        s = sides.0
         let fixed = ["a", "b"]
         s = fixed.get(0).unwrap()
-        let mut mixed: Map[Str, List[Str]] = Map.new()
-        mixed.insert("a", ["v{n}"])
-        mixed.insert("b", ext)
-        ls = mixed.get("b").unwrap()
-        let mut branch: Map[Str, List[Str]] = Map.new()
-        branch.insert("a", ["v{n}"])
-        if n > 0 { branch.insert("b", ext) }
-        ls = branch.get("b").unwrap()
-        let mut looped: List[Str] = ["v{n}"]
-        for w in ext { looped.push(w) }
-        s = looped.last().unwrap()
-        let mut alias: List[List[Str]] = [["v{n}"]]
-        let mut same = alias
-        same.push(ext)
-        ls = alias.last().unwrap()
-        let mut again: List[List[Str]] = [["v{n}"]]
-        again = [ext]
-        ls = again.last().unwrap()
-        let mut reset: List[List[Str]] = [["v{n}"]]
-        reset.set(0, ext)
-        ls = reset.last().unwrap()
-        let mut other: List[Str] = []
-        if n > 100 { other.push("v{n}") } else { s = other.get(0) ?? "none" }
-        let mut gone: Map[Str, Str] = Map.new()
-        gone.insert("k", "v{n}")
-        let _ = gone.remove("k")
-        s = gone.get("k") ?? "none"
+        let mut lists: List[List[Str]] = []
+        lists.push(ext)
+        ls = lists.get(0).unwrap()
+        let mut t: Map[Str, Str] = Map.new()
+        t.insert("k{n}", "text")
+        s = t.get("k7") ?? "none"
+        o = Some(1).map(fn(_x) { "text" })
 "#)
+}
+
+// A struct is a value: `own` is a copy, so its new field does not reach `base`.
+test "a field store in a copy of an outer struct stays legal" {
+    let src = #"type Label { text: Str, name: Str }
+fn main() {
+    let n = 7
+    let ext = ["outer"]
+    let base = Label { text: "base", name: "" }
+    let mut s = ""
+    let mut num = 0
+    with arena {
+        let mut own = base
+        own.text = "v{n}"
+        num = own.text.len()
+        let made = Label { text: "v{n}", name: ext.get(0).unwrap() }
+        s = made.name
+        num = num + made.text.len()
+    }
+    assert_eq(s, "outer")
+    assert_eq(num, 4)
+    assert_eq(base.text, "base")
+}
+"#
+    let r = compile_test_helpers.compile_and_run(src, "_arena_field_store_in_block")
+    assert_eq(r.exit_code, 0, "{r.out}{r.err_out}")
 }

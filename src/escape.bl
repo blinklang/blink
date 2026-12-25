@@ -4,7 +4,7 @@ import parser.{
     node_then_body, node_else_body, node_scrutinee, node_guard, node_value,
     node_target, node_iterable, node_obj, node_method, node_params, node_args,
     node_stmts, node_arms, effect_derived_ops, node_fields, node_elements, node_handlers, node_methods, node_captures,
-    node_type_name, node_effects, node_str_val, node_op, node_type_ann,
+    node_type_name, node_effects, node_op, node_type_ann,
     node_pattern, node_for_binder, node_value_child_ids, node_push_value_child_ids, node_is_mut, node_line, node_col, node_binder_col, sublist_get, sublist_length,
     has_annotation, fn_def_display_name, fn_def_owner,
 }
@@ -17,16 +17,19 @@ import diagnostics.{
     ARENA_CLOSURE_TAIL_NONLITERAL, CLOSEABLE_ESCAPES_SCOPE, MUTABLE_CAPTURE_IN_SPAWN, SPAWN_OUTSIDE_SCOPE,
 }
 import typecheck.{
-    TyKind, tc_call_decl_is_fn, tc_call_decl_node, tc_call_declared_name, tc_call_has_effect,
+    TyKind, tc_call_decl_node, tc_call_declared_name, tc_call_has_effect,
     tc_lookup_node_tid, tc_resolve, tc_tid_child, tc_tid_decl_node, tc_tid_kind,
     tc_global_decl_node, tc_ident_binder_node, tc_tid_is_pointer_bearing, SelfReach, tc_tid_self_reach,
-    tc_type_str, tc_qualified_carrier, tc_decl_param_count, tc_decl_param_name, tc_decl_param_tid,
+    tc_type_str, tc_decl_param_count, tc_decl_param_name, tc_decl_param_tid,
     tc_struct_field_slots, tc_sfield_name, tc_sfield_tid, tc_member_tid_at_instance, tc_declared_field_tids, tc_tid_decl_grows,
     tc_declared_field_slots, tc_evar_name, tc_evfield_name, tc_evfield_tid,
     tc_tid_child_count, tc_tid_is_no_info, tc_tid_has_bare_typevar, tc_arg_value_at, tc_ptr_pointee_is_void, tc_decl_is_ffi_fn,
-    tc_node_is_empty_ctor, tc_is_builtin_head_call, tc_call_head_name, Decl, tc_decl_of,
+    tc_call_head_name,
 }
-import builtin_methods.{BuiltinMethod, builtin_builds_in_arena, builtin_method_row}
+import arena_flow.{
+    ArenaFlow, arena_flow_depth, arena_flow_home, arena_flow_of, block_tail_node,
+    call_builds_variant, interp_is_pure_literal, is_container_ctor, place_root, with_opens_arena,
+}
 import layout.{tid_holds_box}
 import free_names.{closure_read_idents, handler_read_idents, pattern_names, push_param_names}
 import unparse.{unparse_expr}
@@ -405,48 +408,6 @@ fn fn_origin_is_call(node: Int, floor: Int) -> Bool ! Diag.Report {
     false
 }
 
-// `Some(f)`, `Err(f)` and `Shape.Circle(f)` build their value from the arguments written
-// here, so what they hold came from those arguments, not from a function body.
-fn call_builds_variant(node: Int) -> Bool {
-    let k = node_kind(node)
-    if k == NodeKind.Call {
-        let callee = node_left(node)
-        if callee == -1 || node_kind(callee) != NodeKind.Ident { return false }
-        if tc_call_decl_is_fn(node) { return false }
-        let name = node_name(callee)
-        if ea_lookup_bind(name) >= 0 { return false }
-        if name == "Some" || name == "Ok" || name == "Err" { return true }
-        let decl = tc_call_decl_node(node)
-        if decl >= 0 && node_kind(decl) == NodeKind.TypeVariant { return true }
-        return result_enum_declares(node, name)
-    }
-    if k == NodeKind.MethodCall {
-        let obj = node_obj(node)
-        if obj == -1 || node_kind(obj) != NodeKind.Ident { return false }
-        if ea_lookup_bind(node_name(obj)) >= 0 { return false }
-        if tc_qualified_carrier(node_name(obj), node_method(node)).is_some() { return true }
-        return result_enum_declares(node, node_method(node))
-    }
-    false
-}
-
-fn result_enum_declares(node: Int, variant: Str) -> Bool {
-    let tid = tc_lookup_node_tid(node)
-    if tid < 0 { return false }
-    let r = tc_resolve(tid)
-    if tc_tid_kind(r) != TyKind.Enum { return false }
-    let decl = tc_tid_decl_node(r)
-    if decl < 0 { return false }
-    let vars = node_fields(decl)
-    let mut i = 0
-    while vars != -1 && i < sublist_length(vars) {
-        let v = sublist_get(vars, i)
-        if node_kind(v) == NodeKind.TypeVariant && node_name(v) == variant { return true }
-        i = i + 1
-    }
-    false
-}
-
 fn variant_args_from_call(node: Int, floor: Int) -> Bool ! Diag.Report {
     let args = node_args(node)
     let mut hit = false
@@ -535,9 +496,9 @@ let mut ea_fn_declares_arena: Int = 0
 let mut ea_fn_arena_any_call: Int = 0
 let mut ea_fn_arena_bare_call: Int = 0
 
-// One open `with arena { }` block: the names allocated inside it, its body, and the uses of each
-// container already read, so many takes from one container read the body once.
-type ArenaFrame { names: Map[Str, Int], body: Int, uses: Map[Int, List[ContainerUse]] }
+// One open `with arena { }` block: the binders whose value is allocated inside it, and the flow
+// of the outermost block, which the blocks inside it share.
+type ArenaFrame { locals: Map[Int, Int], flow: ArenaFlow }
 
 // Arena frame scope stack. Popping a frame drops its names.
 let mut ea_frames: List[ArenaFrame] = []
@@ -548,8 +509,12 @@ let mut ea_frames: List[ArenaFrame] = []
 // multiple WithResource scopes can stack inside one arena frame.
 let mut ea_closeable_scopes: List[List[Str]] = []
 
-fn ea_push_frame(body: Int) {
-    ea_frames.push(ArenaFrame { names: Map(), body: body, uses: Map() })
+fn ea_push_frame(with_node: Int) {
+    let flow = match ea_frames.get(0) {
+        Some(outermost) => outermost.flow
+        None => arena_flow_of(with_node)
+    }
+    ea_frames.push(ArenaFrame { locals: Map(), flow: flow })
 }
 
 fn ea_pop_frame() {
@@ -875,25 +840,23 @@ fn ea_in_arena() -> Int {
     if ea_frames.len() > 0 { 1 } else { 0 }
 }
 
-fn ea_mark_local(name: Str) {
+fn ea_mark_local(binder: Int) {
     if ea_frames.len() == 0 { return }
-    let top = ea_frames.len() - 1
-    let mut names = ea_frames.get(top).unwrap().names
-    names.insert(name, 1)
+    let mut locals = ea_frames.last().unwrap().locals
+    locals.insert(binder, 1)
 }
 
-fn ea_is_local_in_top(name: Str) -> Int {
-    if ea_frames.len() == 0 { return 0 }
-    let frame = ea_frames.get(ea_frames.len() - 1).unwrap()
-    if frame.names.contains(name) { 1 } else { 0 }
+fn ea_is_local_in_top(ident: Int) -> Int {
+    match ea_frames.last() {
+        Some(frame) => if frame.locals.contains(tc_ident_binder_node(ident)) { 1 } else { 0 }
+        None => 0
+    }
 }
 
-fn ea_is_local_anywhere(name: Str) -> Int {
-    let mut f = 0
-    while f < ea_frames.len() {
-        let frame = ea_frames.get(f).unwrap()
-        if frame.names.contains(name) { return 1 }
-        f = f + 1
+fn ea_is_local_anywhere(ident: Int) -> Int {
+    let binder = tc_ident_binder_node(ident)
+    for frame in ea_frames {
+        if frame.locals.contains(binder) { return 1 }
     }
     0
 }
@@ -904,39 +867,6 @@ fn is_alloc_expr(kind: NodeKind) -> Int {
     if kind == NodeKind.TupleLit { return 1 }
     if kind == NodeKind.InterpString { return 1 }
     0
-}
-
-// True when an InterpString node is a pure (non-interpolated) string literal —
-// every element is a literal text chunk, with no expression parts. Such a node
-// codegens to a static C string constant (codegen_expr.bl `all_literal` fast
-// path), not an arena allocation, so it must not be classified as an arena
-// value. The discriminator mirrors codegen exactly: a literal text chunk is an
-// Ident part whose str_val equals its name. An empty element list is the empty
-// string, also a pure literal.
-fn interp_is_pure_literal(node: Int) -> Int {
-    let parts_sl = node_elements(node)
-    if parts_sl == -1 { return 1 }
-    let mut i = 0
-    while i < sublist_length(parts_sl) {
-        let part = sublist_get(parts_sl, i)
-        if node_kind(part) != NodeKind.Ident { return 0 }
-        if node_str_val(part) != node_name(part) { return 0 }
-        i = i + 1
-    }
-    1
-}
-
-// `Map()`, `Set()` and a built-in static such as `List.with_capacity(n)` build a new container in
-// the active arena, as `[]` does, so a binding made from one is arena-local and a value the
-// block builds may go into it. Any other call may hand back a table from outside the block.
-fn ea_is_container_ctor(node: Int) -> Bool {
-    let k = node_kind(node)
-    let ctor = (k == NodeKind.Call && tc_node_is_empty_ctor(node)) || tc_is_builtin_head_call(node)
-    if !ctor { return false }
-    let tid = tc_lookup_node_tid(node)
-    if tid < 0 { return false }
-    let tk = tc_tid_kind(tc_resolve(tid))
-    tk == TyKind.Map || tk == TyKind.Set || tk == TyKind.List
 }
 
 // Node-aware allocation classification: a pure-literal InterpString is a static
@@ -950,7 +880,7 @@ fn node_is_alloc_expr(node: Int) -> Int {
         return 1
     }
     if ea_is_ctor_call(node) { return if ea_ctor_allocates(node) { 1 } else { 0 } }
-    if ea_is_container_ctor(node) { return 1 }
+    if is_container_ctor(node) { return 1 }
     is_alloc_expr(k)
 }
 
@@ -990,7 +920,7 @@ fn ea_arg_escapes(node: Int, arg: Int, tail_flag: Int) -> Bool {
 
 fn infer_alloc_type(node: Int) -> Str {
     let k = node_kind(node)
-    if ea_is_ctor_call(node) || ea_is_container_ctor(node) { return tc_type_str(tc_lookup_node_tid(node)) }
+    if ea_is_ctor_call(node) || is_container_ctor(node) { return tc_type_str(tc_lookup_node_tid(node)) }
     if k == NodeKind.StructLit {
         let n = node_type_name(node)
         if n != "" { return n }
@@ -1007,8 +937,7 @@ fn rhs_is_arena_value(rhs: Int) -> Int {
     let k = node_kind(rhs)
     if node_is_alloc_expr(rhs) != 0 { return 1 }
     if k == NodeKind.Ident {
-        let n = node_name(rhs)
-        if ea_is_local_in_top(n) != 0 { return 1 }
+        if ea_is_local_in_top(rhs) != 0 { return 1 }
     }
     if k == NodeKind.IfExpr {
         if rhs_is_arena_value(node_then_body(rhs)) != 0 {
@@ -1057,8 +986,7 @@ fn expr_is_arena_value(node: Int) -> Int {
     let k = node_kind(node)
     if node_is_alloc_expr(node) != 0 { return 1 }
     if k == NodeKind.Ident {
-        let n = node_name(node)
-        if ea_is_local_in_top(n) != 0 { return 1 }
+        if ea_is_local_in_top(node) != 0 { return 1 }
     }
     0
 }
@@ -2303,220 +2231,36 @@ fn walk_elements(sl: Int) ! Diag.Report {
     }
 }
 
-fn builtin_method_of(node: Int) -> Option[BuiltinMethod] {
-    if node_kind(node) != NodeKind.MethodCall { return None }
-    match tc_decl_of(node) {
-        Some(Decl.Row(index)) => match builtin_method_row(index) {
-            Some(row) => Some(row.id)
-            None => None
-        }
-        _ => None
-    }
-}
-
-// The binder of `ident` when it is a `let` of one name made directly in the innermost arena
-// block, else -1.
-fn ea_let_in_block(ident: Int) -> Int {
-    let binder = tc_ident_binder_node(ident)
-    if binder < 0 || node_kind(binder) != NodeKind.LetBinding { return -1 }
-    if node_name(binder) != node_name(ident) { return -1 }
-    let b = ea_lookup_bind(node_name(ident))
-    if b < 0 || ea_bind_depths.get(b).unwrap() != ea_frames.len() { return -1 }
-    if ea_bind_values.get(b).unwrap() != node_value(binder) { return -1 }
-    binder
-}
-
-// True when `target` is a name, or a field of a name, that outlives the innermost arena block.
-fn ea_target_outlives_block(target: Int) -> Bool {
-    let k = node_kind(target)
-    let root = if k == NodeKind.FieldAccess { node_obj(target) } else { target }
-    if root == -1 || node_kind(root) != NodeKind.Ident { return false }
-    let b = ea_lookup_bind(node_name(root))
-    if b < 0 { return tc_ident_binder_node(root) < 0 }
-    ea_bind_depths.get(b).unwrap() < ea_frames.len()
-}
-
-// True when evaluating `node` makes the value in the arena.
-fn ea_builds_in_arena(node: Int) -> Bool {
-    let k = node_kind(node)
-    if k == NodeKind.InterpString { return interp_is_pure_literal(node) == 0 }
-    if k == NodeKind.ListLit || ea_is_container_ctor(node) { return true }
-    match builtin_method_of(node) {
-        Some(id) => builtin_builds_in_arena(id)
-        None => false
-    }
-}
-
-fn ea_removes_element(call: Int) -> Bool {
-    match builtin_method_of(call) {
-        Some(BuiltinMethod.ListPop) => true
-        Some(BuiltinMethod.ListRemove) => true
-        Some(BuiltinMethod.MapRemove) => true
-        _ => false
-    }
-}
-
-// One use of a container in the block: a value put in it, on each run or only in a branch, a
-// call that takes an element of it, or a use that could put in a value not seen here.
-type ContainerUse { Put(Int)  PutInBranch(Int)  Take(Int)  Unread }
-
-// Appends to `uses`, in source order, each use that `node` makes of the container of `binder`.
-fn ea_read_uses(node: Int, binder: Int, in_callable: Bool, in_branch: Bool, mut uses: List[ContainerUse]) {
-    let k = node_kind(node)
-    if k == NodeKind.Ident {
-        if node_name(node) == node_name(binder) { uses.push(ContainerUse.Unread) }
+// E0700 for `x = v` when `v` points into the arena of a block that `x` outlives. An assignment
+// in a closure or a handler can run after the block, on the GC heap, so only a value that the
+// closure itself builds, or the block's own name for one, is judged there.
+fn check_arena_store(node: Int) ! Diag.Report {
+    let target = node_target(node)
+    let root = place_root(target)
+    if root == -1 || node_kind(root) != NodeKind.Ident { return }
+    let value = node_value(node)
+    if expr_captures_closeable(value) != 0 {
+        if ea_is_local_in_top(root) == 0 { emit_escape(node, "Closeable buffer") }
         return
     }
-    let obj = if k == NodeKind.MethodCall && !in_callable { node_obj(node) } else { -1 }
-    let on_it = obj != -1 && node_kind(obj) == NodeKind.Ident && tc_ident_binder_node(obj) == binder
-    if on_it {
-        let args = node_args(node)
-        let put = fn(value: Int) -> ContainerUse {
-            if in_branch { ContainerUse.PutInBranch(value) } else { ContainerUse.Put(value) }
-        }
-        match builtin_method_of(node) {
-            Some(BuiltinMethod.ListPush) => uses.push(put(sublist_get(args, 0)))
-            Some(BuiltinMethod.ListInsert) => uses.push(put(sublist_get(args, 1)))
-            Some(BuiltinMethod.ListSet) => uses.push(put(sublist_get(args, 1)))
-            Some(BuiltinMethod.MapInsert) => uses.push(put(sublist_get(args, 1)))
-            Some(BuiltinMethod.ListClear) => uses.push(ContainerUse.Unread)
-            Some(BuiltinMethod.MapClear) => uses.push(ContainerUse.Unread)
-            Some(id) => { if ea_takes_element(id) { uses.push(ContainerUse.Take(node)) } }
-            None => uses.push(ContainerUse.Unread)
-        }
+    let depth = ea_frames.len()
+    let mut flow = ea_frames.last().unwrap().flow
+    let in_closure = depth <= (ea_body_frame_base.last() ?? 0)
+    let value_depth = if expr_is_arena_value(value) != 0 {
+        depth
+    } else if in_closure {
+        0
+    } else {
+        arena_flow_depth(value, depth, flow)
     }
-    let inner = in_callable || k == NodeKind.Closure || k == NodeKind.HandlerExpr
-    let branch = in_branch || k == NodeKind.IfExpr || k == NodeKind.MatchExpr
-    for child in node_value_child_ids(node) {
-        if !on_it || child != obj { ea_read_uses(child, binder, inner, branch, uses) }
-    }
-}
-
-// The uses of a container that the innermost arena block makes.
-fn ea_uses_of(binder: Int) -> List[ContainerUse] {
-    let mut read = ea_frames.last().unwrap().uses
-    match read.get(binder) {
-        Some(known) => return known
-        None => {}
-    }
-    let made = node_value(binder)
-    let mut uses: List[ContainerUse] = []
-    if node_kind(made) == NodeKind.ListLit {
-        for element in node_value_child_ids(made) { uses.push(ContainerUse.Put(element)) }
-    } else if !ea_is_container_ctor(made) || (node_args(made) != -1 && sublist_length(node_args(made)) > 0) {
-        uses.push(ContainerUse.Unread)
-    }
-    ea_read_uses(ea_frames.last().unwrap().body, binder, false, false, uses)
-    read.insert(binder, uses)
-    uses
-}
-
-// True when `call` takes an element of a container that the block makes, and each value that
-// the block puts in it is made in the arena. A container that can be empty at the call, since only
-// a branch fills it or an element was removed before, gives no answer.
-fn ea_takes_built_element(call: Int) -> Bool {
-    let obj = node_obj(call)
-    if node_kind(obj) != NodeKind.Ident { return false }
-    let binder = ea_let_in_block(obj)
-    if binder < 0 { return false }
-    let mut filled = false
-    let mut filled_before = false
-    for seen in ea_uses_of(binder) {
-        match seen {
-            ContainerUse.Put(value) => {
-                if !ea_builds_in_arena(value) { return false }
-                filled = true
-            }
-            ContainerUse.PutInBranch(value) => { if !ea_builds_in_arena(value) { return false } }
-            ContainerUse.Take(at) => {
-                if at == call { filled_before = filled }
-                if ea_removes_element(at) { filled = false }
-            }
-            ContainerUse.Unread => return false
-        }
-    }
-    filled_before
-}
-
-// True when a built-in method makes `val` in the innermost arena block, or takes it from a
-// container that holds only what the block makes. False means the compiler does not know.
-fn ea_method_gives_arena_value(val: Int) -> Bool {
-    let mut v = val
-    while true {
-        let k = node_kind(v)
-        if k == NodeKind.UnaryOp && node_op(v) == "?" || k == NodeKind.BinOp && node_op(v) == "??" {
-            v = node_left(v)
-            continue
-        }
-        if k == NodeKind.Ident {
-            let binder = ea_let_in_block(v)
-            if binder < 0 || node_is_mut(binder) != 0 { return false }
-            v = node_value(binder)
-            continue
-        }
-        match builtin_method_of(v) {
-            Some(BuiltinMethod.OptionUnwrap) => { v = node_obj(v) }
-            Some(BuiltinMethod.ResultUnwrap) => { v = node_obj(v) }
-            Some(id) => return builtin_builds_in_arena(id) || (ea_takes_element(id) && ea_takes_built_element(v))
-            None => return false
-        }
-    }
-    false
-}
-
-fn ea_takes_element(id: BuiltinMethod) -> Bool {
-    match id {
-        BuiltinMethod.ListGet | BuiltinMethod.ListPop | BuiltinMethod.ListLast | BuiltinMethod.ListFind | BuiltinMethod.ListRemove => true
-        BuiltinMethod.MapGet | BuiltinMethod.MapRemove => true
-        _ => false
-    }
-}
-
-// E0700 for `x = v` when a built-in method gives `v` and `x` outlives the block. An assignment
-// in a closure or a handler can run after the block, on the GC heap, so it is not judged.
-fn check_method_result_store(node: Int) ! Diag.Report {
-    if node_kind(node) != NodeKind.Assignment { return }
-    if ea_frames.len() <= (ea_body_frame_base.last() ?? 0) { return }
-    let target = node_target(node)
-    if !ea_target_outlives_block(target) || !ea_method_gives_arena_value(node_value(node)) { return }
-    emit_escape(node, if node_kind(target) == NodeKind.Ident { "global assignment" } else { "field store" })
+    if value_depth <= arena_flow_home(target, flow) { return }
+    emit_escape(node, if root == target { "global assignment" } else { "field store" })
 }
 
 fn walk_assignment(node: Int) ! Diag.Report {
     let target = node_target(node)
-    let val = node_value(node)
     if target != -1 && node_kind(target) == NodeKind.Ident { ea_note_assigned(node_name(target)) }
-    if ea_in_arena() != 0 {
-        if val != -1 {
-            let rhs_arena = expr_is_arena_value(val)
-            let rhs_closeable = expr_captures_closeable(val)
-            if rhs_arena != 0 || rhs_closeable != 0 {
-                if target != -1 {
-                    let tk = node_kind(target)
-                    if tk == NodeKind.Ident {
-                        let tname = node_name(target)
-                        if ea_is_local_in_top(tname) == 0 {
-                            let cat = if rhs_closeable != 0 { "Closeable buffer" } else { "global assignment" }
-                            emit_escape(node, cat)
-                        }
-                    }
-                    if tk == NodeKind.FieldAccess || tk == NodeKind.IndexExpr {
-                        let obj = node_obj(target)
-                        if obj != -1 {
-                            if node_kind(obj) == NodeKind.Ident {
-                                if ea_is_local_in_top(node_name(obj)) == 0 {
-                                    let cat = if rhs_closeable != 0 { "Closeable buffer" } else { "field store" }
-                                    emit_escape(node, cat)
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if target != -1 {
-                check_method_result_store(node)
-            }
-        }
-    }
+    if ea_in_arena() != 0 && target != -1 && node_value(node) != -1 { check_arena_store(node) }
     walk_expr(node_value(node), 0)
     if target != -1 {
         let tk = node_kind(target)
@@ -2538,8 +2282,7 @@ fn walk_method_call(node: Int, tail_flag: Int) ! Diag.Report {
             let mut is_safe_method = 0
             if obj != -1 {
                 if node_kind(obj) == NodeKind.Ident {
-                    let obj_name = node_name(obj)
-                    if ea_is_local_in_top(obj_name) != 0 {
+                    if ea_is_local_in_top(obj) != 0 {
                         receiver_local = 1
                     }
                     // The alias of a std module reads as its namespace: `i.println` is `io.println`.
@@ -2663,21 +2406,6 @@ pub fn ffi_scope_resource_name(item: Int) -> Str ! State {
     node_name(item)
 }
 
-// The tail expression node of a `with`-block body, or -1. Mirrors codegen's
-// emit_block_then_capture tail selection: the last statement's value (for an
-// ExprStmt) or the statement itself.
-fn block_tail_node(body: Int) -> Int {
-    if body == -1 { return -1 }
-    if node_kind(body) != NodeKind.Block { return -1 }
-    let sl = node_stmts(body)
-    if sl == -1 { return -1 }
-    let n = sublist_length(sl)
-    if n == 0 { return -1 }
-    let last = sublist_get(sl, n - 1)
-    if node_kind(last) == NodeKind.ExprStmt { return node_value(last) }
-    last
-}
-
 // Walks `node` in tail position with `floor` as the tail floor, then puts the caller's floor
 // back. Kept apart so the save/restore lint judges only this walk, not the whole walker.
 fn walk_tail_above_floor(node: Int, floor: Int) ! Diag.Report {
@@ -2697,23 +2425,10 @@ fn walk_with_block(node: Int, outer_tail: Int) ! Diag.Report {
             hi = hi + 1
         }
     }
-    let mut is_arena = 0
-    if handlers_sl != -1 {
-        let mut i = 0
-        while i < sublist_length(handlers_sl) {
-            let item = sublist_get(handlers_sl, i)
-            if node_kind(item) == NodeKind.Ident {
-                if node_name(item) == "arena" {
-                    is_arena = 1
-                }
-            }
-            i = i + 1
-        }
-    }
-    if is_arena != 0 {
+    if with_opens_arena(node) {
         let tail = block_tail_node(body)
         judge_crossing(node, if tail >= 0 { tail } else { node }, tc_lookup_node_tid(node), "")
-        ea_push_frame(body)
+        ea_push_frame(node)
         ea_assigned.push([])
         ea_push_closeable_scope()
         ea_push_binds()
@@ -2889,9 +2604,8 @@ fn walk_expr(node: Int, tail_flag: Int) ! Diag.Report {
         check_flowing_with_tails(val)
         if ea_in_arena() != 0 {
             if rhs_is_arena_value(val) != 0 {
-                let name = node_name(node)
-                if name != "" {
-                    ea_mark_local(name)
+                if node_name(node) != "" {
+                    ea_mark_local(node)
                 }
             }
         }
@@ -3212,7 +2926,7 @@ fn cc_scan(node: Int, locals: List[Str]) ! Diag.Report {
     if k == NodeKind.Ident {
         let n = node_name(node)
         if !locals.contains(n) {
-            if ea_is_local_anywhere(n) != 0 {
+            if ea_is_local_anywhere(node) != 0 {
                 ea_pending_idents.push(node)
                 ea_pending_owners.push(ea_cc_owner)
                 ea_pending_depths.push(ea_frames.len())

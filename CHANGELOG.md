@@ -6,7 +6,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **A handler that captures a `let mut` may not be installed in a spawned task (sections 4.7 and 2.8).** A `let`-held `handler E { }` captures as a closure does, so `async.spawn(fn() { with h { f() } })` is now `E0650 MutableCaptureInSpawn` when an operation of `h`, or a closure it calls, reads a `let mut` or another mutable root. Before, the task and the spawner shared the binding with no order between them. Copy the value into a `let` that the handler reads, or send values over a channel. A handler in force around the scope is not a capture and stays legal.
 
-- **A value that a built-in method makes in an arena, or takes from an arena container, may not be assigned out of the block (section 5.2.1).** Inside `with arena { }`, an assignment to a variable outside the block, or to its field, is now `E0700 ArenaValueEscapes` when the value is a new `Str`, `Bytes` or container from a method, such as `xs.map(f)` or `s.concat("b")`. It is also E0700 when the value is an element of a container that the block makes and fills only with values made in the arena. Before, only a literal or the container's own name was checked, and the program read freed memory.
+- **A value that a built-in method makes in an arena, or takes from an arena container, may not be assigned out of the block (section 5.2.1).** Inside `with arena { }`, an assignment to a variable outside the block, or to its field, is now `E0700 ArenaValueEscapes` when the value is a new `Str`, `Bytes` or container from a method, such as `xs.map(f)` or `s.concat("b")`. It is also E0700 when the value may come out of a container, a struct or an enum that holds a value made in the arena, by a method, a field, a pattern, a `for` binding or another name, and when an inner arena block assigns a value of the outer one to a variable outside both. A put counts for every take in the block, whatever the order and whichever arm of an `if` it is in. So `if c { xs.push("v{n}") } else { got = xs.get(0) ?? "none" }` is an error although it is safe: take from a container that gets only outside values, or give the value as the result of the block. Before, only a literal or the container's own name was checked, and the program read freed memory.
 
   Before:
 
@@ -29,7 +29,11 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   }
   ```
 
-  Not checked yet: the result of `fold`, an element of a container that a method made, an element of a container that also holds a value from outside or that only a branch fills, and a method result that is pushed, captured or passed.
+  Two assignments that were errors are now legal, because the value stays in the block: a value made in the arena that goes to a `let mut` of the same block, and one that goes to a field of the block's own copy of an outer struct.
+
+  Not checked yet: what a closure gives to `map`, `fold` and the other methods that call it, the result of a function, of `clone()`, `display()` or `debug()`, of a trait method with a written `impl`, or of an effect operation, the text of a `Bytes`, a function value that captures nothing, an assignment in a closure or a handler, and a value out of a container that is pushed, captured or passed. A function that stores such an argument outside the block still leaves a reference to freed memory. Until these are checked, a program that assigns such a value out of the block passes `blink check` and reads freed memory.
+
+  One legal assignment is an error: a field that holds a value from outside the arena, such as a text literal, when another field of the same struct holds an arena value and the program reads the field from a `let mut` or through a struct pattern. Bind the struct with `let` and read the field with a dot, as in `s = o.name`.
 
 - **`Clone.clone(xs)` on a list literal of structs is charged the row of the closures in `xs` (section 4.15.5).** With `let xs = [Hold { f: fn() { } }, Hold { f: leak }]`, where `leak` performs `IO.Print`, a call of any item of `Clone.clone(xs)`, the pure one too, is now E0500 in a fn that does not declare `IO.Print`, as the same call on `xs` already is.
 
