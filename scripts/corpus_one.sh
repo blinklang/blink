@@ -168,7 +168,7 @@ ln -s "$(readlink -f "$prelude_lib")" "$work/build/lib"
 # compiler that ships other headers finds none, so its row reads the header.
 # A test's own cc includes the sandbox build/libblink_std.h, so the link serves
 # it. The row's own build includes the header from the compiler's install
-# dir; CORPUS_STD_PCH_DIR makes the corpus cc search the PCH dir first.
+# dir; CORPUS_STD_PCH_DIR makes the corpus cc search the PCH dir right before it.
 pch_key=$(./scripts/corpus_std_pch_key.sh "$comp_dir" | head -1)
 pch_dir="$corpdir/pch/$pch_key"
 pch_inc=""
@@ -176,6 +176,8 @@ if [ -n "$pch_key" ] && [ -d "$pch_dir/libblink_std.h.gch" ]; then
     ln -s "$pch_dir/libblink_std.h.gch" "$work/build/libblink_std.h.gch"
     pch_inc="$pch_dir"
 fi
+install_dir="$(readlink -f "$comp_dir")"
+[ -e "$install_dir/share/blink/libblink_std.h" ] && install_dir="$install_dir/share/blink"
 if [ ! -x "$work/build/blink" ]; then
     echo "corpus_one: no blink binary in $comp_dir" >&2
     exit 2
@@ -236,7 +238,7 @@ first_error=""
     unset BLINK_ROOT BLINK_BIN
     export BLINK_CACHE_DIR=""
     export PATH="$ccdir:$PATH"
-    export CORPUS_STD_PCH_DIR="$pch_inc"
+    export CORPUS_STD_PCH_DIR="$pch_inc" CORPUS_STD_INSTALL_DIR="$install_dir"
     child "$build_timeout" "$build_log.limit" "$blink_bin" "$build_cmd" "tests/$base.bl" -o "build/$base" --debug
 ) > "$build_log" 2>&1
 build_rc=$?

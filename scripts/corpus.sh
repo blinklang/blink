@@ -255,11 +255,38 @@ mkdir -p "$results" "$cdir"
 # A row's own build includes libblink_std.h from the compiler's install dir,
 # where no PCH is. corpus_one.sh names the PCH dir in CORPUS_STD_PCH_DIR only
 # when its headers are those of the row's compiler, and this cc puts that dir
-# first on the include path. The install dir stays as it is: a .gch in it
-# changes what the compiler itself does.
+# right before the install dir, so a header that a row puts ahead of the install
+# dir stays ahead. The install dir stays as it is: a .gch in it changes what the
+# compiler itself does.
+#
+# gcc takes some PCHs whose flags differ from the compile's, and then the PCH's
+# flags win: a prototype probe's -fno-builtin has no effect. So only a compile
+# whose every flag is in the list below gets the PCH dir.
 real_cc="$(command -v cc)" || { echo "corpus: no cc on PATH" >&2; exit 2; }
 mkdir -p $cdir/cc
-printf '#!/bin/sh\nfor a do\n    shift\n    [ "$a" = -g ] || set -- "$@" "$a"\ndone\nexec %s -Winvalid-pch ${CORPUS_STD_PCH_DIR:+"-I$CORPUS_STD_PCH_DIR"} "$@"\n' "'$real_cc'" > $cdir/cc/cc
+cat > $cdir/cc/cc <<EOF
+#!/bin/sh
+pch="\${CORPUS_STD_PCH_DIR:-}"
+value=0
+for a do
+    [ \$value = 1 ] && { value=0; continue; }
+    case "\$a" in
+        -o|-x|-MF) value=1 ;;
+        -c|-g|-pipe|-H|-MMD|-pthread|-O0|-DBLINK_DEBUG|-ffile-prefix-map=*) ;;
+        -Wno-pointer-sign|-Werror=implicit-function-declaration) ;;
+        -Werror=incompatible-pointer-types|-Werror=int-conversion) ;;
+        -I?*|-L?*|-l?*|-Wl,*) ;;
+        -*|@*) pch="" ;;
+    esac
+done
+for a do
+    shift
+    [ "\$a" = -g ] && continue
+    [ -n "\$pch" ] && [ "\$a" = "-I\$CORPUS_STD_INSTALL_DIR" ] && set -- "\$@" "-I\$pch"
+    set -- "\$@" "\$a"
+done
+exec '$real_cc' -Winvalid-pch "\$@"
+EOF
 chmod +x $cdir/cc/cc
 
 # The PCH and the compiler archive read nothing the other writes, and each is
@@ -267,8 +294,8 @@ chmod +x $cdir/cc/cc
 
 # Each row's unit includes libblink_std.h first, and reading it is about a
 # quarter of a small row's cc. Precompile it once, beside links to the two
-# headers a sandbox links. gcc drops a PCH built with other flags or macros and
-# reads the header instead, so libblink_std.h.gch is a dir of one PCH for each
+# headers a sandbox links. gcc drops a PCH built with other macros or another
+# -O level and reads the header instead, so libblink_std.h.gch is a dir of one PCH for each
 # set of flags the corpus compiles the header with. gcc tries them in the order
 # the file system lists them and reads the first that fits. All have the define a unit puts before the include. -pthread
 # defines _REENTRANT, which the header reads.
@@ -278,7 +305,8 @@ chmod +x $cdir/cc/cc
 #   nodebug         a test's own cc of a program, with -pthread and no --debug
 # Each PCH builds outside the dir: gcc tries every file in a .gch dir. A PCH
 # that fails to build is left out, and with no PCH every row still builds, so a
-# failure here costs time only.
+# failure here costs time only. A PCH whose cc prints anything is left out too: a
+# compile that reads a PCH reports nothing about the header.
 pch_key=$(./scripts/corpus_std_pch_key.sh "$comp")
 pch_pid=""
 if [ -n "$pch_key" ]; then
@@ -293,7 +321,8 @@ if [ -n "$pch_key" ]; then
             trap - INT QUIT
             local out="$pch_dir/libblink_std.h.gch.tmp/$1"
             cc -pipe -O0 -DBLINK_USE_EXTERN_RUNTIME_STORAGE=1 "${@:2}" -x c-header \
-                -o "$out" "$pch_dir/libblink_std.h" > "$cdir/pch.$1.log" 2>&1 && return
+                -o "$out" "$pch_dir/libblink_std.h" > "$cdir/pch.$1.log" 2>&1 \
+                && [ ! -s "$cdir/pch.$1.log" ] && return
             rm -f "$out"
             echo "corpus: no $1 PCH of libblink_std.h (see $cdir/pch.$1.log)" >&2
         }

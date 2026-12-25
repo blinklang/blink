@@ -102,6 +102,22 @@ elif grep -q SELFTEST_STD_PCH "$src"; then
     cp "$out.c" "$out.snap/unit.c"
     cc -pipe -g -O0 -DBLINK_DEBUG -H -c -o "$out.snap/unit.o" "$out.snap/unit.c" -I"$(dirname "$0")" -pthread 2>> "$out.trace" || { cat "$out.trace"; exit 1; }
     cat "$out.trace"
+elif grep -q SELFTEST_PCH_FLAGS "$src"; then
+    # Compiles of a row's own build, each with its -H trace: a per-module unit,
+    # a prototype probe, whose -fno-builtin gcc ignores once it reads a PCH made
+    # without it, and a unit with another libblink_std.h ahead of the install
+    # dir. The unit is in a dir with no header: a quoted include looks there first.
+    mkdir -p "$out.own" "$out.unit"
+    printf '#define STD_MARKER 0\nstatic inline int std_marker(void) { return 0; }\n' > "$out.own/libblink_std.h"
+    printf '#define BLINK_USE_EXTERN_RUNTIME_STORAGE 1\n#include "libblink_std.h"\nint main(void) { return std_marker() - STD_MARKER; }\n' > "$out.unit/unit.c"
+    u="$out.unit/unit.c"
+    i="-I$(dirname "$0")"
+    f="-pipe -g -O0 -DBLINK_DEBUG -Werror=implicit-function-declaration -Wno-pointer-sign"
+    pins="-Werror=incompatible-pointer-types -Werror=int-conversion"
+    cc $f -H -c "$u" -o "$out.o" -MMD -MF "$out.d" -ffile-prefix-map="$out.unit=u" "$i" $pins 2> "$out.unit.trace" || exit 1
+    cc $f -H -c -fno-builtin -x c "$u" -o "$out.o" "$i" $pins 2> "$out.probe.trace" || exit 1
+    cc $f -H -c "$u" -o "$out.o" "-I$out.own" "$i" $pins 2> "$out.own.trace" || exit 1
+    cc $f -o "$out" "$u" "$i" $pins -pthread || exit 1
 elif grep -q SELFTEST_DEBUG_INFO "$src"; then
     # The cc line `blink build --debug` runs. The row deletes the binary when
     # it ends, so its section table is kept beside it.
@@ -431,6 +447,36 @@ cp "$WORK/std.h.orig" "$R/fakec/libblink_std.h"
 printf '#define RT_ZERO (0)\n' > "$R/fakec/runtime.h"
 run_pch_row "std-pch-other-runtime" "the row used a PCH of another runtime.h, or failed"
 cp "$WORK/runtime.h.orig" "$R/fakec/runtime.h"
+printf '// SELFTEST_PCH_FLAGS\n' > "$R/tests/test_selftest_pch_flags.bl"
+printf 'tests/test_selftest_pch_flags.bl\n' > "$WORK/pch_flags.txt"
+flags_trace="$R/build/corpus/work/test_selftest_pch_flags/build/test_selftest_pch_flags"
+# expect_pch_reads <label> <unit> <probe> <own>: the PCH reads of each compile.
+expect_pch_reads() {
+    local label=$1 t got=""
+    shift
+    for t in unit probe own; do
+        [ -s "$flags_trace.$t.trace" ] || got="$got no-$t-trace"
+        got="$got $(pch_reads "$flags_trace.$t.trace")"
+    done
+    if [ "$got" = " $*" ]; then
+        echo "PASS $label"
+    else
+        echo "FAIL $label: want PCH reads '$*' for unit, probe, own, got '$got'"
+        fail=1
+    fi
+}
+run_corpus --only "$WORK/pch_flags.txt" --no-lint
+expect "std-pch-flags-row" 0 $?
+expect_pch_reads "std-pch-only-for-flags-it-honors" 1 0 0
+# A compile that reads a PCH reports nothing about the header, so a header that
+# gives a warning must reach each row's cc as text.
+printf '#warning "selftest"\n' >> "$R/fakec/libblink_std.h"
+run_corpus --only "$WORK/pch_flags.txt" --no-lint
+expect "std-pch-warning-header-row" 0 $?
+expect_pch_reads "std-pch-not-made-for-a-header-that-warns" 0 0 0
+cp "$WORK/std.h.orig" "$R/fakec/libblink_std.h"
+run_corpus --only "$WORK/std_pch.txt" --no-lint
+expect "std-pch-rebuild" 0 $?
 rm -rf "$R/build/corpus/pch"
 run_pch_row "std-pch-missing" "the row failed with no PCH"
 
