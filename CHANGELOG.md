@@ -4,6 +4,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 ## Breaking Changes (unreleased)
 
+- **A handler that captures a `let mut` may not be installed in a spawned task (sections 4.7 and 2.8).** A `let`-held `handler E { }` captures as a closure does, so `async.spawn(fn() { with h { f() } })` is now `E0650 MutableCaptureInSpawn` when an operation of `h`, or a closure it calls, reads a `let mut` or another mutable root. Before, the task and the spawner shared the binding with no order between them. Copy the value into a `let` that the handler reads, or send values over a channel. A handler in force around the scope is not a capture and stays legal.
+
 - **A value that a built-in method makes in an arena, or takes from an arena container, may not be assigned out of the block (section 5.2.1).** Inside `with arena { }`, an assignment to a variable outside the block, or to its field, is now `E0700 ArenaValueEscapes` when the value is a new `Str`, `Bytes` or container from a method, such as `xs.map(f)` or `s.concat("b")`. It is also E0700 when the value is an element of a container that the block makes and fills only with values made in the arena. Before, only a literal or the container's own name was checked, and the program read freed memory.
 
   Before:
