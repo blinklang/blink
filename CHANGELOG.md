@@ -206,6 +206,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **`.await` reads a handle that a closure made (section 4.13).** An `.await` of a handle from `xs.map(fn(x) { async.spawn(..) })` stopped the compiler with an internal error or gave `()`.
 
+- The E0505 and E0506 fix of `term.width()` and `term.height()` now adds `IO.Print` to the row of the enclosing function when the row lacks it.
 - **A read or write that `set_timeout` ends gives `NetError.Timeout` on `TcpStream` and `TcpConn`.** `read_bytes` and `write_bytes` gave `NetError.IoError`, so a program could not tell a timeout from a broken connection. `std.http` client calls get the same result.
 
 - **A `skip()` in a task is no longer lost (section 4.13).** The test that opened the scope could pass, about 1 time in 40, because the scope could see that the task was done before it saw the skip. A task that calls `skip()` has no value, so an `await` on it from outside its scope panics as for any stopped task. A failed assertion and a panic were not lost.

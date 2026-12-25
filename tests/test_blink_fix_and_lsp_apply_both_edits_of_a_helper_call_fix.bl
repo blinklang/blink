@@ -134,3 +134,116 @@ test "blink fix rewrites two removed term calls and adds one import std.term" {
     assert_eq(run.out.trim(), "104")
     let _ = sh("rm -rf {dir}")
 }
+
+// The same fix adds `IO.Print` to the row of the enclosing fn when the row lacks it
+// (sections/04_effects.md *Names under `term`, `fs` and `net`*). Two calls in one fn add it once.
+test "blink fix of a removed term call adds IO.Print to a fn with no row" {
+    let dir = sh("mktemp -d /tmp/blink_fix_term_norow.XXXXXX").out.trim()
+    fs
+        .write("{dir}/size.bl", "fn size() -> Int \{\n    term.width() + term.height()\n\}\n\nfn main() \{\n    io.println(\"\{size()\}\")\n\}\n")
+        .unwrap()
+    let r = blink_in(dir, "fix size.bl")
+    let got = fs.read("{dir}/size.bl").unwrap()
+    let want = "import std.term\n\nfn size() -> Int ! IO.Print \{\n    term.terminal_width() + term.terminal_height()\n\}\n\nfn main() \{\n    io.println(\"\{size()\}\")\n\}\n"
+    if got != want {
+        io.eprintln("got file:\n{got}\nstdout:\n{r.out}\nstderr:\n{r.err_out}")
+    }
+    assert(got == want)
+    let run = blink_in(dir, "run size.bl </dev/null")
+    assert_eq(run.out.trim(), "104")
+    let _ = sh("rm -rf {dir}")
+}
+
+test "blink fix of term.width under import std.term adds IO.Print beside the effects of the row" {
+    let dir = sh("mktemp -d /tmp/blink_fix_term_row.XXXXXX").out.trim()
+    fs
+        .write("{dir}/size.bl", "import std.term\n\nfn size() -> Int ! FS.Read \{\n    term.width()\n\}\n\nfn main() \{\n    io.println(\"\{size()\}\")\n\}\n")
+        .unwrap()
+    let _ = blink_in(dir, "fix size.bl")
+    let got = fs.read("{dir}/size.bl").unwrap()
+    assert(got.contains("fn size() -> Int ! IO.Print, FS.Read \{\n    term.terminal_width()"))
+    let check = blink_in(dir, "check size.bl")
+    if !check.success() {
+        io.eprintln("file:\n{got}\nstdout:\n{check.out}\nstderr:\n{check.err_out}")
+    }
+    assert(check.success())
+    let _ = sh("rm -rf {dir}")
+}
+
+test "the report of a removed term call names the row that its fix changes" {
+    let dir = sh("mktemp -d /tmp/blink_fix_term_note.XXXXXX").out.trim()
+    fs
+        .write("{dir}/size.bl", "pub fn size() -> Int \{\n    term.width()\n\}\n\nfn main() \{\}\n")
+        .unwrap()
+    let r = blink_in(dir, "check size.bl")
+    let all = r.out.concat(r.err_out)
+    if !all.contains("the fix also adds `IO.Print` to the row of `size`") {
+        io.eprintln(all)
+    }
+    assert(all.contains("the fix also adds `IO.Print` to the row of `size`"))
+    let _ = sh("rm -rf {dir}")
+}
+
+// `blink fix` on `src`, then the file it leaves and what `check` says of it.
+fn fixed(tag: Str, src: Str) -> (Str, Str) ! Process.Spawn, FS {
+    let dir = sh("mktemp -d /tmp/blink_fix_{tag}.XXXXXX").out.trim()
+    fs.write("{dir}/a.bl", src).unwrap()
+    let _ = blink_in(dir, "fix a.bl")
+    let got = fs.read("{dir}/a.bl").unwrap()
+    let r = blink_in(dir, "check a.bl")
+    let _ = sh("rm -rf {dir}")
+    (got, r.out.concat(r.err_out))
+}
+
+fn assert_has(text: Str, part: Str) ! IO {
+    if !text.contains(part) { io.eprintln("no `{part}` in:\n{text}") }
+    assert(text.contains(part))
+}
+
+fn assert_lacks(text: Str, part: Str) ! IO {
+    if text.contains(part) { io.eprintln("`{part}` in:\n{text}") }
+    assert(!text.contains(part))
+}
+
+// The E0552 fix and the helper fix both edit the row, so one edit holds both effects.
+test "one row edit adds both State and IO.Print" {
+    for row in ["", "! () "] {
+        let (got, out) = fixed("two_rows", "let mut hits = 0\n\npub fn size() -> Int {row}\{\n    hits = hits + 1\n    term.width()\n\}\n\nfn main() \{\n    io.println(\"\{size()\}\")\n\}\n")
+        assert_has(got, "pub fn size() -> Int ! IO.Print, State \{\n")
+        assert_has(got, "term.terminal_width()")
+        assert_lacks(out, "error[")
+    }
+}
+
+// An impl method may not add to the trait row, and a default body would widen it.
+test "blink fix writes no row on a trait method or an impl method" {
+    let (got, _) = fixed("trait_row", "trait W \{\n    fn w(self) -> Int\n    fn d(self) -> Int \{\n        term.width()\n    \}\n\}\n\ntype A \{ x: Int \}\n\nimpl W for A \{\n    fn w(self) -> Int \{\n        term.width()\n    \}\n\}\n\nfn main() \{\}\n")
+    assert_has(got, "fn d(self) -> Int \{")
+    assert_has(got, "fn w(self) -> Int \{")
+    assert_lacks(got, "IO.Print")
+}
+
+test "a removed term call with no fix has no note of a row edit" {
+    let dir = sh("mktemp -d /tmp/blink_fix_term_multi.XXXXXX").out.trim()
+    fs.write("{dir}/a.bl", "fn size() -> Int \{\n    term\n        .width()\n\}\n\nfn main() \{\}\n").unwrap()
+    let r = blink_in(dir, "check a.bl")
+    let all = r.out.concat(r.err_out)
+    assert_has(all, "`terminal_width` is in `std.term`")
+    assert_lacks(all, "the fix also adds")
+    let _ = sh("rm -rf {dir}")
+}
+
+test "no fix for a removed term call under a row that takes no IO.Print" {
+    for row in ["! () ", "! FS.Read "] {
+        for imp in ["", "import std.term\n\n"] {
+            let src = "{imp}fn size() -> Int \{\n    let f = fn() -> Int {row}\{ term.width() \}\n    f()\n\}\n\nfn main() \{\}\n"
+            let (got, _) = fixed("closure_row", src)
+            assert_eq(got, src)
+        }
+    }
+    for imp in ["", "import std.term\n\n"] {
+        let src = "{imp}@pure\nfn size() -> Int \{\n    term.width()\n\}\n\nfn main() \{\}\n"
+        let (got, _) = fixed("pure_row", src)
+        assert_eq(got, src)
+    }
+}

@@ -30,7 +30,7 @@ import parser.{
 }
 import diagnostics.{
     Diag, IMPL_ADDS_MUT, DiagRelated, diag_set_related_since, diag_clear_allows, diag_error_at, diag_error_at_notes, diag_error_in_file_label_notes, diag_error_span_at_notes, diag_error_no_loc,
-    diag_set_last_fix, diag_set_last_fix_at, diag_set_last_fix_rank, diag_add_label_since, diag_add_label_at, diag_add_last_fix_edit_in, diag_set_last_fix_edits, diag_replace_last_help, diag_set_span_since, diag_set_span_at, diag_add_notes_since, diag_add_notes_at, diag_release_repeat_key_since, diag_add_last_fix_edit, diag_set_fix_edits_at, diag_set_fix_all_edits_at, diag_set_fix_at, diag_add_help_line, DiagEntry, DiagFixEdit, diag_source_lines, diag_entries, UNDECLARED_EFFECT, UNHANDLED_EFFECT, UNSOURCED_EFFECT_WILDCARD, DERIVED_OP_FOREIGN_EFFECT,
+    diag_set_last_fix, diag_set_last_fix_at, diag_set_last_fix_rank, diag_add_label_since, diag_add_label_at, diag_add_last_fix_edit_in, diag_set_last_fix_edits, diag_replace_last_help, diag_set_span_since, diag_set_span_at, diag_add_notes_since, diag_add_notes_at, diag_release_repeat_key_since, diag_add_last_fix_edit, diag_add_fix_edit_at, diag_has_fix_at, diag_set_fix_edits_at, diag_set_fix_all_edits_at, diag_set_fix_at, diag_add_help_line, DiagEntry, DiagFixEdit, diag_source_lines, diag_entries, UNDECLARED_EFFECT, UNHANDLED_EFFECT, UNSOURCED_EFFECT_WILDCARD, DERIVED_OP_FOREIGN_EFFECT,
     diag_push_allows, diag_enter_allows, diag_exit_allows, NON_CONST_EXPR,
     diag_warn_at, diag_warn_at_notes, diag_warn_span_at_notes, diag_warn_span_from_at_notes, PARTIAL_HANDLER, diag_truncate, diag_drop_errors_at, diag_entry_count, diag_has_message, diag_entry_site, diag_move_last_to, diag_any_errors_since, diag_ice_count, diag_ice_at, diag_ice, diag_ice_abort, PRELUDE_TYPE_NOT_LOADED, diag_count, diag_emit_in_file, diag_file_for_node, diag_file_node_range,
     diag_is_audit_gated, diag_audit_gated_help, AUDIT_GATED_SUPPRESSION, diag_normalize_path,
@@ -29660,6 +29660,7 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
     // Phases 4 and 5: recover the types inference determined but never wrote down, then hold
     // every value node to carrying one.
     tc_stamp_program(program)
+    tc_flush_row_fixes()
     tc_report_written_void()
     tc_report_inferred_void()
 
@@ -30066,7 +30067,7 @@ fn tc_report_not_a_handle_op(node: Int, root: Str, name: Str) -> Int ! TypeCheck
     diag_error_at_notes("UnresolvedMethod", UNRESOLVED_METHOD, "`{name}` is not an operation of effect `{root}`", node, plan.help, [tc_effect_ops_note(root, ops)])
     if plan.callee != "" && diag_entry_count() > before {
         tc_set_helper_call_fix(node, plan)
-        tc_method_calls.helper_fixes.insert(node, HelperFix { diag: diag_entry_count() - 1, sig: plan.sig })
+        tc_method_calls.helper_fixes.insert(node, HelperFix { diag: diag_entry_count() - 1, sig: plan.sig, row: "", name: "UnresolvedMethod", col: node_col(node) })
     }
     tc_error_recovery_tid()
 }
@@ -40166,6 +40167,12 @@ type MethodCallFacts {
     // The helper calls given a fix, by the call's node. Only the effect-row pass knows the row
     // the call runs under, and it drops the fix where that row lacks an effect of the helper.
     helper_fixes: Map[Int, HelperFix]
+    row_owed: Map[Int, Int]
+    row_adds: List[RowAdd]
+    // The fn nodes with an E0552 fix, and its diagnostic.
+    state_rows: Map[Int, Int]
+    // The closure with a written row that the effect-row walk is in, or -1.
+    rowed_closure: Int
     // The unresolved calls whose receiver is a bare name that names a type and no value
     // (`Bytes.nope()`). Such a receiver has no type of its own, as a poison value has none, but
     // no error made it, so the call still gets its report (sections/05_memory_compile_errors.md
@@ -40190,15 +40197,24 @@ type MethodCallFacts {
     sealed_heads: Map[Int, Int]
 }
 
+// `sig` is the helper's signature, or -1. `row` is the effect the fix adds to the enclosing
+// row when the row lacks it, or "".
 type HelperFix {
     diag: Int
     sig: Int
+    row: Str
+    // The name and column of the diagnostic.
+    name: Str
+    col: Int
 }
+
+// An effect that the fix at diagnostic `diag` needs in the row of fn `f`.
+type RowAdd { diag: Int, name: Str, line: Int, col: Int, f: Int, eff: Str }
 
 let mut tc_method_calls: MethodCallFacts = new_method_call_facts()
 
 fn new_method_call_facts() -> MethodCallFacts {
-    MethodCallFacts { unresolved: [], hard: Map(), receiver_failed: Map(), seeded_expected: Map(), expected_place: Map(), seed_place_site: -1, seed_place_kind: PlaceKind.Other, dropped: Map(), discarded: Map(), helper_fixes: Map(), type_qualified: Map(), type_qualified_module: Map(), let_value_first_walk: false, unannotated_let_values: Map(), fixed_by: Map(), sealed_heads: Map() }
+    MethodCallFacts { unresolved: [], hard: Map(), receiver_failed: Map(), seeded_expected: Map(), expected_place: Map(), seed_place_site: -1, seed_place_kind: PlaceKind.Other, dropped: Map(), discarded: Map(), helper_fixes: Map(), row_owed: Map(), row_adds: [], state_rows: Map(), rowed_closure: -1, type_qualified: Map(), type_qualified_module: Map(), let_value_first_walk: false, unannotated_let_values: Map(), fixed_by: Map(), sealed_heads: Map() }
 }
 
 // Mark a method call the inference pass could not type and did not report on: the name
@@ -67209,6 +67225,14 @@ fn tc_report_removed_term_row(call: Int, row: RemovedTermRow, name: Str, code: S
         diag_set_last_fix("replace with", "{w.callee}()")
     } else {
         tc_set_helper_call_fix(call, HelperCallPlan { help: help, callee: w.callee, action: w.action, import_at: w.import_at, sig: -1 })
+        match tc_method_calls.row_owed.get(call) {
+            Some(f) => if f == ROW_REFUSED {
+                diag_drop_fix_at(before, name, node_line(call), col)
+            } else {
+                tc_method_calls.row_adds.push(RowAdd { diag: before, name: name, line: node_line(call), col: col, f: f, eff: row.row })
+            }
+            None => tc_method_calls.helper_fixes.insert(call, HelperFix { diag: before, sig: -1, row: row.row, name: name, col: col })
+        }
     }
 }
 
@@ -70306,23 +70330,94 @@ fn tc_er_with_item_shown(vn: Int, i: Int, e: Str) -> Str {
     if e == "" { name } else { "{name} handles `{e}`" }
 }
 
+// In `row_owed`, a call whose fix must go, as the row it runs under takes no more effects.
+const ROW_REFUSED: Int = -2
+
+// Whether the function value nearest to a call has a row, written or `@pure`, that lacks `req`.
+// An edit to the row of the enclosing fn cannot help there.
+fn tc_er_row_refuses(program: Int, req: Str, f: Int) -> Bool {
+    let cls = tc_method_calls.rowed_closure
+    if cls >= 0 {
+        let row = tc_er_fn_row(cls)
+        return !row.contains("_") && !tc_er_satisfied(program, row, req)
+    }
+    f >= 0 && node_kind(f) == NodeKind.FnDef && has_annotation(f, "pure") != 0
+}
+
 // The E0505 of a helper call hides the call's effect check, so its fix would add an
 // UndeclaredEffect where the row the call runs under lacks an effect of the helper (§4.4.7).
-fn tc_er_check_helper_fix(program: Int, node: Int, held: List[Str]) {
+fn tc_er_check_helper_fix(program: Int, node: Int, held: List[Str], owner: ErOwner) ! Diag.Report {
     let fix = match tc_method_calls.helper_fixes.get(node) {
         Some(f) => f
-        None => return
+        None => {
+            // A `term` call under `import std.term` is reported after this walk, so note what
+            // that report must do with its row.
+            match tc_removed_term_row(node) {
+                Some(r) => if !r.suggestion {
+                    if tc_er_row_refuses(program, r.row, owner.decl) {
+                        tc_method_calls.row_owed.insert(node, ROW_REFUSED)
+                    } else if owner.decl >= 0 && !tc_er_satisfied(program, held, r.row) {
+                        tc_method_calls.row_owed.insert(node, owner.decl)
+                    }
+                }
+                None => {}
+            }
+            return
+        }
+    }
+    if fix.row != "" {
+        if tc_er_row_refuses(program, fix.row, owner.decl) {
+            diag_drop_fix_at(fix.diag, fix.name, node_line(node), fix.col)
+        } else if owner.decl >= 0 && !tc_er_satisfied(program, held, fix.row) {
+            tc_method_calls.row_adds.push(RowAdd { diag: fix.diag, name: fix.name, line: node_line(node), col: fix.col, f: owner.decl, eff: fix.row })
+        }
     }
     if fix.sig < 0 { return }
     let fs = fnsig_pool.get(fix.sig).unwrap()
     let mut i = 0
     while i < fs.effects_count {
         let req = fnsig_effect_names.get(fs.effects_start + i).unwrap()
-        if !tc_er_satisfied(program, held, req) {
-            diag_drop_fix_at(fix.diag, "UnresolvedMethod", node_line(node), node_col(node))
+        if !tc_er_satisfied(program, held, req) || tc_er_row_refuses(program, req, owner.decl) {
+            diag_drop_fix_at(fix.diag, fix.name, node_line(node), fix.col)
             return
         }
         i = i + 1
+    }
+}
+
+// One edit of the row of each fn that a fix needs more effects in: two edits at one place
+// would conflict, or join to a row that does not parse. A trait or impl method gets none, as
+// its trait fixes the row.
+fn tc_flush_row_fixes() ! Diag.Report {
+    let mut fns: List[Int] = []
+    for a in tc_method_calls.row_adds {
+        if !fns.contains(a.f) { fns.push(a.f) }
+    }
+    for f in fns {
+        if node_kind(f) != NodeKind.FnDef || tc_method_block.contains(f) { continue }
+        let mut adds: List[RowAdd] = []
+        let mut effs: List[Str] = []
+        for a in tc_method_calls.row_adds {
+            // A call with no fix needs no row.
+            if a.f != f || !diag_has_fix_at(a.diag, a.name, a.line, a.col) { continue }
+            adds.push(a)
+            if !effs.contains(a.eff) { effs.push(a.eff) }
+        }
+        if adds.is_empty() { continue }
+        let shown = fn_def_display_name(f)
+        let state = tc_method_calls.state_rows.get(f) ?? -1
+        let mut all: List[Str] = []
+        for e in effs { all.push(e) }
+        if state >= 0 { all.push("State") }
+        let edit = tc_row_edit(f, all.join(", "))
+        for a in adds {
+            diag_add_fix_edit_at(a.diag, edit.line, edit.col, edit.end_line, edit.end_col, edit.text)
+            diag_add_notes_at(a.diag, ["the fix also adds `{all.join("`, `")}` to the row of `{shown}`"])
+        }
+        if state >= 0 {
+            diag_set_fix_at(state, "add `State` to the row", edit.text, edit.line, edit.col, edit.end_line, edit.end_col)
+            diag_add_notes_at(state, ["the fix also adds `{effs.join("`, `")}` to the row of `{shown}`"])
+        }
     }
 }
 
@@ -70356,7 +70451,12 @@ fn tc_er_walk(program: Int, node: Int, held: List[Str], mut owner: ErOwner, mut 
     let k = node_kind(node)
     if k == NodeKind.FnDef {
         // A nested fn runs only where it is called, so it adds nothing to the row collected.
-        if !owner.collect { tc_er_walk_fn(program, node, owner.msg_ran, owner.assigns, owner.hook, kids) }
+        if !owner.collect {
+            let closure = tc_method_calls.rowed_closure
+            tc_method_calls.rowed_closure = -1
+            tc_er_walk_fn(program, node, owner.msg_ran, owner.assigns, owner.hook, kids)
+            tc_method_calls.rowed_closure = closure
+        }
         return
     }
     if k == NodeKind.WithBlock {
@@ -70400,7 +70500,7 @@ fn tc_er_walk(program: Int, node: Int, held: List[Str], mut owner: ErOwner, mut 
         tc_er_check_call(program, node, held, owner)
         tc_er_check_fn_values_run(program, node, held, owner)
     }
-    if k == NodeKind.MethodCall && !owner.collect { tc_er_check_helper_fix(program, node, held) }
+    if k == NodeKind.MethodCall && !owner.collect { tc_er_check_helper_fix(program, node, held, owner) }
     if k == NodeKind.MethodCall && !owner.collect && tc_is_async_spawn_call(node) { tc_check_spawn_state(node, owner.assigns) }
     // Making a closure charges nothing; its row is charged where it is called (§4.15.4). A
     // collect walk starts at a body, so a closure here is one the body makes.
@@ -70420,7 +70520,10 @@ fn tc_er_walk(program: Int, node: Int, held: List[Str], mut owner: ErOwner, mut 
             None => {}
         }
         inner.push("State")
+        let closure = tc_method_calls.rowed_closure
+        if node_effects(node) != -1 && !owner.collect { tc_method_calls.rowed_closure = node }
         tc_er_walk(program, node_body(node), inner, owner, kids)
+        tc_method_calls.rowed_closure = closure
         return
     }
     // One child buffer serves the whole descent: each node appends its children, walks them,
@@ -70884,6 +70987,7 @@ fn tc_su_check_fn(f: Int, shown: Str, kind: Str, assigns: Map[Int, List[Int]]) !
     let fix = tc_row_edit(f, "State")
     if tc_su_report(f, shown, kind, tc_su_help(f, fix), notes) {
         diag_set_last_fix_at("add `State` to the row", fix.text, fix.line, fix.col, fix.end_line, fix.end_col)
+        tc_method_calls.state_rows.insert(f, diag_entry_count() - 1)
     }
 }
 
