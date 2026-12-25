@@ -581,11 +581,11 @@ if [ "${1:-}" = --inner ]; then
     if [ "$forks" != 0 ]; then
         notice "the run hit its process cap (TasksMax=$tasks): $forks forks failed; exit $rc"
     fi
-    # A runaway leaves children that would hold the scope open; end them.
-    if [ "$own_oom" != 0 ] || [ "$gate_oom" != 0 ] || [ "$forks" != 0 ]; then
-        end_procs "$home" "$$"
-        [ -w "$dir/kids/cgroup.kill" ] && echo 1 > "$dir/kids/cgroup.kill"
-    fi
+    # A runaway leaves children, and so does a gate that stops at its first
+    # failed row: task signals only the shell of each other row. What is left
+    # would use the slice and hold the locks it inherited, so end it.
+    [ -r "$home/cgroup.procs" ] && end_procs "$home" "$$"
+    [ -w "$dir/kids/cgroup.kill" ] && echo 1 > "$dir/kids/cgroup.kill"
     exit "$rc"
 fi
 

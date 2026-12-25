@@ -316,5 +316,52 @@ else
     flunk "report at a full task cap (rc=$rc: $(cat "$WORK/err"))"
 fi
 
+# gone <pid>: whether the process ends within 5 s; a killed process stays a
+# zombie until its parent reads its exit.
+gone() {
+    for _ in $(seq 50); do
+        case "$(ps -o stat= -p "$1")" in '' | Z*) return 0 ;; esac
+        sleep 0.1
+    done
+    return 1
+}
+
+# A gate that fails fast leaves its other rows running. They hold what they
+# inherited, such as the lock that the next gate waits for. setsid and the
+# ignored signals stand for a row that no signal to the task reaches.
+left='(trap "" INT TERM; exec setsid sleep 60) & echo $! > "$1"; exit 4'
+(
+    flock 9
+    run timeout 30 "$CAPPED" bash -c "$left" _ "$WORK/left.pid" 2> "$WORK/err"
+    echo $? > "$WORK/left.rc"
+) 9> "$WORK/left.lock"
+rc=$(cat "$WORK/left.rc")
+left_pid=$(cat "$WORK/left.pid")
+if [ "$rc" = 4 ] && gone "$left_pid" && flock -w 5 "$WORK/left.lock" true; then
+    pass "a run that ends takes the processes it left with it, and their lock is free"
+else
+    flunk "a process outlived its run (rc=$rc, pid $left_pid: $(cat "$WORK/err"))"
+    kill -9 "$left_pid" 2>/dev/null
+fi
+
+# A test child has a cgroup of its own, next to the gate's.
+if [ "$(run "$CAPPED" bash -c 'echo "$BLINK_CHILD_CAP_MODE"' 2>/dev/null)" = cgroup ]; then
+    kid='"$1" --child sleep 60 &
+        while ! grep -q . "$BLINK_CHILD_CGROUP"/kids/*/cgroup.procs 2>/dev/null; do sleep 0.05; done
+        cat "$BLINK_CHILD_CGROUP"/kids/*/cgroup.procs > "$2"; exit 4'
+    run timeout 30 "$CAPPED" bash -c "$kid" _ "$CAPPED" "$WORK/kid.pids" > /dev/null 2> "$WORK/err"
+    rc=$?
+    alive=
+    for p in $(cat "$WORK/kid.pids"); do gone "$p" || alive="$alive $p"; done
+    if [ "$rc" = 4 ] && [ -s "$WORK/kid.pids" ] && [ -z "$alive" ]; then
+        pass "a run that ends takes its test children with it"
+    else
+        flunk "a test child outlived its run (rc=$rc, alive:$alive: $(cat "$WORK/err"))"
+        [ -n "$alive" ] && kill -9 $alive 2>/dev/null
+    fi
+else
+    echo "SKIP: no delegated scope, so no child cgroup"
+fi
+
 [ "$fail" = 0 ] && echo "ok: capped.sh" || echo "FAILED: capped.sh"
 exit "$fail"

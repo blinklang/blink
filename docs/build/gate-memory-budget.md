@@ -307,7 +307,11 @@ while children have caps of their own, the line counts only the run's processes,
 child that the run's OOM killed gets its own line. An OOM kill below the run's cap gives a
 line that says the slice or the machine ran out.
 
-It then ends the processes still in the scope. The scope has `OOMPolicy=continue`, else
+It then ends the processes still in the scope, whether the run passed, failed or hit a cap.
+When one row of a gate fails, `task` signals only the shell of each other row, so the
+programs below it would run on and hold the locks they inherited. The next gate then waits
+for a lock that a finished gate still holds. The `prlimit` and `ulimit` ways have no cgroup,
+so there the programs run on. The scope has `OOMPolicy=continue`, else
 systemd stops it at the first OOM kill and the report goes with it. The command runs
 with an `oom_score_adj` half way from the script's to 1000. At the cap, the kernel can
 kill a second process before the memory of the first is free; the higher score makes it
