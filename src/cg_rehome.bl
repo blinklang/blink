@@ -21,6 +21,10 @@
 // never call into a box. It does call the fixer of a member held by value: C holds no type
 // inside itself by value, so those calls are as deep as the type is written, no deeper.
 //
+// When no box inside the value holds a box, no work list is needed: the walker is `inline`,
+// asks about each box by itself (blink_rehome_stays) and calls no fixer. A member held by
+// value goes through the walker of its own type, so each type has its moves in one place.
+//
 // Both are built on demand through cg_promote's queue, which prints a prototype ahead of
 // every body: a fixer names itself or a fixer built after it.
 
@@ -28,7 +32,7 @@ import diagnostics.{Diag, diag_ice_at, diag_is_ice_seg, ARENA_PROMOTION_INVARIAN
 import layout.{
     LayoutRecord, Position, SlotForm, Slot, child_tid, carrier_member_layout, container_slot_spelling, enum_tag_tid,
     field_layout_of, layout_of, ensure_typedef_for, pointer_spelling,
-    HoldKind, box_holder_tid, hold_kind_of, tid_holds_box,
+    HoldKind, box_holder_tid, hold_kind_of, tid_holds_box, tid_holds_box_in_box,
 }
 import cname.{c_field_name, c_mint_local, c_tuple_member, c_variant_discriminant, c_variant_field_path, c_enum_tag_member, c_rehome_fixer_name, c_rehome_walker_name}
 import cg_promote.{
@@ -124,6 +128,7 @@ fn fixer_ref(tid: Int, span: Int, symbol: Str) -> Int {
 
 fn build_walker(tid: Int, symbol: Str, span: Int) -> Bool ! Diag.Report {
     let _ = ensure_typedef_for(tid)
+    if !tid_holds_box_in_box(tid) { return build_flat_walker(tid, symbol, span) }
     let fixer = rehome_fixer(tid, span)
     if fixer == "" { return false }
     let rec = layout_of(tid, Position.Local)
@@ -144,12 +149,31 @@ fn build_walker(tid: Int, symbol: Str, span: Int) -> Bool ! Diag.Report {
     true
 }
 
-// What one fixer body reads: the copy at `at`, which it changes in place.
+// The C compiler inlines a function at -O1 only when it is declared `inline`, and the call
+// costs more than the address check that keeps most boxes.
+fn build_flat_walker(tid: Int, symbol: Str, span: Int) -> Bool ! Diag.Report {
+    let w = Fixer { tid: tid, span: span, at: c_mint_local("at"), rec: layout_of(tid, Position.Local), flat: true }
+    let copy = ir_var_ref(tid, span, w.rec.c_spelling, REHOME_VALUE, w.rec.slot_form)
+    let mut stmts: List[Int] = [
+        ir_let(tid, span, at_spelling(w), w.at, SlotForm.InlineWord, ir_unary(tid, span, at_spelling(w), "&", copy)),
+    ]
+    if !add_fixes(w, stmts) { return false }
+    stmts.push(ir_return(span, ir_var_ref(tid, span, w.rec.c_spelling, REHOME_VALUE, w.rec.slot_form)))
+    let body = ir_block(span, stmts)
+    if !verified(body, [REHOME_VALUE, REHOME_HOME], symbol, span) { return false }
+    let params = ["{layout_of(tid, Position.Param).c_spelling} {REHOME_VALUE}", "blink_arena_t* {REHOME_HOME}"]
+    cg_promote_on_demand_queue(symbol, "inline {layout_of(tid, Position.Return).c_spelling}", params, body)
+    true
+}
+
+// What one fixer body reads: the copy at `at`, which it changes in place. `flat` is the
+// body of a walker, which has the home as a parameter and no work list.
 type Fixer {
     tid: Int
     span: Int
     at: Str
     rec: LayoutRecord
+    flat: Bool
 }
 
 fn at_spelling(w: Fixer) -> Str { pointer_spelling(w.rec.c_spelling) }
@@ -161,9 +185,13 @@ fn copy_ref(w: Fixer) -> Int {
 
 fn work_ref(w: Fixer) -> Int { ir_rehome_work(w.span, FIX_WORK) }
 
+fn home_ref(w: Fixer) -> Int {
+    if w.flat { ir_arena_target(w.span, REHOME_HOME) } else { ir_rehome_home(w.span, work_ref(w)) }
+}
+
 fn build_fixer(tid: Int, symbol: Str, span: Int) -> Bool ! Diag.Report {
     let _ = ensure_typedef_for(tid)
-    let w = Fixer { tid: tid, span: span, at: c_mint_local("at"), rec: layout_of(tid, Position.Local) }
+    let w = Fixer { tid: tid, span: span, at: c_mint_local("at"), rec: layout_of(tid, Position.Local), flat: false }
     let place = ir_var_ref(tid, span, container_slot_spelling(), FIX_PLACE, SlotForm.InlineWord)
     let mut stmts: List[Int] = [
         ir_let(tid, span, at_spelling(w), w.at, SlotForm.InlineWord, ir_cast(tid, span, at_spelling(w), place)),
@@ -195,9 +223,15 @@ fn add_fixes(w: Fixer, mut out: List[Int]) -> Bool ! Diag.Report {
 fn add_member_fix(w: Fixer, mtid: Int, mrec: LayoutRecord, path: Str, mut out: List[Int]) -> Bool ! Diag.Report {
     if mrec.slot_form == SlotForm.PointerBoxed { return add_box_fix(w, mtid, mrec, path, out) }
     if !tid_holds_box(mtid) { return true }
+    if w.flat {
+        let moved = cg_rehome_value(mtid, member_ref(w, mtid, mrec, path), home_ref(w), w.span)
+        if moved < 0 { return false }
+        out.push(ir_assign(w.span, member_ref(w, mtid, mrec, path), moved))
+        return true
+    }
+    let at = ir_unary(mtid, w.span, pointer_spelling(mrec.c_spelling), "&", member_ref(w, mtid, mrec, path))
     let fixer = rehome_fixer(mtid, w.span)
     if fixer == "" { return false }
-    let at = ir_unary(mtid, w.span, pointer_spelling(mrec.c_spelling), "&", member_ref(w, mtid, mrec, path))
     out.push(void_call(w.span, fixer, [at, work_ref(w)]))
     true
 }
@@ -216,11 +250,12 @@ fn add_box_fix(w: Fixer, mtid: Int, mrec: LayoutRecord, path: Str, mut out: List
     let held = layout_of(mtid, Position.Local)
     let ptr = pointer_spelling(held.c_spelling)
     let old = ir_unbox(mtid, span, held.c_spelling, held.slot_form, ir_cast(mtid, span, ptr, member_ref(w, mtid, mrec, path)))
-    let fresh = ir_box_in(mtid, span, ptr, held.c_spelling, old, ir_rehome_home(span, work_ref(w)))
+    let fresh = ir_box_in(mtid, span, ptr, held.c_spelling, old, home_ref(w))
     let move_box = ir_assign(span, member_ref(w, mtid, mrec, path), ir_cast(mtid, span, mrec.c_spelling, fresh))
     if !tid_holds_box(mtid) {
         let box = ir_cast(mtid, span, container_slot_spelling(), member_ref(w, mtid, mrec, path))
-        let kept = ir_call_runtime(TYPE_BOOL, span, bools(), "blink_rehome_home_has", SlotForm.InlineWord, [work_ref(w), box])
+        let asks = if w.flat { "blink_rehome_stays" } else { "blink_rehome_home_has" }
+        let kept = ir_call_runtime(TYPE_BOOL, span, bools(), asks, SlotForm.InlineWord, [home_ref(w), box])
         let not_kept = ir_unary(TYPE_BOOL, span, bools(), "!", kept)
         out.push(ir_if(span, not_kept, ir_block(span, [move_box]), -1))
         return true

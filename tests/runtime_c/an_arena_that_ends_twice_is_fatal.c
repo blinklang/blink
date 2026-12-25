@@ -53,21 +53,28 @@ int main(void) {
     blink_arena_t* home = __blink_current_arena = blink_arena_create(0);
     char* box = (char*)blink_arena_alloc(home, 32);
     blink_arena_chunk* first = home->head;
-    blink_rehome_work work = { .home = home };
-    expect("a box in the newest chunk is kept", blink_rehome_home_has(&work, box), 1);
-    expect("the last used byte is inside", blink_rehome_home_has(&work, first->data + first->used - 1), 1);
-    expect("the end of the used part is outside", blink_rehome_home_has(&work, first->data + first->used), 0);
-    expect("the byte before the chunk is outside", blink_rehome_home_has(&work, first->data - 1), 0);
-    expect("NULL is outside", blink_rehome_home_has(&work, NULL), 0);
+    expect("a box in the newest chunk is kept", blink_rehome_home_has(home, box), 1);
+    expect("the last used byte is inside", blink_rehome_home_has(home, first->data + first->used - 1), 1);
+    expect("the end of the used part is outside", blink_rehome_home_has(home, first->data + first->used), 0);
+    expect("the byte before the chunk is outside", blink_rehome_home_has(home, first->data - 1), 0);
+    expect("NULL is outside", blink_rehome_home_has(home, NULL), 0);
     while (home->head == first) blink_arena_alloc(home, 32);
-    expect("the end of a full chunk is outside", blink_rehome_home_has(&work, first->data + first->capacity), 0);
-    expect("a box in an older chunk is copied", blink_rehome_home_has(&work, box), 0);
+    expect("the end of a full chunk is outside", blink_rehome_home_has(home, first->data + first->capacity), 0);
+    expect("a box in an older chunk is copied", blink_rehome_home_has(home, box), 0);
     blink_arena_t* other = blink_arena_create(0);
-    expect("a box in another arena is copied", blink_rehome_home_has(&work, blink_arena_alloc(other, 32)), 0);
+    expect("a box in another arena is copied", blink_rehome_home_has(home, blink_arena_alloc(other, 32)), 0);
     blink_arena_destroy(other);
     blink_arena_ended();
-    work.home = NULL;
-    expect("a store on the heap copies", blink_rehome_home_has(&work, box), 0);
+    expect("a store on the heap copies", blink_rehome_home_has(NULL, box), 0);
+
+    /* `home` is the innermost arena and the only open one, so the count alone keeps a box. */
+    expect("a box in an older chunk stays", blink_rehome_stays(home, box), 1);
+    blink_arena_t* later = __blink_current_arena = blink_arena_create(0);
+    expect("a box in the newest chunk of an outer home stays", blink_rehome_stays(home, blink_arena_alloc(home, 32)), 1);
+    expect("a box in an older chunk of an outer home is copied", blink_rehome_stays(home, box), 0);
+    expect("a box of the inner arena is copied", blink_rehome_stays(home, blink_arena_alloc(later, 32)), 0);
+    expect("a store on the heap from an arena copies", blink_rehome_stays(NULL, box), 0);
+    end_innermost(1);
     end_innermost(1);
 
     fflush(NULL);

@@ -1295,9 +1295,15 @@ static inline int blink_rehome_keeps(blink_arena_t* home) {
    older chunk is not found, and the store copies it. Only the thread that owns the home may
    ask, because an arena has no lock and that thread moves `head` and `used`. A home that is
    not the calling thread's arrives here as NULL (blink_arena_here). */
-static inline int blink_rehome_home_has(const blink_rehome_work* work, const void* box) {
-    const blink_arena_chunk* c = work->home ? work->home->head : NULL;
+static inline int blink_rehome_home_has(const blink_arena_t* home, const void* box) {
+    const blink_arena_chunk* c = home ? home->head : NULL;
     return c && (uintptr_t)box - (uintptr_t)c->data < (uintptr_t)c->used;
+}
+
+/* The same question for a store that did not ask blink_rehome_keeps first. The address comes
+   first: it reads only memory of this thread, and all threads write the count. */
+static inline int blink_rehome_stays(blink_arena_t* home, const void* box) {
+    return blink_rehome_home_has(home, box) || blink_rehome_keeps(home);
 }
 
 BLINK_RT_FN void blink_rehome_later(blink_rehome_work* work, blink_rehome_fixer fix, void* place);

@@ -1,0 +1,94 @@
+// A store of an Option wider than a word is common, and in an arena its box is nearly always
+// in the right place already. So the store finds the arena of the container once, and looks
+// at the address of the box in a function the C compiler can inline. Only a value whose boxes
+// hold boxes needs the work list of a fixer.
+
+import compile_test_helpers
+
+fn emit_c(tag: Str, src: Str) -> Str ! FS.Write, FS.Read, Process.Spawn, Env.Read {
+    let stem = "_boxed_store_checks_{tag}"
+    let path = "{compile_test_helpers.scratch_root()}/{stem}.bl"
+    fs.write(path, src).unwrap()
+    let built = process.run("build/blink", ["build", path, "--emit", "c"]).unwrap()
+    assert(built.success(), "the build failed: {built.out}{built.err_out}")
+    let c = fs.read("build/{stem}.c").unwrap()
+    process.run("rm", ["-f", path, "build/{stem}.c"]).unwrap()
+    c
+}
+
+// The lines of `c` that name `word`.
+fn naming(c: Str, word: Str) -> List[Str] {
+    let mut out: List[Str] = []
+    for line in c.split("\n") {
+        if line.contains(word) { out.push(line.trim()) }
+    }
+    out
+}
+
+test "a push of a wide Option looks up the owner once and calls no fixer" {
+    let c = emit_c("flat", #"
+type Wide { a: Int, b: Int, c: Int }
+fn fill(mut l: List[Option[Wide]], n: Int) {
+    l.push(Some(Wide { a: n, b: n, c: n }))
+}
+fn main() {
+    let mut l: List[Option[Wide]] = []
+    fill(l, 1)
+    io.println("{l.len()}")
+}
+"#)
+    assert_eq(naming(c, "blink_arena_here(_cg_own").len(), 1)
+    let walkers = naming(c, "rehome_Option_4Wide(")
+    assert(walkers.len() > 0)
+    assert(walkers.get(0).unwrap().starts_with("static inline "), walkers.get(0).unwrap())
+    assert(naming(c, "blink_rehome_stays(home, ").len() > 0)
+    assert_eq(naming(c, "rehomefix_Option_4Wide").len(), 0)
+}
+
+test "a push of a value whose box holds a box goes through its fixer" {
+    let c = emit_c("deep", #"
+type Wide { a: Int, b: Int, c: Int }
+fn fill(mut l: List[Option[Option[Wide]]], n: Int) {
+    l.push(Some(Some(Wide { a: n, b: n, c: n })))
+}
+fn main() {
+    let mut l: List[Option[Option[Wide]]] = []
+    fill(l, 1)
+    io.println("{l.len()}")
+}
+"#)
+    assert(naming(c, "blink_rehome_run(home, ").len() > 0)
+    assert(naming(c, "blink_rehome_later(work, ").len() > 0)
+}
+
+// Enums `depth` levels deep, each with four variants that hold the level below by value.
+fn nested_enums(depth: Int) -> Str {
+    let mut src = #"type Wide { a: Int, b: Int, c: Int }
+type E0 {
+    Has(o: Option[Wide])
+    Not
+}
+"#
+    for d in 1..=depth {
+        src = src.concat("type E{d} \{\n")
+        for v in 0..4 { src = src.concat("    V{d}x{v}(o: E{d - 1})\n") }
+        src = src.concat("}\n")
+    }
+    let mut value = "E0.Has(Some(Wide \{ a: n, b: n, c: n }))"
+    for d in 1..=depth { value = "E{d}.V{d}x0({value})" }
+    src.concat(#"
+fn fill(mut l: List[E{depth}], n: Int) { l.push({value}) }
+fn main() {
+    let mut l: List[E{depth}] = []
+    fill(l, 1)
+    io.println("{l.len()}")
+}
+"#.replace("\{depth}", "{depth}").replace("\{value}", value))
+}
+
+test "the C for a push grows by the same amount for each level of a nested enum" {
+    let two = emit_c("two_levels", nested_enums(2)).len()
+    let three = emit_c("three_levels", nested_enums(3)).len()
+    let four = emit_c("four_levels", nested_enums(4)).len()
+    assert(four - three < 2 * (three - two), "{two}, {three} and {four} bytes of C")
+}
