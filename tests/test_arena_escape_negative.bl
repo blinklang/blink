@@ -61,3 +61,171 @@ test "a local closure named like a variant is a call, not a constructor" {
     let src = "type Tree \{\n    Leaf(v: Int)\n    Node(l: Tree, r: Tree)\n\}\nlet mut kept: List[List[Int]] = []\nfn main() \{\n    let Leaf = fn(xs: List[Int]) -> Tree \{\n        kept.push(xs)\n        Tree.Leaf(xs.len())\n    \}\n    with arena \{\n        let xs = [1, 2, 3]\n        let t = Leaf(xs)\n        assert(t != Tree.Leaf(0))\n    \}\n    assert(kept.len() == 1)\n\}\n"
     compile_test_helpers.expect_compile_error(src, "arena_closure_named_like_variant", "E0700")
 }
+
+// Compiles `body` as the body of an arena block with outside variables in reach, and asserts
+// that E0700 names exactly the lines that end in `// out`.
+fn assert_escapes_at_marks(tag: Str, body: Str) ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
+    let head = #"let mut n = 7
+fn main() {
+    let ext: List[Str] = ["a", "b"]
+    let mut s = ""
+    let mut o: Option[Str] = None
+    let mut ls: List[Str] = []
+    let mut li: List[Int] = []
+    let mut lp: List[(Str, List[Str])] = []
+    let mut le: List[(Int, Str)] = []
+    let mut st: Set[Str] = Set.new()
+    let mut m: Map[Str, List[Str]] = Map.new()
+    let mut ms: Map[Str, Str] = Map.new()
+    let mut num = 0
+    let mut b = false
+    with arena {
+"#
+    let tail = #"
+    }
+    io.println("{s} {o.is_some()} {ls.len()} {li.len()} {lp.len()} {le.len()} {st.len()} {m.len()} {ms.len()} {num} {b} {ext.len()}")
+}
+"#
+    let src = "{head}{body}{tail}"
+    let out = compile_test_helpers.compile_and_capture(src, "_arena_marks_{tag}")
+    let mut got: List[Str] = []
+    for record in out.split("\n") {
+        if !record.contains("\"severity\":\"error\"") && !record.contains("\"severity\":\"ice\"") { continue }
+        assert(record.contains("E0700"), "FAIL: {tag}: an error that is not E0700: {record}")
+        let line = record.split("\"line\":").get(1).unwrap().split(",").get(0).unwrap()
+        if !got.contains(line) { got.push(line) }
+    }
+    let mut at = 0
+    for line in src.split("\n") {
+        at = at + 1
+        let escapes = line.ends_with("// out")
+        assert_eq(got.contains("{at}"), escapes, "FAIL: {tag}: `{line.trim()}` in:\n{out}")
+    }
+}
+
+test "a container or text that a built-in method makes in the arena may not be assigned out" {
+    assert_escapes_at_marks("makes", #"
+        let xs = ["k{n}", "v{n}"]
+        let mut t: Map[Str, List[Str]] = Map.new()
+        t.insert("k{n}", ["v{n}"])
+        ls = xs.filter(fn(x) { x != "" }) // out
+        li = xs.map(fn(x) { x.len() }) // out
+        ls = xs.take(1) // out
+        ls = xs.skip(1) // out
+        ls = xs.slice(0, 1) // out
+        ls = xs.append(ext) // out
+        ls = xs.sort() // out
+        le = xs.enumerate() // out
+        ls = ext.map(fn(x) { x }) // out
+        ls = ext.into_iter().map(fn(x) { x }).collect() // out
+        ls = t.keys() // out
+        lp = t.entries() // out
+        m = t.filter(fn(k, v) { v.len() > 0 }) // out
+        m = m.merge(t) // out
+        ls = "a b".split(" ") // out
+        s = "a".concat("b") // out
+        s = "abc".substring(0, 2) // out
+        s = " abc ".trim() // out
+        let later = xs.map(fn(x) { x })
+        ls = later // out
+"#)
+}
+
+test "an element of a container that holds only arena values may not be assigned out" {
+    assert_escapes_at_marks("takes", #"
+        let mut xs = ["k{n}", "v{n}"]
+        s = xs.get(0).unwrap() // out
+        s = xs.get(0) ?? "" // out
+        o = xs.get(0) // out
+        o = xs.last() // out
+        o = xs.find(fn(x) { x != "" }) // out
+        o = xs.pop() // out
+        let mut ys = ["k{n}"]
+        s = ys.remove(0) // out
+        let mut t: Map[Str, List[Str]] = Map.new()
+        t.insert("k{n}", ["v{n}", "w{n}"])
+        ls = t.get("k7").unwrap() // out
+        ls = t.get("k7") ?? [] // out
+        let taken = t.get("k7").unwrap()
+        ls = taken // out
+        let maybe = t.get("k7")
+        ls = maybe.unwrap() // out
+        let mut made: List[List[Str]] = []
+        for w in ext { made.push(w.split(",")) }
+        ls = made.get(0).unwrap() // out
+"#)
+}
+
+test "an arena value from a method may not be stored in a field of an outer value" {
+    let src = #"type Shelf { rows: List[Str] }
+fn main() {
+    let mut shelf = Shelf { rows: [] }
+    let words = ["a", "b"]
+    with arena {
+        shelf.rows = words.map(fn(w) { w })
+    }
+    io.println("{shelf.rows.len()}")
+}
+"#
+    let r = compile_test_helpers.compile_and_run(src, "_arena_method_field_store")
+    let text = "{r.out}{r.err_out}"
+    assert(text.contains(":6:") && text.contains("field store"), "no error at the field: {text}")
+}
+
+test "a list made in a nested arena may not be assigned to a variable of the outer one" {
+    assert_escapes_at_marks("nested", #"
+        let mut near: List[Str] = []
+        near = ext.map(fn(x) { x })
+        with arena {
+            near = ext.map(fn(x) { x }) // out
+        }
+        num = near.len()
+"#)
+}
+
+// Each line without a mark is safe, or puts in the container a value that the check cannot see.
+test "an assignment stays legal when the method result may come from outside the arena" {
+    assert_escapes_at_marks("unknown", #"
+        let xs = ["k{n}", "v{n}"]
+        num = xs.len()
+        b = xs.contains("k7")
+        let ns = [n, n + 1]
+        num = ns.get(0).unwrap()
+        num = ns.fold(0, fn(a, x) { a + x })
+        num = xs.map(fn(x) { x.len() }).len()
+        let mut near: List[Str] = []
+        near = xs.map(fn(x) { x })
+        num = near.len()
+        s = ext.get(0).unwrap()
+        s = ext.filter(fn(x) { x != "" }).get(0).unwrap()
+        let fixed = ["a", "b"]
+        s = fixed.get(0).unwrap()
+        let mut mixed: Map[Str, List[Str]] = Map.new()
+        mixed.insert("a", ["v{n}"])
+        mixed.insert("b", ext)
+        ls = mixed.get("b").unwrap()
+        let mut branch: Map[Str, List[Str]] = Map.new()
+        branch.insert("a", ["v{n}"])
+        if n > 0 { branch.insert("b", ext) }
+        ls = branch.get("b").unwrap()
+        let mut looped: List[Str] = ["v{n}"]
+        for w in ext { looped.push(w) }
+        s = looped.last().unwrap()
+        let mut alias: List[List[Str]] = [["v{n}"]]
+        let mut same = alias
+        same.push(ext)
+        ls = alias.last().unwrap()
+        let mut again: List[List[Str]] = [["v{n}"]]
+        again = [ext]
+        ls = again.last().unwrap()
+        let mut reset: List[List[Str]] = [["v{n}"]]
+        reset.set(0, ext)
+        ls = reset.last().unwrap()
+        let mut other: List[Str] = []
+        if n > 100 { other.push("v{n}") } else { s = other.get(0) ?? "none" }
+        let mut gone: Map[Str, Str] = Map.new()
+        gone.insert("k", "v{n}")
+        let _ = gone.remove("k")
+        s = gone.get("k") ?? "none"
+"#)
+}

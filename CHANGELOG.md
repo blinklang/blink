@@ -4,6 +4,31 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 ## Breaking Changes (unreleased)
 
+- **A value that a built-in method makes in an arena, or takes from an arena container, may not be assigned out of the block (section 5.2.1).** Inside `with arena { }`, an assignment to a variable outside the block, or to its field, is now `E0700 ArenaValueEscapes` when the value is a new `Str`, `Bytes` or container from a method, such as `xs.map(f)` or `s.concat("b")`. It is also E0700 when the value is an element of a container that the block makes and fills only with values made in the arena. Before, only a literal or the container's own name was checked, and the program read freed memory.
+
+  Before:
+
+  ```blink fragment
+  let mut got: List[Str] = []
+  with arena {
+      let mut t: Map[Str, List[Str]] = Map.new()
+      t.insert("k{n}", ["v{n}"])
+      got = t.get("k7").unwrap()
+  }
+  ```
+
+  After, the element is the value of the block, which copies it out:
+
+  ```blink fragment
+  let got = with arena {
+      let mut t: Map[Str, List[Str]] = Map.new()
+      t.insert("k{n}", ["v{n}"])
+      t.get("k7").unwrap()
+  }
+  ```
+
+  Not checked yet: the result of `fold`, an element of a container that a method made, an element of a container that also holds a value from outside or that only a branch fills, and a method result that is pushed, captured or passed.
+
 - **Text that is not a clause in a `handler` body, or not an operation in a sub-effect body, is an error.** The compiler dropped such text in a handler body, so `op(x) => resume(x)` compiled and the operation was never handled. It is now E1100. This covers a comma between clauses. An annotation on a handler clause was also dropped, and is now E1110. Write each clause as `fn op(x: Int) -> Int { ... }` on its own line.
 
 - **A `Bytes.with_ptr` closure parameter must be a `Ptr[U8]` (section 3.2.3).** A written parameter type that is not `Ptr[U8]` or an alias of it, such as `fn(p: Int)` or `fn(p: Ptr[Int])`, is E0300 at the parameter. Before, it built bad C or stopped at run time. Remove the annotation or write `Ptr[U8]`.

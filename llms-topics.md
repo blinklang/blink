@@ -1856,7 +1856,10 @@ still destroys the inner arena), then propagate. See spec §5.2.1 pt 2.
 
 - `E0700 ArenaValueEscapes` — value allocated in the block reaches a
   non-promotable position (closure capture, field store on an outside
-  target, argument to a non-arena-local parameter, etc.). E0700 prints the
+  target, argument to a non-arena-local parameter, etc.). An assignment of
+  what a built-in method makes in the block (`xs.map(f)`, `s.concat("b")`) or
+  takes from a container the block fills (`m.get(k).unwrap()`) counts too.
+  Return the value from the block instead. E0700 prints the
   resolved promotion target (`GC heap` or `outer arena`) so nested-arena
   escapes are debuggable.
 - `E0701 ArenaTypeContainsCycle` — a type crossing the boundary holds a
