@@ -1123,8 +1123,9 @@ BLINK_RT_FN void blink_handle_set_result(blink_handle* h, void* result);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN void blink_handle_set_result(blink_handle* h, void* result) {
     if (h == __blink_task_own_handle) {
-        /* The task wrapper calls this before the body reads a skip(). A joiner that saw the task
-           done now could close the scope before the skip is on it, and lose the skip. */
+        /* A task puts its outcome on the scope before anything shows its handle as done: a scope
+           exit reads the outcome once each handle is done. The wrapper calls this before the body
+           reads a skip(), so only the value is kept here. */
         pthread_mutex_lock(&h->mutex);
         h->result = result;
         pthread_mutex_unlock(&h->mutex);
