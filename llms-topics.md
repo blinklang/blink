@@ -2047,6 +2047,7 @@ net.listen(host, port)
     .add(Route.get("/x", h).on_error(eh))   // a route error handler wins over the server one
     .with_error_handler(eh)          // fn(Request, ServerError) -> Response
     .with_limits(ServerLimits { connections: 200, handler: Some(Duration.seconds(30)) })   // replaces all limits
+    .stop_on(ch)                     // Channel[T]: a value on ch, or its close, stops the server
 // mw: fn(next: fn(Request) -> Response ! _) -> (fn(Request) -> Response ! _)
 ```
 
@@ -2063,8 +2064,13 @@ Each server has limits, and a field that `ServerLimits { .. }` omits keeps its d
 | `header_bytes` | 65536 | 431, close |
 | `body_bytes` | 1048576 | 413, close |
 | `connections` | 1024 | the server closes the longest-idle kept connection, or accepts no more until one ends |
+| `drain` | 20 s | after a stop: a request with no started response gets `ServerError.Timeout` (503), the others lose their connection |
 
 A 400, 408, 413 or 431 calls no error handler. A limit of zero or less makes `net.serve` return `Err(ServerError.Internal(..))`.
+
+`net.serve` runs until SIGTERM, SIGINT or `stop_on` stops it. It then closes the listener and the idle connections, lets the open requests end with `Connection: close`, and returns `Ok(())`. If a request is still open after `drain`, it returns `Err(ServerError.Timeout(..))` once the last handler has ended. A second SIGTERM or SIGINT ends the process at once with 143 or 130. Code after `net.serve` runs, so close a database there. The server writes a line to stderr at the start of a drain, at its deadline and at its end.
+
+A `process.trap` that is open before `net.serve` keeps its signals, so a program that traps SIGTERM has no drain on SIGTERM unless it writes `.stop_on(trap.channel())`. Give each server its own `stop_on` channel: one value stops only the server that receives it, while a close stops each server on the channel. While `net.serve` holds a signal, `process.trap` on it is `Err` EBUSY.
 
 A panic in middleware, in a route handler or in a task of the handler ends that request only. The `with` cleanups run with `ok=false`, the error handler gets `ServerError.HandlerPanic(msg)`, and the server goes on. With no error handler the client gets a plain 500 that does not hold the panic text. A panic in the error handler gives the same plain 500. `on_panic` does not run. Each panic writes one line to stderr with the method, the route pattern (not the path), the message and the place:
 

@@ -14,7 +14,12 @@ pub type ServerCore
 @runtime("blink_http_exchange")
 pub type Exchange
 
-/// What `next_exchange` gives. The numbers are those of bootstrap/runtime_http_server.h.
+/// A `Channel[T]` of any `T`, as the server sees it: it looks only at whether a value is there.
+@derive(Clone)
+@runtime("blink_channel")
+pub type StopChannel
+
+/// What `next` gives. The numbers are those of bootstrap/runtime_http_server.h.
 pub let SERVER_DONE = 0
 pub let GOT_REQUEST = 1
 pub let GOT_BAD_REQUEST = 2
@@ -22,12 +27,16 @@ pub let GOT_LARGE_HEAD = 3
 pub let GOT_LARGE_BODY = 4
 pub let GOT_READ_TIMEOUT = 5
 pub let GOT_HANDLER_TIMEOUT = 6
+pub let GOT_DRAIN_TIMEOUT = 7
+pub let DRAIN_STARTED = 8
+pub let DRAIN_PASSED = 9
+pub let GOT_DRAIN_UNREAD = 10
 
 // A count of -1 accepts clients with no end, keeps connections open between requests, and closes
 // the listener with the core.
 @runtime("blink_http_server_new")
 @trusted(audit: "STD-HTTP-SERVER")
-fn c_server_new(listener: TcpHandle, read_ns: Int, idle_ns: Int, write_ns: Int, handler_ns: Int, header_bytes: Int, body_bytes: Int, connections: Int, accept_count: Int) -> ServerCore ! Net.Listen
+fn c_server_new(listener: TcpHandle, read_ns: Int, idle_ns: Int, write_ns: Int, handler_ns: Int, header_bytes: Int, body_bytes: Int, connections: Int, drain_ns: Int, accept_count: Int) -> ServerCore ! Net.Listen
 
 @runtime("blink_http_server_next")
 @trusted(audit: "STD-HTTP-SERVER")
@@ -40,6 +49,50 @@ fn c_server_exchange(core: ServerCore) -> Exchange
 @runtime("blink_http_server_close")
 @trusted(audit: "STD-HTTP-SERVER")
 fn c_server_close(core: ServerCore)
+
+@runtime("blink_http_stop_channel")
+@trusted(audit: "STD-HTTP-SERVER")
+fn c_stop_channel[T](ch: Channel[T]) -> StopChannel
+
+@runtime("blink_http_server_stop_on")
+@trusted(audit: "STD-HTTP-SERVER")
+fn c_server_stop_on(core: ServerCore, stop: StopChannel)
+
+@runtime("blink_http_server_hold_signals")
+@trusted(audit: "STD-HTTP-SERVER")
+fn c_server_hold_signals(core: ServerCore) -> Int ! Net.Listen
+
+@runtime("blink_http_server_stop_cause")
+@trusted(audit: "STD-HTTP-SERVER")
+fn c_server_stop_cause(core: ServerCore) -> Str
+
+@runtime("blink_http_server_ends_on")
+@trusted(audit: "STD-HTTP-SERVER")
+fn c_server_ends_on(core: ServerCore) -> Str
+
+@runtime("blink_http_server_open_requests")
+@trusted(audit: "STD-HTTP-SERVER")
+fn c_server_open_requests(core: ServerCore) -> Int
+
+@runtime("blink_http_server_open_handlers")
+@trusted(audit: "STD-HTTP-SERVER")
+fn c_server_open_handlers(core: ServerCore) -> Int
+
+@runtime("blink_http_server_drain_time")
+@trusted(audit: "STD-HTTP-SERVER")
+fn c_server_drain_time(core: ServerCore) -> Int
+
+@runtime("blink_http_server_sent")
+@trusted(audit: "STD-HTTP-SERVER")
+fn c_server_sent(core: ServerCore, status: Int) -> Int
+
+@runtime("blink_http_exchange_count")
+@trusted(audit: "STD-HTTP-SERVER")
+fn c_exchange_count(ex: Exchange, status: Int)
+
+@runtime("blink_http_exchange_done")
+@trusted(audit: "STD-HTTP-SERVER")
+fn c_exchange_done(ex: Exchange)
 
 @runtime("blink_http_exchange_head")
 @trusted(audit: "STD-HTTP-SERVER")
@@ -63,7 +116,7 @@ fn c_exchange_handler_limit(ex: Exchange) -> Int
 
 @runtime("blink_http_handler_start")
 @trusted(audit: "STD-HTTP-SERVER")
-fn c_handler_start(ex: Exchange)
+fn c_handler_start(ex: Exchange) -> Int
 
 @runtime("blink_http_handler_end")
 @trusted(audit: "STD-HTTP-SERVER")
@@ -83,7 +136,11 @@ impl Closeable for ServerCore {
 /// client until the scope around it stops.
 pub fn server_core(listener: TcpListener, limits: ServerLimits, count: Option[Int]) -> ServerCore ! Net.Listen {
     let handler_ns = match limits.handler { Some(d) => d.nanos  None => 0 }
-    c_server_new(listener.handle, limits.read.nanos, limits.idle.nanos, limits.write.nanos, handler_ns, limits.header_bytes, limits.body_bytes, limits.connections, count ?? -1)
+    c_server_new(listener.handle, limits.read.nanos, limits.idle.nanos, limits.write.nanos, handler_ns, limits.header_bytes, limits.body_bytes, limits.connections, limits.drain.nanos, count ?? -1)
+}
+
+pub fn stop_channel[T](ch: Channel[T]) -> StopChannel {
+    c_stop_channel(ch)
 }
 
 pub trait ServerCoreOps {
@@ -91,11 +148,35 @@ pub trait ServerCoreOps {
     fn next(self) -> Int ! Net.Listen
     /// The exchange of the last event
     fn exchange(self) -> Exchange
+    /// Start the drain when `stop` gets a value or closes
+    fn stop_on(self, stop: StopChannel)
+    /// Take SIGTERM and SIGINT until the core closes. The first one starts the drain and the second
+    /// one ends the program. 0, or the errno of the failure.
+    fn hold_signals(self) -> Int ! Net.Listen
+    /// "SIGTERM", "SIGINT" or "stop_on"
+    fn stop_cause(self) -> Str
+    /// The signals that end the program during this drain, or ""
+    fn ends_on(self) -> Str
+    /// The requests that were open when the drain started, or when its deadline passed
+    fn open_requests(self) -> Int
+    /// How many of the requests that were open at the drain deadline had a handler that runs
+    fn open_handlers(self) -> Int
+    fn drain_time(self) -> Duration
+    /// How many answers with `status` (408, 413 or 431) the server itself gave
+    fn sent(self, status: Int) -> Int
 }
 
 impl ServerCoreOps for ServerCore {
     fn next(self) -> Int ! Net.Listen { c_server_next(self) }
     fn exchange(self) -> Exchange { c_server_exchange(self) }
+    fn stop_on(self, stop: StopChannel) { c_server_stop_on(self, stop) }
+    fn hold_signals(self) -> Int ! Net.Listen { c_server_hold_signals(self) }
+    fn stop_cause(self) -> Str { c_server_stop_cause(self) }
+    fn ends_on(self) -> Str { c_server_ends_on(self) }
+    fn open_requests(self) -> Int { c_server_open_requests(self) }
+    fn open_handlers(self) -> Int { c_server_open_handlers(self) }
+    fn drain_time(self) -> Duration { Duration.nanos(c_server_drain_time(self)) }
+    fn sent(self, status: Int) -> Int { c_server_sent(self, status) }
 }
 
 pub trait ExchangeOps {
@@ -107,12 +188,17 @@ pub trait ExchangeOps {
     /// Whether the client lets the connection stay open after the response
     fn keeps(self) -> Bool
     fn handler_limit(self) -> Duration
-    fn handler_start(self)
+    fn count(self, status: Int)
+    /// False when the drain deadline passed first: the handler must not run
+    fn handler_start(self) -> Bool
     /// False when the server has stopped waiting for this handler
     fn handler_end(self) -> Bool
     /// Send the response. It is dropped when the exchange has another answer: `late` marks the one
-    /// that a passed handler limit gives.
-    fn respond(self, data: Bytes, *, late: Bool, closing: Bool) ! Net.Listen
+    /// that a passed limit gives. False when a drain started, so the response must say that the
+    /// connection closes; nothing was sent.
+    fn respond(self, data: Bytes, *, late: Bool, closing: Bool) -> Bool ! Net.Listen
+    /// The task of this exchange ends. A drain waits for this call on each exchange.
+    fn done(self)
 }
 
 impl ExchangeOps for Exchange {
@@ -121,9 +207,11 @@ impl ExchangeOps for Exchange {
     fn problem(self) -> Str { c_exchange_problem(self) }
     fn keeps(self) -> Bool { c_exchange_keeps(self) != 0 }
     fn handler_limit(self) -> Duration { Duration.nanos(c_exchange_handler_limit(self)) }
-    fn handler_start(self) { c_handler_start(self) }
+    fn count(self, status: Int) { c_exchange_count(self, status) }
+    fn done(self) { c_exchange_done(self) }
+    fn handler_start(self) -> Bool { c_handler_start(self) != 0 }
     fn handler_end(self) -> Bool { c_handler_end(self) != 0 }
-    fn respond(self, data: Bytes, *, late: Bool, closing: Bool) ! Net.Listen {
-        let _ = c_respond(self, if late { 1 } else { 0 }, if closing { 1 } else { 0 }, data)
+    fn respond(self, data: Bytes, *, late: Bool, closing: Bool) -> Bool ! Net.Listen {
+        c_respond(self, if late { 1 } else { 0 }, if closing { 1 } else { 0 }, data) != 2
     }
 }

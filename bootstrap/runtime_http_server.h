@@ -15,6 +15,12 @@
 #define BLINK_HTTP_BODY_TOO_LARGE 4
 #define BLINK_HTTP_READ_TIMEOUT 5
 #define BLINK_HTTP_HANDLER_TIMEOUT 6
+#define BLINK_HTTP_DRAIN_TIMEOUT 7
+/* The drain started, and it reached its deadline with open requests. These two have no exchange. */
+#define BLINK_HTTP_DRAIN_START 8
+#define BLINK_HTTP_DRAIN_PASSED 9
+/* The drain deadline passed before the whole request was here. */
+#define BLINK_HTTP_DRAIN_UNREAD 10
 
 /* The loop looks at its clocks and at a stop of its scope this often. */
 #define BLINK_HTTP_TICK_MS 25
@@ -57,8 +63,10 @@ typedef struct blink_http_exchange {
     int64_t line_bytes;
     int64_t trailer_bytes;
     int64_t handler_deadline;
+    int queued;
     int expired;
     int started;
+    int running;
 } blink_http_exchange;
 
 typedef struct blink_http_conn {
@@ -70,6 +78,7 @@ typedef struct blink_http_conn {
 } blink_http_conn;
 
 typedef struct blink_http_server {
+    blink_signal_server signals;
     pthread_mutex_t mu;
     blink_tcp_handle* listener;
     int wake_r;
@@ -97,20 +106,52 @@ typedef struct blink_http_server {
     blink_http_exchange* ready_last;
     blink_http_exchange* current;
     int closed;
+    /* The drain (spec §4.4.2 *Stopping a server*). stop_cause is a signal number, or
+       BLINK_HTTP_STOP_ON, and 0 while nothing has asked for a stop. */
+    int64_t drain_ns;
+    blink_channel* stop_on;
+    int holds;
+    int signalled;
+    int stop_cause;
+    int stopping;
+    int drain_passed;
+    int64_t drain_from;
+    int64_t drain_deadline;
+    int64_t open_requests;
+    /* How many of open_requests have a handler that runs, at the drain deadline. */
+    int64_t open_handlers;
+    /* Exchanges that next gave out and whose task has not ended. */
+    int64_t tasks;
+    int64_t sent_408;
+    int64_t sent_413;
+    int64_t sent_431;
 } blink_http_server;
 
-BLINK_RT_FN blink_http_server* blink_http_server_new(blink_tcp_handle* listener, int64_t read_ns, int64_t idle_ns, int64_t write_ns, int64_t handler_ns, int64_t header_bytes, int64_t body_bytes, int64_t connections, int64_t accept_count);
+#define BLINK_HTTP_STOP_ON (-1)
+
+BLINK_RT_FN blink_http_server* blink_http_server_new(blink_tcp_handle* listener, int64_t read_ns, int64_t idle_ns, int64_t write_ns, int64_t handler_ns, int64_t header_bytes, int64_t body_bytes, int64_t connections, int64_t drain_ns, int64_t accept_count);
 BLINK_RT_FN int64_t blink_http_server_next(blink_http_server* s);
 BLINK_RT_FN blink_http_exchange* blink_http_server_exchange(blink_http_server* s);
 BLINK_RT_FN void blink_http_server_close(blink_http_server* s);
+BLINK_RT_FN blink_channel* blink_http_stop_channel(blink_channel* ch);
+BLINK_RT_FN void blink_http_server_stop_on(blink_http_server* s, blink_channel* ch);
+BLINK_RT_FN int64_t blink_http_server_hold_signals(blink_http_server* s);
+BLINK_RT_FN const char* blink_http_server_stop_cause(blink_http_server* s);
+BLINK_RT_FN const char* blink_http_server_ends_on(blink_http_server* s);
+BLINK_RT_FN int64_t blink_http_server_open_requests(blink_http_server* s);
+BLINK_RT_FN int64_t blink_http_server_open_handlers(blink_http_server* s);
+BLINK_RT_FN int64_t blink_http_server_drain_time(blink_http_server* s);
+BLINK_RT_FN int64_t blink_http_server_sent(blink_http_server* s, int64_t status);
 BLINK_RT_FN blink_bytes* blink_http_exchange_head(blink_http_exchange* ex);
 BLINK_RT_FN blink_bytes* blink_http_exchange_body(blink_http_exchange* ex);
 BLINK_RT_FN const char* blink_http_exchange_problem(blink_http_exchange* ex);
 BLINK_RT_FN int64_t blink_http_exchange_handler_limit(blink_http_exchange* ex);
 BLINK_RT_FN int64_t blink_http_exchange_keeps(blink_http_exchange* ex);
-BLINK_RT_FN void blink_http_handler_start(blink_http_exchange* ex);
+BLINK_RT_FN void blink_http_exchange_count(blink_http_exchange* ex, int64_t status);
+BLINK_RT_FN int64_t blink_http_handler_start(blink_http_exchange* ex);
 BLINK_RT_FN int64_t blink_http_handler_end(blink_http_exchange* ex);
 BLINK_RT_FN int64_t blink_http_respond(blink_http_exchange* ex, int64_t late, int64_t closing, blink_bytes* data);
+BLINK_RT_FN void blink_http_exchange_done(blink_http_exchange* ex);
 
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 
@@ -198,10 +239,16 @@ static blink_http_exchange* blink_http_exchange_new(blink_http_server* s, blink_
     return ex;
 }
 
+/* The other kinds are answers of the server to bytes that made no request. */
+static int blink_http_has_request(int kind) {
+    return kind == BLINK_HTTP_REQUEST || kind == BLINK_HTTP_HANDLER_TIMEOUT || kind == BLINK_HTTP_DRAIN_TIMEOUT;
+}
+
 /* The connection waits for a task from here on, and the loop does not read from it. */
 static void blink_http_ready(blink_http_server* s, blink_http_exchange* ex, int kind) {
     ex->kind = kind;
-    if (kind != BLINK_HTTP_REQUEST && kind != BLINK_HTTP_HANDLER_TIMEOUT) ex->keep = 0;
+    ex->queued = 1;
+    if (!blink_http_has_request(kind)) ex->keep = 0;
     ex->conn->state = BLINK_HTTP_BUSY;
     ex->next = NULL;
     if (s->ready_last) s->ready_last->next = ex;
@@ -642,19 +689,114 @@ static int blink_http_all_answered(blink_http_server* s) {
     return 1;
 }
 
+static int blink_http_channel_stops(blink_channel* ch) {
+    if (!ch) return 0;
+    pthread_mutex_lock(&ch->mutex);
+    int stops = ch->closed || ch->count > 0;
+    if (ch->count > 0) {
+        ch->head = (ch->head + 1) % ch->capacity;
+        ch->count--;
+        blink_waitq_wake_all(&ch->send_waiters);
+        pthread_cond_broadcast(&ch->send_cond);
+    }
+    pthread_mutex_unlock(&ch->mutex);
+    return stops;
+}
+
+/* Closes the listener and each connection with no request on it. */
+static void blink_http_drain_start(blink_http_server* s, int64_t now) {
+    s->stopping = 1;
+    s->drain_from = now;
+    s->drain_deadline = blink_http_after(now, s->drain_ns);
+    int64_t lfd = blink_tcp_handle_take(s->listener);
+    if (lfd >= 0) close((int)lfd);
+    s->open_requests = 0;
+    for (int64_t i = 0; i < s->conn_count; i++) {
+        blink_http_conn* c = s->conns[i];
+        /* A request can be here that the poll has not shown yet. */
+        if (c->state == BLINK_HTTP_IDLE || (c->state == BLINK_HTTP_READING && !c->ex)) blink_http_conn_read(s, c, now);
+        if (c->state == BLINK_HTTP_IDLE || (c->state == BLINK_HTTP_READING && !c->ex)) blink_http_conn_close(s, c);
+        if (c->state == BLINK_HTTP_READING || c->state == BLINK_HTTP_BUSY) s->open_requests++;
+    }
+}
+
+/* Ends each request that is still open: one with no started response gets the answer of the drain,
+   the others lose their connection. */
+static void blink_http_drain_pass(blink_http_server* s) {
+    s->drain_passed = 1;
+    s->open_requests = 0;
+    s->open_handlers = 0;
+    for (int64_t i = 0; i < s->conn_count; i++) {
+        blink_http_conn* c = s->conns[i];
+        if (c->state == BLINK_HTTP_READING) {
+            s->open_requests++;
+            if (!c->ex) blink_http_exchange_new(s, c);
+            blink_http_ready(s, c->ex, BLINK_HTTP_DRAIN_UNREAD);
+        } else if (c->state == BLINK_HTTP_BUSY) {
+            blink_http_exchange* ex = c->ex;
+            s->open_requests++;
+            s->open_handlers += ex->running;
+            ex->handler_deadline = 0;
+            if (ex->started) {
+                shutdown(c->fd, SHUT_RDWR);
+            } else if (ex->kind == BLINK_HTTP_REQUEST) {
+                ex->expired = 1;
+                if (ex->queued) ex->kind = BLINK_HTTP_DRAIN_TIMEOUT;
+                else blink_http_ready(s, ex, BLINK_HTTP_DRAIN_TIMEOUT);
+            }
+        }
+    }
+}
+
+/* The loop stays in its wait while a handler runs. Only a second signal ends a handler that waits
+   for ever, and a scope exit in place of this wait would be a deadlock with no server to stop. */
+static int blink_http_drained(blink_http_server* s) {
+    if (s->tasks > 0) return 0;
+    for (int64_t i = 0; i < s->conn_count; i++) {
+        if (s->conns[i]->state != BLINK_HTTP_CLOSED) return 0;
+    }
+    return 1;
+}
+
+/* The drain event that is due, or 0. */
+static int blink_http_drain_event(blink_http_server* s) {
+    if (!s->stopping) {
+        if (!s->stop_cause && blink_http_channel_stops(s->stop_on)) s->stop_cause = BLINK_HTTP_STOP_ON;
+        if (!s->stop_cause) return 0;
+        blink_http_drain_start(s, blink_http_now());
+        return BLINK_HTTP_DRAIN_START;
+    }
+    if (!s->drain_passed && blink_http_now() >= s->drain_deadline) {
+        blink_http_drain_pass(s);
+        if (s->open_requests > 0) return BLINK_HTTP_DRAIN_PASSED;
+    }
+    return 0;
+}
+
 static int64_t blink_http_next_blocking(blink_http_server* s, int* stopped) {
     pthread_mutex_lock(&s->mu);
     for (;;) {
+        int event = blink_http_drain_event(s);
+        if (event) {
+            pthread_mutex_unlock(&s->mu);
+            return event;
+        }
         int lfd = (int)blink_tcp_handle_fd(s->listener);
         if (s->ready) {
             blink_http_exchange* ex = s->ready;
             s->ready = ex->next;
             if (!s->ready) s->ready_last = NULL;
             ex->next = NULL;
+            ex->queued = 0;
             s->current = ex;
+            s->tasks++;
             int kind = ex->kind;
             pthread_mutex_unlock(&s->mu);
             return kind;
+        }
+        if (s->stopping && blink_http_drained(s)) {
+            pthread_mutex_unlock(&s->mu);
+            return BLINK_HTTP_DONE;
         }
         /* A listener that another task closed brings no more clients. */
         if ((s->accept_left == 0 || (s->accept_left > 0 && lfd < 0)) && blink_http_all_answered(s)) {
@@ -693,7 +835,7 @@ static int64_t blink_http_next_blocking(blink_http_server* s, int* stopped) {
     }
 }
 
-BLINK_RT_FN blink_http_server* blink_http_server_new(blink_tcp_handle* listener, int64_t read_ns, int64_t idle_ns, int64_t write_ns, int64_t handler_ns, int64_t header_bytes, int64_t body_bytes, int64_t connections, int64_t accept_count) {
+BLINK_RT_FN blink_http_server* blink_http_server_new(blink_tcp_handle* listener, int64_t read_ns, int64_t idle_ns, int64_t write_ns, int64_t handler_ns, int64_t header_bytes, int64_t body_bytes, int64_t connections, int64_t drain_ns, int64_t accept_count) {
     blink_http_server* s = (blink_http_server*)blink_alloc_shared(sizeof(blink_http_server));
     memset(s, 0, sizeof *s);
     pthread_mutex_init(&s->mu, NULL);
@@ -705,6 +847,7 @@ BLINK_RT_FN blink_http_server* blink_http_server_new(blink_tcp_handle* listener,
     s->header_bytes = header_bytes;
     s->body_bytes = body_bytes;
     s->connections = connections;
+    s->drain_ns = drain_ns;
     s->accept_left = accept_count;
     int ends[2];
     /* With no pipe the loop still sees a connection that comes back, at its next tick. */
@@ -737,7 +880,69 @@ BLINK_RT_FN blink_http_exchange* blink_http_server_exchange(blink_http_server* s
     return s->current;
 }
 
+/* The channel with no element type: the server looks only at whether a value is there. */
+BLINK_RT_FN blink_channel* blink_http_stop_channel(blink_channel* ch) { return ch; }
+
+BLINK_RT_FN void blink_http_server_stop_on(blink_http_server* s, blink_channel* ch) { s->stop_on = ch; }
+
+static int blink_http_signalled(void* server, int sig) {
+    blink_http_server* s = (blink_http_server*)server;
+    pthread_mutex_lock(&s->mu);
+    int again = s->signalled;
+    s->signalled = 1;
+    if (!s->stop_cause) s->stop_cause = sig;
+    blink_http_wake(s);
+    pthread_mutex_unlock(&s->mu);
+    return again;
+}
+
+/* SIGTERM and SIGINT start the drain from here to the close of the server. Returns 0 or an errno. */
+BLINK_RT_FN int64_t blink_http_server_hold_signals(blink_http_server* s) {
+    s->signals.signalled = blink_http_signalled;
+    s->signals.server = s;
+    s->holds = 1;
+    return blink_signal_serve_begin(&s->signals);
+}
+
+static const char* blink_http_text(const char* t) { return blink_str_from_bytes_gc(t, (int64_t)strlen(t)); }
+
+BLINK_RT_FN const char* blink_http_server_stop_cause(blink_http_server* s) {
+    return blink_http_text(s->stop_cause == SIGTERM ? "SIGTERM" : s->stop_cause == SIGINT ? "SIGINT" : "stop_on");
+}
+
+/* The signals that end the program when they come during this drain, or "". */
+BLINK_RT_FN const char* blink_http_server_ends_on(blink_http_server* s) {
+    if (s->stop_cause == BLINK_HTTP_STOP_ON) return BLINK_STR_EMPTY;
+    int term = blink_signal_is_servers(SIGTERM), intr = blink_signal_is_servers(SIGINT);
+    return blink_http_text(term && intr ? "SIGTERM or SIGINT" : term ? "SIGTERM" : intr ? "SIGINT" : "");
+}
+
+BLINK_RT_FN int64_t blink_http_server_open_requests(blink_http_server* s) { return s->open_requests; }
+BLINK_RT_FN int64_t blink_http_server_open_handlers(blink_http_server* s) { return s->open_handlers; }
+BLINK_RT_FN int64_t blink_http_server_drain_time(blink_http_server* s) { return blink_http_now() - s->drain_from; }
+
+BLINK_RT_FN int64_t blink_http_server_sent(blink_http_server* s, int64_t status) {
+    pthread_mutex_lock(&s->mu);
+    int64_t n = status == 408 ? s->sent_408 : status == 413 ? s->sent_413 : s->sent_431;
+    pthread_mutex_unlock(&s->mu);
+    return n;
+}
+
+BLINK_RT_FN void blink_http_exchange_count(blink_http_exchange* ex, int64_t status) {
+    blink_http_server* s = ex->server;
+    pthread_mutex_lock(&s->mu);
+    if (status == 408) s->sent_408++;
+    else if (status == 413) s->sent_413++;
+    else if (status == 431) s->sent_431++;
+    pthread_mutex_unlock(&s->mu);
+}
+
 BLINK_RT_FN void blink_http_server_close(blink_http_server* s) {
+    /* Before s->mu: the thread that brings the signals takes that lock second. */
+    if (s->holds) {
+        s->holds = 0;
+        blink_signal_serve_end(&s->signals);
+    }
     pthread_mutex_lock(&s->mu);
     if (!s->closed) {
         s->closed = 1;
@@ -766,12 +971,15 @@ BLINK_RT_FN const char* blink_http_exchange_problem(blink_http_exchange* ex) { r
 BLINK_RT_FN int64_t blink_http_exchange_handler_limit(blink_http_exchange* ex) { return ex->server->handler_ns; }
 BLINK_RT_FN int64_t blink_http_exchange_keeps(blink_http_exchange* ex) { return ex->keep; }
 
-BLINK_RT_FN void blink_http_handler_start(blink_http_exchange* ex) {
+/* Returns 0 when the drain deadline passed first: the handler must not run. */
+BLINK_RT_FN int64_t blink_http_handler_start(blink_http_exchange* ex) {
     blink_http_server* s = ex->server;
-    if (s->handler_ns <= 0) return;
     pthread_mutex_lock(&s->mu);
-    ex->handler_deadline = blink_http_after(blink_http_now(), s->handler_ns);
+    int64_t in_time = !ex->expired;
+    ex->running = in_time != 0;
+    if (in_time && s->handler_ns > 0) ex->handler_deadline = blink_http_after(blink_http_now(), s->handler_ns);
     pthread_mutex_unlock(&s->mu);
+    return in_time;
 }
 
 /* Returns 0 when the server has stopped waiting for this handler: its response is dropped. */
@@ -779,6 +987,7 @@ BLINK_RT_FN int64_t blink_http_handler_end(blink_http_exchange* ex) {
     blink_http_server* s = ex->server;
     pthread_mutex_lock(&s->mu);
     ex->handler_deadline = 0;
+    ex->running = 0;
     int64_t in_time = !ex->expired;
     pthread_mutex_unlock(&s->mu);
     return in_time;
@@ -811,7 +1020,8 @@ static int blink_http_send(int fd, const uint8_t* data, int64_t len, int64_t dea
 }
 
 /* Sends the response of ex and gives the connection back. Returns 0 when it sent nothing, because
-   another answer has the exchange: `late` says that this answer is the one of a passed limit. */
+   another answer has the exchange: `late` says that this answer is the one of a passed limit.
+   Returns 2, with nothing sent, when a drain started and data says that the connection stays open. */
 BLINK_RT_FN int64_t blink_http_respond(blink_http_exchange* ex, int64_t late, int64_t closing, blink_bytes* data) {
     blink_http_server* s = ex->server;
     blink_http_conn* c = ex->conn;
@@ -819,6 +1029,10 @@ BLINK_RT_FN int64_t blink_http_respond(blink_http_exchange* ex, int64_t late, in
     if (ex->started || c->ex != ex || ex->expired != (late != 0)) {
         pthread_mutex_unlock(&s->mu);
         return 0;
+    }
+    if (s->stopping && !closing) {
+        pthread_mutex_unlock(&s->mu);
+        return 2;
     }
     ex->started = 1;
     int fd = c->fd;
@@ -835,10 +1049,10 @@ BLINK_RT_FN int64_t blink_http_respond(blink_http_exchange* ex, int64_t late, in
         c->since = now;
         if (!ok) {
             blink_http_conn_close(s, c);
-        } else if (ex->keep && !closing) {
+        } else if (ex->keep && !closing && !s->stopping) {
             c->state = BLINK_HTTP_IDLE;
             c->deadline = blink_http_after(now, s->idle_ns);
-        } else if ((ex->kind != BLINK_HTTP_REQUEST && ex->kind != BLINK_HTTP_HANDLER_TIMEOUT)
+        } else if (!blink_http_has_request(ex->kind)
                    || (ioctl(fd, FIONREAD, &unread) == 0 && unread > 0)) {
             shutdown(fd, SHUT_WR);
             c->state = BLINK_HTTP_LINGER;
@@ -852,6 +1066,15 @@ BLINK_RT_FN int64_t blink_http_respond(blink_http_exchange* ex, int64_t late, in
     blink_http_wait_exit(entered);
     if (stopped) blink_stop_unwind();
     return ok;
+}
+
+/* The task of ex ends: once for each exchange that next gave. */
+BLINK_RT_FN void blink_http_exchange_done(blink_http_exchange* ex) {
+    blink_http_server* s = ex->server;
+    pthread_mutex_lock(&s->mu);
+    s->tasks--;
+    blink_http_wake(s);
+    pthread_mutex_unlock(&s->mu);
 }
 #endif
 

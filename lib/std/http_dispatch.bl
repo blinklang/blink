@@ -4,7 +4,7 @@ import std.http_types.{Request, Response, ServerError, Headers, HeadersOps, stat
 import std.http_wire.{percent_decode, url_path, find_head_end, header_lines_problem}
 import std.http_send.{format_kept_response, response_closes, settle_response, request_rejection, default_error_handler}
 import std.http_limits.{ServerLimits}
-import std.http_exchange.{Exchange, ExchangeOps, ServerCoreOps, server_core, SERVER_DONE, GOT_BAD_REQUEST, GOT_LARGE_HEAD, GOT_LARGE_BODY, GOT_READ_TIMEOUT, GOT_HANDLER_TIMEOUT}
+import std.http_exchange.{Exchange, ExchangeOps, ServerCore, ServerCoreOps, StopChannel, server_core, SERVER_DONE, GOT_BAD_REQUEST, GOT_LARGE_HEAD, GOT_LARGE_BODY, GOT_READ_TIMEOUT, GOT_HANDLER_TIMEOUT, GOT_DRAIN_TIMEOUT, GOT_DRAIN_UNREAD, DRAIN_STARTED, DRAIN_PASSED}
 import std.net_tcp.{TcpListener}
 
 @derive(Clone, Debug)
@@ -250,11 +250,11 @@ fn settle_route(route: Route[! _], err_fn: fn(Request, ServerError) -> Response 
     Answer { response: settled, closing: false }
 }
 
-/// The answer of `route` to `req`, or None when the handler limit passed before its handler ended:
-/// the client then has its answer. A panic of the handler becomes `ServerError.HandlerPanic`.
+/// The answer of `route` to `req`, or None when the handler limit or the drain deadline passed
+/// before its handler ended: another task then answers. A panic of the handler becomes `ServerError.HandlerPanic`.
 fn answer_route(route: Route[! _], err_fn: fn(Request, ServerError) -> Response ! _, req: Request, ex: Exchange) -> Option[Answer] ! _ {
     let mut resp = Response.new(0, "")
-    ex.handler_start()
+    if !ex.handler_start() { return None }
     let caught = request_frame(fn() { resp = (route.handler)(req) })
     let in_time = ex.handler_end()
     report_panics(route, caught)
@@ -270,9 +270,10 @@ fn answer_route(route: Route[! _], err_fn: fn(Request, ServerError) -> Response 
 }
 
 /// The response that the server itself gives to a request it does not hand to a route: 400, then
-/// 431, then 413. None when the request may go on.
+/// 431, then 413. A request that is not all here when its time ends gets 408 or 503. None when the request may go on.
 fn refusal(event: Int, ex: Exchange, url: Str) -> Option[Response] {
     if event == GOT_READ_TIMEOUT { return Some(plain_answer(408)) }
+    if event == GOT_DRAIN_UNREAD { return Some(plain_answer(503)) }
     match request_rejection(ex.head(), url) {
         Some(why) => { return Some(Response.bad_request(why)) }
         None => {}
@@ -287,13 +288,14 @@ fn plain_answer(status: Int) -> Response {
     Response.new(status, status_reason(status)).with_header("Content-Type", "text/plain; charset=utf-8")
 }
 
-fn answer_exchange(routes: List[Route[! _]], err_fn: fn(Request, ServerError) -> Response ! _, ex: Exchange, event: Int) ! Net.Listen, _ {
+fn answer_exchange(routes: List[Route[! _]], err_fn: fn(Request, ServerError) -> Response ! _, ex: Exchange, event: Int, limits: ServerLimits) ! Net.Listen, _ {
     let req = request_of(ex.head(), ex.body())
-    let late = event == GOT_HANDLER_TIMEOUT
+    let late = event == GOT_HANDLER_TIMEOUT || event == GOT_DRAIN_TIMEOUT
     if !late {
         match refusal(event, ex, req.url) {
             Some(resp) => {
-                ex.respond(format_kept_response(resp, req.method, keep: false), late: false, closing: true)
+                ex.count(resp.status)
+                let _ = ex.respond(format_kept_response(resp, req.method, keep: false), late: false, closing: true)
                 return
             }
             None => {}
@@ -307,7 +309,8 @@ fn answer_exchange(routes: List[Route[! _]], err_fn: fn(Request, ServerError) ->
         let handle_error = route.error_handler ?? err_fn
         let routed = Request { params: found.params, ..req }
         if late {
-            let fault = ServerError.Timeout("handler: no response after {ex.handler_limit()}")
+            let passed = if event == GOT_DRAIN_TIMEOUT { "drain: no response after {limits.drain}" } else { "handler: no response after {ex.handler_limit()}" }
+            let fault = ServerError.Timeout(passed)
             settle_route(route, handle_error, routed, Response.new(0, ""), Some(fault))
         } else {
             match answer_route(route, handle_error, routed, ex) {
@@ -317,28 +320,99 @@ fn answer_exchange(routes: List[Route[! _]], err_fn: fn(Request, ServerError) ->
         }
     }
     let keep = ex.keeps() && !answer.closing && !response_closes(answer.response)
-    ex.respond(format_kept_response(answer.response, req.method, keep: keep), late: late, closing: !keep)
+    if !ex.respond(format_kept_response(answer.response, req.method, keep: keep), late: late, closing: !keep) {
+        let _ = ex.respond(format_kept_response(answer.response, req.method, keep: false), late: late, closing: true)
+    }
 }
 
-/// Answer clients of `listener`, each request on its own task. With a count: that many clients,
-/// one request each, and the listener stays open. With None: every client, until a stop.
-pub fn dispatch_clients(routes: List[Route[! _]], err_fn: fn(Request, ServerError) -> Response ! _, listener: TcpListener, limits: ServerLimits, count: Option[Int]) ! Net.Listen, Async, _ {
-    with server_core(listener, limits, count) as core {
-        async.scope {
-            let mut event = core.next()
-            while event != SERVER_DONE {
+fn requests(n: Int) -> Str {
+    if n == 1 { "1 request" } else { "{n} requests" }
+}
+
+// Tenths of a second, or whole milliseconds below one second.
+fn rounded(d: Duration) -> Duration {
+    if d.nanos >= 1000000000 { Duration.ms(d.nanos / 100000000 * 100) } else { Duration.ms(d.nanos / 1000000) }
+}
+
+fn note_drain_start(core: ServerCore, limits: ServerLimits) {
+    let ends_on = core.ends_on()
+    let second = if ends_on == "" { "" } else { "; a second {ends_on} ends the process" }
+    let open = core.open_requests()
+    let what = if open == 1 { "1 open request" } else { "{open} open requests" }
+    server_note("{core.stop_cause()}: draining {what} (up to {limits.drain}){second}")
+}
+
+fn note_drain_passed(open: Int, running: Int, limits: ServerLimits) {
+    let waits = if running == 0 {
+        ""
+    } else if running < open {
+        "; waiting for {running} of their handlers"
+    } else if open == 1 {
+        "; waiting for its handler"
+    } else {
+        "; waiting for their handlers"
+    }
+    server_note("drain: {requests(open)} still open after {limits.drain}{waits}")
+}
+
+// Answers each request on its own task until the core is done and the last task has ended. Gives
+// the number of requests that were open at the drain deadline.
+fn run_core(routes: List[Route[! _]], err_fn: fn(Request, ServerError) -> Response ! _, core: ServerCore, limits: ServerLimits) -> Int ! Net.Listen, Async, _ {
+    let mut left = 0
+    async.scope {
+        let mut event = core.next()
+        while event != SERVER_DONE {
+            if event == DRAIN_STARTED {
+                note_drain_start(core, limits)
+            } else if event == DRAIN_PASSED {
+                left = core.open_requests()
+                note_drain_passed(left, core.open_handlers(), limits)
+            } else {
                 let ex = core.exchange()
                 let got = event
-                async.spawn(fn() { answer_exchange(routes, err_fn, ex, got) })
-                event = core.next()
+                async.spawn(fn() {
+                    answer_exchange(routes, err_fn, ex, got, limits)
+                    ex.done()
+                })
             }
+            event = core.next()
         }
+    }
+    left
+}
+
+/// Answer clients of `listener` until SIGTERM, SIGINT or `stop` starts the drain and the drain ends.
+/// It closes the listener. Err when requests were still open at the drain deadline.
+pub fn serve_clients(routes: List[Route[! _]], err_fn: fn(Request, ServerError) -> Response ! _, listener: TcpListener, limits: ServerLimits, stop: Option[StopChannel]) -> Result[(), ServerError] ! Net.Listen, Async, _ {
+    with server_core(listener, limits, None) as core {
+        match stop {
+            Some(ch) => core.stop_on(ch)
+            None => {}
+        }
+        let failed = core.hold_signals()
+        if failed != 0 {
+            return Err(ServerError.Internal("cannot hold SIGTERM and SIGINT: errno {failed}"))
+        }
+        let left = run_core(routes, err_fn, core, limits)
+        server_note("drain done in {rounded(core.drain_time())}; 408: {core.sent(408)}, 413: {core.sent(413)}, 431: {core.sent(431)}")
+        if left > 0 {
+            return Err(ServerError.Timeout("drain: {requests(left)} still open after {limits.drain}"))
+        }
+    }
+    Ok(())
+}
+
+/// Answer the first request of each of the next `count` clients of `listener`, each on its own task.
+/// The listener stays open, and no signal is held.
+pub fn dispatch_clients(routes: List[Route[! _]], err_fn: fn(Request, ServerError) -> Response ! _, listener: TcpListener, limits: ServerLimits, count: Int) ! Net.Listen, Async, _ {
+    with server_core(listener, limits, Some(count)) as core {
+        let _ = run_core(routes, err_fn, core, limits)
     }
 }
 
 /// Accept one client from `listener` and answer its first request.
 pub fn dispatch_one(routes: List[Route[! _]], err_fn: fn(Request, ServerError) -> Response ! _, listener: TcpListener) ! Net.Listen, Async, _ {
-    dispatch_clients(routes, err_fn, listener, ServerLimits {}, Some(1))
+    dispatch_clients(routes, err_fn, listener, ServerLimits {}, 1)
 }
 
 pub fn match_route_with(routes: List[Route[! _]], method: Str, path: Str) -> MatchResult {

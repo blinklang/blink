@@ -170,6 +170,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **The error handler of a server takes a `ServerError`, and a route may have its own (section 4.4.2).** `server_on_error` takes `fn(Request, ServerError) -> Response`, not `fn(Request, Str) -> Response`, and `Server.error_handler` is that function and no longer an `ErrorHandler` record, so `srv.error_handler.on_error(..)` is now `srv.error_handler(..)`. `ServerError` has `HandlerPanic`, `Timeout`, `Internal` and `Bind`. The default handler answers a plain-text 500 (503 for `Timeout`) and its body no longer holds the error text. `server_route_on_error` sets the handler of the route added last.
 
+- **SIGTERM and SIGINT drain an HTTP server; they no longer end it at once (section 4.4.2).** `net.serve` holds both signals while it runs. The first one closes the listener and lets the open requests end for up to `ServerLimits.drain`, 20 s by default; then `net.serve` returns and the code after it runs, so a stopped server exits 0 and not 143. A second signal ends the process at once with 143 or 130. To end at once on the first SIGTERM, trap it with `process.trap` and call `env.exit(143)`.
+
 - **`ProcessOp` has the variant `Trap` (section 4.4.8).** A `match` on `ProcessError.op` that names each variant needs a `ProcessOp.Trap` arm.
 
 - **A handler that answers `Process` has `Process.Trap` in its row (section 4.4.8).** A type that names each effect of such a handler, such as `Handler[Process ! (Process.Signal, Process.Spawn)]`, needs `Process.Trap` too, if the handler leaves `trap` to the enclosing one.
@@ -185,6 +187,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 - **A read or write that `set_timeout` ends gives `NetError.Timeout` on `TcpStream` and `TcpConn`.** `read_bytes` and `write_bytes` gave `NetError.IoError`, so a program could not tell a timeout from a broken connection. `std.http` client calls get the same result.
 
 ## What's New (unreleased)
+
+- **`server.stop_on(ch)` stops an HTTP server from the program (section 4.4.2).** It returns a new `Server`. A value on `ch`, or its close, starts the same drain as SIGTERM. `ch` is a `Channel[T]` of any `T`, so `server.stop_on(trap.channel())` gives a server the signals of a trap. The server writes a line to stderr when a drain starts, at its deadline, and when it ends, with the counts of 408, 413 and 431 answers.
 
 - **`process.trap(sigs)` takes signals from their default action (section 4.4.8).** `with process.trap([SIGINT, SIGTERM])? as trap { .. }` gives each listed signal as its number on `trap.channel()`, and the end of the `with` gives back the action from before. The effect is `Process.Trap`. `Err` has `op: ProcessOp.Trap` and the name of the signal in `cmd`: `EINVAL` for a signal that nothing can trap, `EBUSY` for one that another trap or the garbage collector holds. `SignalTrap.mock(ch)` makes a trap for a handler in a test.
 

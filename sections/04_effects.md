@@ -2034,7 +2034,7 @@ fn main() -> Result[(), ServerError] ! Net.Listen, Time.Sleep {
 
 A program that stops the server itself passes a channel:
 
-```blink pending
+```blink
 import std.http.{Server, ServerError}
 
 fn serve_until(server: Server[! _], stop: Channel[()]) -> Result[(), ServerError] ! Net.Listen, _ {
@@ -4929,7 +4929,7 @@ fn count_until_stopped() -> Result[(), ProcessError] ! Process.Trap, Async, IO.P
 
 A server with its own trap passes the channel to `stop_on` (§4.4.2 *Stopping a server*). Its trap takes the signal from `serve`, so a program that traps SIGTERM and does not pass the channel to `stop_on` turns off the drain on SIGTERM:
 
-```blink pending
+```blink
 import std.http.{Server}
 import std.process.{ProcessError, SIGTERM}
 

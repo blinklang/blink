@@ -1,0 +1,421 @@
+// SIGTERM, SIGINT and `stop_on` start the drain of sections/04_effects.md §4.4.2 *Stopping a
+// server*: the open requests get their answers, and `net.serve` returns. Each row runs a server
+// program and reads its exit code, stdout and stderr after it ended.
+import compile_test_helpers
+import std.net_tcp.{tcp_connect, TcpStream}
+
+fn server_src() -> Str {
+    #"import std.http.{Request, Response, Server, ServerError, ServerLimits, default_error_handler}
+import std.process.{ChildLimits, SIGINT, SIGTERM}
+fn big() -> Str { let mut t = "0123456789abcdef"
+    while t.len() < 64000000 { t = t.concat(t) }
+    t }
+type Held { name: Str }
+impl Closeable for Held { fn close(self) ! IO.Print { io.println("closed {self.name}") } }
+fn wait(r: Request) -> Response ! IO.Print, Time.Sleep {
+    io.println("started")
+    with Held { name: "handler" } as _h {
+        time.sleep(Duration.ms(r.param("ms").unwrap().parse_int().unwrap()))
+    }
+    Response.ok("waited")
+}
+fn on_error(_r: Request, e: ServerError) -> Response ! Time.Sleep { match e {
+    ServerError.Timeout(m) => { time.sleep(Duration.ms(300))
+        Response.new(503, "timeout<{m}>") }
+    _ => Response.new(500, "other") } }
+fn broken(_r: Request, _e: ServerError) -> Response { panic("no answer") }
+fn build(port: Int, drain: Duration) -> Server[! (IO.Print, Time.Sleep)] ! Net.Listen {
+    net.listen("127.0.0.1", port)
+        .with_limits(ServerLimits { drain: drain, body_bytes: 10 })
+        .with_error_handler(on_error)
+        .get("/hi", fn(_r: Request) -> Response { Response.ok("hi") })
+        .get("/big", fn(_r: Request) -> Response { Response.ok(big()) })
+        .post("/len", fn(r: Request) -> Response { Response.ok("{r.body.len()}") })
+        .get("/wait/:ms", wait)
+}
+fn show(name: Str, got: Result[(), ServerError]) ! IO.Print { match got { Ok(_) => io.println("{name} ok")
+    Err(e) => io.println("{name} {e.debug()}") } }
+fn main() {
+    let port = env.args().get(1).unwrap().parse_int().unwrap()
+    let mode = env.args().get(2).unwrap()
+    let long = Duration.seconds(20)
+    match mode {
+        "plain" => show("serve", net.serve(build(port, long)))
+        "short" => show("serve", net.serve(build(port, Duration.seconds(1))))
+        "stuck" => {
+            let never = channel.new[Int](buffer: 1)
+            show("serve", net.serve(build(port, Duration.seconds(1)).get("/stuck", fn(_r: Request) -> Response { Response.ok("{never.recv().debug()}") })))
+        }
+        "broken" => show("serve", net.serve(build(port, Duration.seconds(1)).with_error_handler(broken)))
+        "send" => {
+            let stop = channel.new[Int](buffer: 1)
+            let server = build(port, long).stop_on(stop).get("/stop", fn(_r: Request) -> Response { stop.send(1)
+                Response.ok("stopping") })
+            show("serve", net.serve(server))
+        }
+        "close" => {
+            let stop = channel.new[Str](buffer: 1)
+            let server = build(port, long).stop_on(stop).get("/stop", fn(_r: Request) -> Response { stop.close()
+                Response.ok("stopping") })
+            show("serve", net.serve(server))
+        }
+        "trap" => {
+            with process.trap([SIGTERM]).unwrap() as trap {
+                let sigs = trap.channel()
+                show("serve", net.serve(build(port, long).get("/seen", fn(_r: Request) -> Response { Response.ok("{sigs.recv() == Some(SIGTERM)}") })))
+            }
+        }
+        "trap_stop" => {
+            with process.trap([SIGTERM, SIGINT]).unwrap() as trap {
+                show("serve", net.serve(build(port, long).stop_on(trap.channel())))
+            }
+        }
+        "busy" => {
+            let server = build(port, long).get("/trap", fn(_r: Request) -> Response ! Process.Trap { match process.trap([SIGTERM]) {
+                Ok(_) => Response.ok("ok")
+                Err(e) => Response.ok("{e}") } })
+            show("serve", net.serve(server))
+        }
+        "limited" => {
+            let note = "{env.args().get(0).unwrap()}.child"
+            let server = build(port, long).get("/child", fn(_r: Request) -> Response ! Process.Spawn {
+                let limits = ChildLimits { timeout: Some(Duration.minutes(5)), grace: Duration.seconds(2) }
+                let _ = process.spawn("sh", ["-c", "trap '' TERM; echo $$ > {note}; while :; do sleep 1; done"], limits: limits)
+                Response.ok("spawned") })
+            show("serve", net.serve(server))
+        }
+        "two" => {
+            async.scope {
+                async.spawn(fn() { show("first", net.serve(build(port, long))) })
+                async.spawn(fn() { show("second", net.serve(build(port + 1, long))) })
+            }
+        }
+        "after" => {
+            show("serve", net.serve(build(port, long)))
+            let _ = process.run("sh", ["-c", "kill -TERM $PPID"])
+            time.sleep(Duration.seconds(5))
+            io.println("still here")
+        }
+        _ => io.println("no mode {mode}")
+    }
+}
+"#
+}
+
+fn bin_of(stem: Str) -> Str ! Env.Read, Process.Spawn { "{compile_test_helpers.scratch_root()}/{stem}/{stem}_bin" }
+
+/// Start the server and give its pid once it answers.
+fn start(stem: Str, port: Int, mode: Str) -> Str ! FS.Write, Process.Spawn, Env.Read, Net.Connect, Time.Sleep {
+    let bin = compile_test_helpers.build_bin(server_src(), stem, [])
+    let _ = compile_test_helpers.sh("timeout -k 1 60 sh -c '{bin} {port} {mode} > {bin}.out 2> {bin}.err & echo $! > {bin}.pid; wait $!; echo \"exit $?\" > {bin}.exit' > /dev/null 2>&1 & echo ok")
+    let mut tries = 0
+    while tries < 100 {
+        match tcp_connect("127.0.0.1", port) {
+            Ok(s) => {
+                s.close()
+                return compile_test_helpers.sh("cat {bin}.pid")
+            }
+            Err(_) => {}
+        }
+        time.sleep(Duration.ms(100))
+        tries = tries + 1
+    }
+    ""
+}
+
+/// Wait for the end of the server, and give its stdout, exit code and stderr.
+fn finish(stem: Str) -> Str ! FS.Write, Process.Spawn, Env.Read {
+    let bin = bin_of(stem)
+    let said = compile_test_helpers.sh("i=0; while [ ! -s {bin}.exit ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; cat {bin}.out {bin}.exit {bin}.err; [ -s {bin}.exit ] || kill -9 $(cat {bin}.pid)")
+    compile_test_helpers.clean_bin(stem)
+    said
+}
+
+fn kill(sig: Str, pid: Str) ! Process.Spawn { let _ = compile_test_helpers.sh("kill -{sig} {pid}; echo ok") }
+
+fn ask(port: Int, path: Str) -> TcpStream ! Net.Connect {
+    let s = tcp_connect("127.0.0.1", port).unwrap()
+    s.set_timeout(20000)
+    s.write("GET {path} HTTP/1.1\r\nHost: a\r\n\r\n")
+    s
+}
+
+fn until(s: TcpStream, tail: Str) -> Str ! Net.Connect {
+    let mut got = ""
+    while !got.ends_with(tail) {
+        let more = s.read(4096)
+        if more == "" { return "{got}<closed>" }
+        got = got.concat(more)
+    }
+    got
+}
+
+fn has(answer: Str, part: Str) { assert(answer.contains(part), "`{part}` is not in: {answer}") }
+fn lacks(answer: Str, part: Str) { assert(!answer.contains(part), "`{part}` is in: {answer}") }
+
+test "SIGTERM lets the open request end, closes the others and gives Ok" {
+    let pid = start("_drain_term", 29920, "plain")
+    let idle = ask(29920, "/hi")
+    let first = until(idle, "hi")
+    let slow = ask(29920, "/wait/1500")
+    time.sleep(Duration.ms(400))
+    kill("TERM", pid)
+    let idle_end = idle.read_all()
+    time.sleep(Duration.ms(300))
+    let refused = tcp_connect("127.0.0.1", 29920).is_err()
+    let answer = slow.read_all()
+    let said = finish("_drain_term")
+    has(first, "200 OK")
+    assert_eq(idle_end, "")
+    assert(refused, "the server took a new client during the drain")
+    has(answer, "200 OK")
+    has(answer, "Connection: close")
+    has(answer, "waited")
+    has(said, "closed handler\nserve ok\nexit 0\n")
+    has(said, "blink: SIGTERM: draining 1 open request (up to 20s); a second SIGTERM or SIGINT ends the process\n")
+    has(said, "blink: drain done in 1")
+    has(said, "408: 0, 413: 0, 431: 0")
+    lacks(said, "still open")
+}
+
+test "at the drain deadline the error handler answers, and serve gives Err after the handler ended" {
+    let pid = start("_drain_deadline", 29921, "short")
+    let stuck = ask(29921, "/wait/3000")
+    time.sleep(Duration.ms(300))
+    kill("INT", pid)
+    let answer = stuck.read_all()
+    let running = compile_test_helpers.sh("cat {bin_of("_drain_deadline")}.exit 2>/dev/null; echo none")
+    let said = finish("_drain_deadline")
+    has(answer, "503 ")
+    has(answer, "Connection: close")
+    has(answer, "timeout<drain: no response after 1s>")
+    lacks(answer, "waited")
+    assert_eq(running.trim(), "none")
+    has(said, "closed handler\nserve Timeout(\"drain: 1 request still open after 1s\")\nexit 0\n")
+    has(said, "blink: SIGINT: draining 1 open request (up to 1s)")
+    has(said, "blink: drain: 1 request still open after 1s; waiting for its handler\n")
+    has(said, "blink: drain done in ")
+}
+
+test "a panic in the error handler at the drain deadline gives a plain 500" {
+    let pid = start("_drain_broken", 29922, "broken")
+    let stuck = ask(29922, "/wait/2000")
+    time.sleep(Duration.ms(300))
+    kill("TERM", pid)
+    let answer = stuck.read_all()
+    let said = finish("_drain_broken")
+    has(answer, "500 ")
+    lacks(answer, "no answer")
+    has(said, "exit 0\n")
+    has(said, "1 request still open")
+}
+
+test "a response that started loses its connection at the drain deadline" {
+    let pid = start("_drain_started", 29923, "short")
+    let big = ask(29923, "/big")
+    time.sleep(Duration.ms(1500))
+    kill("TERM", pid)
+    time.sleep(Duration.ms(1500))
+    let got = big.read_all()
+    let said = finish("_drain_started")
+    has(got.substring(0, 20), "200 OK")
+    assert(got.len() < 64000000, "the whole response came")
+    lacks(got, "503 ")
+    has(said, "blink: drain: 1 request still open after 1s\n")
+    has(said, "serve Timeout(\"drain: 1 request still open after 1s\")\nexit 0\n")
+}
+
+/// A request with a part of its body, open when the drain starts.
+fn half_sent(port: Int, pid: Str) -> TcpStream ! Net.Connect, Process.Spawn, Time.Sleep {
+    let s = tcp_connect("127.0.0.1", port).unwrap()
+    s.set_timeout(20000)
+    s.write("POST /len HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\n1234")
+    time.sleep(Duration.ms(300))
+    kill("TERM", pid)
+    s
+}
+
+test "a request that is not all here at the drain deadline gets a 503, and no line says that a handler runs" {
+    let pid = start("_drain_half", 29937, "short")
+    let answer = half_sent(29937, pid).read_all()
+    let said = finish("_drain_half")
+    has(answer, "503 ")
+    has(answer, "Connection: close")
+    lacks(answer, "timeout<")
+    has(said, "blink: SIGTERM: draining 1 open request (up to 1s)")
+    has(said, "blink: drain: 1 request still open after 1s\n")
+    has(said, "serve Timeout(\"drain: 1 request still open after 1s\")\nexit 0\n")
+}
+
+test "a client that still sends after the drain deadline can read its answer" {
+    let pid = start("_drain_late_bytes", 29938, "short")
+    let s = half_sent(29938, pid)
+    time.sleep(Duration.ms(1600))
+    s.write("56")
+    time.sleep(Duration.ms(200))
+    let answer = s.read_all()
+    s.close()
+    let said = finish("_drain_late_bytes")
+    has(answer, "503 ")
+    has(said, "exit 0\n")
+}
+
+test "a handler that waits for ever keeps serve open until a second signal" {
+    let pid = start("_drain_stuck", 29939, "stuck")
+    let stuck = ask(29939, "/stuck")
+    time.sleep(Duration.ms(300))
+    kill("TERM", pid)
+    let answer = stuck.read_all()
+    time.sleep(Duration.seconds(3))
+    let state = compile_test_helpers.sh("kill -0 {pid} 2>/dev/null && echo runs || echo ended")
+    kill("TERM", pid)
+    let said = finish("_drain_stuck")
+    has(answer, "503 ")
+    assert_eq(state, "runs", said)
+    has(said, "blink: drain: 1 request still open after 1s; waiting for its handler")
+    has(said, "exit 143\n")
+    lacks(said, "deadlock")
+}
+
+test "a second signal ends the process with 128 plus its number and runs no close" {
+    let pid = start("_drain_second_term", 29924, "plain")
+    let slow = ask(29924, "/wait/20000")
+    time.sleep(Duration.ms(300))
+    kill("INT", pid)
+    time.sleep(Duration.ms(300))
+    kill("TERM", pid)
+    let term = finish("_drain_second_term")
+    slow.close()
+    let pid2 = start("_drain_second_int", 29925, "plain")
+    let slow2 = ask(29925, "/wait/20000")
+    time.sleep(Duration.ms(300))
+    kill("TERM", pid2)
+    time.sleep(Duration.ms(300))
+    kill("INT", pid2)
+    let int = finish("_drain_second_int")
+    slow2.close()
+    has(term, "exit 143\n")
+    lacks(term, "closed handler")
+    has(int, "exit 130\n")
+    lacks(int, "closed handler")
+}
+
+test "a second signal leaves no limited child of the server behind" {
+    let pid = start("_drain_second_limited", 29936, "limited")
+    let _ = ask(29936, "/child").read_all()
+    let slow = ask(29936, "/wait/20000")
+    let note = "{bin_of("_drain_second_limited")}.child"
+    assert(compile_test_helpers.appears(note, 20))
+    let child = compile_test_helpers.sh("cat {note}")
+    kill("TERM", pid)
+    time.sleep(Duration.ms(300))
+    kill("TERM", pid)
+    let said = finish("_drain_second_limited")
+    slow.close()
+    let left = compile_test_helpers.sh("kill -9 -{child} 2>/dev/null && echo alive || echo gone")
+    has(said, "exit 143\n")
+    assert_eq(left, "gone")
+}
+
+test "a value on the stop_on channel starts the drain, and so does its close" {
+    let _ = start("_drain_send", 29926, "send")
+    let a = ask(29926, "/stop").read_all()
+    let sent = finish("_drain_send")
+    let _ = start("_drain_close", 29927, "close")
+    let b = ask(29927, "/stop").read_all()
+    let closed = finish("_drain_close")
+    has(a, "stopping")
+    has(b, "stopping")
+    has(sent, "serve ok\nexit 0\n")
+    has(sent, "blink: stop_on: draining ")
+    lacks(sent, "a second")
+    has(closed, "serve ok\nexit 0\n")
+    has(closed, "blink: stop_on: draining ")
+}
+
+test "a signal still starts the drain of a server that has stop_on" {
+    let pid = start("_drain_send_term", 29928, "send")
+    kill("TERM", pid)
+    let said = finish("_drain_send_term")
+    has(said, "serve ok\nexit 0\n")
+    has(said, "blink: SIGTERM: draining 0 open requests")
+}
+
+test "a trap from before serve keeps its signal, and the server goes on" {
+    let pid = start("_drain_trap", 29929, "trap")
+    kill("TERM", pid)
+    let s = ask(29929, "/seen")
+    let seen = until(s, "true")
+    kill("INT", pid)
+    let said = finish("_drain_trap")
+    has(seen, "200 OK")
+    has(said, "serve ok\nexit 0\n")
+    has(said, "blink: SIGINT: draining 0 open requests (up to 20s); a second SIGINT ends the process\n")
+    lacks(said, "SIGTERM")
+}
+
+test "the channel of a trap stops the server, and a second signal does not end the process" {
+    let pid = start("_drain_trap_stop", 29930, "trap_stop")
+    let slow = ask(29930, "/wait/1500")
+    time.sleep(Duration.ms(300))
+    kill("TERM", pid)
+    time.sleep(Duration.ms(300))
+    kill("TERM", pid)
+    let answer = slow.read_all()
+    let said = finish("_drain_trap_stop")
+    has(answer, "waited")
+    has(said, "serve ok\nexit 0\n")
+    has(said, "blink: stop_on: draining 1 open request")
+}
+
+test "a server that runs holds the signal against process.trap" {
+    let pid = start("_drain_busy", 29931, "busy")
+    let s = ask(29931, "/trap")
+    let answer = until(s, "\n")
+    let rest = answer.concat(s.read(4096))
+    kill("TERM", pid)
+    let said = finish("_drain_busy")
+    has(rest, "SIGTERM")
+    lacks(rest, "\r\n\r\nok")
+    has(said, "serve ok\nexit 0\n")
+}
+
+test "one signal drains two servers" {
+    let pid = start("_drain_two", 29932, "two")
+    let a = ask(29932, "/wait/1000")
+    time.sleep(Duration.ms(500))
+    let b = ask(29933, "/wait/1000")
+    time.sleep(Duration.ms(300))
+    kill("TERM", pid)
+    let got_a = a.read_all()
+    let got_b = b.read_all()
+    let said = finish("_drain_two")
+    has(got_a, "waited")
+    has(got_b, "waited")
+    has(said, "first ok")
+    has(said, "second ok")
+    has(said, "exit 0\n")
+}
+
+test "after serve returned, a signal has its default action again" {
+    let pid = start("_drain_after", 29934, "after")
+    kill("TERM", pid)
+    let said = finish("_drain_after")
+    has(said, "exit 143\n")
+    has(said, "blink: drain done in ")
+    lacks(said, "still here")
+}
+
+test "the last line counts the refusals of the server" {
+    let pid = start("_drain_counts", 29935, "plain")
+    let mut n = 0
+    while n < 2 {
+        let s = tcp_connect("127.0.0.1", 29935).unwrap()
+        s.set_timeout(20000)
+        s.write("POST /len HTTP/1.1\r\nHost: a\r\nContent-Length: 50\r\n\r\n")
+        let _ = s.read_all()
+        n = n + 1
+    }
+    kill("TERM", pid)
+    has(finish("_drain_counts"), "408: 0, 413: 2, 431: 0")
+}

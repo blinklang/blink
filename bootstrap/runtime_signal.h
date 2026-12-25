@@ -22,8 +22,16 @@ typedef struct blink_signal_trap {
     int64_t bad;
 } blink_signal_trap;
 
+/* A net.serve that runs. `signalled` tells it that a signal came, and gives 1 when one came before. */
+typedef struct blink_signal_server {
+    struct blink_signal_server* next;
+    int (*signalled)(void* server, int sig);
+    void* server;
+} blink_signal_server;
+
 typedef struct blink_signal_slot {
-    /* The channel of the trap that holds the signal, or NULL. */
+    int held;
+    /* The channel of the trap that holds the signal, or NULL when the servers hold it. */
     blink_channel* ch;
     struct sigaction before;
 } blink_signal_slot;
@@ -35,6 +43,7 @@ typedef struct blink_signal_state {
     volatile int wake_wr;
     int noted[NSIG];
     blink_signal_slot slots[NSIG];
+    blink_signal_server* servers;
 } blink_signal_state;
 
 #define BLINK_SIGNAL_STATE_INIT { .mu = PTHREAD_MUTEX_INITIALIZER, .wake_rd = -1, .wake_wr = -1 }
@@ -94,9 +103,10 @@ static void blink_signal_on_signal(int sig, siginfo_t* info, void* context) {
     blink_signal_note(sig);
 }
 
-/* Called by the handler that takes SIGINT while a process.run waits. 1 when a trap holds it. */
+/* Called by the handler that takes SIGINT while a process.run waits. 1 when a trap or a server
+   holds it. */
 static int blink_signal_note_if_held(int sig) {
-    if (__atomic_load_n(&blink_signals.slots[sig].ch, __ATOMIC_SEQ_CST) == NULL) return 0;
+    if (!__atomic_load_n(&blink_signals.slots[sig].held, __ATOMIC_SEQ_CST)) return 0;
     blink_signal_note(sig);
     return 1;
 }
@@ -127,12 +137,33 @@ static int blink_signal_put(blink_channel* ch, int64_t sig) {
     return done;
 }
 
+/* The exit code is the one of the signal. No exit() or close() of the program runs, but no limited
+   child outlives it. */
+static void blink_signal_end_program(int sig) {
+    if (blink_limits.started) {
+        pthread_mutex_lock(&blink_limits.mu);
+        blink_limits_end_locked();
+    }
+    _exit(128 + sig);
+}
+
+/* Caller holds blink_signals.mu. One signal stops each server; the second one ends the program. */
+static void blink_signal_servers_locked(int sig) {
+    int again = 0;
+    for (blink_signal_server* v = blink_signals.servers; v != NULL; v = v->next) again |= v->signalled(v->server, sig);
+    if (again) blink_signal_end_program(sig);
+}
+
 /* Caller holds blink_signals.mu. 1 when a signal still waits for a place in its channel. */
 static int blink_signal_deliver_locked(int sig) {
     if (!__atomic_exchange_n(&blink_signals.noted[sig], 0, __ATOMIC_SEQ_CST)) return 0;
     blink_channel* ch = blink_signals.slots[sig].ch;
+    if (blink_signals.slots[sig].held && ch == NULL) {
+        blink_signal_servers_locked(sig);
+        return 0;
+    }
     if (ch == NULL) {
-        /* The handler ran while the trap closed: the signal belongs to the action from before. */
+        /* The handler ran while the holder let go: the signal belongs to the action from before. */
         kill(getpid(), sig);
         return 0;
     }
@@ -199,20 +230,22 @@ static int blink_signal_start_locked(void) {
    process.run that waits has its own SIGINT action set, and the one to change is the saved one. */
 static int blink_signal_take_locked(int sig, blink_channel* ch) {
     blink_signal_slot* slot = &blink_signals.slots[sig];
-    if (slot->ch != NULL || blink_signal_is_collectors(sig)) return EBUSY;
+    if (slot->held || blink_signal_is_collectors(sig)) return EBUSY;
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = blink_signal_on_signal;
     sa.sa_flags = SA_SIGINFO | SA_RESTART;
     int e = 0;
     pthread_mutex_lock(&blink_sigint_mu);
-    __atomic_store_n(&slot->ch, ch, __ATOMIC_SEQ_CST);
+    slot->ch = ch;
+    __atomic_store_n(&slot->held, 1, __ATOMIC_SEQ_CST);
     if (sig == SIGINT && blink_sigint_users > 0) {
         slot->before = blink_sigint_saved;
         blink_sigint_saved = sa;
     } else if (sigaction(sig, &sa, &slot->before) != 0) {
         e = errno;
-        __atomic_store_n(&slot->ch, NULL, __ATOMIC_SEQ_CST);
+        slot->ch = NULL;
+        __atomic_store_n(&slot->held, 0, __ATOMIC_SEQ_CST);
     }
     pthread_mutex_unlock(&blink_sigint_mu);
     return e;
@@ -221,7 +254,7 @@ static int blink_signal_take_locked(int sig, blink_channel* ch) {
 /* Caller holds blink_sigint_mu. The action that a program started by this one gets for sig, where
    it is not the current one: a trap, a server or a run that waits set the current one. */
 static int blink_signal_childs_action(int sig, struct sigaction* out) {
-    if (blink_signals.slots[sig].ch != NULL) *out = blink_signals.slots[sig].before;
+    if (blink_signals.slots[sig].held) *out = blink_signals.slots[sig].before;
     else if (sig == SIGINT && blink_sigint_users > 0) *out = blink_sigint_saved;
     else return 0;
     return 1;
@@ -279,7 +312,8 @@ static void blink_signal_give_locked(int sig) {
     }
     if (sig == SIGINT && blink_sigint_users > 0) blink_sigint_saved = back;
     else sigaction(sig, &back, NULL);
-    __atomic_store_n(&slot->ch, NULL, __ATOMIC_SEQ_CST);
+    slot->ch = NULL;
+    __atomic_store_n(&slot->held, 0, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&blink_sigint_mu);
 }
 
@@ -348,6 +382,54 @@ BLINK_RT_FN void blink_signal_trap_close(blink_signal_trap* t) {
     }
     pthread_mutex_unlock(&blink_signals.mu);
     blink_channel_close(t->ch);
+}
+
+static const int blink_signal_server_sigs[2] = { SIGTERM, SIGINT };
+
+static int blink_signal_is_servers(int sig) {
+    pthread_mutex_lock(&blink_signals.mu);
+    int yes = blink_signals.slots[sig].held && blink_signals.slots[sig].ch == NULL;
+    pthread_mutex_unlock(&blink_signals.mu);
+    return yes;
+}
+
+/* Holds SIGTERM and SIGINT for a server until blink_signal_serve_end. A signal that a trap holds
+   stays with the trap, also when the trap closes first. Returns 0, or an errno. */
+static int blink_signal_serve_begin(blink_signal_server* v) {
+    int e = 0;
+    pthread_mutex_lock(&blink_signals.mu);
+    e = blink_signal_start_locked();
+    v->next = blink_signals.servers;
+    blink_signals.servers = v;
+    for (int i = 0; i < 2 && e == 0; i++) {
+        int sig = blink_signal_server_sigs[i];
+        if (!blink_signals.slots[sig].held) e = blink_signal_take_locked(sig, NULL);
+    }
+    pthread_mutex_unlock(&blink_signals.mu);
+    return e;
+}
+
+static void blink_signal_serve_end(blink_signal_server* v) {
+    pthread_mutex_lock(&blink_signals.mu);
+    blink_signal_server** at = &blink_signals.servers;
+    while (*at != NULL && *at != v) at = &(*at)->next;
+    if (*at == v) {
+        /* A signal that came while this server ran is its signal. */
+        for (int i = 0; i < 2; i++) {
+            int sig = blink_signal_server_sigs[i];
+            if (blink_signals.slots[sig].held && blink_signals.slots[sig].ch == NULL) blink_signal_deliver_locked(sig);
+        }
+        *at = v->next;
+        for (int i = 0; i < 2 && blink_signals.servers == NULL; i++) {
+            int sig = blink_signal_server_sigs[i];
+            if (blink_signals.slots[sig].held && blink_signals.slots[sig].ch == NULL) blink_signal_give_locked(sig);
+        }
+        if (blink_signals.started) {
+            ssize_t r = write(blink_signals.wake_wr, "", 1);
+            (void)r;
+        }
+    }
+    pthread_mutex_unlock(&blink_signals.mu);
 }
 
 #endif
