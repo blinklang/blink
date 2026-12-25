@@ -2,7 +2,8 @@
 // operand can take: an `if`, a `match`, a block, an `await`, a `with`. What does not fit on
 // one line reads `...`. The condition runs once, whatever its text is.
 
-import compile_test_helpers.{compile_and_run, compile_and_run_test_json}
+import compile_test_helpers.{compile_and_run, compile_and_run_test_json, scratch_root}
+import ast.{NodeKind, NK_ALL, node_kind_name}
 
 fn failure_of(tag: Str, body: Str) -> Str ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read, IO {
     let r = compile_and_run("fn id(n: Int) -> Int \{ n }\n\nfn main() \{\n{body}\n}\n", tag)
@@ -57,4 +58,117 @@ test "a condition with a braced form passes and runs once" {
     if r.exit_code != 0 { io.println("FAIL: {r.err_out}") }
     assert_eq(r.exit_code, 0)
     assert_eq(r.out, "left\nelse\narm\n")
+}
+
+// A true condition that holds an expression of kind `k`, or "" for a kind that no expression
+// is or holds. The match has no catch-all, so a new kind does not compile here until it has
+// an answer.
+fn condition_with(k: NodeKind) -> Str {
+    match k {
+        NodeKind.IntLit => "k == 1"
+        NodeKind.FloatLit => "1.5 == 1.5"
+        NodeKind.CharLit => "'a' == 'a'"
+        NodeKind.BoolLit => "true"
+        NodeKind.Ident => "b"
+        NodeKind.InterpString => "\"\{k}\\n\" == \"1\\n\""
+        NodeKind.Call => "id(1) == 1"
+        NodeKind.MethodCall => "xs.len() == 2"
+        NodeKind.BinOp => "k + 1 == 2"
+        NodeKind.UnaryOp => "!(k == 2)"
+        NodeKind.TupleLit => "(1, 2) == (1, 2)"
+        NodeKind.ListLit => "[1, 2] == xs"
+        NodeKind.StructLit => "P \{ a: 1 } == p"
+        NodeKind.StructLitField => "P \{ a: k } == p"
+        NodeKind.FieldAccess => "p.a == 1"
+        NodeKind.RangeLit => "(0..3).into_iter().count() == 3"
+        NodeKind.IfExpr => "1 == (if b \{ 1 } else \{ 2 })"
+        NodeKind.MatchExpr => "1 == (match b \{\n true => 1\n _ => 2\n })"
+        NodeKind.Closure => "xs.any(fn(v) \{ v == 2 })"
+        NodeKind.Block => "(\{ k }) == 1"
+        NodeKind.WithBlock => "1 == (with arena \{ 1 })"
+        NodeKind.HandlerExpr => "takes(handler Say \{ fn word() -> Str \{ \"w\" } })"
+        NodeKind.AsyncScope => "1 == (async.scope \{ 1 })"
+        NodeKind.AwaitExpr => "h.await == 1"
+        NodeKind.ChannelNew => "open(channel.new[Int](buffer: 1))"
+        NodeKind.EmbedExpr => "#embed(\"_abf_embed.txt\") == \"e\""
+        NodeKind.NamedArg => "named(n: 1) == 1"
+        NodeKind.SpreadExpr => "[..xs, 3].len() == 3"
+        NodeKind.LetBinding | NodeKind.ExprStmt | NodeKind.Assignment | NodeKind.CompoundAssign => ""
+        NodeKind.Return | NodeKind.ForIn | NodeKind.WhileLoop | NodeKind.LoopExpr => ""
+        NodeKind.Break | NodeKind.Continue | NodeKind.AssertPanics | NodeKind.AssertMatches => ""
+        NodeKind.FnDef | NodeKind.Param | NodeKind.Program | NodeKind.TypeDef => ""
+        NodeKind.TypeField | NodeKind.TypeVariant | NodeKind.TraitDef | NodeKind.ImplBlock => ""
+        NodeKind.TestBlock | NodeKind.ModBlock | NodeKind.ImportStmt | NodeKind.Annotation => ""
+        NodeKind.TypeAnn | NodeKind.TypeParam | NodeKind.EffectDecl | NodeKind.AssocType => ""
+        NodeKind.IntPattern | NodeKind.WildcardPattern | NodeKind.IdentPattern | NodeKind.TuplePattern => ""
+        NodeKind.StringPattern | NodeKind.OrPattern | NodeKind.RangePattern | NodeKind.StructPattern => ""
+        NodeKind.EnumPattern | NodeKind.AsPattern | NodeKind.ListPattern | NodeKind.MatchArm => ""
+        NodeKind.WithResource => ""
+        // Blink has no index operator: the type checker rejects each node of this kind.
+        NodeKind.IndexExpr => ""
+        // The parser makes no node of this kind: `async.spawn(..)` is a MethodCall.
+        NodeKind.AsyncSpawn => ""
+        NodeKind.KindCount => ""
+    }
+}
+
+fn program_with(line: Str) -> Str {
+    #"@derive(Eq, Debug)
+type P { a: Int }
+
+effect Say {
+    effect Word {
+        fn word() -> Str
+    }
+}
+
+fn id(n: Int) -> Int { n }
+
+fn named(*, n: Int) -> Int { n }
+
+fn takes(_h: Handler[Say]) -> Bool { true }
+
+fn open(_c: Channel[Int]) -> Bool { true }
+
+fn main() {
+    async.scope {
+        let k = 1
+        let b = true
+        let p = P { a: 1 }
+        let xs = [1, 2]
+        let h = async.spawn(fn() { 1 })
+"#.concat(line).concat("    }\n}\n")
+}
+
+test "an assert takes each kind of expression" {
+    fs.write("{scratch_root()}/_abf_embed.txt", "e").unwrap()
+    let mut lines = ""
+    for k in NK_ALL {
+        let c = condition_with(k)
+        if c != "" { lines = "{lines}        assert({c})\n" }
+    }
+    let r = compile_and_run(program_with(lines), "_abf_kinds")
+    if r.exit_code != 0 { io.println("FAIL: {r.err_out}") }
+    assert_eq(r.exit_code, 0)
+}
+
+// The failing form of each condition: the line after `assertion failed: ` holds the whole
+// text, so a text that breaks over lines loses its closing parenthesis.
+test "the text of each kind of expression is one line" {
+    fs.write("{scratch_root()}/_abf_embed.txt", "e").unwrap()
+    let mut wrong: List[Str] = []
+    for k in NK_ALL {
+        let c = condition_with(k)
+        if c == "" { continue }
+        let r = compile_and_run(program_with("        assert(!({c}))\n"), "_abf_line_{node_kind_name(k)}")
+        let mut head = ""
+        for line in r.err_out.split("\n") {
+            if head == "" && line.starts_with("assertion failed: ") { head = line }
+        }
+        if !head.starts_with("assertion failed: assert(!") || !head.ends_with(")") {
+            io.println("FAIL: {node_kind_name(k)}: {r.err_out}")
+            wrong.push(node_kind_name(k))
+        }
+    }
+    assert_eq(wrong, [])
 }
