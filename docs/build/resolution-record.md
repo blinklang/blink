@@ -353,7 +353,10 @@ the instance with no `conv_sides` is the internal error `MonoBinderRecordMissing
 that `tc_stdlib_route` maps to a std generic, as `xs.map(f)` to `list_map`) and
 `tc_record_instance_trait` (the four bound-call sites, the three conversion
 sites and a trait method named as a value). Mono reads own binders in
-`binder_args` and a linked impl's binders in `recorded_impl_tids`. The gated
+`binder_args` and a linked impl's binders in `recorded_impl_tids`. It takes the std
+generic itself from the recorded row (`recorded_std_generic`), never from the
+instance's receiver: a call through a bound reaches the trait's method, also
+where the receiver has a built-in method of that name. The gated
 comparison runs in `register_poly_instance` (`check_impl_binders_agree`: the
 impl binders, or the trait of the impl an instance picks).
 

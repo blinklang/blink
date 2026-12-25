@@ -35,13 +35,15 @@ import typecheck.{
     substitute_typevar_tid, tc_binder_key, tc_tid_typevar_key, tc_call_bound_trait_args, tc_impl_takes_trait_args, tc_projection_binds,
     tc_call_decl_node, tc_static_head_binders, tc_tparam_head_tid, tc_bound_head_tid, tc_call_trait, tc_call_reaches_trait_method, tc_decl_is_trait_method, tc_left_out_default_binds, tc_left_out_impls_of, tc_left_out_for_impl, tc_decl_is_left_out_default, tc_default_trait_node, LeftOut, tc_decl_trait, tc_impl_answers_call, tc_impl_trait_id, tc_impl_conv_source, tc_impl_trait_args, tc_impl_recv_spelling,
     tc_conversion_impl_for, tc_check_instance_conversion, tc_conversion_match_binds, tc_conversion_trait_of, tc_is_conversion_trait, tc_is_into_method, tc_call_conversion_trait, tc_is_default_fill, tc_call_user_effect, tc_field_tid_at_instance,
-    tc_lookup_node_tid, tc_fn_value_decl_node, tc_method_value_trait, tc_mc_obj_is_value, tc_call_is_trace_log, tc_stdlib_route, tc_resolve,
+    tc_lookup_node_tid, tc_fn_value_decl_node, tc_method_value_trait, tc_mc_obj_is_value, tc_call_is_trace_log, tc_decl_of, Decl, tc_resolve,
     tc_tid_child, tc_tid_child_count, tc_binder_record,
     tc_tid_decl_node, tc_tid_kind, tc_tid_without_row, tc_poly_user_impl_decl, tc_instance_has_trait, tc_written_impl_holds, tc_trait_has_need_rule,
     tc_tid_is_no_info, tc_tid_list_elem, tc_tid_name, tc_type_name_shown, tc_tid_resolved, tc_tid_struct, tc_type_str,
     tc_declared_field_tids, tc_ptr_pointee_is_valid, tc_decl_tid, tc_type_arg_grows, tc_tid_base_derives,
     tc_void_tid, tc_requires_preds_of, tc_ensures_preds_of, tc_source_text, tc_module_display_name,
 }
+import builtin_methods.{BuiltinLower, BuiltinMethodRow, builtin_method_row}
+import module_table.{std_row_module_key}
 import cname.{c_mono_fn_name, c_mono_type_c_name, c_poly_method_name, c_default_method_name}
 import escape.{is_async_spawn, ea_crossing_at, ea_report_cycle}
 import diagnostics.{
@@ -1497,14 +1499,26 @@ fn discover_static_head_poly(ctx: Int, m: Int, node: Int) -> Bool ! Diag.Report 
 
 // A built-in method that stands for a std generic (a List HOF or adapter, `Map.entries`, an
 // Iterator method, `into_iter`) instances that generic, with the receiver as its first
-// parameter. typecheck owns the table.
-fn discover_stdlib_route_call(ctx: Int, node: Int, obj: Int) ! Diag.Report {
-    let recv_tid = ctx_node_tid(ctx, obj)
-    let route = tc_stdlib_route(recv_tid, node_method(node))
-    if route.name.is_empty() { return }
-    match generic_fns.by_module.get("{route.module}:{route.name}") {
+// parameter. The row typecheck recorded names the generic. The instance's receiver cannot: a
+// call through a bound reaches the trait's method, whatever the receiver has built in.
+fn discover_stdlib_route_call(ctx: Int, node: Int) ! Diag.Report {
+    match recorded_std_generic(node) {
         Some(gfn) => discover_generic_call(ctx, gfn, node)
         None => {}
+    }
+}
+
+fn recorded_std_generic(node: Int) -> Option[Int] {
+    match recorded_builtin_row(node)?.lower {
+        BuiltinLower.StdGeneric(module, name) => generic_fns.by_module.get("{std_row_module_key(module)}:{name}")
+        BuiltinLower.StdFn(_, _) | BuiltinLower.StdImpl(_, _) | BuiltinLower.Runtime(_) | BuiltinLower.ByHand(_) => None
+    }
+}
+
+fn recorded_builtin_row(node: Int) -> Option[BuiltinMethodRow] {
+    match tc_decl_of(node) {
+        Some(Decl.Row(i)) => builtin_method_row(i)
+        Some(Decl.Node(_)) | Some(Decl.Binder(_)) | Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.HandleOp(_)) | Some(Decl.BuiltinFn(_)) | None => None
     }
 }
 
@@ -1534,6 +1548,9 @@ fn own_generic_method_at(ctx: Int, node: Int, obj: Int, qualified: Bool) -> Int 
         }
         return if own_generic_methods.impl_of.contains(d) { d } else { -1 }
     }
+    // A built-in method has no impl to pick, though a trait of another module may give the
+    // receiver a method of its name.
+    if recorded_builtin_row(node).is_some() { return -1 }
     // The declaration check notes a call on a shared impl through note_shared_impl_call, with
     // the impl's binders, and a call on a bound is no edge, so only an instance picks here. A
     // default body walked for one impl has its receiver, so that impl picks the method too.
@@ -1781,7 +1798,7 @@ fn discover_method_call(ctx: Int, node: Int) ! Diag.Report {
     discover_own_generic_method_call(ctx, node, obj)
     if discover_static_head_call(ctx, node, obj) { return }
     discover_poly_impl_call(ctx, node, obj)
-    discover_stdlib_route_call(ctx, node, obj)
+    discover_stdlib_route_call(ctx, node)
     if decl_check.walking >= 0 { note_shared_impl_call(node, obj) }
 }
 
@@ -2204,8 +2221,9 @@ fn build_decl_method_maps(program: Int) {
 
 // A call that reaches a shared impl method. Only `impl[T] X for List[T]` shares a body, so the
 // receiver's one argument answers the one binder. The qualified form names the trait, so the
-// receiver is the first argument.
+// receiver is the first argument. A built-in method reaches no impl, whatever its name.
 fn note_shared_impl_call(node: Int, obj: Int) ! Diag.Report {
+    if recorded_builtin_row(node).is_some() { return }
     let args_sl = node_args(node)
     let qualified = node_kind(obj) == NodeKind.Ident && tc_mc_obj_is_value(node) == 0
     if qualified && sl_len(args_sl) == 0 { return }
