@@ -51,6 +51,26 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **A variant pattern must have the payload form that its variant declares (section 3.5).** A payload on a unit variant (`Dot()`, `Dot { }`, `None()`, `Dot(x)`), a paren pattern with the wrong number of sub-patterns (`Ok()`, `Some(a, b)`), and a paren pattern on a variant declared with braces are now errors (E0300). Before, `blink check` accepted most of them, and some stopped the build with an internal error. Fix: remove an empty payload from a unit variant, write one sub-pattern for each field, or write `V { .. }` to match every `V`.
 
+- **A write to a `Bytes` changes only the name it goes through (section 3.2.3).** `let mut b = a` followed by `b.set(0, 9)` no longer changes `a`. The same holds for an argument, a returned value, a struct field, a `List` element, a template hole and a closure capture. A copy still costs one pointer; the first write to a buffer that has a second live name copies its bytes. A function that filled the buffer of its caller through a parameter now fills its own copy: return the buffer instead.
+
+  Before:
+
+  ```blink fragment
+  fn fill(mut b: Bytes) { b.set(0, 9) }
+  fill(buf)
+  ```
+
+  After:
+
+  ```blink fragment
+  fn filled(b: Bytes) -> Bytes {
+      let mut out = b
+      out.set(0, 9)
+      out
+  }
+  buf = filled(buf)
+  ```
+
 - **`net.listen` and `net.serve` are operations of `Net.Listen`, and `server_new`, `server_serve` and `server_serve_async` are removed (section 4.4.2).** `net.listen(host, port)` makes a `Server` and binds nothing; its Int form is gone. `net.serve(server)` binds, serves each connection on its own task and returns `Result[(), ServerError]`; a bind failure is `Err(ServerError.Bind("host:port: reason"))`. A `handler Net.Listen { .. }` can answer either one. A caller of `net.serve` is charged `Net.Listen` plus the row slot of `server`, and no other effect. `Server` has a default `error_handler` and `max_connections`, so a literal needs only `host`, `port`, `routes` and `middleware`. `server_max_connections` stays.
 
   Before:

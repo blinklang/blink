@@ -53,7 +53,7 @@ import cg_trace.{cg_trace_builtin_effect, cg_trace_closure_frame, cg_trace_effec
 import free_names.{closure_read_names}
 import escape.{closure_spawns_unowned}
 import cg_decl.{cg_decl_is_per_instance, cg_decl_note_use, cg_decl_takes_ev}
-import cg_call.{lower_derived_from_str_body, lower_builtin_static_body, lower_method_value_body, lower_ctor_value_body}
+import cg_call.{lower_derived_from_str_body, lower_builtin_static_body, lower_method_value_body, lower_ctor_value_body, cg_call_written_operands}
 import cg_expr.{
     cg_expr_push_pending, lower_expr, lower_expr_as_value, lower_value_as_text,
     cg_expr_pending_count, cg_expr_sequence, x_site_args,
@@ -1210,6 +1210,15 @@ pub fn cg_eff_thunk_frame(i: Int) -> List[Str] ! State, Diag.Report {
         out.push(thunk_param_c_name(th, k))
         k = k + 1
     }
+    out.append(cg_eff_thunk_kept_names(i))
+}
+
+// The part of the frame that lives past one call of the thunk: what it captured.
+pub fn cg_eff_thunk_kept_names(i: Int) -> List[Str] ! State, Diag.Report {
+    let mut out: List[Str] = []
+    let t = thunk_at(i)
+    if t < 0 { return out }
+    let th = eff_thunks.get(t).unwrap()
     if th.handler_tid >= 0 { out.push(th.outer_name) }
     let mut c = 0
     while c < th.cap_names.len() {
@@ -1745,7 +1754,7 @@ pub fn cg_eff_frame_written(decl: Int) -> Bool ! State {
 // Resolves each assignment to the innermost binder of its name, so a shadowing `let` in a
 // nested block takes the write and the outer binder keeps its plain local. A closure or a
 // nested `fn` is a frame of its own, scanned when its own body lowers.
-fn scan_frame_writes(node: Int, mut env: List[FrameBinder], depth: Int, mut out: List[Int], mut kids: List[Int]) {
+fn scan_frame_writes(node: Int, mut env: List[FrameBinder], depth: Int, mut out: List[Int], mut kids: List[Int]) ! State, Diag.Report {
     if node < 0 { return }
     let k = node_kind(node)
     if k == NodeKind.Closure || k == NodeKind.FnDef { return }
@@ -1778,9 +1787,10 @@ fn scan_frame_writes(node: Int, mut env: List[FrameBinder], depth: Int, mut out:
         drop_env_to(env, mark)
         return
     }
-    if k == NodeKind.Assignment || k == NodeKind.CompoundAssign {
-        let b = innermost_frame_binder(env, assigned_root_name(node_target(node)))
-        if b.decl >= 0 && b.depth < depth && !out.contains(b.decl) { out.push(b.decl) }
+    if k == NodeKind.Assignment || k == NodeKind.CompoundAssign { note_frame_write(node_target(node), env, depth, out) }
+    // A call that writes a Bytes in place gives that place its own buffer first.
+    if depth > 0 && (k == NodeKind.MethodCall || k == NodeKind.Call) {
+        for place in cg_call_written_operands(node) { note_frame_write(place, env, depth, out) }
     }
     let mark = env.len()
     let base = kids.len()
@@ -1793,6 +1803,11 @@ fn scan_frame_writes(node: Int, mut env: List[FrameBinder], depth: Int, mut out:
     }
     drop_kids_to(kids, base)
     if k == NodeKind.Block { drop_env_to(env, mark) }
+}
+
+fn note_frame_write(place: Int, env: List[FrameBinder], depth: Int, mut out: List[Int]) {
+    let b = innermost_frame_binder(env, assigned_root_name(place))
+    if b.decl >= 0 && b.depth < depth && !out.contains(b.decl) { out.push(b.decl) }
 }
 
 fn drop_env_to(mut env: List[FrameBinder], mark: Int) {

@@ -1,0 +1,911 @@
+// cg_share.bl: a Bytes is a value, and a copy of it costs one pointer (§3.2.3, §3.6).
+//
+// In C a Bytes is a pointer to a header, so a bind, an argument, a return or a store copies
+// the pointer and leaves two names on one buffer. Each header holds a `shared` bit. This pass
+// reads a finished body and wraps a value that gains a second live name in
+// `blink_bytes_share`, which sets the bit; a writer calls `blink_bytes_unshare` on its own
+// place first, which gives that place a fresh buffer when the bit is set. So no write shows
+// through another name, and a buffer that never had two names is never copied.
+//
+// A read of a local that nothing reads again is a move: the new name takes the buffer over
+// and the bit stays clear. That is what lets `b = grown(b)` in a loop write one buffer. The
+// pass walks each body backwards with the set of places read later, and moves only out of a
+// place it can see the whole life of. Every other read that makes a name sets the bit.
+
+import diagnostics.{Diag, diag_ice_at, diag_ice_count, diag_is_ice_seg, UNSOLVED_TYPEVAR_AT_CODEGEN}
+import layout.{
+    LayoutRecord, Position, SlotForm, Slot, child_tid, carrier_member_layout, enum_tag_tid,
+    field_layout_of, layout_of, ensure_typedef_for,
+    HoldKind, box_holder_tid, erased_pointer_spelling, hold_kind_of, pointer_spelling, tid_holds_bytes, tid_holds_itself,
+}
+import cname.{
+    c_field_name, c_runtime_helper, c_tuple_member, c_variant_discriminant, c_variant_field_path, c_enum_tag_member,
+    c_share_walker_name, c_share_box_walker_name, c_share_items_walker_name, c_symbol_only_reads, c_element_flow, ElementFlow, c_mint_local,
+}
+import cg_promote.{
+    cg_promote_on_demand_claim, cg_promote_on_demand_settle, cg_promote_on_demand_queue, PROMOTE_TAG_SOME,
+    PROMOTE_TAG_OK, PROMOTE_TAG_ERR, PROMOTE_SOME_MEMBER, PROMOTE_OK_MEMBER, PROMOTE_ERR_MEMBER,
+}
+import cg_call.{cg_call_element_from_runtime}
+import cg_reg.{cg_reg_tid_for_decl}
+import ir.{
+    IrKind, ir_assign, ir_binary, ir_block, ir_break, ir_c_name, ir_cast, ir_let, ir_loop, ir_unbox, ir_c_spelling, ir_call_direct, ir_call_runtime, ir_carrier_tag, ir_const,
+    ir_does_work, ir_expr_stmt, ir_field_get, ir_if, ir_kid, ir_kid_count, ir_kind, ir_lends, ir_mark_materialize,
+    ir_must_materialize, ir_names, ir_return, ir_set_kid, ir_span, ir_switch, ir_takes_address, ir_tid, ir_var_ref, ir_verify_in_frame,
+    ir_writes_place,
+}
+import typecheck.{
+    TYPE_BOOL, TYPE_INT, TyKind, tc_enum_variant_slots, tc_evar_field_slots, tc_evar_name, tc_evfield_name,
+    tc_evfield_tid, tc_member_tid_at_instance, tc_resolve, tc_sfield_name, tc_sfield_tid,
+    tc_struct_field_slots, tc_tid_child_count, tc_tid_decl_node, tc_tid_kind, tc_type_str,
+}
+import parser.{node_fields, node_name, sublist_get, sublist_length}
+
+// A place is its local's C name and each member under it, every part closed by this. So one
+// place holds another when its text starts the other's.
+let PLACE_END = "/"
+// The origin of a value another name may hold too: read out of a cell, a global or a box.
+let HELD_ELSEWHERE = "*"
+// The origin of a value the expression just made, which no name holds.
+let FRESH = ""
+
+// The places read later. A kill is a place written later and not read before that write, so
+// a read of a longer place says nothing of it.
+type Live {
+    paths: List[Str]
+    kills: List[Str]
+}
+
+// One read of a place. `lo` and `hi` bound the reads made while the node that takes the
+// value builds its own operands, which run before it takes any of them.
+type Read {
+    path: Str
+    copies: Bool
+    node: Int
+    parent: Int
+    kid: Int
+    lo: Int
+    hi: Int
+}
+
+type Pass {
+    // The C spelling of each type met that holds a buffer inline; "" for a type that does not.
+    forms: Map[Int, Str]
+    // Whether a copy of each type's owner walks a box of that type.
+    walked: Map[Int, Bool]
+    // How often the tree reaches each node marked to print once.
+    reached: Map[Int, Int]
+    // Locals whose life this body does not show: lent, captured, or their address taken.
+    pinned: Set[Str]
+    addressed: Set[Str]
+    copied: Set[Str]
+    assigned: Set[Str]
+    // A local the runtime moves a removed element into, and how often the body reads it.
+    filled: Map[Str, Int]
+    // A local that only names a place for reading, and that place.
+    alias: Map[Str, Str]
+    reads: List[Read]
+    breaks: List[Live]
+    continues: List[Live]
+}
+
+// The body with every second name of a buffer marked. `pinned` lists the locals of its frame
+// that this body does not own.
+pub fn cg_share_body(root: Int, pinned: List[Str]) -> Int ! State, Diag.Report {
+    if root < 0 || diag_ice_count > 0 { return root }
+    let mut p = Pass {
+        forms: Map(), walked: Map(), reached: Map(), pinned: Set(), addressed: Set(), copied: Set(), assigned: Set(),
+        filled: Map(), alias: Map(),
+        reads: [], breaks: [], continues: [],
+    }
+    if !survey(p, root, true) { return root }
+    for name in pinned { p.pinned.insert(name) }
+    let _ = walk(p, root, nothing_live())
+    root
+}
+
+fn nothing_live() -> Live { Live { paths: [], kills: [] } }
+
+// ── What each node holds ──────────────────────────────────────────────────
+
+fn form_of(mut p: Pass, tid: Int) -> Str ! State {
+    if tid < 0 { return "" }
+    match p.forms.get(tid) {
+        Some(known) => { return known }
+        None => {}
+    }
+    let form = if tid_holds_bytes(tid) { layout_of(tid, Position.Local).c_spelling } else { "" }
+    p.forms.insert(tid, form)
+    form
+}
+
+fn holds_buffer(mut p: Pass, id: Int) -> Bool ! State {
+    let form = form_of(p, ir_tid(id))
+    form != "" && form == ir_c_spelling(id)
+}
+
+// A node that is the pointer to a boxed value which holds a buffer. A copy of the pointer
+// is a copy of the value: both holders reach the same buffers.
+fn holds_box(mut p: Pass, id: Int) -> Bool ! State {
+    let form = form_of(p, ir_tid(id))
+    if form == "" || ir_kind(id) == IrKind.Unary { return false }
+    let spelled = ir_c_spelling(id)
+    (spelled == pointer_spelling(form) || spelled == erased_pointer_spelling()) && walks_box(p, ir_tid(id))
+}
+
+fn walks_box(mut p: Pass, tid: Int) -> Bool ! State {
+    match p.walked.get(tid) {
+        Some(known) => { return known }
+        None => {}
+    }
+    let walks = hold_kind_of(box_holder_tid(tid)) != HoldKind.Opaque && !tid_holds_itself(tid)
+    p.walked.insert(tid, walks)
+    walks
+}
+
+// Whether the node that takes a box pointer keeps it in a value a program can read. A local
+// of the compiler's own and a closure's capture cell are not such a value.
+fn keeps_box(kind: IrKind) -> Bool {
+    kind == IrKind.CarrierWrap || kind == IrKind.StructNew || kind == IrKind.EnumNew || kind == IrKind.TupleNew || kind == IrKind.Cast || kind == IrKind.Select || kind == IrKind.Assign
+}
+
+fn is_removal(id: Int) -> Bool {
+    if ir_kind(id) != IrKind.CallRuntime { return false }
+    match c_element_flow(ir_c_name(id)) {
+        ElementFlow.Removed => true
+        ElementFlow.RemovedInto(_) => false
+        ElementFlow.Copied => false
+        ElementFlow.Stays => false
+    }
+}
+
+fn is_name(kind: IrKind) -> Bool { kind == IrKind.VarRef }
+
+fn is_member(kind: IrKind) -> Bool { kind == IrKind.FieldGet || kind == IrKind.CarrierUnwrap }
+
+fn is_call(kind: IrKind) -> Bool {
+    kind == IrKind.CallDirect || kind == IrKind.CallIndirect || kind == IrKind.CallClosure || kind == IrKind.CallVirtual || kind == IrKind.EffectPerform
+}
+
+fn is_let(kind: IrKind) -> Bool { kind == IrKind.Let || kind == IrKind.CellLet || kind == IrKind.VolatileLet }
+
+fn read_twice(p: Pass, id: Int) -> Bool {
+    !is_name(ir_kind(id)) && ir_must_materialize(id) == 1 && (p.reached.get(id) ?? 1) > 1
+}
+
+// Where the value of `id` comes from: a place, HELD_ELSEWHERE or FRESH.
+fn origin(mut p: Pass, id: Int) -> Str ! State {
+    if read_twice(p, id) { return HELD_ELSEWHERE }
+    let kind = ir_kind(id)
+    if is_name(kind) {
+        let name = ir_c_name(id)
+        if p.filled.get(name) == Some(1) { return FRESH }
+        if !holds_buffer(p, id) { return HELD_ELSEWHERE }
+        return p.alias.get(name) ?? "{name}{PLACE_END}"
+    }
+    if is_member(kind) {
+        let owner = origin(p, ir_kid(id, 0))
+        if owner == FRESH || owner == HELD_ELSEWHERE { return owner }
+        return "{owner}{ir_c_name(id)}{PLACE_END}"
+    }
+    match kind {
+        IrKind.CellRef => HELD_ELSEWHERE
+        IrKind.GlobalRef => HELD_ELSEWHERE
+        IrKind.Unbox => if holds_box(p, ir_kid(id, 0)) { origin(p, ir_kid(id, 0)) } else { HELD_ELSEWHERE }
+        IrKind.Unary => HELD_ELSEWHERE
+        IrKind.Select => HELD_ELSEWHERE
+        IrKind.Cast => {
+            let from = ir_kid(id, 0)
+            if ir_c_spelling(from) == ir_c_spelling(id) || holds_box(p, from) { return origin(p, from) }
+            if is_name(ir_kind(from)) { return origin(p, from) }
+            // A Blink callee hands its result over; a runtime entry that answers a word read
+            // it out of a container, which holds it still unless the entry removes it.
+            if is_call(ir_kind(from)) || is_removal(from) { FRESH } else { HELD_ELSEWHERE }
+        }
+        IrKind.Box => FRESH
+        _ => if holds_box(p, id) && !is_removal(id) { HELD_ELSEWHERE } else { FRESH }
+    }
+}
+
+fn root_name(path: Str) -> Str { path.byte_slice(0, path.byte_index_of(PLACE_END, 0) ?? path.byte_len()) }
+
+// Whether the parent takes kid `i` as a value of its own, or only reads it where it lies.
+fn kid_copies(id: Int, i: Int, copies: Bool) -> Bool ! State {
+    match ir_kind(id) {
+        IrKind.Unary => false
+        IrKind.Binary => false
+        IrKind.CarrierTag => false
+        IrKind.ExprStmt => false
+        IrKind.FieldGet => false
+        IrKind.CarrierUnwrap => false
+        IrKind.Unbox => false
+        IrKind.If => i > 0
+        IrKind.Switch => i > 0
+        IrKind.Assign => i > 0
+        IrKind.FieldSet => i > 0
+        IrKind.Select => i > 0 && copies
+        IrKind.Cast => copies
+        // A runtime entry reads a Bytes it takes as one, and keeps what it takes as a word.
+        IrKind.CallRuntime => !ir_lends(id) && ir_kind(ir_kid(id, i)) == IrKind.Cast && ir_c_spelling(ir_kid(id, i)) != ir_c_spelling(ir_kid(ir_kid(id, i), 0))
+        IrKind.CallDirect => !ir_lends(id) && !c_symbol_only_reads(ir_c_name(id))
+        _ => true
+    }
+}
+
+// An operand read from a cell or a global can be written by an operand that runs after it,
+// so it is a copy even where the call only reads it.
+fn written_by_later_operand(mut p: Pass, id: Int, i: Int) -> Bool ! State {
+    let kind = ir_kind(id)
+    if kind != IrKind.CallRuntime && kind != IrKind.CallDirect { return false }
+    let kid = ir_kid(id, i)
+    if !holds_buffer(p, kid) || origin(p, kid) != HELD_ELSEWHERE { return false }
+    let mut k = i + 1
+    while k < ir_kid_count(id) {
+        if ir_does_work(ir_kid(id, k)) { return true }
+        k = k + 1
+    }
+    false
+}
+
+// ── The survey ────────────────────────────────────────────────────────────
+
+// Notes what the walk must know of the whole body first. Answers whether the body handles a
+// buffer at all; most do not, and the pass ends there.
+fn survey(mut p: Pass, id: Int, copies: Bool) -> Bool ! State {
+    if ir_must_materialize(id) == 1 {
+        let seen = p.reached.get(id) ?? 0
+        p.reached.insert(id, seen + 1)
+        if seen > 0 {
+            if copies { note_place(p.copied, id) }
+            return false
+        }
+    }
+    let kind = ir_kind(id)
+    let n = ir_kid_count(id)
+    let mut found = form_of(p, ir_tid(id)) != ""
+    if kind == IrKind.VolatileLet { p.pinned.insert(ir_c_name(id)) }
+    if kind == IrKind.Assign { note_place(p.assigned, ir_kid(id, 0)) }
+    note_filled(p, id)
+    if ir_takes_address(id) {
+        let local = ir_kid(id, 0)
+        if is_name(ir_kind(local)) && p.filled.contains(ir_c_name(local)) { return found }
+        note_place(p.pinned, ir_kid(id, 0))
+        note_place(p.addressed, ir_kid(id, 0))
+    }
+    // A pointer held in a local is a second way to the box, which no path names.
+    if (is_let(kind) && n > 0) || kind == IrKind.Assign {
+        let value = ir_kid(id, n - 1)
+        if holds_box(p, value) && !(kind == IrKind.Assign && is_member(ir_kind(ir_kid(id, 0)))) {
+            note_place(p.pinned, value)
+            note_place(p.addressed, value)
+        }
+    }
+    if copies && found { note_place(p.copied, id) }
+    if copied_items(p, id) >= 0 { found = true }
+    let mut i = 0
+    while i < n {
+        if survey(p, ir_kid(id, i), kid_copies(id, i, copies)) { found = true }
+        i = i + 1
+    }
+    found
+}
+
+// Counts the reads of each local the runtime fills. Lowering puts the call that fills it
+// ahead of every read.
+fn note_filled(mut p: Pass, id: Int) ! State {
+    let kind = ir_kind(id)
+    if is_name(kind) {
+        match p.filled.get(ir_c_name(id)) {
+            Some(n) => p.filled.insert(ir_c_name(id), n + 1)
+            None => {}
+        }
+    }
+    if kind != IrKind.CallRuntime { return }
+    match c_element_flow(ir_c_name(id)) {
+        ElementFlow.RemovedInto(arg) => {
+            let target = ir_kid(id, arg)
+            if ir_takes_address(target) && is_name(ir_kind(ir_kid(target, 0))) { p.filled.insert(ir_c_name(ir_kid(target, 0)), 0) }
+        }
+        ElementFlow.Removed => {}
+        ElementFlow.Copied => {}
+        ElementFlow.Stays => {}
+    }
+}
+
+// The element type of the list `id` answers when its elements gain a second holder there and
+// hold a buffer, or -1.
+fn copied_items(mut p: Pass, id: Int) -> Int ! State {
+    let kind = ir_kind(id)
+    if kind != IrKind.CallRuntime && kind != IrKind.CallDirect { return -1 }
+    match c_element_flow(ir_c_name(id)) {
+        ElementFlow.Copied => item_tid(p, ir_tid(id))
+        ElementFlow.Removed => -1
+        ElementFlow.RemovedInto(_) => -1
+        ElementFlow.Stays => -1
+    }
+}
+
+fn item_tid(mut p: Pass, tid: Int) -> Int ! State {
+    if tid < 0 { return -1 }
+    let r = tc_resolve(tid)
+    if tc_tid_kind(r) != TyKind.List { return -1 }
+    let item = child_tid(r, Slot.Inner1)
+    if form_of(p, item) == "" { -1 } else { item }
+}
+
+// Adds the local that `id` names, or names a member of, to `out`.
+fn note_place(mut out: Set[Str], id: Int) ! State {
+    let mut at = id
+    while is_member(ir_kind(at)) || ir_kind(at) == IrKind.Cast || ir_kind(at) == IrKind.Unbox { at = ir_kid(at, 0) }
+    if is_name(ir_kind(at)) { out.insert(ir_c_name(at)) }
+}
+
+// ── The backward walk ─────────────────────────────────────────────────────
+
+fn is_statement(kind: IrKind) -> Bool {
+    if is_let(kind) { return true }
+    match kind {
+        IrKind.HandlerInstall => true
+        IrKind.PanicHook => true
+        IrKind.Assign => true
+        IrKind.FieldSet => true
+        IrKind.ExprStmt => true
+        IrKind.Return => true
+        IrKind.If => true
+        IrKind.Loop => true
+        IrKind.Break => true
+        IrKind.Continue => true
+        IrKind.Block => true
+        IrKind.Switch => true
+        IrKind.WithScope => true
+        IrKind.Panic => true
+        IrKind.Unreachable => true
+        IrKind.PanicCatch => true
+        IrKind.PanicCatchExit => true
+        IrKind.TraceFrame => true
+        _ => false
+    }
+}
+
+// The places live before statement `id`, given those live after it.
+fn walk(mut p: Pass, id: Int, after: Live) -> Live ! State, Diag.Report {
+    let kind = ir_kind(id)
+    if is_let(kind) { return walk_let(p, id, after) }
+    match kind {
+        IrKind.Block => walk_block(p, id, after)
+        IrKind.Assign => walk_assign(p, id, after)
+        IrKind.If => {
+            let taken = walk(p, ir_kid(id, 1), after)
+            let other = if ir_kid_count(id) > 2 { walk(p, ir_kid(id, 2), after) } else { after }
+            take_kid(p, id, 0, false, join(taken, other))
+        }
+        IrKind.Switch => walk_switch(p, id, after)
+        IrKind.Loop => walk_loop(p, id, after)
+        IrKind.Break => last_of(p.breaks)
+        IrKind.Continue => last_of(p.continues)
+        IrKind.Return => walk_kids(p, id, nothing_live())
+        IrKind.Panic => walk_kids(p, id, nothing_live())
+        IrKind.Unreachable => nothing_live()
+        IrKind.PanicCatchExit => walk_kids(p, id, nothing_live())
+        IrKind.PanicCatch => {
+            // A panic leaves the body at any point, so what is read after it stays with its name.
+            for path in after.paths { p.pinned.insert(root_name(path)) }
+            walk_kids(p, id, after)
+        }
+        _ => walk_kids(p, id, after)
+    }
+}
+
+fn last_of(lives: List[Live]) -> Live { lives.get(lives.len() - 1) ?? nothing_live() }
+
+fn walk_kids(mut p: Pass, id: Int, after: Live) -> Live ! State, Diag.Report {
+    let mut end = ir_kid_count(id)
+    // Value operands run together; a body among the kids runs after the ones before it.
+    while end > 0 && is_statement(ir_kind(ir_kid(id, end - 1))) { end = end - 1 }
+    let live = walk_down(p, id, end, after)
+    p.reads.clear()
+    let mut i = 0
+    while i < end {
+        take(p, id, i, kid_copies(id, i, true), 0)
+        i = i + 1
+    }
+    settle(p, live)
+}
+
+fn take_kid(mut p: Pass, id: Int, i: Int, copies: Bool, after: Live) -> Live ! State, Diag.Report {
+    p.reads.clear()
+    take(p, id, i, copies, 0)
+    settle(p, after)
+}
+
+fn walk_block(mut p: Pass, id: Int, after: Live) -> Live ! State, Diag.Report {
+    let n = ir_kid_count(id)
+    let mut i = 0
+    while i < n {
+        note_alias(p, id, i)
+        i = i + 1
+    }
+    walk_down(p, id, 0, after)
+}
+
+// The kids of `id` from the last down to `first`, each of which runs on its own.
+fn walk_down(mut p: Pass, id: Int, first: Int, after: Live) -> Live ! State, Diag.Report {
+    let mut i = ir_kid_count(id) - 1
+    if i < first { return after }
+    let mut live = walk_step(p, id, i, after)
+    while i > first {
+        i = i - 1
+        live = walk_step(p, id, i, live)
+    }
+    live
+}
+
+fn walk_step(mut p: Pass, id: Int, i: Int, after: Live) -> Live ! State, Diag.Report {
+    let kid = ir_kid(id, i)
+    if is_statement(ir_kind(kid)) { walk(p, kid, after) } else { take_kid(p, id, i, true, after) }
+}
+
+// `let t = b`, where the block only reads `t` and does not write `b` before the last of those
+// reads, makes no second value: each read of `t` is a read of `b`. Lowering binds a receiver
+// this way when a later operand runs first.
+fn note_alias(mut p: Pass, block: Int, at: Int) ! State {
+    let id = ir_kid(block, at)
+    if ir_kind(id) != IrKind.Let || ir_kid_count(id) == 0 { return }
+    let value = ir_kid(id, 0)
+    if !holds_buffer(p, value) { return }
+    let name = ir_c_name(id)
+    if p.copied.contains(name) || p.assigned.contains(name) || p.addressed.contains(name) { return }
+    let path = origin(p, value)
+    if path == FRESH || path == HELD_ELSEWHERE { return }
+    let owner = root_name(path)
+    if p.addressed.contains(owner) { return }
+    if p.assigned.contains(owner) && (p.pinned.contains(owner) || written_before_last_read(block, at, name, owner)) { return }
+    p.alias.insert(name, path)
+}
+
+fn written_before_last_read(block: Int, at: Int, name: Str, owner: Str) -> Bool ! State {
+    let mut last = ir_kid_count(block) - 1
+    while last > at && !ir_names(ir_kid(block, last), name) { last = last - 1 }
+    let mut i = at + 1
+    while i <= last {
+        if ir_writes_place(ir_kid(block, i), owner) { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn walk_let(mut p: Pass, id: Int, after: Live) -> Live ! State, Diag.Report {
+    let name = ir_c_name(id)
+    let live = without(after, "{name}{PLACE_END}")
+    if ir_kid_count(id) == 0 { return live }
+    take_kid(p, id, 0, !p.alias.contains(name), live)
+}
+
+fn walk_assign(mut p: Pass, id: Int, after: Live) -> Live ! State, Diag.Report {
+    let target = ir_kid(id, 0)
+    p.reads.clear()
+    let path = if holds_buffer(p, target) || holds_box(p, target) { origin(p, target) } else { FRESH }
+    let in_place = path == FRESH || path == HELD_ELSEWHERE
+    if in_place { take_operands(p, target, false) }
+    take(p, id, 1, true, p.reads.len())
+    settle(p, if in_place || p.pinned.contains(root_name(path)) { after } else { killed(after, path) })
+}
+
+fn walk_switch(mut p: Pass, id: Int, after: Live) -> Live ! State, Diag.Report {
+    let n = ir_kid_count(id)
+    // After the scrutinee come (label, body) pairs; an even count has a default last.
+    let has_default = n % 2 == 0
+    let mut live = if has_default { walk(p, ir_kid(id, n - 1), after) } else { after }
+    let mut i = 2
+    while i < n {
+        live = join(live, walk(p, ir_kid(id, i), after))
+        i = i + 2
+    }
+    take_kid(p, id, 0, false, live)
+}
+
+// A value the body reads is read again on the next pass, so every local it names from
+// outside is live at its end.
+fn walk_loop(mut p: Pass, id: Int, after: Live) -> Live ! State, Diag.Report {
+    let body = ir_kid(id, 0)
+    let mut names: Set[Str] = Set()
+    let mut own: Set[Str] = Set()
+    collect_names(p, body, names, own)
+    let mut paths: List[Str] = []
+    for path in after.paths { paths.push(path) }
+    for name in names {
+        if !own.contains(name) { paths.push("{name}{PLACE_END}") }
+    }
+    let again = Live { paths: paths, kills: [] }
+    p.breaks.push(after)
+    p.continues.push(again)
+    let live = walk(p, body, again)
+    let _ = p.breaks.pop()
+    let _ = p.continues.pop()
+    live
+}
+
+fn collect_names(mut p: Pass, id: Int, mut names: Set[Str], mut own: Set[Str]) ! State {
+    let kind = ir_kind(id)
+    if is_let(kind) { own.insert(ir_c_name(id)) }
+    if is_name(kind) && holds_buffer(p, id) {
+        let name = ir_c_name(id)
+        names.insert(root_name(p.alias.get(name) ?? name))
+    }
+    let mut i = 0
+    while i < ir_kid_count(id) {
+        collect_names(p, ir_kid(id, i), names, own)
+        i = i + 1
+    }
+}
+
+// ── One expression ────────────────────────────────────────────────────────
+
+// Notes each read under kid `i` of `parent`. A value from elsewhere that gains a name is
+// marked at once; a read of a place waits for settle. `lo` is the first read of the node
+// that takes the value.
+fn take(mut p: Pass, parent: Int, i: Int, copies: Bool, lo: Int) ! State, Diag.Report {
+    let id = ir_kid(parent, i)
+    let kind = ir_kind(id)
+    if kind == IrKind.Select {
+        take(p, id, 0, false, p.reads.len())
+        take(p, id, 1, copies, lo)
+        take(p, id, 2, copies, lo)
+        return
+    }
+    let from = if holds_buffer(p, id) || holds_box(p, id) { origin(p, id) } else { FRESH }
+    if from == FRESH && is_plain_member(id) { return }
+    if from != FRESH && from != HELD_ELSEWHERE {
+        // A cast of the same spelling prints as its operand.
+        p.reads.push(Read { path: from, copies: copies, node: id, parent: parent, kid: i, lo: lo, hi: -1 })
+        return
+    }
+    if copies && from == HELD_ELSEWHERE { wrap(p, parent, i) }
+    if kind == IrKind.ContainerSpread && item_tid(p, ir_tid(id)) >= 0 { mark_items(id, 0) }
+    if copied_items(p, id) >= 0 { mark_items(parent, i) }
+    if kind == IrKind.Cast { take(p, id, 0, kid_copies(id, 0, copies) && from != HELD_ELSEWHERE, lo) } else { take_operands(p, id, copies) }
+}
+
+// A member that holds no buffer, read from a local. Its value is a word or another
+// reference, so the buffers beside it do not have to be live for it.
+fn is_plain_member(id: Int) -> Bool ! State {
+    let mut at = id
+    while is_member(ir_kind(at)) { at = ir_kid(at, 0) }
+    at != id && is_name(ir_kind(at))
+}
+
+fn take_operands(mut p: Pass, id: Int, copies: Bool) ! State, Diag.Report {
+    let lo = p.reads.len()
+    let n = ir_kid_count(id)
+    let mut i = 0
+    while i < n {
+        take(p, id, i, kid_copies(id, i, copies) || written_by_later_operand(p, id, i), lo)
+        i = i + 1
+    }
+    let mut k = lo
+    while k < p.reads.len() {
+        let r = p.reads.get(k).unwrap()
+        if r.hi < 0 && r.lo == lo { p.reads.set(k, Read { path: r.path, copies: r.copies, node: r.node, parent: r.parent, kid: r.kid, lo: lo, hi: p.reads.len() }) }
+        k = k + 1
+    }
+}
+
+// Decides each read of the expression just taken, and answers what is live before it.
+fn settle(mut p: Pass, after: Live) -> Live ! State, Diag.Report {
+    let mut wraps: List[Read] = []
+    let mut k = 0
+    while k < p.reads.len() {
+        let r = p.reads.get(k).unwrap()
+        if r.copies && !moves(p, k, r, after) { wraps.push(r) }
+        k = k + 1
+    }
+    for r in wraps { wrap(p, r.parent, r.kid) }
+    if p.reads.is_empty() { return after }
+    let mut live = with_read(after, p.reads.get(0).unwrap().path)
+    let mut i = 1
+    while i < p.reads.len() {
+        live = with_read(live, p.reads.get(i).unwrap().path)
+        i = i + 1
+    }
+    live
+}
+
+fn moves(p: Pass, at: Int, r: Read, after: Live) -> Bool {
+    if p.pinned.contains(root_name(r.path)) || is_live(after, r.path) { return false }
+    let hi = if r.hi < 0 { p.reads.len() } else { r.hi }
+    let mut k = 0
+    while k < p.reads.len() {
+        let other = p.reads.get(k).unwrap()
+        if k != at && overlaps(other.path, r.path) {
+            if other.copies || k < r.lo || k >= hi { return false }
+        }
+        k = k + 1
+    }
+    true
+}
+
+// ── Live places ───────────────────────────────────────────────────────────
+
+fn overlaps(a: Str, b: Str) -> Bool { a.starts_with(b) || b.starts_with(a) }
+
+fn is_live(live: Live, path: Str) -> Bool {
+    for k in live.kills { if path.starts_with(k) { return false } }
+    reads_place(live, path)
+}
+
+fn reads_place(live: Live, path: Str) -> Bool {
+    for q in live.paths { if overlaps(q, path) { return true } }
+    false
+}
+
+// `live` with nothing recorded of `path` or its members.
+fn without(live: Live, path: Str) -> Live {
+    let mut paths: List[Str] = []
+    let mut kills: List[Str] = []
+    for q in live.paths { if !q.starts_with(path) { paths.push(q) } }
+    for k in live.kills { if !k.starts_with(path) { kills.push(k) } }
+    Live { paths: paths, kills: kills }
+}
+
+// `live` where a statement gives `path` a new value before anything reads it.
+fn killed(live: Live, path: Str) -> Live {
+    let left = without(live, path)
+    let mut kills = [path]
+    for k in left.kills { kills.push(k) }
+    Live { paths: left.paths, kills: kills }
+}
+
+fn with_read(live: Live, path: Str) -> Live {
+    let mut paths: List[Str] = [path]
+    let mut kills: List[Str] = []
+    for q in live.paths { if q != path { paths.push(q) } }
+    for k in live.kills { if !overlaps(k, path) { kills.push(k) } }
+    Live { paths: paths, kills: kills }
+}
+
+fn join(a: Live, b: Live) -> Live {
+    let mut paths: List[Str] = []
+    let mut kills: List[Str] = []
+    for q in a.paths { paths.push(q) }
+    for q in b.paths { if !paths.contains(q) { paths.push(q) } }
+    for k in a.kills { if b.kills.contains(k) || !reads_place(b, k) { kills.push(k) } }
+    for k in b.kills { if !kills.contains(k) && !reads_place(a, k) { kills.push(k) } }
+    Live { paths: paths, kills: kills }
+}
+
+// ── The mark ──────────────────────────────────────────────────────────────
+
+fn wrap(mut p: Pass, parent: Int, i: Int) ! State, Diag.Report {
+    let value = ir_kid(parent, i)
+    let boxed = holds_box(p, value)
+    if boxed && !keeps_box(ir_kind(parent)) { return }
+    let marked = if boxed { share_box(ir_tid(value), value, ir_span(value)) } else { share_value(ir_tid(value), value, ir_span(value)) }
+    if marked < 0 { return }
+    if ir_must_materialize(value) == 1 && !read_twice(p, value) { ir_mark_materialize(marked) }
+    ir_set_kid(parent, i, marked)
+}
+
+fn share_value(tid: Int, value: Int, span: Int) -> Int ! Diag.Report {
+    let rec = layout_of(tid, Position.Return)
+    if tc_tid_kind(tc_resolve(tid)) == TyKind.Bytes {
+        return ir_call_runtime(tid, span, rec.c_spelling, c_runtime_helper("bytes_share"), rec.slot_form, [value])
+    }
+    let symbol = share_walker(tid, span)
+    if symbol == "" { return -1 }
+    ir_call_direct(tid, span, rec.c_spelling, symbol, rec.slot_form, [value])
+}
+
+fn share_box(tid: Int, value: Int, span: Int) -> Int ! Diag.Report {
+    let symbol = queued_walker(tid, c_share_box_walker_name(tid), span, build_box_walker)
+    if symbol == "" { return -1 }
+    ir_call_direct(tid, span, pointer_spelling(layout_of(tid, Position.Local).c_spelling), symbol, SlotForm.PointerBoxed, [value])
+}
+
+// Marks each element of the list that is kid `i` of `parent`.
+fn mark_items(parent: Int, i: Int) ! State, Diag.Report {
+    let list = ir_kid(parent, i)
+    let tid = ir_tid(list)
+    let symbol = queued_walker(tid, c_share_items_walker_name(tid), ir_span(list), build_items_walker)
+    if symbol == "" { return }
+    let rec = layout_of(tid, Position.Return)
+    let marked = ir_call_direct(tid, ir_span(list), rec.c_spelling, symbol, rec.slot_form, [list])
+    if ir_must_materialize(list) == 1 { ir_mark_materialize(marked) }
+    ir_set_kid(parent, i, marked)
+}
+
+// ── The walker of an aggregate ────────────────────────────────────────────
+
+// The walker's parameter, which it answers unchanged.
+let SHARE_VALUE = "value"
+
+fn share_walker(tid: Int, span: Int) -> Str ! Diag.Report {
+    queued_walker(tid, c_share_walker_name(tid), span, build_walker)
+}
+
+fn queued_walker(tid: Int, symbol: Str, span: Int, build: fn(Int, Str, Int) -> Bool ! (State, Diag.Report)) -> Str ! State, Diag.Report {
+    if diag_is_ice_seg(symbol) {
+        diag_ice_at("ShareWalkerUnnamed", UNSOLVED_TYPEVAR_AT_CODEGEN,
+            "no walker name for {tc_type_str(box_holder_tid(tid))}: {symbol}", span,
+            "every type a copy holds must be concrete and nameable; this is a compiler bug")
+        return ""
+    }
+    match cg_promote_on_demand_claim(symbol) {
+        Some(known) => { return known }
+        None => {}
+    }
+    cg_promote_on_demand_settle(symbol, build(tid, symbol, span))
+}
+
+type Walker {
+    tid: Int
+    span: Int
+    rec: LayoutRecord
+}
+
+fn value_ref(w: Walker) -> Int { ir_var_ref(w.tid, w.span, w.rec.c_spelling, SHARE_VALUE, w.rec.slot_form) }
+
+fn int_const(span: Int, text: Str) -> Int { ir_const(TYPE_INT, span, layout_of(TYPE_INT, Position.Local).c_spelling, text) }
+
+fn build_walker(tid: Int, symbol: Str, span: Int) -> Bool ! Diag.Report {
+    let _ = ensure_typedef_for(tid)
+    let w = Walker { tid: tid, span: span, rec: layout_of(tid, Position.Local) }
+    let mut stmts = member_marks(w)
+    stmts.push(ir_return(span, value_ref(w)))
+    queue_walker(symbol, layout_of(tid, Position.Return).c_spelling, layout_of(tid, Position.Param).c_spelling, stmts, span)
+}
+
+fn queue_walker(symbol: Str, ret: Str, param: Str, stmts: List[Int], span: Int) -> Bool ! Diag.Report {
+    let body = ir_block(span, stmts)
+    let problems = ir_verify_in_frame(body, [SHARE_VALUE])
+    if problems.len() > 0 {
+        walker_ice(span, "the share walker {symbol} does not verify: {problems.get(0).unwrap()}")
+        return false
+    }
+    cg_promote_on_demand_queue(symbol, ret, ["{param} {SHARE_VALUE}"], body)
+    true
+}
+
+fn build_box_walker(tid: Int, symbol: Str, span: Int) -> Bool ! Diag.Report {
+    let _ = ensure_typedef_for(tid)
+    let rec = layout_of(tid, Position.Local)
+    let ptr = pointer_spelling(rec.c_spelling)
+    let held = ir_unbox(tid, span, rec.c_spelling, rec.slot_form, ir_var_ref(tid, span, ptr, SHARE_VALUE, SlotForm.PointerBoxed))
+    let marked = share_value(tid, held, span)
+    if marked < 0 { return false }
+    queue_walker(symbol, ptr, ptr, [ir_expr_stmt(span, marked),
+        ir_return(span, ir_var_ref(tid, span, ptr, SHARE_VALUE, SlotForm.PointerBoxed))], span)
+}
+
+fn build_items_walker(tid: Int, symbol: Str, span: Int) -> Bool ! Diag.Report {
+    let _ = ensure_typedef_for(tid)
+    let w = Walker { tid: tid, span: span, rec: layout_of(tid, Position.Local) }
+    let ints = layout_of(TYPE_INT, Position.Local)
+    let i = c_mint_local("i")
+    let at = ir_var_ref(TYPE_INT, span, ints.c_spelling, i, ints.slot_form)
+    let item = child_tid(tc_resolve(tid), Slot.Inner1)
+    let read = cg_call_element_from_runtime(span, item, c_runtime_helper("list_get"), [value_ref(w), at])
+    if read < 0 { return false }
+    let marked = share_value(item, read, span)
+    if marked < 0 { return false }
+    let count = ir_call_runtime(TYPE_INT, span, ints.c_spelling, c_runtime_helper("list_len"), ints.slot_form, [value_ref(w)])
+    let done = ir_binary(TYPE_BOOL, span, layout_of(TYPE_BOOL, Position.Local).c_spelling, ">=",
+        ir_var_ref(TYPE_INT, span, ints.c_spelling, i, ints.slot_form), count)
+    let next = ir_binary(TYPE_INT, span, ints.c_spelling, "+",
+        ir_var_ref(TYPE_INT, span, ints.c_spelling, i, ints.slot_form), int_const(span, "1"))
+    let turn = [ir_if(span, done, ir_block(span, [ir_break(span)]), -1), ir_expr_stmt(span, marked),
+        ir_assign(span, ir_var_ref(TYPE_INT, span, ints.c_spelling, i, ints.slot_form), next)]
+    queue_walker(symbol, layout_of(tid, Position.Return).c_spelling, layout_of(tid, Position.Param).c_spelling,
+        [ir_let(TYPE_INT, span, ints.c_spelling, i, ints.slot_form, int_const(span, "0")),
+            ir_loop(span, ir_block(span, turn)), ir_return(span, value_ref(w))], span)
+}
+
+fn walker_ice(span: Int, message: Str) ! Diag.Report {
+    diag_ice_at("ShareWalkerMalformed", UNSOLVED_TYPEVAR_AT_CODEGEN, message, span, "this is a compiler bug")
+}
+
+fn member_marks(w: Walker) -> List[Int] ! Diag.Report {
+    let r = box_holder_tid(w.tid)
+    match hold_kind_of(r) {
+        HoldKind.Record => record_marks(w, r)
+        HoldKind.Tagged => tagged_marks(w, r)
+        HoldKind.Carrier => carrier_marks(w, r)
+        HoldKind.Tuple => tuple_marks(w, r)
+        HoldKind.Opaque => {
+            walker_ice(w.span, "{tc_type_str(r)} reached the share walker, and it has no members")
+            []
+        }
+    }
+}
+
+// The statement that marks member `path`, added to `out` when the member holds a buffer.
+fn mark_member(w: Walker, mtid: Int, mrec: LayoutRecord, path: Str, mut out: List[Int]) ! Diag.Report {
+    if !tid_holds_bytes(mtid) { return }
+    let read = ir_field_get(mtid, w.span, mrec.c_spelling, path, mrec.slot_form, value_ref(w))
+    if mrec.slot_form == SlotForm.PointerBoxed {
+        if tid_holds_itself(mtid) { return }
+        let held = layout_of(mtid, Position.Local)
+        let ptr = ir_cast(mtid, w.span, pointer_spelling(held.c_spelling), read)
+        let under = share_value(mtid, ir_unbox(mtid, w.span, held.c_spelling, held.slot_form, ptr), w.span)
+        if under >= 0 { out.push(ir_expr_stmt(w.span, under)) }
+        return
+    }
+    let marked = share_value(mtid, read, w.span)
+    if marked >= 0 { out.push(ir_expr_stmt(w.span, marked)) }
+}
+
+fn record_marks(w: Walker, r: Int) -> List[Int] ! Diag.Report {
+    let mut out: List[Int] = []
+    for slot in tc_struct_field_slots(r) {
+        let ftid = tc_member_tid_at_instance(tc_sfield_tid(slot), r)
+        mark_member(w, ftid, field_layout_of(r, ftid), c_field_name(r, tc_sfield_name(slot)), out)
+    }
+    out
+}
+
+fn tagged_marks(w: Walker, r: Int) -> List[Int] ! Diag.Report {
+    let decl = tc_tid_decl_node(r)
+    if decl < 0 {
+        walker_ice(w.span, "enum {tc_type_str(r)} reached the share walker with no declaration")
+        return []
+    }
+    let slots = tc_enum_variant_slots(cg_reg_tid_for_decl(decl))
+    let vars = node_fields(decl)
+    let mut cases: List[Int] = []
+    let mut i = 0
+    while i < slots.len() {
+        let slot = slots.get(i).unwrap()
+        let vnode = if vars == -1 || i >= sublist_length(vars) { -1 } else { sublist_get(vars, i) }
+        if vnode < 0 || node_name(vnode) != tc_evar_name(slot) {
+            walker_ice(w.span, "variant {i} of {tc_type_str(r)} is registered and declared differently")
+            return []
+        }
+        let mut marks: List[Int] = []
+        for f in tc_evar_field_slots(slot) {
+            let ftid = tc_member_tid_at_instance(tc_evfield_tid(f), r)
+            mark_member(w, ftid, field_layout_of(r, ftid), c_variant_field_path(r, tc_evar_name(slot), tc_evfield_name(f)), marks)
+        }
+        if marks.len() > 0 {
+            cases.push(int_const(w.span, c_variant_discriminant(r, vnode)))
+            cases.push(ir_block(w.span, marks))
+        }
+        i = i + 1
+    }
+    let tag = ir_field_get(enum_tag_tid(), w.span, layout_of(enum_tag_tid(), Position.Field).c_spelling,
+        c_enum_tag_member(), SlotForm.InlineWord, value_ref(w))
+    [ir_switch(w.span, tag, cases, ir_block(w.span, []))]
+}
+
+fn carrier_marks(w: Walker, r: Int) -> List[Int] ! Diag.Report {
+    let mut out: List[Int] = []
+    if tc_tid_kind(r) == TyKind.Option {
+        arm_mark(w, r, Slot.Inner1, PROMOTE_TAG_SOME, PROMOTE_SOME_MEMBER, out)
+        return out
+    }
+    arm_mark(w, r, Slot.Inner1, PROMOTE_TAG_OK, PROMOTE_OK_MEMBER, out)
+    arm_mark(w, r, Slot.Inner2, PROMOTE_TAG_ERR, PROMOTE_ERR_MEMBER, out)
+    out
+}
+
+// The arm a carrier is not in holds whatever was there, so its member is read under the tag.
+fn arm_mark(w: Walker, r: Int, slot: Slot, tag_text: Str, member: Str, mut out: List[Int]) ! Diag.Report {
+    let inner = child_tid(r, slot)
+    if inner < 0 { return }
+    let mut marks: List[Int] = []
+    mark_member(w, inner, carrier_member_layout(r, slot), member, marks)
+    if marks.len() == 0 { return }
+    let ints = layout_of(TYPE_INT, Position.Local).c_spelling
+    let hit = ir_binary(TYPE_BOOL, w.span, layout_of(TYPE_BOOL, Position.Local).c_spelling, "==",
+        ir_carrier_tag(TYPE_INT, w.span, ints, value_ref(w)), int_const(w.span, tag_text))
+    out.push(ir_if(w.span, hit, ir_block(w.span, marks), -1))
+}
+
+fn tuple_marks(w: Walker, r: Int) -> List[Int] ! Diag.Report {
+    let mut out: List[Int] = []
+    let mut i = 0
+    while i < tc_tid_child_count(r) {
+        let etid = child_tid(r, Slot.Elem(i))
+        mark_member(w, etid, layout_of(etid, Position.TupleElem), c_tuple_member(i), out)
+        i = i + 1
+    }
+    out
+}

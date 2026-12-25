@@ -422,6 +422,7 @@ pub fn ir_with_first_kid(id: Int, kid: Int) -> Int ! State {
     let out = record(ir_kind(id), ir_tid(id), ir_span(id), ir_c_spelling(id), ir_c_name(id), ir_slot_form(id), start)
     if part_of(id).slot_rows.get(index_in_part(id)).unwrap() >= 0 { set_slots(out, slots_of(id)) }
     if ir_must_materialize(id) == 1 { ir_mark_materialize(out) }
+    if ir_lends(id) { ir_mark_lends(out) }
     out
 }
 
@@ -446,6 +447,10 @@ fn set_slots(id: Int, s: IrSlots) {
 
 // ── Accessors ─────────────────────────────────────────────────────────────
 
+// The marks column holds two marks as one sum: 1 to materialise, and this one for a call
+// that lends.
+let LENDS_MARK = 2
+
 // The whole node as one record, kids copied. Every stage reads a node through the field
 // accessors below instead, which read the columns in place.
 pub fn ir_node(id: Int) -> IrNode ! State {
@@ -454,7 +459,7 @@ pub fn ir_node(id: Int) -> IrNode ! State {
     let s = slots_of(id)
     IrNode {
         kind: p.kinds.get(at).unwrap(), tid: p.tids.get(at).unwrap(), span: p.spans.get(at).unwrap(), c_spelling: p.c_spellings.get(at).unwrap(),
-        c_name: p.c_names.get(at).unwrap(), slot_form: p.slot_forms.get(at).unwrap(), must_materialize: p.marks.get(at).unwrap(),
+        c_name: p.c_names.get(at).unwrap(), slot_form: p.slot_forms.get(at).unwrap(), must_materialize: p.marks.get(at).unwrap() % LENDS_MARK,
         kids: ir_kids(id), decl: s.decl, tag_member: s.tag_member, payload_member: s.payload_member,
         kops_table: s.kops_table, userdata_member: s.userdata_member,
         capture_descs: s.capture_descs, promoter: s.promoter, gc_layout: s.gc_layout,
@@ -487,7 +492,9 @@ pub fn ir_held_by_pointer(id: Int) -> Bool ! State {
         _ => false
     }
 }
-pub fn ir_must_materialize(id: Int) -> Int ! State { part_of(id).marks.get(index_in_part(id)).unwrap() }
+pub fn ir_must_materialize(id: Int) -> Int ! State { part_of(id).marks.get(index_in_part(id)).unwrap() % LENDS_MARK }
+// Whether a call only reads or writes its arguments where they lie, and keeps none of them.
+pub fn ir_lends(id: Int) -> Bool ! State { part_of(id).marks.get(index_in_part(id)).unwrap() >= LENDS_MARK }
 pub fn ir_decl(id: Int) -> Int ! State { slots_of(id).decl }
 pub fn ir_kid_count(id: Int) -> Int ! State { part_of(id).kid_lens.get(index_in_part(id)).unwrap() }
 
@@ -559,7 +566,69 @@ fn binds_statement_within(id: Int, budget: Int) -> Bool {
 pub fn ir_kind_is_name(kind: IrKind) -> Bool { kind == IrKind.VarRef || kind == IrKind.GlobalRef }
 
 pub fn ir_mark_materialize(id: Int) ! State {
-    part_of(id).marks.set(index_in_part(id), 1)
+    if ir_must_materialize(id) == 0 { add_mark(id, 1) }
+}
+
+pub fn ir_mark_lends(id: Int) ! State {
+    if !ir_lends(id) { add_mark(id, LENDS_MARK) }
+}
+
+fn add_mark(id: Int, mark: Int) {
+    let mut p = part_of(id)
+    let at = index_in_part(id)
+    p.marks.set(at, p.marks.get(at).unwrap() + mark)
+}
+
+// The local or global that a place is, or is a member of; "" for a node that is no place.
+pub fn ir_place_name(id: Int) -> Str ! State {
+    match ir_kind(id) {
+        IrKind.FieldGet => ir_place_name(ir_kid(id, 0))
+        IrKind.CarrierUnwrap => ir_place_name(ir_kid(id, 0))
+        IrKind.Unbox => ir_place_name(ir_kid(id, 0))
+        IrKind.VarRef => ir_c_name(id)
+        IrKind.GlobalRef => ir_c_name(id)
+        IrKind.CellRef => ir_c_name(id)
+        _ => ""
+    }
+}
+
+// Whether the tree reads local, cell or global `name`.
+pub fn ir_names(id: Int, name: Str) -> Bool ! State {
+    match ir_kind(id) {
+        IrKind.VarRef => return ir_c_name(id) == name
+        IrKind.GlobalRef => return ir_c_name(id) == name
+        IrKind.CellRef => return ir_c_name(id) == name
+        _ => {}
+    }
+    let mut i = 0
+    while i < ir_kid_count(id) {
+        if ir_names(ir_kid(id, i), name) { return true }
+        i = i + 1
+    }
+    false
+}
+
+// Whether the tree assigns to local, cell or global `name`, or to a part of it.
+pub fn ir_writes_place(id: Int, name: Str) -> Bool ! State {
+    if ir_kind(id) == IrKind.Assign && ir_place_name(ir_kid(id, 0)) == name { return true }
+    let mut i = 0
+    while i < ir_kid_count(id) {
+        if ir_writes_place(ir_kid(id, i), name) { return true }
+        i = i + 1
+    }
+    false
+}
+
+// Puts `kid` in place of kid `i`, for a pass that wraps a value where a finished tree reads it.
+pub fn ir_set_kid(id: Int, i: Int, kid: Int) ! State {
+    let mut p = part_of(id)
+    let at = index_in_part(id)
+    let n = p.kid_lens.get(at).unwrap()
+    if i < 0 || i >= n {
+        let _ = kid_out_of_bounds(id, i, n)
+        return
+    }
+    p.kids.set(p.kid_starts.get(at).unwrap() + i, kid)
 }
 
 // ── Operand order ─────────────────────────────────────────────────────────
@@ -1483,7 +1552,7 @@ fn verify_frame_writes(id: Int, mut decls: List[FrameDecl], depth: Int, mut errs
             errs.push("node {id} (Assign): writes `{d.name}` inside a PanicCatch body, but its Let is outside the frame and not a VolatileLet")
         }
     }
-    if kind == IrKind.Unary && ir_c_name(id) == "&" {
+    if ir_takes_address(id) {
         let d = innermost_decl(decls, lvalue_root_name(ir_kid(id, 0)))
         if d.kind == IrKind.VolatileLet {
             errs.push("node {id} (Unary): takes the address of VolatileLet `{d.name}`, which drops the qualifier")
@@ -1701,8 +1770,11 @@ fn verify_fields(id: Int, kind: IrKind, mut errs: List[Str]) {
 // the evidence vector, which is a kind of its own because the vector carries no tid.
 fn is_address_node(kind: IrKind, id: Int) -> Bool {
     if kind == IrKind.EvidenceAddress { return true }
-    kind == IrKind.Unary && ir_c_name(id) == "&"
+    ir_takes_address(id)
 }
+
+// Whether the node is a Unary `&`.
+pub fn ir_takes_address(id: Int) -> Bool ! State { ir_kind(id) == IrKind.Unary && ir_c_name(id) == "&" }
 
 // The node is held to its declaration: the tid is an enum, the variant is one of that
 // enum's, and the payload count is the variant's arity.

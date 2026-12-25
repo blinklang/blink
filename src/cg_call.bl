@@ -23,10 +23,11 @@ import parser.{
     node_methods, node_type_params,
     node_module, node_source_module, node_trait_name, node_params, node_fields, node_value, node_str_val,
     sublist_get, sublist_length, fn_def_owner,
+    get_annotation,
 }
 import ast.{NodeKind, node_kind_name, compiler_gates}
 import builtin_effects.{is_builtin_op_root}
-import module_table.{std_row_module_key, STD_NUM_KEY, STD_SB_KEY}
+import module_table.{std_row_module_key, STD_BYTES_KEY, STD_NUM_KEY, STD_SB_KEY}
 import builtin_methods.{BuiltinMethod, BuiltinMethodRow, BuiltinRecv, BuiltinLower, BuiltinHand, EnumOp, EnumShape, CastTo, builtin_enum_op, MathOp, WrapOp, FloatBitsOp, KeyedOp, ListOp, CarrierOp, PtrOp, ScopeOp, ChannelOp, SbWriteOp, StdTraitMethod, std_trait_method_name, std_trait_method_is_final, builtin_method_row, builtin_method_of, builtin_kind_head_method_index, builtin_recv_name, HeadOp}
 import typecheck.{
     TyKind, Receiver, HandleOpRow, HandleOpLower, handle_op_row, builtin_namespace_name, builtin_namespace_of, tc_enum_meets, tc_receiver_role, tk_name, CallReach, tc_call_kind, tc_head_role, tc_call_reach_name, tc_receiver_name, tc_call_reaches_op_wrapper, tc_decl_in_std, StdlibRoute, tc_decl_of, Decl, BuiltinCtor, BuiltinFn, tc_builtin_ctor_of, tc_builtin_fn_of, tc_prelude_carrier_of, iterator_route_module, tc_resolve, tc_tid_kind, tc_tid_decl_node, tc_static_call_owner, lookup_named_type, tc_compiler_known_tid,
@@ -45,6 +46,7 @@ import typecheck.{
     tc_tid_same_type, make_option_type, make_fn_type, range_repr_tid,
     TYPE_INT, TYPE_BOOL, TYPE_STR, TYPE_VOID, TYPE_NEVER,
     type_bit_width, TYPE_U8, TYPE_U16, TYPE_U32, TYPE_U64,
+    tc_decl_param_tid,
 }
 import layout.{
     LayoutRecord, Position, SlotForm, Slot, layout_of, carrier_member_layout, tid_of_node,
@@ -56,7 +58,7 @@ import layout.{
     async_scope_handles_spelling, list_slots_hold_no_pointer, SPAWN_SCOPE_BINDER,
 }
 import mono.{has_own_binders, instances, instance_for_call, instance_of_poly_method, tid_in_instance, mark_instance_named}
-import cg_reg.{cg_reg_fn_decls, cg_reg_builtin_op_decl, cg_reg_fns_named, cg_reg_impls_of_trait, cg_reg_impl_of, cg_reg_tid_for_decl}
+import cg_reg.{cg_reg_fn_decls, cg_reg_builtin_op_decl, cg_reg_fns_named, cg_reg_impls_of_trait, cg_reg_impl_of, cg_reg_tid_for_decl, cg_reg_module_of}
 import cname.{
     c_fn_decl_name, c_impl_method_name,
     c_display_dispatch_name, c_display_dispatch_instance_name, c_derive_method_name, c_derived_method_symbol,
@@ -72,15 +74,16 @@ import ir.{
     ir_const, ir_global_ref, ir_if, ir_let, ir_loop, ir_struct_new, ir_var_ref, ir_field_get,
     ir_field_set, ir_enum_new, ir_container_new, ir_container_spread, ir_sized_alloc, ir_heap_alloc, ir_select, ir_switch, ir_expr_stmt,
     ir_return, ir_verify_in_frame, ir_kind, ir_c_name, ir_c_spelling, ir_slot_form, ir_span, ir_tid, IrKind,
+    ir_mark_lends,
 }
 import cg_expr.{
     lower_expr, lower_expr_as_value, cg_expr_display_text, x_global_read, x_check_module_head, cg_expr_push_pending, cg_expr_pending_count, cg_expr_take_pending,
     x_unbox_payload, x_layout_checked, lower_value_as_text, cg_expr_option_some, cg_expr_option_none, cg_expr_option_wrap,
     x_is_c_comparable, cg_expr_builds_carrier, cg_expr_carrier_ctor, cg_expr_lower_carrier_ctor, cg_expr_sequence, cg_expr_lower_pair,
     x_lower_default, cg_expr_pending_leaves_from, cg_expr_field_value, cg_expr_field_stored, x_panic_at, x_panic_what, x_site_args, x_site_text, x_site_string,
-    x_operand_spec, x_promote_for_varargs, cg_expr_carrier_of_param,
+    x_operand_spec, x_promote_for_varargs, cg_expr_carrier_of_param, cg_expr_bind_temp,
 }
-import cg_stmt.{enum_tag_word, lower_block_into, cg_stmt_materialise_where_run}
+import cg_stmt.{enum_tag_word, lower_block_into, cg_stmt_materialise_where_run, cg_stmt_is_write_place, cg_stmt_place_ref, cg_stmt_unshare_place}
 import cg_eff.{
     cg_eff_ev_argument, cg_eff_ev_value, cg_eff_lower_builtin_perform, cg_eff_lower_time_perform, cg_eff_lower_user_perform,
     cg_eff_lower_builtin_default_perform, cg_eff_lower_builtin_op_perform,
@@ -91,6 +94,7 @@ import cg_eff.{
 }
 import cg_promote.{cg_promote_on_demand_claim, cg_promote_on_demand_settle, cg_promote_on_demand_queue}
 import cg_rehome.{cg_rehome_value}
+import cg_share.{cg_share_body}
 import cg_decl.{BodySite, cg_decl_body_site, cg_decl_c_name, cg_decl_direct_foreign_erased, cg_decl_note_use, cg_decl_has_display_dispatch, cg_decl_is_per_instance, cg_decl_takes_ev, display_method}
 import cg_derive.{cg_derive_range_debug_fn, cg_derive_debug_text, cg_derive_container_debug_text, cg_derive_hash_of, cg_derive_to_json_value, derive_serialize, derive_deserialize, method_to_json, method_from_json}
 import cg_trace.{cg_trace_body_traced, cg_trace_builtin_effect, cg_trace_is_mut_self_call, cg_trace_note_mut_self_call, cg_trace_state}
@@ -639,7 +643,7 @@ fn cc_members_eq_build(node: Int, r: Int, symbol: Str) -> Bool ! Diag.Report {
     if !cc_members_eq_stmts(e, stmts) { return false }
     stmts.push(ir_return(node, cc_eq_answer(e, "1")))
     let body = ir_block(node, stmts)
-    let problems = ir_verify_in_frame(body, [eq_lhs, eq_rhs])
+    let problems = ir_verify_in_frame(cg_share_body(body, [eq_lhs, eq_rhs]), [eq_lhs, eq_rhs])
     if problems.len() > 0 {
         diag_ice_at("EqualityFunctionMalformed", UNSOLVED_TYPEVAR_AT_CODEGEN,
             "the equality function {symbol} does not verify: {problems.get(0).unwrap()}", node,
@@ -2183,13 +2187,86 @@ fn cc_declared_call(node: Int, decl: Int, recv: Int) -> Int ! Diag.Report {
 fn cc_build_declared_call(node: Int, symbol: Str, recv: Int, decl: Int) -> Int ! Diag.Report {
     let lead = if recv == NO_RECEIVER { 0 } else { 1 }
     let erased = cg_decl_direct_foreign_erased(decl)
+    let lent = cc_decl_lends(decl)
+    let writes = if lent { cc_written_params(decl) } else { [] }
     let call = match cc_args_in_param_order(node, decl, lead) {
-        Some(operands) => cc_build_call_erasing(node, symbol, recv, CallForm.Declared, cg_decl_takes_ev(decl), operands, erased)
+        Some(operands) => cc_build_call_erasing(node, symbol, recv, CallForm.Declared, cg_decl_takes_ev(decl), operands, erased, writes)
         None => -1
     }
+    if lent && call >= 0 { ir_mark_lends(call) }
     // Noted once the arguments have lowered, so a call among them does not take its place.
     if call >= 0 && lead == 1 && tc_decl_has_mut_self(decl) { cg_trace_note_mut_self_call(node) }
     call
+}
+
+// Whether a call lends its Bytes arguments: a foreign function, and std.bytes over the
+// runtime's, read and write the caller's own buffer and keep no name for it. Every other
+// callee takes a value of its own.
+fn cc_decl_lends(decl: Int) -> Bool {
+    if node_kind(decl) != NodeKind.FnDef { return false }
+    get_annotation(decl, "ffi") != -1 || get_annotation(decl, "runtime") != -1 || cg_reg_module_of(decl) == STD_BYTES_KEY
+}
+
+// For each parameter of a function that is lent its arguments, whether it writes a Bytes the
+// caller owns. Empty when it writes none.
+fn cc_written_params(decl: Int) -> List[Bool] {
+    let params = node_params(decl)
+    let mut out: List[Bool] = []
+    let mut any = false
+    let mut i = 0
+    while params != -1 && i < sublist_length(params) {
+        let writes = node_is_mut(sublist_get(params, i)) == 1 && cc_param_is_bytes(decl, i)
+        if writes { any = true }
+        out.push(writes)
+        i = i + 1
+    }
+    if any { out } else { [] }
+}
+
+fn cc_param_is_bytes(decl: Int, i: Int) -> Bool {
+    let tid = tc_decl_param_tid(decl, i)
+    tid >= 0 && tc_tid_kind(tc_resolve(tid)) == TyKind.Bytes
+}
+
+// The operands a call writes in the caller's own place. The statement walk asks before it
+// lifts operands into temps.
+pub fn cg_call_written_places(node: Int) -> List[Int] ! State, Diag.Report {
+    let mut out: List[Int] = []
+    for operand in cg_call_written_operands(node) { if cg_stmt_is_write_place(operand) { out.push(operand) } }
+    out
+}
+
+// The same, with an operand that is no place, for a scan that runs before a local has a scope.
+pub fn cg_call_written_operands(node: Int) -> List[Int] ! State, Diag.Report {
+    let mut out: List[Int] = []
+    let mut lead = 0
+    let mut decl = -1
+    match cc_recorded_row(node) {
+        Some(row) => match row.lower {
+            BuiltinLower.StdFn(module, name) => {
+                if row.recv != BuiltinRecv.Kind(TyKind.Bytes) { return out }
+                decl = cc_stdlib_fn_named(node, std_row_module_key(module), name)
+                lead = 1
+            }
+            BuiltinLower.ByHand(_) | BuiltinLower.Runtime(_) | BuiltinLower.StdGeneric(_, _) | BuiltinLower.StdImpl(_, _) => { return out }
+        }
+        None => { if tc_call_decl_is_fn(node) { decl = tc_call_decl_node(node) } }
+    }
+    if decl < 0 || !cc_decl_lends(decl) { return out }
+    let writes = cc_written_params(decl)
+    if writes.len() == 0 { return out }
+    if lead == 1 && writes.get(0).unwrap() { out.push(node_obj(node)) }
+    match cc_args_in_param_order(node, decl, lead) {
+        Some(operands) => {
+            let mut i = 0
+            while i < operands.len() {
+                if writes.get(lead + i) ?? false { out.push(operands.get(i).unwrap()) }
+                i = i + 1
+            }
+        }
+        None => {}
+    }
+    out
 }
 
 fn cc_written_args(node: Int) -> List[Int] {
@@ -2922,7 +2999,7 @@ fn lower_builtin_op_call(node: Int, root: Str, method: Str) -> Int ! Diag.Report
     match cc_args_in_param_order(node, decl, 0) {
         None => -1
         Some(operands) => {
-            let lowered = cc_lower_call_operands(node, NO_RECEIVER, operands)
+            let lowered = cc_lower_call_operands(node, NO_RECEIVER, operands, [])
             for a in lowered {
                 if a < 0 { return -1 }
             }
@@ -7529,13 +7606,13 @@ fn cc_build_call(node: Int, symbol: Str, recv: Int, form: CallForm, takes_ev: Bo
 // `operands` are the argument nodes after the receiver, in the order the callee declares
 // its parameters, which is the order C passes them in.
 fn cc_build_call_of(node: Int, symbol: Str, recv: Int, form: CallForm, takes_ev: Bool, operands: List[Int]) -> Int ! Diag.Report {
-    cc_build_call_erasing(node, symbol, recv, form, takes_ev, operands, [])
+    cc_build_call_erasing(node, symbol, recv, form, takes_ev, operands, [], [])
 }
 
 // `erased` marks, per declared param, an argument that crosses to a foreign symbol as `void*`
 // (cg_decl_direct_foreign_erased). An `@ffi` call passes any `Ptr[T]` to `Ptr[Void]`, and C
 // takes only `void*` for every pointee type (07 *A `Ptr` at an `@ffi` Call*).
-fn cc_build_call_erasing(node: Int, symbol: Str, recv: Int, form: CallForm, takes_ev: Bool, operands: List[Int], erased: List[Bool]) -> Int ! Diag.Report {
+fn cc_build_call_erasing(node: Int, symbol: Str, recv: Int, form: CallForm, takes_ev: Bool, operands: List[Int], erased: List[Bool], writes: List[Bool]) -> Int ! Diag.Report {
     let tid = tid_of_node(node)
     if tid < 0 { return -1 }
     let rec = cc_local(tid, node)
@@ -7548,7 +7625,7 @@ fn cc_build_call_erasing(node: Int, symbol: Str, recv: Int, form: CallForm, take
         ev = cg_eff_ev_argument(node)
         if ev < 0 { return -1 }
     }
-    let mut args = cc_lower_call_operands(node, recv, operands)
+    let mut args = cc_lower_call_operands(node, recv, operands, writes)
     let mut i = 0
     while i < args.len() {
         if args.get(i).unwrap() < 0 { return -1 }
@@ -7594,28 +7671,46 @@ fn cc_receiver_held(receiver: Int, end: Int) -> Int ! Diag.Report {
 // may hold them in another order than the source; an operand the call did not write, such
 // as a default typecheck appended, comes after every written one. A refused operand stops
 // the lowering and leaves -1 in its slot.
-fn cc_lower_call_operands(node: Int, recv: Int, operands: List[Int]) -> List[Int] ! Diag.Report {
+//
+// `writes` marks each slot whose Bytes the callee writes. Such a place gets a buffer of its
+// own once every operand has its value, so each value read before the write keeps the old
+// bytes, and the call then reads the place itself.
+fn cc_lower_call_operands(node: Int, recv: Int, operands: List[Int], writes: List[Bool]) -> List[Int] ! Diag.Report {
     let lead = if recv == NO_RECEIVER { 0 } else { 1 }
     let order = cc_written_order(node, operands)
     let mut slots: List[Int] = []
     while slots.len() < lead + operands.len() { slots.push(-1) }
     let mut values: List[Int] = []
     let mut ends: List[Int] = []
+    let mut places: List[WrittenSlot] = []
     if recv != NO_RECEIVER {
-        let receiver = lower_expr(recv)
-        if receiver < 0 { return slots }
+        let receiver = if writes.get(0) ?? false { cc_written_operand(recv, 0, places) } else { lower_expr(recv) }
+        if receiver < 0 && places.len() == 0 { return slots }
         values.push(receiver)
         ends.push(cg_expr_pending_count())
     }
     let mut i = 0
     while i < order.len() {
-        let op = operands.get(order.get(i).unwrap()).unwrap()
+        let at = order.get(i).unwrap()
+        let op = operands.get(at).unwrap()
+        if writes.get(lead + at) ?? false {
+            let noted = places.len()
+            let value = cc_written_operand(op, lead + at, places)
+            if value < 0 && places.len() == noted { return slots }
+            values.push(value)
+            ends.push(cg_expr_pending_count())
+            i = i + 1
+            continue
+        }
         let fill = cc_default_fill_of(node, op)
         let a = if fill < 0 { lower_expr_as_value(op) } else if tc_call_is_call_site(op) { x_site_text(node) } else { x_lower_default(fill, op, cc_default_fill_instance(node, fill)) }
         if a < 0 { return slots }
         values.push(a)
         ends.push(cg_expr_pending_count())
         i = i + 1
+    }
+    for w in places {
+        cg_expr_push_pending(node, if w.temp >= 0 { cc_unshare_temp(node, w.temp) } else { cg_stmt_unshare_place(node, w.place) })
     }
     let reordered = cc_is_reordered(order)
     let held = cg_expr_sequence(values, ends, reordered)
@@ -7625,7 +7720,39 @@ fn cc_lower_call_operands(node: Int, recv: Int, operands: List[Int]) -> List[Int
         slots.set(lead + order.get(k).unwrap(), held.get(lead + k).unwrap())
         k = k + 1
     }
+    for w in places {
+        slots.set(w.slot, if w.temp >= 0 { cc_reread_temp(node, w.temp) } else { cg_stmt_place_ref(w.place) })
+    }
     slots
+}
+
+// A slot the callee writes: the place it writes, or the temp that holds a value with none.
+type WrittenSlot {
+    slot: Int
+    place: Int
+    temp: Int
+}
+
+// Notes a written operand and answers -1, because the call reads it last.
+fn cc_written_operand(op: Int, slot: Int, mut places: List[WrittenSlot]) -> Int ! Diag.Report {
+    if cg_stmt_is_write_place(op) {
+        places.push(WrittenSlot { slot: slot, place: op, temp: -1 })
+        return -1
+    }
+    let value = lower_expr_as_value(op)
+    if value < 0 { return -1 }
+    let temp = cg_expr_bind_temp(value)
+    places.push(WrittenSlot { slot: slot, place: op, temp: temp })
+    -1
+}
+
+fn cc_unshare_temp(node: Int, temp: Int) -> Int {
+    let own = ir_call_runtime(ir_tid(temp), node, ir_c_spelling(temp), c_runtime_helper("bytes_unshare"), ir_slot_form(temp), [cc_reread_temp(node, temp)])
+    ir_assign(node, cc_reread_temp(node, temp), own)
+}
+
+fn cc_reread_temp(node: Int, temp: Int) -> Int {
+    ir_var_ref(ir_tid(temp), node, ir_c_spelling(temp), ir_c_name(temp), ir_slot_form(temp))
 }
 
 // A default belongs to the callee, so it reads the callee's instance types, or its own

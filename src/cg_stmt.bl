@@ -75,7 +75,7 @@ import cg_call.{
     ForInIteration, ForInStrategy, cc_builtin_fn_fits, cc_recorded_builtin_fn,
     cc_values_equal, cc_is_ptr_write_stmt, cc_is_skip_call, cc_is_trace_log_call, cc_lower_ptr_write_stmt, cg_call_element_from_runtime,
     cg_call_channel_take, cg_call_cursor_walk, cg_call_str_step, for_in_iteration_of, lower_spread_copy,
-    cg_call_lower_unstated, cg_call_state_events, cg_call_order_sign_helper,
+    cg_call_lower_unstated, cg_call_written_places, cg_call_state_events, cg_call_order_sign_helper,
 }
 import unparse.{unparse_covers, unparse_expr}
 import formatter.{format_pattern}
@@ -1652,6 +1652,33 @@ fn is_assignable_place(node: Int) -> Bool ! Diag.Report {
     kind == NodeKind.FieldAccess
 }
 
+// Whether a method that writes its Bytes receiver can write it where it lies: a local, a
+// global, or a field of one. Any other receiver is a value with no name.
+pub fn cg_stmt_is_write_place(node: Int) -> Bool ! State, Diag.Report {
+    let mut at = node
+    while node_kind(at) == NodeKind.FieldAccess {
+        if tc_global_decl_node(at) >= 0 { return true }
+        at = node_obj(at)
+    }
+    node_kind(at) == NodeKind.Ident && is_assignable_place(at)
+}
+
+pub fn cg_stmt_place_ref(place: Int) -> Int ! State, Diag.Report { lower_target(place) }
+
+// Gives the place a buffer that no other name reads, ahead of a write to it.
+pub fn cg_stmt_unshare_place(node: Int, place: Int) -> Int ! State, Diag.Report {
+    let held = lower_target(place)
+    if held < 0 { return -1 }
+    if !place_crosses_box(place) { return ir_assign(node, lower_target(place), bytes_call(node, "bytes_unshare", held)) }
+    // Copies of the owner share the box, so the bit of the buffer in it does not count them.
+    let own = bytes_call(node, "bytes_unshare", bytes_call(node, "bytes_share", held))
+    assign_through_boxes(node, place, own, place_outlives_arena(place))
+}
+
+fn bytes_call(node: Int, helper: Str, value: Int) -> Int {
+    ir_call_runtime(ir_tid(value), node, ir_c_spelling(value), c_runtime_helper(helper), ir_slot_form(value), [value])
+}
+
 // The left side of an assignment must be an lvalue. A bare local is one this module bound
 // itself, so it is read straight from the binder scope. A module-level `let mut` global is
 // not bound anywhere this module tracks binders, so its declaration is asked of typecheck's
@@ -2065,7 +2092,23 @@ fn mv_call(e: Int, head: Int) -> Bool ! Diag.Report {
     // walks it inside the failing branch.
     let msg_at = assert_msg_index(e)
     if msg_at >= 0 { return mv_after(mv_call_head(head) && mv_list_before(node_args(e), msg_at), e) }
+    let written = cg_call_written_places(e)
+    if written.len() > 0 { return mv_after(mv_writer_call(e, head, written), e) }
     mv_after(mv_call_head(head) && mv_list(node_args(e)), e)
+}
+
+// A place the call writes stays a place: a temp would take the write in its stead.
+fn mv_writer_call(e: Int, head: Int, written: List[Int]) -> Bool ! Diag.Report {
+    if !written.contains(head) && !mv_call_head(head) { return false }
+    let args = node_args(e)
+    let mut i = 0
+    while args != -1 && i < sublist_length(args) {
+        let arg = sublist_get(args, i)
+        let value = if node_kind(arg) == NodeKind.NamedArg { node_value(arg) } else { arg }
+        if !written.contains(value) && !mv_expr(arg) { return false }
+        i = i + 1
+    }
+    true
 }
 
 // A call of type Never that every passed work item can move above. One that sits after

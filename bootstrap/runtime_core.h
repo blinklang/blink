@@ -2377,13 +2377,56 @@ typedef struct {
     /* The arena that holds the storage, or NULL for the GC heap. The storage
        grows there, whichever arena is active at the time (§5.2.1). */
     blink_arena_t* owner;
+    /* Set once a second name may read this header, and never cleared. A writer that
+       finds it set writes a fresh copy, so no other name sees the write (§3.2.3). */
+    int32_t shared;
 } blink_bytes;
+
+/* A bind, pass, return or store of a Bytes that keeps its source readable. It marks the
+   header and hands back the same pointer; no byte is copied. Two tasks can mark one
+   header at once, so the bit is atomic. */
+static inline blink_bytes* blink_bytes_share(blink_bytes* p) {
+    if (p && !__atomic_load_n(&p->shared, __ATOMIC_RELAXED)) __atomic_store_n(&p->shared, 1, __ATOMIC_RELAXED);
+    return p;
+}
+
+/* Whether this thread can allocate in the arena that holds `b`: it is open here, or `b` is
+   on the GC heap. A task does not allocate in an arena of the thread that spawned it. */
+static inline int blink_bytes_grows_here(const blink_bytes* b) {
+    blink_arena_t* a = __blink_current_arena;
+    if (b->owner == NULL) return 1;
+    while (a != NULL && a != b->owner) a = a->parent;
+    return a != NULL;
+}
+
+BLINK_RT_FN blink_bytes* blink_bytes_copy(const blink_bytes* b);
+/* The header a writer may write through: `b` itself when no second name reads it and its
+   storage can grow on this thread, else a copy. The copy lives where `b` lives, so it lasts
+   as long as the name that takes it, or on the GC heap when `b` cannot grow here. */
+static inline blink_bytes* blink_bytes_unshare(blink_bytes* b) {
+    if (b == NULL) return b;
+    return __atomic_load_n(&b->shared, __ATOMIC_RELAXED) || !blink_bytes_grows_here(b) ? blink_bytes_copy(b) : b;
+}
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN blink_bytes* blink_bytes_copy(const blink_bytes* b) {
+    blink_arena_t* owner = blink_bytes_grows_here(b) ? b->owner : NULL;
+    blink_bytes* out = (blink_bytes*)blink_alloc_in(owner, (int64_t)sizeof(blink_bytes));
+    out->owner = owner;
+    out->shared = 0;
+    out->len = b->len;
+    out->cap = b->len > 16 ? b->len : 16;
+    out->data = (uint8_t*)blink_alloc_atomic_in(out->owner, out->cap);
+    if (b->len > 0) memcpy(out->data, b->data, (size_t)b->len);
+    return out;
+}
+#endif
 
 BLINK_RT_FN blink_bytes* blink_bytes_new(void);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN blink_bytes* blink_bytes_new(void) {
     blink_bytes* b = (blink_bytes*)blink_alloc(sizeof(blink_bytes));
     b->owner = __blink_current_arena;
+    b->shared = 0;
     b->cap = 16;
     b->len = 0;
     b->data = (uint8_t*)blink_alloc_atomic_in(b->owner, (int64_t)b->cap);
@@ -2931,6 +2974,7 @@ BLINK_RT_FN blink_bytes* blink_bytes_zeroed(int64_t n) {
     if (n < 0) n = 0;
     blink_bytes* b = (blink_bytes*)blink_alloc(sizeof(blink_bytes));
     b->owner = __blink_current_arena;
+    b->shared = 0;
     b->cap = n > 16 ? n : 16;
     b->len = n;
     b->data = (uint8_t*)blink_alloc_atomic_in(b->owner, (int64_t)b->cap);
@@ -4738,6 +4782,8 @@ BLINK_RT_FN blink_bytes* blink_bytes_copy_shell(blink_promote_ctx* ctx, const bl
     if (!b) return NULL;
     blink_bytes* out = (blink_bytes*)blink_promote_ctx_alloc(ctx, sizeof(blink_bytes));
     out->owner = ctx->target;
+    /* The names that shared the source share the promoted header. */
+    out->shared = b->shared;
     out->len = b->len;
     out->cap = b->cap;
     out->data = (uint8_t*)blink_promote_ctx_alloc_atomic(ctx, (int64_t)(b->cap > 0 ? b->cap : 1));
@@ -4795,28 +4841,14 @@ typedef struct blink_TemplateValue {
 #define blink_TemplateValue_Null_TAG BLINK_TPL_NULL
 #endif
 
-/* A Bytes is a shared cell, so a template holds its own copy: a later write through the
- * source name, or through the Bytes a handler read, cannot change what the template holds. */
-BLINK_RT_FN blink_bytes* blink_bytes_dup(const blink_bytes* b);
-BLINK_RT_FN blink_template* blink_template_push_bytes(blink_template* t, const blink_bytes* v);
+/* A template holds its Bytes as a second name: a later write through the source name, or
+ * through the Bytes a handler read, copies first and cannot change what the template holds. */
+BLINK_RT_FN blink_template* blink_template_push_bytes(blink_template* t, blink_bytes* v);
 BLINK_RT_FN blink_template* blink_template_push_null(blink_template* t);
 BLINK_RT_FN blink_list* blink_template_values(const blink_template* t);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN blink_bytes* blink_bytes_dup(const blink_bytes* b) {
-    blink_bytes* out = blink_bytes_new();
-    if (b && b->len > 0) {
-        int64_t cap = b->len > out->cap ? b->len : out->cap;
-        if (cap > out->cap) {
-            out->data = (uint8_t*)blink_realloc_in(out->owner, out->data, (size_t)out->cap, (size_t)cap);
-            out->cap = cap;
-        }
-        memcpy(out->data, b->data, (size_t)b->len);
-        out->len = b->len;
-    }
-    return out;
-}
-BLINK_RT_FN blink_template* blink_template_push_bytes(blink_template* t, const blink_bytes* v) {
-    blink_template_push_value(t, (void*)blink_bytes_dup(v), BLINK_TPL_BYTES);
+BLINK_RT_FN blink_template* blink_template_push_bytes(blink_template* t, blink_bytes* v) {
+    blink_template_push_value(t, (void*)blink_bytes_share(v), BLINK_TPL_BYTES);
     return t;
 }
 BLINK_RT_FN blink_template* blink_template_push_null(blink_template* t) {
@@ -4834,7 +4866,7 @@ BLINK_RT_FN blink_list* blink_template_values(const blink_template* t) {
         case BLINK_TPL_FLOAT: memcpy(&v->data.Float._0, &word, sizeof(double)); break;
         case BLINK_TPL_BOOL: v->data.Bool._0 = (int)(intptr_t)word; break;
         case BLINK_TPL_STR: v->data.Str._0 = (const char*)word; break;
-        case BLINK_TPL_BYTES: v->data.Bytes._0 = blink_bytes_dup((const blink_bytes*)word); break;
+        case BLINK_TPL_BYTES: v->data.Bytes._0 = blink_bytes_share((blink_bytes*)word); break;
         default: break;
         }
         blink_list_push(out, v);

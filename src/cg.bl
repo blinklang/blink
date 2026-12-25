@@ -9,7 +9,8 @@
 // empty string. Every caller must therefore read diag_ice_count before it uses the
 // result, or an unbuilt stage looks like a program that legitimately emits nothing.
 
-import module_table.{module_is_entry}
+import module_table.{module_is_entry, STD_BYTES_KEY}
+import builtin_methods.{StdTraitMethod, std_trait_method_named}
 import diagnostics.{
     Diag, diag_ice, diag_ice_at, diag_ice_count, UNSOLVED_TYPEVAR_AT_CODEGEN,
     UNVERIFIED_IR_AT_PRINT, TYPEDEF_QUEUED_NOT_WRITTEN, TWO_DECLARATIONS_ONE_C_SYMBOL,
@@ -54,7 +55,7 @@ import cg_derive.{
 import ir.{ir_begin_body, ir_block, ir_node_count, ir_note_source, ir_pos_begin, ir_pos_take, ir_reset, ir_sources_pause, ir_sources_resume, ir_span, ir_verify_in_frame}
 import mono.{instances, named_instance_rows, program_calls_trace_log, program_spawns, set_named_instance_rows}
 import archive_keep.{BodyScan, is_kept, note_body, note_held_body}
-import typecheck.{TYPE_INT, TYPE_VOID, TyKind, tc_enter_body_module, tc_program_has_panic_hook, tc_leave_body_module, tc_resolve, tc_tid_kind}
+import typecheck.{TYPE_INT, TYPE_VOID, TyKind, tc_enter_body_module, tc_impl_trait_id, tc_program_has_panic_hook, tc_leave_body_module, tc_resolve, tc_tid_kind}
 import cg_stmt.{
     PANIC_HOOK_ADAPTER, PanicHookAdapter, cg_stmt_panic_hook_adapter, cg_stmt_reset, cg_stmt_set_debug_mode, lower_block, lower_block_returning, lower_fn,
     lower_global_init,
@@ -65,9 +66,10 @@ import cg_promote.{
 }
 import cg_trace.{cg_trace_arm, cg_trace_arm_default, cg_trace_body_leave, cg_trace_exit_void, cg_trace_set}
 import cg_expr.{cg_expr_frame_clear, cg_expr_reset, cg_expr_set_return_type, cg_expr_set_test_body}
+import cg_share.{cg_share_body}
 import cg_eff.{
     cg_eff_forwarding_body, cg_eff_pending_thunks, cg_eff_print_spawn_support, cg_eff_print_thunk, cg_eff_register_async_scope_guard_support,
-    cg_eff_register_ffi_scope_guard_support, cg_eff_reset, cg_eff_thunk_body_node, cg_eff_thunk_frame, cg_eff_thunk_close, cg_eff_thunk_trace_enter,
+    cg_eff_register_ffi_scope_guard_support, cg_eff_reset, cg_eff_thunk_body_node, cg_eff_thunk_frame, cg_eff_thunk_close, cg_eff_thunk_trace_enter, cg_eff_thunk_kept_names,
     cg_eff_thunk_has_body, cg_eff_thunk_open, cg_eff_thunk_ret_tid, cg_eff_thunks_drained, cg_eff_lowered_thunks,
     cg_eff_thunk_set_body, cg_eff_thunk_body, cg_eff_thunk_param_cells,
 }
@@ -433,7 +435,7 @@ fn lower_global_inits(globals: List[Int]) -> Map[Int, Int] ! Diag.Report {
         let init = node_value(g)
         if init < 0 { continue }
         let saved_module = tc_enter_body_module(g)
-        out.insert(g, verify_lowered_unit(lower_global_init(g), g, []))
+        out.insert(g, verify_lowered_unit(cg_share_body(lower_global_init(g), []), g, []))
         lower_queued_thunks()
         tc_leave_body_module(saved_module)
     }
@@ -782,12 +784,30 @@ fn lower_body_in_module(decl: Int) -> Int ! Diag.Report {
     let body = lower_fn(decl)
     let adapter = lower_panic_hook_adapter(decl)
     lower_queued_thunks()
+    // Ahead of the thunks, because it can ask for a walker they print after.
+    let _ = cg_share_body(body, if caller_keeps_args(decl) { cg_decl_param_c_names(decl) } else { [] })
     print_queued_thunks()
     if adapter.body >= 0 {
         print_fn(true, layout_of(TYPE_VOID, Position.Return).c_spelling, PANIC_HOOK_ADAPTER, adapter.params, false, adapter.body)
         print_panic_hook_ev_fns(PANIC_HOOK_ADAPTER)
     }
     verify_lowered_unit(body, decl, cg_decl_param_c_names(decl))
+}
+
+// Whether a caller of `decl` can still hold the arguments it passed and has not marked them.
+// A std.bytes function is lent its arguments (cc_build_declared_call). The key table of a Map
+// or a Set gives a written `hash` or `eq` the key that the container holds.
+fn caller_keeps_args(decl: Int) -> Bool ! State {
+    if cg_reg_module_of(decl) == STD_BYTES_KEY { return true }
+    let im = cg_reg_impl_of(decl)
+    if im < 0 { return false }
+    match std_trait_method_named(tc_impl_trait_id(im), node_name(decl)) {
+        Some(id) => match id {
+            StdTraitMethod.Hash | StdTraitMethod.Eq => true
+            StdTraitMethod.Clone | StdTraitMethod.Debug | StdTraitMethod.Ne | StdTraitMethod.Cmp | StdTraitMethod.Display => false
+        }
+        None => false
+    }
 }
 
 // The adapter of the hook main holds, lowered with main's body so the typedefs it spells
@@ -797,7 +817,7 @@ fn lower_panic_hook_adapter(decl: Int) -> PanicHookAdapter ! Diag.Report {
         return PanicHookAdapter { params: [], frame: [], body: -1 }
     }
     let a = cg_stmt_panic_hook_adapter(decl)
-    if a.body >= 0 { let _ = verify_lowered_unit(a.body, decl, a.frame) }
+    if a.body >= 0 { let _ = verify_lowered_unit(cg_share_body(a.body, a.frame), decl, a.frame) }
     a
 }
 
@@ -857,8 +877,9 @@ fn print_queued_thunks() ! Diag.Report {
 // like any other. This is the test lower_fn makes for the same reason, on the same fact.
 fn lower_thunk_body(n: Int) -> Int ! Diag.Report {
     let frame = cg_eff_thunk_frame(n)
+    let kept = cg_eff_thunk_kept_names(n)
     match cg_eff_forwarding_body(n) {
-        Some(fwd) => return if fwd < 0 { -1 } else { verify_lowered_unit(fwd, ir_span(fwd), frame) }
+        Some(fwd) => return if fwd < 0 { -1 } else { verify_lowered_unit(cg_share_body(fwd, kept), ir_span(fwd), frame) }
         None => {}
     }
     let body_node = cg_eff_thunk_body_node(n)
@@ -885,11 +906,11 @@ fn lower_thunk_body(n: Int) -> Int ! Diag.Report {
     cg_expr_set_return_type(-1)
     // A shared `mut` parameter's cell is filled before anything reads the name.
     let cells = cg_eff_thunk_param_cells(n)
-    if body < 0 || (enter.len() == 0 && cells.len() == 0) { return verify_lowered_unit(body, body_node, frame) }
+    if body < 0 || (enter.len() == 0 && cells.len() == 0) { return verify_lowered_unit(cg_share_body(body, kept), body_node, frame) }
     // append makes a new list, so the thunk's stored cells stay as they were.
     let mut stmts = cells.append(enter)
     stmts.push(body)
-    verify_lowered_unit(ir_block(body_node, stmts.append(leave)), body_node, frame)
+    verify_lowered_unit(cg_share_body(ir_block(body_node, stmts.append(leave)), kept), body_node, frame)
 }
 
 // The definition half. Test blocks are not here: they are written beside the entry shim,

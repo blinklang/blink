@@ -1492,64 +1492,98 @@ pub fn hold_kind_of(r: Int) -> HoldKind ! State {
 // Whether a value of this type holds a box made where the value was built. A store that
 // outlives that place moves those boxes (cg_rehome), and the escape pass reads a
 // construction whose type holds none as no allocation.
-pub fn tid_holds_box(tid: Int) -> Bool ! State { holds(tid, []) }
+pub fn tid_holds_box(tid: Int) -> Bool ! State { holds(tid, Set()) }
 
-// `open` lists the types being answered. A type that holds itself holds a box, since only
-// a box makes that possible, so meeting one again answers yes.
-fn holds(tid: Int, open: List[Int]) -> Bool ! State {
-    let r = box_holder_tid(tid)
-    if r < 0 { return false }
-    let mut inner: List[Int] = []
-    for o in open {
-        if o == r { return true }
-        inner.push(o)
-    }
-    inner.push(r)
+// One member a value keeps in its own C shape, and whether that shape has only the pointer
+// to it.
+type HeldMember {
+    tid: Int
+    boxed: Bool
+}
+
+fn field_held(owner: Int, ftid: Int) -> HeldMember ! State {
+    HeldMember { tid: ftid, boxed: field_layout_of(owner, ftid).slot_form == SlotForm.PointerBoxed }
+}
+
+fn arm_held(r: Int, slot: Slot, mut out: List[HeldMember]) ! State {
+    let inner = child_tid(r, slot)
+    if inner < 0 { return }
+    out.push(HeldMember { tid: inner, boxed: carrier_member_layout(r, slot).slot_form == SlotForm.PointerBoxed })
+}
+
+fn members_held(r: Int) -> List[HeldMember] ! State {
+    let mut out: List[HeldMember] = []
     match hold_kind_of(r) {
-        HoldKind.Opaque => false
+        HoldKind.Opaque => {}
         HoldKind.Record => {
-            for slot in tc_struct_field_slots(r) {
-                if member_holds(r, tc_member_tid_at_instance(tc_sfield_tid(slot), r), inner) { return true }
-            }
-            false
+            for slot in tc_struct_field_slots(r) { out.push(field_held(r, tc_member_tid_at_instance(tc_sfield_tid(slot), r))) }
         }
         HoldKind.Tagged => {
             let decl = tc_tid_decl_node(r)
-            if decl < 0 { return false }
+            if decl < 0 { return out }
             let declared = tc_decl_tid(decl)
-            if declared < 0 || tc_tid_decl_node(declared) != decl { return false }
+            if declared < 0 || tc_tid_decl_node(declared) != decl { return out }
             for v in tc_enum_variant_slots(declared) {
-                for f in tc_evar_field_slots(v) {
-                    if member_holds(r, tc_member_tid_at_instance(tc_evfield_tid(f), r), inner) { return true }
-                }
+                for f in tc_evar_field_slots(v) { out.push(field_held(r, tc_member_tid_at_instance(tc_evfield_tid(f), r))) }
             }
-            false
         }
         HoldKind.Carrier => {
-            if arm_holds(r, Slot.Inner1, inner) { return true }
-            tc_tid_kind(r) == TyKind.Result && arm_holds(r, Slot.Inner2, inner)
+            arm_held(r, Slot.Inner1, out)
+            if tc_tid_kind(r) == TyKind.Result { arm_held(r, Slot.Inner2, out) }
         }
         HoldKind.Tuple => {
             let mut i = 0
             while i < tc_tid_child_count(r) {
-                if holds(child_tid(r, Slot.Elem(i)), inner) { return true }
+                out.push(HeldMember { tid: child_tid(r, Slot.Elem(i)), boxed: false })
                 i = i + 1
             }
-            false
         }
     }
+    out
 }
 
-fn member_holds(owner: Int, ftid: Int, open: List[Int]) -> Bool ! State {
-    if field_layout_of(owner, ftid).slot_form == SlotForm.PointerBoxed { return true }
-    holds(ftid, open)
+// `seen` lists the types already asked: each is answered by the walk that met it first.
+fn holds(tid: Int, mut seen: Set[Int]) -> Bool ! State {
+    let r = box_holder_tid(tid)
+    if r < 0 || seen.contains(r) { return false }
+    seen.insert(r)
+    for m in members_held(r) { if m.boxed || holds(m.tid, seen) { return true } }
+    false
 }
 
-fn arm_holds(r: Int, slot: Slot, open: List[Int]) -> Bool ! State {
-    let inner = child_tid(r, slot)
-    if inner < 0 { return false }
-    if carrier_member_layout(r, slot).slot_form == SlotForm.PointerBoxed { return true }
-    holds(inner, open)
+// Whether a C copy of a value of this type copies the pointer to a Bytes buffer, in the
+// value or in a box that both copies then share.
+pub fn tid_holds_bytes(tid: Int) -> Bool ! State { reaches_bytes(tid, Set()) }
+
+fn reaches_bytes(tid: Int, mut seen: Set[Int]) -> Bool ! State {
+    let r = box_holder_tid(tid)
+    if r < 0 { return false }
+    if tc_tid_kind(r) == TyKind.Bytes { return true }
+    if seen.contains(r) { return false }
+    seen.insert(r)
+    for m in members_held(r) {
+        if (!m.boxed || !tid_holds_itself(m.tid)) && reaches_bytes(m.tid, seen) { return true }
+    }
+    false
+}
+
+// Whether a value of this type can have another of the same type below it. A walk through
+// the boxes of such a type has no bound known here, so a copy of its owner walks none.
+pub fn tid_holds_itself(tid: Int) -> Bool ! State {
+    let r = box_holder_tid(tid)
+    r >= 0 && reaches_tid(r, r, Set())
+}
+
+fn reaches_tid(from: Int, target: Int, mut seen: Set[Int]) -> Bool ! State {
+    for m in members_held(from) {
+        let r = box_holder_tid(m.tid)
+        if r == target { return true }
+        if r >= 0 && !seen.contains(r) {
+            seen.insert(r)
+            if reaches_tid(r, target, seen) { return true }
+        }
+    }
+    false
 }
 
 // Whether a value of this tid keeps its discriminant in a member of its own C shape,
