@@ -1778,22 +1778,51 @@ fn installed_monolith_matches(arc_dir: Str, mono: Str, mono_sha: Str) -> Bool ! 
     false
 }
 
-// The stdlib archive a link for target takes. A host link takes the one in arc_dir. A
-// cross link takes one zig built for target from the archive's monolith.c: the archive in
-// arc_dir holds host-arch objects, built against the host's libc, whose symbols zig's libc
-// for the same arch can lack. It is cached under build/ beside the cross-built gc, since
-// share/blink may be read-only. headers is what installed_header_shas gave this build. ""
-// after an error is printed.
-fn ensure_target_archive(arc_dir: Str, target: Str, headers: Map[Str, Str]) -> Str ! Diag.Report, IO, FS.Write, FS.Read, FS.Delete, Process.Spawn, Env.Exit, Env.Read, Net.Connect, Net.Listen, Rand {
-    if target == "" {
-        return "{arc_dir}/libblink_std.a"
+// What check_install read of the archive in use, for the link that follows: the hashes of its
+// headers, and that of monolith.c for a cross link, which its check and its cache key share.
+type InstallCheck {
+    headers: Map[Str, Str]
+    mono_sha: Str
+}
+
+// Whether the stdlib archive can serve a build for target; None after an error is printed. A
+// build asks before it compiles any C for the target: the collector alone takes seconds, and a
+// bad install makes that work useless. known is what installed_header_shas takes. A build with
+// no link reads only the archive's header, so it needs no monolith.c.
+fn check_install(target: Str, link: Bool, known: Map[Str, Str]) -> Option[InstallCheck] ! Diag.Report, IO, FS.Read, Env.Read, Net.Connect, Net.Listen {
+    let arc_dir = resolve_archive_dir()
+    let headers = installed_header_shas(arc_dir, known)
+    if verify_installed_archive(arc_dir, headers) != 0 {
+        return None
+    }
+    if target == "" || !link {
+        return Some(InstallCheck { headers: headers, mono_sha: "" })
     }
     let mono = path_join(arc_dir, "monolith.c")
     if !build_fs.path_exists(mono) {
         io.eprintln("error: cannot cross-build for {target}: {mono} is missing, so the stdlib cannot be compiled for that target")
         io.eprintln("  reinstall blink: this install is older than cross builds and does not ship monolith.c")
-        return ""
+        return None
     }
+    let mono_sha = sha256_of_file_first(mono)
+    if !installed_monolith_matches(arc_dir, mono, mono_sha) {
+        return None
+    }
+    Some(InstallCheck { headers: headers, mono_sha: mono_sha })
+}
+
+// The stdlib archive a link for target takes. A host link takes the one in arc_dir. A
+// cross link takes one zig built for target from the archive's monolith.c: the archive in
+// arc_dir holds host-arch objects, built against the host's libc, whose symbols zig's libc
+// for the same arch can lack. It is cached under build/ beside the cross-built gc, since
+// share/blink may be read-only. install is what check_install gave this build. "" after an
+// error is printed.
+fn ensure_target_archive(arc_dir: Str, target: Str, install: InstallCheck) -> Str ! Diag.Report, IO, FS.Write, FS.Read, FS.Delete, Process.Spawn, Env.Exit, Env.Read, Net.Connect, Net.Listen, Rand {
+    if target == "" {
+        return "{arc_dir}/libblink_std.a"
+    }
+    let mono = path_join(arc_dir, "monolith.c")
+    let mono_sha = install.mono_sha
     let cc_id = process_cc_id(target)
     if cc_id == "" {
         io.eprintln("error: cannot cross-build for {target}: `zig cc -target {target}` does not run (is zig on PATH?)")
@@ -1802,11 +1831,6 @@ fn ensure_target_archive(arc_dir: Str, target: Str, headers: Map[Str, Str]) -> S
     let gc_includes = match cross_gc_includes(target) {
         Some(i) => i
         None => return ""
-    }
-    // The check and the cache key below name one read of the file.
-    let mono_sha = sha256_of_file_first(mono)
-    if !installed_monolith_matches(arc_dir, mono, mono_sha) {
-        return ""
     }
     let flags = "-c -w -ffunction-sections -fdata-sections {gc_includes.join(" ")} -I{arc_dir}"
     let mut id = StringBuilder.new()
@@ -1857,7 +1881,7 @@ fn ensure_target_archive(arc_dir: Str, target: Str, headers: Map[Str, Str]) -> S
         io.eprintln("error: zig cc failed building the stdlib archive for {target} (rc={rc})")
         return ""
     }
-    if !installed_headers_unchanged(headers) {
+    if !installed_headers_unchanged(install.headers) {
         let _ = build_fs.remove_tree(stage)
         return ""
     }
@@ -1948,7 +1972,7 @@ fn tls_engine_missing_note(link_output: Str, arc_dir: Str, target: Str) -> Str {
     engine_missing_note(link_output, want)
 }
 
-fn do_link_target(out: Str, c_path: Str, c_source: Str, link_flags: Str, obj_files: List[Str], include_flags: Str, debug_mode: Int, release_mode: Int, target: Str, compiler_archive: Str, test_build: Bool, ffi_note: Str, link: Bool) -> Int ! Diag.Report, IO, FS.Read, FS.Write, FS.Delete, Process.Spawn, Env.Exit, Env.Read, Time.Read, Rand, Net.Connect, Net.Listen {
+fn do_link_target(out: Str, c_path: Str, c_source: Str, link_flags: Str, obj_files: List[Str], include_flags: Str, debug_mode: Int, release_mode: Int, target: Str, compiler_archive: Str, test_build: Bool, ffi_note: Str, link: Bool, install: InstallCheck) -> Int ! Diag.Report, IO, FS.Read, FS.Write, FS.Delete, Process.Spawn, Env.Exit, Env.Read, Time.Read, Rand, Net.Connect, Net.Listen {
     let mut objs = ""
     if obj_files.len() > 0 {
         objs = " {obj_files.join(" ")}"
@@ -1960,13 +1984,8 @@ fn do_link_target(out: Str, c_path: Str, c_source: Str, link_flags: Str, obj_fil
         includes = " {include_flags}{vendored_map_flags(debug_mode, vendored_dirs_in(include_flags), target)}"
     }
     let arc_dir = resolve_archive_dir()
-    let headers = installed_header_shas(arc_dir, Map())
-    let vrc = verify_installed_archive(arc_dir, headers)
-    if vrc != 0 {
-        return vrc
-    }
     // A build with no link reads only the archive's header, so it does not build the archive.
-    let std_archive = if link { ensure_target_archive(arc_dir, target, headers) } else { "" }
+    let std_archive = if link { ensure_target_archive(arc_dir, target, install) } else { "" }
     if link && std_archive == "" {
         return 1
     }
@@ -2821,11 +2840,15 @@ fn do_build(source_path: Str, output_path: Str, c_path: Str, debug_mode: Int, re
             return prc
         }
         report_pointer_canary(compiled.has_ffi_fn && !test_build, [target], debug_mode, release_mode, output_path, status_mode)
+        let install = match check_install(target, link, Map()) {
+            Some(c) => c
+            None => return 1
+        }
         let obj_files = match resolve_vendored_objects(debug_mode, release_mode, target, test_build, winners) {
             Some(o) => o
             None => return 1
         }
-        let lrc = do_link_target(output_path, c_path, c_source, link_flags, obj_files, inc_flags, debug_mode, release_mode, target, compiler_archive, test_build, compiled.ffi_note, link)
+        let lrc = do_link_target(output_path, c_path, c_source, link_flags, obj_files, inc_flags, debug_mode, release_mode, target, compiler_archive, test_build, compiled.ffi_note, link, install)
         if lrc != 0 {
             return lrc
         }
@@ -2868,15 +2891,19 @@ fn do_build(source_path: Str, output_path: Str, c_path: Str, debug_mode: Int, re
     while i < targets.len() {
         let alias = targets.get(i).unwrap()
         let triple = resolve_target_triple(alias)
+        let out = "{output_path}-{alias}"
+        let _ = fs.delete(out)
         let link_flags = build_link_flags(triple, has_async, ffi_libs, winners)
+        let install = match check_install(triple, link, Map()) {
+            Some(c) => c
+            None => return 1
+        }
         let obj_files = match resolve_vendored_objects(debug_mode, release_mode, triple, test_build, winners) {
             Some(o) => o
             None => return 1
         }
-        let out = "{output_path}-{alias}"
-        let _ = fs.delete(out)
         let target_inc_flags = target_incs.get(i).unwrap()
-        let lrc = do_link_target(out, c_path, c_source, link_flags, obj_files, target_inc_flags, debug_mode, release_mode, triple, compiler_archive, test_build, compiled.ffi_note, link)
+        let lrc = do_link_target(out, c_path, c_source, link_flags, obj_files, target_inc_flags, debug_mode, release_mode, triple, compiler_archive, test_build, compiled.ffi_note, link, install)
         if lrc != 0 {
             return lrc
         }
@@ -3686,11 +3713,15 @@ fn link_units_all_targets(source_path: Str, output_path: Str, work: Str, units_d
             return prc
         }
         report_pointer_canary(compiled.has_ffi_fn && !test_build, [target], debug_mode, release_mode, output_path, status_mode)
+        let install = match check_install(target, link, shas ?? Map()) {
+            Some(c) => c
+            None => return 1
+        }
         let obj_files = match resolve_vendored_objects(debug_mode, release_mode, target, test_build, winners) {
             Some(o) => o
             None => return 1
         }
-        let lrc = link_units(output_path, work, units_dir, compiled.units, shas, link_flags, obj_files, inc_flags, debug_mode, release_mode, target, unit_jobs, test_build, compiled.ffi_note, link)
+        let lrc = link_units(output_path, work, units_dir, compiled.units, shas, link_flags, obj_files, inc_flags, debug_mode, release_mode, target, unit_jobs, test_build, compiled.ffi_note, link, install)
         if lrc != 0 {
             return lrc
         }
@@ -3732,15 +3763,19 @@ fn link_units_all_targets(source_path: Str, output_path: Str, work: Str, units_d
     while i < targets.len() {
         let alias = targets.get(i).unwrap()
         let triple = resolve_target_triple(alias)
+        let out = "{output_path}-{alias}"
+        let _ = fs.delete(out)
         let link_flags = build_link_flags(triple, has_async, ffi_libs, winners)
+        let install = match check_install(triple, link, shas ?? Map()) {
+            Some(c) => c
+            None => return 1
+        }
         let obj_files = match resolve_vendored_objects(debug_mode, release_mode, triple, test_build, winners) {
             Some(o) => o
             None => return 1
         }
-        let out = "{output_path}-{alias}"
-        let _ = fs.delete(out)
         let target_inc_flags = target_incs.get(i).unwrap()
-        let lrc = link_units(out, work, units_dir, compiled.units, shas, link_flags, obj_files, target_inc_flags, debug_mode, release_mode, triple, unit_jobs, test_build, compiled.ffi_note, link)
+        let lrc = link_units(out, work, units_dir, compiled.units, shas, link_flags, obj_files, target_inc_flags, debug_mode, release_mode, triple, unit_jobs, test_build, compiled.ffi_note, link, install)
         if lrc != 0 {
             return lrc
         }
@@ -4033,15 +4068,11 @@ pub fn declared_guard_flags(c_file: Str, target: Str, includes: Str, debug_mode:
 
 // Compiles the units the cache cannot answer, largest first, then links every unit's object
 // against the archive.
-fn link_units(out: Str, work: Str, units_dir: Str, units: List[emit_record.EmittedUnit], shas: Option[Map[Str, Str]], link_flags: Str, obj_files: List[Str], include_flags: Str, debug_mode: Int, release_mode: Int, target: Str, unit_jobs: Int, test_build: Bool, ffi_note: Str, link: Bool) -> Int ! Diag.Report, IO, FS.Write, FS.Read, FS.Delete, Process.Spawn, Env.Exit, Env.Read, Time.Read, Net.Connect, Net.Listen, Rand, Time.Sleep {
+fn link_units(out: Str, work: Str, units_dir: Str, units: List[emit_record.EmittedUnit], shas: Option[Map[Str, Str]], link_flags: Str, obj_files: List[Str], include_flags: Str, debug_mode: Int, release_mode: Int, target: Str, unit_jobs: Int, test_build: Bool, ffi_note: Str, link: Bool, install: InstallCheck) -> Int ! Diag.Report, IO, FS.Write, FS.Read, FS.Delete, Process.Spawn, Env.Exit, Env.Read, Time.Read, Net.Connect, Net.Listen, Rand, Time.Sleep {
     let arc_dir = resolve_archive_dir()
-    let headers = installed_header_shas(arc_dir, shas ?? Map())
-    let vrc = verify_installed_archive(arc_dir, headers)
-    if vrc != 0 {
-        return vrc
-    }
+    let headers = install.headers
     // A build with no link reads only the archive's header, so it does not build the archive.
-    let std_archive = if link { ensure_target_archive(arc_dir, target, headers) } else { "" }
+    let std_archive = if link { ensure_target_archive(arc_dir, target, install) } else { "" }
     if link && std_archive == "" {
         return 1
     }

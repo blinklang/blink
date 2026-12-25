@@ -98,9 +98,14 @@ test "a host build does not hash monolith.c, so a torn one does not stop it" {
 test "a cross build hashes monolith.c once for its check and its cache key" {
     let p = installed_tree("", true)
     let dir = scratch()
-    let r = sh("cd {dir} && BLINK_TRACE_CHANNELS=blink.build.sha256 timeout 300 env -u BLINK_ROOT {p}/bin/blink build -T linux-arm64 ok.bl -o out")
+    zig_that_records(dir)
+    let r = sh("cd {dir} && PATH={dir}:$PATH BLINK_TRACE_CHANNELS=blink.build.sha256 timeout 300 env -u BLINK_ROOT {p}/bin/blink build -T linux-arm64 ok.bl -o out")
+    let compiled = dependency_compiles(dir)
     let _ = sh("rm -rf {p} {dir}")
     assert(r.success(), "the cross build ended with {r.end}:\n{r.err_out}")
+    // The bad-install case below, which wants none of these commands in its log, relies on this.
+    assert(compiled.contains("native-cache/gc-"), "the log holds no gc compile:\n{compiled}")
+    assert(compiled.contains("monolith"), "the log holds no stdlib compile:\n{compiled}")
     assert_eq(r.err_out.split("read {p}/share/blink/monolith.c\n").len() - 1, 1)
 }
 
@@ -112,6 +117,48 @@ test "an older install with no monolith.c is told to reinstall, not handed a lin
     assert_eq(r.end, ChildEnd.Exited(1))
     assert(r.err_out.contains("reinstall"))
     assert(!r.err_out.contains("ld.lld"))
+}
+
+// A zig, first on PATH in {dir}, that adds each command it gets to {dir}/zig.log.
+fn zig_that_records(dir: Str) ! FS.Write, Process.Spawn {
+    let zig = sh("command -v zig").out.trim()
+    fs.write("{dir}/zig", "#!/bin/sh\necho \"$*\" >> {dir}/zig.log\nexec {zig} \"$@\"\n").unwrap()
+    let _ = sh("chmod +x {dir}/zig")
+}
+
+// The commands in {dir}/zig.log that compile the gc or the stdlib for a target.
+fn dependency_compiles(dir: Str) -> Str ! Process.Spawn {
+    sh("grep -E 'native-cache/gc-|monolith' {dir}/zig.log").out.trim()
+}
+
+test "a cross build compiles nothing for the target when the install is bad" {
+    let torn_header = installed_tree("", true)
+    let _ = sh("echo '/* torn */' >> {torn_header}/share/blink/runtime.h")
+    let installs = [
+        ("torn runtime.h", torn_header, "IncompatibleStdlibArchive"),
+        ("torn monolith.c", installed_tree("0000000000000000000000000000000000000000000000000000000000000000", true), "IncompatibleStdlibArchive"),
+        ("no monolith.c", installed_tree("-", false), "reinstall blink")
+    ]
+    let mut fails: List[Str] = []
+    for (name, p, want) in installs {
+        for path in ["--per-module", "--no-per-module"] {
+            for (targets, out) in [("-T linux-arm64", "out"), ("-T linux-arm64 -T linux", "out-linux-arm64")] {
+                let dir = scratch()
+                zig_that_records(dir)
+                fs.write("{dir}/{out}", "from an earlier build").unwrap()
+                let r = sh("cd {dir} && PATH={dir}:$PATH timeout 300 env -u BLINK_ROOT {p}/bin/blink build {path} {targets} ok.bl -o out")
+                let compiled = dependency_compiles(dir)
+                let left = fs.stat("{dir}/{out}").is_ok()
+                let _ = sh("rm -rf {dir}")
+                let label = "{name}, {path} {targets}"
+                if r.end != ChildEnd.Exited(1) || !r.err_out.contains(want) { fails.push("{label}: ended with {r.end}:\n{r.err_out}") }
+                if compiled != "" { fails.push("{label}: ran zig {compiled}") }
+                if left { fails.push("{label}: left the old {out}") }
+            }
+        }
+        let _ = sh("rm -rf {p}")
+    }
+    assert_eq(fails.join("\n"), "")
 }
 
 // A zig, first on PATH in {dir}, that runs edit before the first command that names monolith.c.
