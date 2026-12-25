@@ -308,12 +308,17 @@ let mut evar_pool: List[EnumVariantEntry] = []
 // is first-declared-wins per bare variant name, so two enums sharing a variant name get one
 // answer between them.
 let mut evar_decl_nodes: List[Int] = []
-// Every evar_pool slot per variant name, in declaration order. Name lookups run once per
-// identifier, so they must not scan evar_pool, and a name two enums share must keep both.
-let mut evar_slots_by_name: Map[Str, List[Int]] = Map()
+// Every evar_pool slot per variant name and per enum, in declaration order. Name lookups run
+// once per identifier and codegen asks for an enum's variants at each use of the enum, so
+// neither may scan evar_pool, and a name two enums share must keep both.
+type EvarSlots {
+    by_name: Map[Str, List[Int]]
+    by_enum: Map[Int, List[Int]]
+}
+let mut evar_slots: EvarSlots = EvarSlots { by_name: Map(), by_enum: Map() }
 
 fn tc_first_variant_slot(name: Str) -> Int {
-    let slots = evar_slots_by_name.get(name) ?? []
+    let slots = evar_slots.by_name.get(name) ?? []
     if slots.len() == 0 { return -1 }
     slots.get(0).unwrap()
 }
@@ -325,7 +330,7 @@ fn tc_variant_decl_node(var_idx: Int) -> Int {
 
 // The evar_pool slot of variant declaration `vdecl`, or -1.
 fn tc_variant_slot_of_decl(vdecl: Int) -> Int {
-    for i in evar_slots_by_name.get(node_name(vdecl)) ?? [] {
+    for i in evar_slots.by_name.get(node_name(vdecl)) ?? [] {
         if tc_variant_decl_node(i) == vdecl { return i }
     }
     -1
@@ -7720,7 +7725,7 @@ fn tc_struct_base_tid(tid0: Int) -> Int {
 }
 
 fn get_variant_by_name(enum_tid: Int, vname: Str) -> Int {
-    for i in evar_slots_by_name.get(vname) ?? [] {
+    for i in evar_slots.by_name.get(vname) ?? [] {
         if evar_pool.get(i).unwrap().enum_id == enum_tid { return i }
     }
     -1
@@ -7837,13 +7842,7 @@ pub fn tc_sfield_tid(slot: Int) -> Int ! State {
 }
 
 pub fn tc_enum_variant_slots(enum_tid: Int) -> List[Int] ! State {
-    let mut out: List[Int] = []
-    let mut i = 0
-    while i < evar_pool.len() {
-        if evar_pool.get(i).unwrap().enum_id == enum_tid { out.push(i) }
-        i = i + 1
-    }
-    out
+    evar_slots.by_enum.get(enum_tid) ?? []
 }
 
 pub fn tc_evar_name(slot: Int) -> Str ! State {
@@ -22981,9 +22980,12 @@ fn resolve_enum_variants(td: Int) ! TypeCheck.Register, TypeCheck.Resolve, Diag.
             }
             evar_pool.push(EnumVariantEntry { enum_id: tid, name: vname, tag: _tag, has_data: _has_data, enum_decl: td })
             evar_decl_nodes.push(v)
-            let mut name_slots = evar_slots_by_name.get(vname) ?? []
+            let mut name_slots = evar_slots.by_name.get(vname) ?? []
             name_slots.push(var_idx)
-            evar_slots_by_name.insert(vname, name_slots)
+            evar_slots.by_name.insert(vname, name_slots)
+            let mut enum_slots = evar_slots.by_enum.get(tid) ?? []
+            enum_slots.push(var_idx)
+            evar_slots.by_enum.insert(tid, enum_slots)
 
             _tag = _tag + 1
             i = i + 1
@@ -28720,7 +28722,8 @@ fn init_types() ! TypeCheck.Register {
     sfield_pool = StructFieldPool { fields: [], by_base: Map() }
     evar_pool.clear()
     evar_decl_nodes.clear()
-    evar_slots_by_name.clear()
+    evar_slots.by_name.clear()
+    evar_slots.by_enum.clear()
     evfield_pool.clear()
     fnsig_pool.clear()
     fnsig_decls = DeclSigs { fns: Map(), made: Map(), impls: Map(), methods: Map(), scoped: Map() }
@@ -36657,7 +36660,7 @@ fn tc_importable_variant_help(name: Str, node: Int) -> Str {
     let reader = nr_current_module
     let std_site = tc_site_in_std(node)
     let shown = if node_kind(node) == NodeKind.Call { tc_bare_call_written(node, name) } else { name }
-    for i in evar_slots_by_name.get(name) ?? [] {
+    for i in evar_slots.by_name.get(name) ?? [] {
         let decl = evar_pool.get(i).unwrap().enum_decl
         if std_site && !tc_decl_in_std(decl) { continue }
         if node_is_pub(decl) == 0 || tc_enum_is_candidate(decl, reader) { continue }
@@ -37614,7 +37617,7 @@ fn tc_bare_variant_from_program(name: Str, site: Int, carrier: Option[TyKind]) -
         None => BareVariantPick.NotAVariant
     }
     let std_site = tc_site_in_std(site)
-    for i in evar_slots_by_name.get(name) ?? [] {
+    for i in evar_slots.by_name.get(name) ?? [] {
         let ev = evar_pool.get(i).unwrap()
         if !std_site || tc_decl_in_std(ev.enum_decl) {
             enums.push(ev.enum_decl)
@@ -37790,7 +37793,7 @@ fn tc_enum_is_candidate(decl: Int, reader: Str) -> Bool {
 fn tc_variant_candidates(name: Str, site: Int) -> List[Int] {
     let mut enums: List[Int] = []
     let std_site = tc_site_in_std(site)
-    for i in evar_slots_by_name.get(name) ?? [] {
+    for i in evar_slots.by_name.get(name) ?? [] {
         let decl = evar_pool.get(i).unwrap().enum_decl
         if std_site && !tc_decl_in_std(decl) { continue }
         if tc_enum_is_candidate(decl, nr_current_module) && !enums.contains(decl) { enums.push(decl) }
@@ -37834,7 +37837,7 @@ fn tc_bare_call_written(node: Int, name: Str) -> Str {
 fn tc_bare_variant_enums(name: Str, site: Int) -> List[Int] {
     let mut enums: List[Int] = []
     let std_site = tc_site_in_std(site)
-    for i in evar_slots_by_name.get(name) ?? [] {
+    for i in evar_slots.by_name.get(name) ?? [] {
         let ev = evar_pool.get(i).unwrap()
         if !std_site || tc_decl_in_std(ev.enum_decl) { enums.push(ev.enum_decl) }
     }
