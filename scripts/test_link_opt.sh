@@ -3,11 +3,19 @@
 # scripts/link_opt.sh names, and stop when it is empty. The Taskfile expands an
 # undefined name to nothing, and cc with no -O links a compiler that works but is slow.
 # A Linux release link must also ask for a build-id: with none, blink works but hashes its
-# whole binary in each process.
+# whole binary in each process. The links of build/blink and gen1 take -flto from
+# scripts/lto_opt.sh where cc has it, and run without it where cc does not.
 set -u
 cd "$(dirname "$0")/.."
 unset BLINK_LINK_OPT BLINK_GEN1_LINK_OPT
 fail=0
+
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+mkdir "$WORK/takes" "$WORK/refuses"
+printf '#!/bin/bash\nexit 0\n' > "$WORK/takes/cc"
+printf '#!/bin/bash\ncase "$*" in *-flto*) exit 1 ;; esac\n' > "$WORK/refuses/cc"
+chmod +x "$WORK"/*/cc
 
 # expand SETTING LINE: the words of a link line after link_opt.sh, with nothing run.
 expand() {
@@ -34,12 +42,30 @@ refuses() {
     fi
 }
 
+# lto NAME LINE
+lto() {
+    local want got
+    want="-flto=$(scripts/default_jobs.sh)"
+    got=$(expand "PATH=$WORK/takes:$PATH" "$2")
+    case "$got" in
+        *" cc -O"[0-9]" $want "*) echo "ok: $1 links with $want" ;;
+        *) echo "FAIL: $1 does not link with $want: $got"; fail=1 ;;
+    esac
+    got=$(expand "PATH=$WORK/refuses:$PATH" "$2")
+    case "$got" in
+        *-flto*) echo "FAIL: $1 passes -flto to a cc that refuses it: $got"; fail=1 ;;
+        *" cc -O"[0-9]" "*) echo "ok: $1 links without -flto where cc refuses it" ;;
+        *) echo "FAIL: $1 has no link where cc refuses -flto: $got"; fail=1 ;;
+    esac
+}
+
 lines=$(grep -n 'cc_unit\.sh .*-o {{\.BUILD_DIR}}/blink {{\.BUILD_DIR}}/libblink_std\.a' Taskfile.yml)
 [ -n "$lines" ] || { echo "FAIL: no link line of build/blink in Taskfile.yml"; fail=1; }
 while IFS=: read -r at line; do
     [ -n "$at" ] || continue
     check -O2 "Taskfile.yml:$at" "$line"
     refuses "Taskfile.yml:$at" "$line"
+    lto "Taskfile.yml:$at" "$line"
 done <<< "$lines"
 
 line=$(grep 'cc_unit\.sh.* cc .*blinkc_gen1\.c' bootstrap/bootstrap.sh | sed 's/ *\\$//; s/"//g')
@@ -73,5 +99,6 @@ done <<< "$cross"
 # gen1 is linked in every gate run, where the longer -O2 link costs more than it gives.
 line=$(grep 'cc_unit\.sh.* cc ' scripts/gen1_whole_unit.sh | sed 's/.*\(scripts\/cc_unit\)/\1/; s/ *\\$//; s/"//g')
 check -O1 scripts/gen1_whole_unit.sh "$line"
+lto scripts/gen1_whole_unit.sh "$line"
 
 exit "$fail"

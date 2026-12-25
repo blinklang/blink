@@ -14,7 +14,7 @@ bad() { echo "test_gen1: FAIL $1"; sed 's/^/    /' "$WORK/log"; fail=1; }
 
 T="$WORK/tree"
 mkdir -p "$T/scripts" "$T/build/gen0/bin" "$T/build/gen0/share/blink" "$T/lib/std" "$T/lib/pkg" "$T/src" "$T/bootstrap" "$T/tests"
-cp scripts/gen1_stamp.sh scripts/gen1.sh scripts/gen1_per_unit.sh scripts/gen1_whole_unit.sh scripts/link_opt.sh "$T/scripts/"
+cp scripts/gen1_stamp.sh scripts/gen1.sh scripts/gen1_per_unit.sh scripts/gen1_whole_unit.sh scripts/link_opt.sh scripts/lto_opt.sh "$T/scripts/"
 touch "$T/build/gen0/share/blink/libblink_std.a" "$T/build/gen0/share/blink/libblink_std.h"
 for s in stage_tls_engine flatten_runtime; do printf '#!/bin/bash\nexit 0\n' > "$T/scripts/$s.sh"; done
 printf '#!/bin/bash\necho 2\n' > "$T/scripts/default_jobs.sh"
@@ -187,7 +187,7 @@ changes "an edited runtime header" 'echo c > bootstrap/runtime_core.h'
 changes "an edited runtime file" 'echo c > bootstrap/gc.c'
 grep -q c "$T/build/gc_unity.c" || bad "an edited GC source does not reach build/gc_unity.c"
 changes "an edited embedded text" 'echo c > CHANGELOG.md'
-for f in gen1.sh gen1_stamp.sh gen1_per_unit.sh link_opt.sh flatten_runtime.sh gen0_pin.sh; do
+for f in gen1.sh gen1_stamp.sh gen1_per_unit.sh link_opt.sh lto_opt.sh flatten_runtime.sh gen0_pin.sh; do
     changes "an edited scripts/$f" "echo '# c' >> scripts/$f"
 done
 changes "a new lock file" 'echo c > blink.lock'

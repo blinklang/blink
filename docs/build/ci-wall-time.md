@@ -56,11 +56,16 @@ together peak at 640 MiB (memory.peak of their scope); one cc process peaks at 3
 In ci the gate self-tests run on the same cores, so a split count gives the links a smaller
 share. The 12 + 12 links make byte-equal binaries to the 4 + 8 links.
 
-Only scripts/gen1_whole_unit.sh links this way, so only build/gen1 changes: the gate compiler of `task ci`,
-`task corpus`, `task corpus-per-module` (and so `task ci-release`), the rewrite suite, and the
-default binary of scripts/bench_edit_loop.sh. `task regen`, `task build-cli`, `task
-build-binaries` and `task release` link with bootstrap/bootstrap.sh and scripts/link_opt.sh, and
-do not change. gen1 with and without it emits byte-equal C for src/cli.bl, src/blinkc_main.bl
+scripts/lto_opt.sh gives the flag to the two links of scripts/gen1_whole_unit.sh and, at the
+`-O2` of scripts/link_opt.sh, to the link of build/blink in `task build-cli`. It prints nothing
+for a cc that does not take `-flto=<jobs>`. bootstrap/bootstrap.sh links build/blinkc without it,
+and `task build-binaries` links the release binaries with zig cc, also without it.
+
+The build/blink link, on a loaded machine: 89 s and 106 s wall without the flag, 26 s and 39 s
+with it, for the same CPU time. It peaks at 830 MiB, and at 1,090 MiB without it. The binary runs as
+fast: `blink build --emit c src/cli.bl` takes 31.5 G instructions in place of 31.3 G.
+
+gen1 with and without it emits byte-equal C for src/cli.bl, src/blinkc_main.bl
 and 20 corpus files.
 
 ### gen1 in the edit loop: one C file per module
