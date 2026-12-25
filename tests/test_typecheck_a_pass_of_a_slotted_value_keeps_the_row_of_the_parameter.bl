@@ -1,0 +1,206 @@
+// A parameter whose type names a row holds a value of that row, so a pass of a value with an
+// effect outside it is E0574. A callee can write through a `mut` parameter, so there the slot of
+// the value has the same row (sections/04_effects.md 4.15.5). Each line marked `// bad` must give
+// E0574 at the argument, and no other line may.
+import compile_test_helpers { check_via_cli, e0574_sites_via_cli }
+
+let PRE = "type Hold[! _] \{\n    f: fn() -> () ! _\n\}\n\ntype Reg[! _] \{\n    hs: List[fn() -> () ! _]\n\}\n\ntype Box[T] \{\n    v: T\n\}\n\nfn quiet() \{\}\n\nfn loud() ! IO.Print \{\n    io.println(\"loud\")\n\}\n\nfn hold(f: fn() -> () ! _) -> Hold[! _] \{\n    Hold \{ f: f \}\n\}\n\nfn reg(f: fn() -> () ! _) -> Reg[! _] \{\n    Reg \{ hs: [f] \}\n\}\n\nfn fill(mut xs: List[Hold[! IO.Print]]) \{\n    xs.push(hold(loud))\n\}\n\nfn fill_nested(mut xs: List[List[Hold[! IO.Print]]]) \{\n    for x in xs \{ fill(x) \}\n\}\n\nfn add_loud(mut r: Reg[! IO.Print]) \{\n    r.hs.push(loud)\n\}\n\nfn add_all(mut rs: List[Reg[! IO.Print]]) \{\n    for r in rs \{ add_loud(r) \}\n\}\n\nfn look(xs: List[Hold]) \{\n    for h in xs \{ (h.f)() \}\n\}\n\nfn look_one(h: Hold) \{\n    (h.f)()\n\}\n\nfn look_loud(xs: List[Hold[! IO.Print]]) ! IO.Print \{\n    for h in xs \{ (h.f)() \}\n\}\n\nlet SHARED = [hold(fn() \{ \})]\n\n"
+
+fn bad_lines(src: Str) -> List[Int] {
+    let mut at: List[Int] = []
+    let mut n = 1
+    for line in src.split("\n") {
+        if line.contains("// bad") {
+            at.push(n)
+        }
+        n = n + 1
+    }
+    at
+}
+
+fn expect_sites(body: Str, tag: Str) ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    let src = PRE.concat(body)
+    let mut at: List[Int] = []
+    for site in e0574_sites_via_cli(src, "{tag}_{env.pid()}") {
+        at.push((site.split(":").get(0) ?? "").trim().parse_int().unwrap())
+    }
+    assert_eq(at.debug(), bad_lines(src).debug())
+}
+
+fn expect_clean(body: Str, tag: Str) ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    let out = check_via_cli(PRE.concat(body), "{tag}_{env.pid()}")
+    assert(!out.contains("\"severity\":\"error\""))
+}
+
+test "a list of pure callbacks does not go to a mut parameter with a row" {
+    expect_sites(
+        "fn direct() \{\n    let xs = [hold(quiet)]\n    fill(xs) // bad\n\}\n\nfn through_an_alias() \{\n    let xs = [hold(quiet)]\n    let ys = xs\n    fill(ys) // bad\n\}\n\nfn a_module_list() \{\n    fill(SHARED) // bad\n\}\n\nfn an_alias_of_a_module_list() \{\n    let ys = SHARED\n    fill(ys) // bad\n\}\n\nfn a_typed_alias_with_more_effects() \{\n    let xs: List[Hold] = [hold(quiet)]\n    let ys: List[Hold[! IO.Print]] = xs // bad\n    fill(ys)\n\}\n\nfn a_field() \{\n    let b = Box \{ v: [hold(quiet)] \}\n    fill(b.v) // bad\n\}\n\nfn a_field_of_a_field() \{\n    let b = Box \{ v: Box \{ v: [hold(quiet)] \} \}\n    fill(b.v.v) // bad\n\}\n\nfn a_typed_local() \{\n    let xs: List[Hold] = [hold(quiet)]\n    fill(xs) // bad\n\}\n\nfn a_parameter(xs: List[Hold]) \{\n    fill(xs) // bad\n\}\n\nfn one_branch(b: Bool) \{\n    let xs = [hold(quiet)]\n    let ys = [hold(loud)]\n    fill(if b \{ xs \} else \{ ys \}) // bad\n\}\n\nfn a_list_filled_before() \{\n    let mut xs = []\n    xs.push(hold(quiet))\n    fill(xs) // bad\n\}\n\nfn through_a_mut_alias() \{\n    let xs = [hold(quiet)]\n    let mut c = xs\n    fill(c) // bad\n\}\n",
+        "pass_mut_narrow"
+    )
+}
+
+test "a new list does not hide a shared container from a mut parameter" {
+    expect_sites(
+        "fn a_list_in_a_new_list() \{\n    let xs = [hold(quiet)]\n    fill_nested([xs]) // bad\n\}\n\nfn a_struct_in_a_new_list() \{\n    let r = reg(quiet)\n    add_all([r]) // bad\n\}\n\nfn a_list_in_a_new_struct() \{\n    let r = reg(quiet)\n    add_loud(Reg \{ hs: r.hs \}) // bad\n\}\n\nfn a_list_in_a_typed_new_list() \{\n    let xs = [hold(quiet)]\n    let ys: List[List[Hold[! IO.Print]]] = [xs] // bad\n    fill_nested(ys)\n\}\n\nfn a_struct_in_a_typed_new_list() \{\n    let r = reg(quiet)\n    let rs: List[Reg[! IO.Print]] = [r] // bad\n    add_all(rs)\n\}\n",
+        "pass_mut_nested"
+    )
+}
+
+test "a mut parameter takes a value whose slot has its row" {
+    expect_clean(
+        "fn same_row() \{\n    let xs = [hold(loud)]\n    fill(xs)\n\}\n\nfn typed() \{\n    let xs: List[Hold[! IO.Print]] = [hold(quiet)]\n    fill(xs)\n    fill(xs)\n\}\n\nfn new_list() \{\n    fill([hold(quiet)])\n    add_loud(Reg \{ hs: [quiet] \})\n\}\n\nfn typed_nested() \{\n    let xs: List[List[Hold[! IO.Print]]] = [[hold(quiet)]]\n    fill_nested(xs)\n\}\n\nfn typed_from_a_value_with_no_container() \{\n    let h = hold(quiet)\n    let xs: List[Hold[! IO.Print]] = [h]\n    fill(xs)\n    (h.f)()\n\}\n\nfn typed_copy_with_no_container(h: Hold) \{\n    let g: Hold[! IO.Print] = h\n    fill([g])\n\}\n\nfn a_result(b: Bool) -> List[Hold[! IO.Print]] \{\n    [hold(quiet)]\n\}\n\nfn pure_result() -> List[Hold] \{\n    [hold(quiet)]\n\}\n\nfn fill_pure(mut xs: List[Hold]) \{\n    xs.push(hold(quiet))\n\}\n\nfn a_call_result() \{\n    fill(a_result(true))\n    fill_pure(pure_result())\n\}\n\nfn inside_a_fn_with_a_row(cb: fn() -> () ! _) ! _ \{\n    cb()\n    let xs = [hold(quiet)]\n    fill_pure(xs)\n    fill_pure(xs)\n\}\n\nfn add_entry(mut m: Map[Str, Hold[! IO.Print]]) \{\n    m.insert(\"a\", hold(loud))\n\}\n\nfn fill_each(mut m: Map[Str, List[Hold[! IO.Print]]]) \{\n    for (_k, v) in m \{ fill(v) \}\n\}\n\nfn empty_values(b: Bool) \{\n    let mut xs = []\n    fill(xs)\n    let ys = []\n    fill(ys)\n    let zs = ys\n    fill(zs)\n    fill([])\n    fill_nested([[]])\n    add_loud(Reg \{ hs: [] \})\n    let mut m = Map()\n    add_entry(m)\n    add_entry(Map())\n    fill(if b \{ [] \} else \{ [hold(loud)] \})\n\}\n\nfn a_mix_in_one_list() \{\n    let xs = [hold(loud), hold(quiet)]\n    fill(xs)\n\}\n\nfn forward(mut xs: List[Hold[! IO.Print]]) \{\n    fill(xs)\n\}\n\nfn an_item_with_no_container() \{\n    let h = hold(quiet)\n    fill([h])\n    (h.f)()\n\}\n",
+        "pass_mut_same"
+    )
+}
+
+test "a value with an effect does not go to a parameter that names no row" {
+    expect_sites(
+        "fn a_list() \{\n    let xs = [hold(loud)]\n    look(xs) // bad\n\}\n\nfn a_call_result() \{\n    look_one(hold(loud)) // bad\n\}\n\nfn a_typed_parameter(h: Hold[! IO.Print]) \{\n    look_one(h) // bad\n\}\n\nfn the_row_of_the_caller(cb: fn() -> () ! _) ! _ \{\n    cb()\n    look_one(Hold \{ f: cb \}) // bad\n\}\n\nfn a_named_argument() \{\n    look_one(h: hold(loud)) // bad\n\}\n\nfn a_local_typed_with_the_row() \{\n    let xs: List[Hold[! IO.Print]] = [hold(quiet)]\n    look(xs) // bad\n\}\n\ntrait Runs \{\n    fn run_one(self, h: Hold)\n\}\n\nfn a_method_of_a_bound[T: Runs](t: T) \{\n    t.run_one(hold(quiet))\n    t.run_one(hold(loud)) // bad\n\}\n",
+        "pass_wider"
+    )
+}
+
+test "a call of a closure checks its arguments against its parameters" {
+    expect_sites(
+        "fn wider() \{\n    let k = fn(h: Hold) \{ (h.f)() \}\n    k(hold(quiet))\n    k(hold(loud)) // bad\n\}\n\nfn a_mut_parameter() \{\n    let xs = [hold(quiet)]\n    let k = fn(mut ys: List[Hold[! IO.Print]]) \{ fill(ys) \}\n    k(xs) // bad\n\}\n\nfn a_named_fn_held_in_a_local() \{\n    let xs = [hold(quiet)]\n    let k = fill\n    k(xs) // bad\n\}\n\nfn a_parameter(k: fn(Hold) -> ()) \{\n    k(hold(loud)) // bad\n\}\n",
+        "pass_closure"
+    )
+}
+
+test "a pure value goes to a parameter that names no row" {
+    expect_clean(
+        "fn go() \{\n    let xs = [hold(quiet)]\n    look(xs)\n    look(xs)\n    look_one(hold(quiet))\n\}\n",
+        "pass_pure"
+    )
+}
+
+// Each program has more than one row, or an argument that is not the one the callee writes into.
+test "a row is compared only with the row at the same place of the type" {
+    expect_clean(
+        "type Two[A, B] \{\n    a: A\n    b: B\n\}\n\nfn a_tuple(t: (Hold, Hold[! IO.Print])) \{\n    look_one(t.0)\n\}\n\nfn a_tuple_literal() \{\n    let t = (hold(quiet), hold(loud))\n    look_one(t.0)\n\}\n\nfn two_lists(t: (List[Hold], List[Hold[! IO.Print]])) \{\n    fill(t.1)\n    look(t.0)\n\}\n\nfn two_new_lists() \{\n    let t = ([hold(quiet)], [hold(loud)])\n    fill(t.1)\n    look(t.0)\n\}\n\nfn a_pattern(o: Option[(Hold, Hold[! IO.Print])]) \{\n    match o \{\n        Some((a, _b)) => look_one(a)\n        None => ()\n    \}\n\}\n\nfn a_result(r: Result[Hold, Hold[! IO.Print]]) \{\n    match r \{\n        Ok(a) => look_one(a)\n        Err(_) => ()\n    \}\n\}\n\nfn a_map(m: Map[Str, (Hold, Hold[! IO.Print])]) \{\n    match m.get(\"a\") \{\n        Some(p) => look_one(p.0)\n        None => ()\n    \}\n\}\n\nfn an_item() \{\n    let xs = [(hold(quiet), hold(loud))]\n    look_one(xs.get(0).unwrap().0)\n\}\n\nfn a_generic_struct(p: Two[Hold, Hold[! IO.Print]]) \{\n    look_one(p.a)\n\}\n\nfn fill_second(mut t: (List[Hold], List[Hold[! IO.Print]])) \{\n    t.1.push(hold(loud))\n\}\n\nfn a_new_tuple() \{\n    let a = [hold(quiet)]\n    let b = [hold(loud)]\n    fill_second((a, b))\n\}\n",
+        "pass_place"
+    )
+}
+
+test "an argument that the callee only reads is not written into the mut argument" {
+    expect_clean(
+        "fn fill_with(mut xs: List[Hold[! IO.Print]], h: Hold) \{\n    let _ = h\n    xs.push(hold(loud))\n\}\n\nfn an_empty_list() \{\n    let xs = []\n    fill_with(xs, hold(quiet))\n\}\n\nfn a_list() \{\n    let xs = [hold(loud)]\n    fill_with(xs, hold(quiet))\n\}\n\nfn fill_same(mut xs: List[Hold[! IO.Print]], h: Hold[! IO.Print]) \{\n    xs.push(h)\n\}\n\nfn the_same_row() \{\n    let xs = [hold(loud)]\n    fill_same(xs, hold(quiet))\n\}\n",
+        "pass_other_argument"
+    )
+}
+
+test "a container of callbacks outside the slot does not tie the row of the value" {
+    expect_clean(
+        "type Mix[! _] \{\n    f: fn() -> () ! _\n    ps: List[fn(Int) -> Int]\n\}\n\ntype Named[! _] \{\n    f: fn() -> () ! _\n    ps: Map[Str, fn(Str) -> Str]\n\}\n\ntype Loud[! _] \{\n    f: fn() -> () ! _\n    ps: List[fn() -> () ! IO.Print]\n\}\n\ntype Parts \{\n    ps: List[fn(Int) -> Int]\n\}\n\ntype Deep[! _] \{\n    f: fn() -> () ! _\n    p: Parts\n\}\n\nfn one(mut x: Mix[! IO.Print]) \{\n    let _ = x\n\}\n\nfn each_mix(mut xs: List[Mix[! IO.Print]]) \{\n    xs.push(Mix \{ f: loud, ps: [] \})\n\}\n\nfn each_named(mut xs: List[Named[! IO.Print]]) \{\n    let _ = xs\n\}\n\nfn each_loud(mut xs: List[Loud[! IO.Print]]) \{\n    let _ = xs\n\}\n\nfn each_deep(mut xs: List[Deep[! IO.Print]]) \{\n    let _ = xs\n\}\n\nfn a_value() \{\n    let m = Mix \{ f: quiet, ps: [fn(n) \{ n \}] \}\n    one(m)\n\}\n\nfn in_a_new_list() \{\n    let m = Mix \{ f: quiet, ps: [fn(n) \{ n \}] \}\n    each_mix([m])\n\}\n\nfn a_typed_let() \{\n    let m = Mix \{ f: quiet, ps: [fn(n) \{ n \}] \}\n    let k: Mix[! IO.Print] = m\n    let _ = k\n\}\n\nfn a_map_field(m: Named) \{\n    each_named([m])\n\}\n\nfn a_field_with_a_named_row(m: Loud) \{\n    each_loud([m])\n\}\n\nfn one_struct_deeper(m: Deep) \{\n    each_deep([m])\n\}\n",
+        "pass_other_container"
+    )
+}
+
+test "a container that holds the slot at any depth ties the row of the value" {
+    expect_sites(
+        "type Inner[! _] \{\n    hs: Option[List[Hold[! _]]]\n\}\n\ntype Outer[! _] \{\n    f: fn() -> () ! _\n    n: Inner[! _]\n\}\n\ntype Chain[! _] \{\n    f: fn() -> () ! _\n    next: List[Chain[! _]]\n\}\n\ntype Link[! _] \{\n    f: fn() -> () ! _\n    next: Option[Link[! _]]\n\}\n\nfn each_outer(mut xs: List[Outer[! IO.Print]]) \{\n    let _ = xs\n\}\n\nfn each_chain(mut xs: List[Chain[! IO.Print]]) \{\n    let _ = xs\n\}\n\nfn each_link(mut xs: List[Link[! IO.Print]]) \{\n    let _ = xs\n\}\n\nfn a_struct_in_a_struct(x: Outer) \{\n    each_outer([x]) // bad\n\}\n\nfn a_list_of_itself(x: Chain) \{\n    each_chain([x]) // bad\n\}\n\nfn no_list(x: Link) \{\n    each_link([x])\n\}\n",
+        "pass_deep_container"
+    )
+}
+
+test "a named effect of a result stays when the arguments give no row" {
+    expect_sites(
+        "type Pair[! _] \{\n    hs: List[fn() -> () ! _]\n    b: List[Hold[! (IO.Print, _)]]\n\}\n\nfn with_loud(xs: List[Hold[! _]]) -> List[Hold[! (IO.Print, _)]] \{\n    [hold(loud)].append(xs)\n\}\n\nfn same(xs: List[Hold[! _]]) -> List[Hold[! _]] \{\n    xs\n\}\n\nfn fill_pure(mut xs: List[Hold]) \{\n    xs.push(hold(quiet))\n\}\n\nfn direct() \{\n    look(with_loud([])) // bad\n\}\n\nfn through_a_let() \{\n    let a = with_loud([])\n    look(a) // bad\n\}\n\nfn to_a_mut_parameter() \{\n    let a = with_loud([])\n    fill_pure(a) // bad\n\}\n\nfn a_field() \{\n    look(Pair \{ hs: [], b: [] \}.b) // bad\n\}\n\nfn with_the_row() ! IO.Print \{\n    look_loud(with_loud([]))\n    let a = with_loud([])\n    fill(a)\n\}\n\nfn no_named_effect() \{\n    look(same([]))\n\}\n",
+        "pass_named_and_bound"
+    )
+}
+
+test "a field that a literal does not write has the row of its default" {
+    expect_sites(
+        "type Loud[! _] \{\n    n: Int\n    f: fn() -> () ! _ = loud\n\}\n\ntype Quiet[! _] \{\n    n: Int\n    f: fn() -> () ! _ = quiet\n\}\n\ntype Maybe[! _] \{\n    n: Int\n    g: Option[fn() -> () ! _] = Some(loud)\n\}\n\ntype Empty[! _] \{\n    n: Int\n    fs: List[fn() -> () ! _] = []\n\}\n\nfn run_loud(d: Loud) \{\n    (d.f)()\n\}\n\nfn run_quiet(d: Quiet) \{\n    (d.f)()\n\}\n\nfn run_maybe(d: Maybe) \{\n    if let Some(g) = d.g \{ g() \}\n\}\n\nfn add(mut d: Empty[! IO.Print]) \{\n    d.fs.push(loud)\n\}\n\nfn direct() \{\n    run_loud(Loud \{ n: 1 \}) // bad\n\}\n\nfn through_a_let() \{\n    let d = Loud \{ n: 1 \}\n    run_loud(d) // bad\n\}\n\nfn a_default_in_an_option() \{\n    run_maybe(Maybe \{ n: 1 \}) // bad\n\}\n\nfn an_empty_default() \{\n    add(Empty \{ n: 1 \})\n\}\n\nfn a_written_field() \{\n    run_loud(Loud \{ n: 1, f: quiet \})\n    run_maybe(Maybe \{ n: 1, g: None \})\n\}\n\nfn a_pure_default() \{\n    run_quiet(Quiet \{ n: 1 \})\n\}\n",
+        "pass_default"
+    )
+}
+
+test "a value whose row the check cannot tell is no error" {
+    expect_clean(
+        "type Pay \{\n    A(List[Hold[! IO.Print]])\n    B\n\}\n\n@derive(Clone)\ntype Copy[! _] \{\n    f: fn() -> () ! _\n\}\n\nfn each[T](xs: List[T], f: fn(T) -> () ! _) ! _ \{\n    for x in xs \{ f(x) \}\n\}\n\nfn closure_parameters() \{\n    let xs = [hold(quiet)]\n    let _r = xs.map(fn(h) \{\n        look_one(h)\n        1\n    \})\n    each(xs, fn(h) \{ look_one(h) \})\n    each([[hold(loud)]], fn(h) \{ fill(h) \})\n\}\n\nfn fill_pay(mut e: Pay) \{\n    match e \{\n        Pay.A(xs) => fill(xs)\n        Pay.B => ()\n    \}\n\}\n\nfn a_variant() \{\n    fill_pay(Pay.A([hold(quiet)]))\n    let mut e = Pay.A([hold(quiet)])\n    fill_pay(e)\n\}\n\nfn new_from_a_method() \{\n    let xs = [hold(quiet)]\n    fill(xs.append([hold(quiet)]))\n    fill(xs.filter(fn(_h) \{ true \}))\n\}\n\nfn fill_copies(mut xs: List[Copy[! IO.Print]]) \{\n    xs.push(Copy \{ f: loud \})\n\}\n\nfn a_clone() \{\n    let xs = [Copy \{ f: loud \}]\n    fill_copies(Clone.clone(xs))\n\}\n\nfn build(f: fn() -> () ! _) -> List[Hold[! _]] \{\n    [hold(f)]\n\}\n\nfn a_result_with_the_row() \{\n    let r = build(loud)\n    fill(r)\n    fill(build(loud))\n\}\n\nfn a_tuple_pattern() \{\n    let (a, _n) = ([hold(loud)], 1)\n    fill(a)\n\}\n",
+        "pass_not_known"
+    )
+}
+
+test "a new value from each arm of a branch takes the row of the place" {
+    expect_clean(
+        "fn an_if(b: Bool) \{\n    fill(if b \{ [hold(quiet)] \} else \{ [hold(quiet)] \})\n\}\n\nfn a_match(n: Int) \{\n    fill(match n \{\n        0 => [hold(quiet)]\n        _ => []\n    \})\n\}\n\nfn a_typed_if(b: Bool) \{\n    let ys: List[Hold[! IO.Print]] = if b \{ [hold(quiet)] \} else \{ [] \}\n    fill(ys)\n\}\n\nfn a_typed_block() \{\n    let ys: List[Hold[! IO.Print]] = \{\n        let _z = 1\n        [hold(quiet)]\n    \}\n    fill(ys)\n\}\n\nfn a_typed_method_result() \{\n    let xs = [hold(quiet)]\n    let ys: List[Hold[! IO.Print]] = xs.append([hold(loud)])\n    fill(ys)\n\}\n\nfn a_typed_generic_struct() \{\n    let b: Box[List[Hold[! IO.Print]]] = Box \{ v: [hold(quiet)] \}\n    fill(b.v)\n\}\n\nfn an_empty_field() \{\n    let mut r = Reg \{ hs: [] \}\n    add_loud(r)\n\}\n",
+        "pass_arms"
+    )
+}
+
+// The items of a list literal fix its slot, and a push does not widen it (§4.15.5).
+test "a push does not change the row that the items of a list gave its slot" {
+    expect_sites(
+        "fn a_push_with_fewer_effects() \{\n    let mut xs = [hold(loud)]\n    xs.push(hold(quiet))\n    fill(xs)\n\}\n\nfn a_pure_push() \{\n    let mut xs = [hold(quiet)]\n    xs.push(hold(quiet))\n    look(xs)\n    fill(xs) // bad\n\}\n\n// One fault gives one error, at the push that does not fit.\nfn a_push_with_more_effects() \{\n    let mut xs = [hold(quiet)]\n    xs.push(hold(loud)) // bad\n    look(xs)\n\}\n\nfn two_pushes_that_differ() \{\n    let mut xs = []\n    xs.push(hold(quiet))\n    xs.push(hold(loud)) // bad\n    fill(xs)\n\}\n",
+        "pass_push"
+    )
+}
+
+test "a row that the call binds takes a value with any row" {
+    expect_clean(
+        "effect Queue \{\n    effect Run \{\n        fn start(job: Hold[! _]) ! _\n        fn start_all(jobs: List[Hold[! _]])\n    \}\n\}\n\nfn an_operation() ! Queue, IO.Print \{\n    queue.start(hold(loud))\n    queue.start_all([hold(quiet)])\n    queue.start_all([hold(loud)])\n\}\n\nfn run_it(h: Hold[! _]) ! _ \{\n    (h.f)()\n\}\n\nfn keep(mut xs: List[Hold[! _]]) \{\n    let _ = xs\n\}\n\nfn a_fn() ! IO.Print \{\n    run_it(hold(quiet))\n    run_it(hold(loud))\n    let xs = [hold(loud)]\n    keep(xs)\n\}\n",
+        "pass_bound_row"
+    )
+}
+
+test "two spellings of one row are the same row" {
+    expect_clean(
+        "fn fill_io(mut xs: List[Hold[! IO]]) \{\n    xs.push(hold(loud))\n\}\n\nfn go(mut xs: List[Hold[! (IO, IO.Print)]]) \{\n    fill_io(xs)\n\}\n",
+        "pass_spelling"
+    )
+}
+
+test "a module list with the empty row goes to a parameter that names no row" {
+    expect_clean(
+        "let TYPED: List[Hold] = [hold(fn() \{ \})]\n\nlet mut EMPTY: List[Hold] = []\n\nfn fill_pure(mut xs: List[Hold]) \{\n    xs.push(hold(quiet))\n\}\n\nfn go() ! State \{\n    fill_pure(TYPED)\n    look(TYPED)\n    fill_pure(SHARED)\n    look(SHARED)\n    fill_pure(EMPTY)\n    look(EMPTY)\n\}\n",
+        "pass_module"
+    )
+}
+
+// Accepted today: the callee has no `mut` parameter.
+test "a value with fewer effects goes to a parameter without mut" {
+    expect_clean(
+        "fn go() ! IO.Print \{\n    let xs = [hold(quiet)]\n    look_loud(xs)\n\}\n",
+        "pass_narrow"
+    )
+}
+
+// A type that names no row has the empty row: in a parameter, a field and a `let`.
+test "a type with no written row admits no effect" {
+    expect_sites(
+        "type Holder \{\n    h: Hold\n\}\n\nfn from_a_field(x: Holder) \{\n    look_one(x.h)\n    (x.h.f)()\n\}\n\nfn from_a_let() \{\n    let h: Hold = hold(loud) // bad\n    look_one(h)\n\}\n\nfn from_a_parameter(h: Hold) \{\n    (h.f)()\n    look_one(h)\n\}\n",
+        "pass_bare"
+    )
+}
+
+test "a list typed with a row is charged that row from then on" {
+    let out = check_via_cli(
+        PRE.concat("fn go() \{\n    let xs: List[Hold[! IO.Print]] = [hold(quiet)]\n    for h in xs \{ (h.f)() \}\n\}\n"),
+        "pass_charge_{env.pid()}"
+    )
+    assert(out.contains("UndeclaredEffect"))
+    assert(!out.contains("EffectMismatchInFnType"))
+}
+
+test "the fix that the error names makes the program pass" {
+    let before = PRE.concat("fn go() \{\n    let xs = [hold(quiet)]\n    fill(xs)\n\}\n")
+    let out = check_via_cli(before, "pass_fix_before_{env.pid()}")
+    assert(out.contains("let xs: List[Hold[! IO.Print]]"))
+    let after = check_via_cli(
+        before.replace("let xs =", "let xs: List[Hold[! IO.Print]] ="),
+        "pass_fix_after_{env.pid()}"
+    )
+    assert(!after.contains("\"severity\":\"error\""))
+}
+
+test "the fix names no annotation for a value that another name made" {
+    let out = check_via_cli(
+        PRE.concat("fn go(xs: List[Hold]) \{\n    fill(xs)\n\}\n"),
+        "pass_fix_none_{env.pid()}"
+    )
+    assert(out.contains("EffectMismatchInFnType"))
+    assert(!out.contains("let xs: "))
+}

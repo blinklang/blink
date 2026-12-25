@@ -6,6 +6,37 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **An orphan impl is now `E0577 OrphanImpl` (section 3.6).** The package of `impl Trait for Type` must define the trait or the type. Before, the compiler took `impl Closeable for Str`, `impl Hash for Duration`, `impl[T] Closeable for List[T]`, and an impl of a dependency's trait for a dependency's type. Compiler-known traits and built-in types belong to no user package. Wrap the type in a type of your own, or declare a trait of your own.
 
+- **An argument must have the row that the type of its parameter names (section 4.15.5).** An argument with an effect that the parameter does not name is now `E0574 EffectMismatchInFnType` at the argument. This is so also when the parameter names no row, as in `h: Hold`. Before, `fn look(h: Hold) { (h.f)() }` took a `Hold` whose callback performs `IO.Print`, and the effect ran undeclared. The callee can write into a list, map or set that it gets through a `mut` parameter, so there the slot of the argument must have the same row, no wider and no narrower. The check reads the signature of the callee, not its body, and also covers a call of a closure. An argument with fewer effects still goes to a parameter without `mut`. A new value, such as `[]` or `[hold(quiet)]`, takes the row of the parameter.
+
+  Before:
+
+  ```blink fragment
+  fn fill(mut xs: List[Hold[! IO.Print]]) { xs.push(hold(loud)) }
+  let xs = [hold(quiet)]
+  fill(xs)
+  ```
+
+  After, the type of the list names the row:
+
+  ```blink fragment
+  let xs: List[Hold[! IO.Print]] = [hold(quiet)]
+  fill(xs)
+  ```
+
+  For a parameter that names no row, write the row in its type: `h: Hold[! IO.Print]`. A `let` whose type names a row is held to the same rule, so `let ys: List[Hold[! IO.Print]] = xs` with `xs: List[Hold]` is now E0574 too. A `let` whose type names a row and whose value is new, such as `let o: Option[List[Hold[! IO.Print]]] = Some([hold(quiet)])`, is now accepted.
+
+  Not checked yet. These programs pass `blink check`, and an effect in such a value can run undeclared:
+
+  - A value that goes into a struct field, a variant of a user enum, an assignment or a returned value.
+  - A callee that gives its own parameter without `mut` to a `mut` parameter, and a call through a fn value whose `mut` parameters the call cannot see, such as a parameter `k: fn(List[Hold[! IO.Print]]) -> ()`.
+  - A call in the value of a module `let`.
+  - An empty list with two names, where each name gets another row.
+  - The receiver of a method: `h.go()` and `Rn.go(h)`, also when the method has `mut self`.
+  - The result of a fn that returns its parameter, generic or not. With `fn pick(xs: List[Hold]) -> List[Hold] { xs }`, the call `fill(pick(xs))` writes into `xs`.
+  - A `??` whose sides hold different rows, a field of an `if` or `match` with such arms, and a `let` with such a value. Also a `let mut` that gets a value with another row, as in `let mut y = made_loud()` and then `y = xs`.
+  - A list in a generic struct whose field adds the list, as `LB[Hold[! IO.Print]]` with `type LB[T] { v: List[T] }`.
+  - An argument whose row the compiler cannot tell: a struct that takes the default of a field, when that default is not a named fn, `Some` of one, `None` or `[]`; a name that a pattern or a tuple `let` binds, a clone, the result of a closure, of an `await` or of a method such as `append`, `filter` or `values`, a struct literal with a spread, a struct with a field that was assigned, and a list that a generic function got.
+
 - **A closure that gives a type parameter its type may not end in a value when another closure needs `()` (section 3.3).** With `fn two[U](z: List[U], g: fn(U) -> Int, f: fn() -> U) -> Int` and `fn unit(x: ()) -> Int`, the call `two([], fn(s) { unit(s) }, fn() { 3 })` is now `TypeError`. Before, it dropped the `3` and ran, but the same call with `f` before `g` was `TypeError`. End the closure with `()`. A parameter declared `fn() -> ()` still takes `fn() { 3 }`.
 
 - **`()` compares only with `()` (section 3.6).** `f() == 1`, where `f` returns `()`, and `() < 1` are now E0300 "incompatible types () and Int", for each comparison operator and in both orders. Before, `blink check` passed them, and then the build failed in C or the comparison gave a wrong answer. A fn with no `->` returns `()`: write the return type if the body gives a value. Two units still compare, and a call that returns `()` now builds as an operand of a comparison, of `assert_eq`, `assert_ne` and `assert_matches`, as the default of `??`, as the argument of `List.contains`, as a `Map` or `Set` key, as the value of a `match`, as the value of a module-level `let`, and as the receiver of `.debug()`, which dropped the call.
