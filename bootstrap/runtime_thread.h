@@ -2,6 +2,7 @@
 #define BLINK_RUNTIME_THREAD_H
 
 #include <pthread.h>
+#include <limits.h>
 #include <poll.h>
 #ifdef __linux__
 #include <sched.h>
@@ -590,8 +591,47 @@ exit_worker:
 }
 #endif
 
-/* thread_count is the number of run slots; 0 or less picks the online CPU count. The calling
-   thread is the main task and holds one slot. */
+#ifndef BLINK_RUNTIME_DECLS_ONLY
+#ifdef __linux__
+/* The CPUs that a cgroup v2 quota lets this process use, rounded up, or 0 with no quota. A quota
+   does not change the affinity mask, so a container with 2 CPUs of a 64-CPU host would get 64
+   slots, and the kernel would stop all of them for the rest of each period. The quota of every
+   level above the process binds it, so the smallest one counts. In a container the path is
+   often / and the mount root is the container's own cgroup, so the root level counts too. */
+BLINK_UNUSED static long blink_cgroup_cpu_quota(const char* mount_root, const char* self_cgroup) {
+    char line[4096];
+    char path[4096 + 256];
+    FILE* f = fopen(self_cgroup, "re");
+    if (!f) return 0;
+    int found = 0;
+    while (!found && fgets(line, sizeof line, f)) found = strncmp(line, "0::/", 4) == 0;
+    fclose(f);
+    if (!found) return 0;
+    char* rel = line + 3;
+    rel[strcspn(rel, "\n")] = '\0';
+    long least = 0;
+    for (;;) {
+        size_t len = strlen(rel);
+        while (len > 0 && rel[len - 1] == '/') rel[--len] = '\0';
+        int n = snprintf(path, sizeof path, "%s%s/cpu.max", mount_root, rel);
+        f = n > 0 && (size_t)n < sizeof path ? fopen(path, "re") : NULL;
+        if (f) {
+            long long quota = 0, period = 0;
+            if (fscanf(f, "%lld %lld", &quota, &period) == 2 && quota > 0 && period > 0) {
+                long long cpus = quota / period + (quota % period != 0);
+                if (cpus <= INT_MAX && (least == 0 || cpus < least)) least = (long)cpus;
+            }
+            fclose(f);
+        }
+        if (len == 0) return least;
+        *strrchr(rel, '/') = '\0';
+    }
+}
+#endif
+#endif
+
+/* thread_count is the number of run slots; 0 or less picks the count of CPUs this process may
+   use. The calling thread is the main task and holds one slot. */
 BLINK_RT_FN blink_threadpool* blink_threadpool_init(int thread_count);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN blink_threadpool* blink_threadpool_init(int thread_count) {
@@ -603,6 +643,10 @@ BLINK_RT_FN blink_threadpool* blink_threadpool_init(int thread_count) {
         if (sched_getaffinity(0, sizeof set, &set) == 0) n = CPU_COUNT(&set);
 #endif
         if (n < 1) n = sysconf(_SC_NPROCESSORS_ONLN);
+#ifdef __linux__
+        long quota = blink_cgroup_cpu_quota("/sys/fs/cgroup", "/proc/self/cgroup");
+        if (quota > 0 && quota < n) n = quota;
+#endif
         thread_count = n >= 1 ? (int)n : 1;
     }
     blink_threadpool* pool = (blink_threadpool*)blink_alloc_shared(sizeof(blink_threadpool));

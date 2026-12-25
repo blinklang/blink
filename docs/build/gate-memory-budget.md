@@ -404,6 +404,10 @@ A call with no gate run around it, for example `scripts/corpus.sh` run by hand, 
 `prlimit` way and gives the notice itself. A `--child` call inside a child runs in place:
 it is already under its parent's caps, and a cgroup of its own would take it out of them.
 
+`BLINK_GATE_CAP=0` in a `systemd-run` scope of your own takes the `prlimit` way too, unless the
+scope has `-p Delegate=yes`. A test that starts many threads then fails on its address space
+although it uses little memory.
+
 When the child ends, the script reads its cgroup's `memory.events` and `pids.events`,
 prints one line per cap the child hit, and keeps the child's exit code. The first line
 names the cap that ended the child:

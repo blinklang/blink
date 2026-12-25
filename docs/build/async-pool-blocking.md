@@ -43,7 +43,7 @@ the cost of each handoff matter (question 1).
 
 ## Design: Go's slot handoff, without goroutines
 
-**Slots.** The pool keeps one run slot per CPU the process may run on (Go's P; `sched_getaffinity`, so `taskset` and cgroup cpusets lower it; `sysconf` is the fallback). A test that needs one slot runs its probe under `taskset -c 0`. A thread must hold a slot to run
+**Slots.** The pool keeps one run slot per CPU the process may run on (Go's P; `sched_getaffinity`, so `taskset` and cgroup cpusets lower it; `sysconf` is the fallback). A cgroup v2 CPU quota lowers the count too: the smallest `cpu.max` from the process's cgroup up to the mount root, rounded up (`blink_cgroup_cpu_quota`). The runtime does not read a cgroup v1 quota. A test that needs one slot runs its probe under `taskset -c 0`. A thread must hold a slot to run
 Blink code. Base threads = slot count. The main thread is a task and holds a slot too.
 
 **Two kinds of wait, as §4.13 names them.** Each wait site calls `enter` before it waits and
