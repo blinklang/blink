@@ -170,6 +170,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **A clone of a new struct keeps the row of the callbacks in it (section 4.15.5).** With `let h = hold(fn() { })` and `let g = h.clone()`, the call `(g.f)()` was E0500 for the effect `_`; it is now charged the row of the closure in `h`. This works when the struct is new in the same fn, its fields are scalars, `Str` and `_` callbacks that take and give scalars, and the fn only reads the clone and its source. A clone that a closure makes or calls, and any other clone, is checked as before. So is a list read after `Clone.clone(xs)`: it can still give E0500.
 
+- **`Self` in an impl is a Map key or Set element when the impl's type is.** `fn f(self, m: Map[Self, Int])` in an impl for a type with Hash and Eq was E1400, "Self has no Hash implementation". It now compiles. For a type with no Hash, the error names that type.
+
 - **A read or write that `set_timeout` ends gives `NetError.Timeout` on `TcpStream` and `TcpConn`.** `read_bytes` and `write_bytes` gave `NetError.IoError`, so a program could not tell a timeout from a broken connection. `std.http` client calls get the same result.
 
 ## What's New (unreleased)
