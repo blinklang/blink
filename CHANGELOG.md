@@ -126,6 +126,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **`map` works on `Option` and `Result`.** `o.map(f)` and `r.map(f)` were `UnresolvedMethod`. `None` and `Err` pass through and `f` does not run. The effects of `f` are charged to the caller.
 
+- **A clone of a new struct keeps the row of the callbacks in it (section 4.15.5).** With `let h = hold(fn() { })` and `let g = h.clone()`, the call `(g.f)()` was E0500 for the effect `_`; it is now charged the row of the closure in `h`. This works when the struct is new in the same fn, its fields are scalars, `Str` and `_` callbacks that take and give scalars, and the fn only reads the clone and its source. A clone that a closure makes or calls, and any other clone, is checked as before. So is a list read after `Clone.clone(xs)`: it can still give E0500.
+
 - **A read or write that `set_timeout` ends gives `NetError.Timeout` on `TcpStream` and `TcpConn`.** `read_bytes` and `write_bytes` gave `NetError.IoError`, so a program could not tell a timeout from a broken connection. `std.http` client calls get the same result.
 
 ## What's New (unreleased)

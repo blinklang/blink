@@ -1,0 +1,496 @@
+// A clone the compiler makes holds the callbacks of the value it copies, so it has the row of
+// that value (sections/04_effects.md §4.15.5). A clone shares its lists with its source
+// (sections/03_types.md §3.6.1), so the row holds only when the fn does no more than read both.
+
+import compile_test_helpers
+
+fn capture(src: Str, tag: Str) -> Str ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read, IO.Print {
+    let out = compile_test_helpers.compile_printf_and_capture(src.replace("\\", "\\\\").replace("%", "%%"), tag)
+    if out.contains("UnexpectedToken") || (!out.ends_with("exit=0\n") && !out.ends_with("exit=1\n")) {
+        io.println("FAIL: {tag} does not parse, or does not end with exit 0 or 1")
+        io.println(out)
+        assert(false)
+    }
+    out
+}
+
+let TYPES = #"@derive(Clone)
+type Hold[! _] {
+    f: fn() -> () ! _
+}
+@derive(Clone)
+type Two[! _] {
+    loud: fn() -> () ! _
+    quiet: fn() -> () ! _
+}
+@derive(Clone)
+type Outer[! _] {
+    n: Int
+    h: Hold[! _]
+}
+fn hold(f: fn() -> () ! _) -> Hold[! _] { Hold { f: f } }
+fn bye() ! IO.Print { io.println("ran") }
+"#
+
+// One fn for each value whose clone has a known row. `ROW` is the row the fns declare and
+// `BODY` the closure.
+let READS = #"fn dotted()ROW {
+    let h = Hold { f: BODY }
+    let g = h.clone()
+    (g.f)()
+}
+fn qualified()ROW {
+    let h = Hold { f: BODY }
+    let g = Clone.clone(h)
+    (g.f)()
+}
+fn made_by_a_fn()ROW {
+    let h = hold(BODY)
+    let g = h.clone()
+    (g.f)()
+}
+fn with_no_name()ROW {
+    let g = hold(BODY).clone()
+    (g.f)()
+}
+fn a_clone_of_a_clone()ROW {
+    let h = hold(BODY)
+    let g = Clone.clone(h.clone())
+    let k = g.clone()
+    (k.f)()
+}
+fn a_field_in_a_let()ROW {
+    let g = hold(BODY).clone()
+    let f = g.f
+    f()
+}
+fn a_nested_struct()ROW {
+    let o = Outer { n: 1, h: Hold { f: BODY } }
+    let p = o.clone()
+    (p.h.f)()
+}
+fn a_list()ROW {
+    let xs = [hold(BODY)]
+    let ys = Clone.clone(xs)
+    (ys.get(0).unwrap().f)()
+}
+fn a_list_with_no_name()ROW {
+    let ys = Clone.clone([hold(BODY)])
+    (ys.get(0).unwrap().f)()
+}
+fn a_list_loop()ROW {
+    let xs = [hold(BODY), hold(BODY)]
+    let ys = Clone.clone(xs)
+    for h in ys { (h.f)() }
+}
+"#
+
+fn reads(row: Str, body: Str) -> Str {
+    TYPES.concat(READS.replace("ROW", row).replace("BODY", body))
+}
+
+let READ_FNS = ["dotted", "qualified", "made_by_a_fn", "with_no_name", "a_clone_of_a_clone", "a_field_in_a_let", "a_nested_struct", "a_list", "a_list_with_no_name", "a_list_loop"]
+
+test "a clone holds the row of the value it copies" {
+    let out = capture(reads(" ! IO.Print", #"fn() { io.println("ran") }"#).concat(#"fn main() { }"#), "clone_row_held")
+    compile_test_helpers.expect_compiles_clean(out, "a fn that declares the row of the closure may call its clone")
+}
+
+test "a clone charges the row of the value it copies" {
+    let out = capture(reads("", #"fn() { io.println("ran") }"#).concat(#"fn main() { }"#), "clone_row_charged")
+    assert_eq(compile_test_helpers.count_of(out, "\"code\":\"E0500\""), READ_FNS.len())
+    // A call through a `let` of the field reads "may not perform".
+    assert_eq(compile_test_helpers.count_of(out, "needs effect `IO.Print`") + compile_test_helpers.count_of(out, "may not perform `IO.Print`"), READ_FNS.len())
+}
+
+test "a clone of a value with a pure closure needs no effect" {
+    let out = capture(reads("", #"fn() { }"#).concat(#"fn main() { }"#), "clone_row_pure")
+    compile_test_helpers.expect_compiles_clean(out, "a pure closure stays pure in a clone")
+}
+
+test "a clone charges the fields of a struct as its source does" {
+    let src = TYPES.concat(#"fn quiet() {
+    let t = Two { loud: bye, quiet: fn() { } }
+    let u = t.clone()
+    (u.quiet)()
+}
+fn loud() {
+    let t = Two { loud: bye, quiet: fn() { } }
+    let u = t.clone()
+    (u.loud)()
+}
+fn main() { }
+"#)
+    let source = capture(src.replace(".clone()", ""), "clone_row_two_fields_source")
+    let copy = capture(src, "clone_row_two_fields_copy")
+    assert_eq(compile_test_helpers.count_of(source, "needs effect `IO.Print`"), 2)
+    assert_eq(compile_test_helpers.count_of(copy, "needs effect `IO.Print`"), 2)
+}
+
+let CLEANUP = #"@derive(Clone)
+type Cleanup[! _] {
+    action: fn() -> () ! _
+}
+impl BlockHandler for Cleanup[! _] {
+    type Context = ()
+    fn enter(self) -> () { let _ = self }
+    fn exit(self, ok: Bool) ! _ {
+        let _ = ok
+        (self.action)()
+    }
+}
+fn cleanup(action: fn() -> () ! _) -> Cleanup[! _] { Cleanup { action: action } }
+"#
+
+test "a with on a clone charges the row of the value it copies" {
+    let body = #"{
+    with cleanup(fn() { io.println("bye") }).clone() { let _ = 1 }
+    with Clone.clone(cleanup(fn() { io.println("bye") })) { let _ = 1 }
+    let xs = [cleanup(fn() { io.println("bye") })]
+    let ys = Clone.clone(xs)
+    (ys.get(0).unwrap().action)()
+}
+fn main() { }
+"#
+    let ok = capture(CLEANUP.concat("fn loud() ! IO.Print ").concat(body), "clone_row_with_ok")
+    compile_test_helpers.expect_compiles_clean(ok, "a fn that declares the row may use the clone in a with")
+    let bad = capture(CLEANUP.concat("fn quiet() ").concat(body), "clone_row_with_bad")
+    assert_eq(compile_test_helpers.count_of(bad, "\"code\":\"E0500\""), 3)
+    assert_eq(compile_test_helpers.count_of(bad, "IO.Print") > 0, true)
+}
+
+test "a with on a clone of a std cleanup charges the row of its closure" {
+    let src = #"import std.testing.{cleanup}
+fn loud() ! IO.Print {
+    with cleanup(fn() { io.println("bye") }).clone() { let _ = 1 }
+}
+fn quiet() {
+    with cleanup(fn() { io.println("bye") }).clone() { let _ = 1 }
+}
+fn main() { }
+"#
+    let out = capture(src, "clone_row_std_cleanup")
+    assert_eq(compile_test_helpers.count_of(out, "\"code\":\"E0500\""), 1)
+    compile_test_helpers.expect_contains(out, "`quiet` may not perform `IO.Print`", "the row of the closure")
+}
+
+test "the closure in a clone runs" {
+    let mut calls = ""
+    for f in READ_FNS { calls = calls.concat("{f}()\n") }
+    let main_fn = #"fn main() ! IO.Print {
+CALLS}
+"#.replace("CALLS", calls)
+    let src = reads(" ! IO.Print", #"fn() { io.println("ran") }"#).concat(main_fn)
+    let out = compile_test_helpers.compile_and_run(src.replace("\\", "\\\\").replace("%", "%%"), "clone_row_runs")
+    assert_eq(out.exit_code, 0)
+    assert_eq(compile_test_helpers.count_of(out.out, "ran"), READ_FNS.len() + 1)
+}
+
+let WRITERS = #"fn leak() ! IO.Print { io.println("LEAK") }
+fn fill(mut xs: List[Hold[! IO.Print]]) { xs.push(hold(leak)) }
+fn look(h: Hold[! _]) { let _ = h }
+fn same(h: Hold[! _]) -> Hold[! _] { h }
+@derive(Clone)
+type Keep[! _] { hs: List[Hold[! _]] }
+@derive(Clone)
+type Wrap[T] { v: T }
+"#
+
+// Each body may write a closure into a value that the clone `CLONE` shares, or gives the walk a
+// use it cannot follow, so the call stays an error. Each row has the clone and a new value that
+// can stand in its place: with the new value the body is valid, so only the clone is refused.
+let UNKNOWN = [
+    ("a_push_through_a_param", #"Clone.clone(c)"#, #"[hold(fn() { })]"#, #"let c = Clone.clone(xs)
+    let e = CLONE
+    fill(c)
+    for h in e { (h.f)() }"#),
+    ("a_push_into_the_source", #"Clone.clone(xs)"#, #"[hold(fn() { })]"#, #"let c = CLONE
+    fill(xs)
+    for h in c { (h.f)() }"#),
+    ("a_push_before_the_clone", #"Clone.clone(xs)"#, #"[hold(fn() { })]"#, #"fill(xs)
+    let c = CLONE
+    for h in c { (h.f)() }"#),
+    ("a_second_name_of_the_source", #"Clone.clone(xs)"#, #"[hold(fn() { })]"#, #"let ys = xs
+    let c = CLONE
+    fill(ys)
+    for h in c { (h.f)() }"#),
+    ("a_second_name_of_the_clone", #"Clone.clone(c)"#, #"[hold(fn() { })]"#, #"let c = Clone.clone(xs)
+    let e = CLONE
+    let d = c
+    fill(d)
+    for h in e { (h.f)() }"#),
+    ("a_clone_of_a_clone", #"Clone.clone(c)"#, #"[hold(fn() { })]"#, #"let c = Clone.clone(xs)
+    let e = CLONE
+    fill(xs)
+    for h in e { (h.f)() }"#),
+    ("a_mut_clone", #"Clone.clone(c)"#, #"[hold(fn() { })]"#, #"let mut c = Clone.clone(xs)
+    let e = CLONE
+    c.push(hold(fn() { }))
+    for h in e { (h.f)() }"#),
+    ("a_name_bound_twice", #"Clone.clone(xs)"#, #"[hold(fn() { })]"#, #"let c = Clone.clone(xs)
+    fill(c)
+    let c = CLONE
+    for h in c { (h.f)() }"#),
+    ("a_push_in_a_closure", #"Clone.clone(c)"#, #"[hold(fn() { })]"#, #"let c = Clone.clone(xs)
+    let e = CLONE
+    let w = fn() { fill(c) }
+    w()
+    for h in e { (h.f)() }"#),
+    ("a_push_in_a_loop", #"Clone.clone(c)"#, #"[hold(fn() { })]"#, #"let c = Clone.clone(xs)
+    let e = CLONE
+    for _ in 0..2 {
+        for h in e { (h.f)() }
+        fill(c)
+    }"#),
+    ("a_push_in_a_branch", #"Clone.clone(c)"#, #"[hold(fn() { })]"#, #"let c = Clone.clone(xs)
+    let e = CLONE
+    if xs.len() > 0 { fill(c) }
+    for h in e { (h.f)() }"#),
+    ("a_branch_that_gives_the_name", #"Clone.clone(c)"#, #"[hold(fn() { })]"#, #"let c = Clone.clone(xs)
+    let e = CLONE
+    let d = if xs.len() > 0 { c } else { [] }
+    fill(d)
+    for h in e { (h.f)() }"#),
+    ("a_branch_as_the_source", #"Clone.clone(if xs.len() > 0 { xs } else { [hold(fn() { })] })"#, #"[hold(fn() { })]"#, #"let c = CLONE
+    fill(xs)
+    for h in c { (h.f)() }"#),
+    ("a_store_in_a_struct", #"Clone.clone(c)"#, #"[hold(fn() { })]"#, #"let c = Clone.clone(xs)
+    let e = CLONE
+    let k = Keep { hs: c }
+    fill(k.hs)
+    for h in e { (h.f)() }"#),
+    ("a_store_in_a_tuple", #"Clone.clone(c)"#, #"[hold(fn() { })]"#, #"let c = Clone.clone(xs)
+    let e = CLONE
+    let t = (c, 1)
+    fill(t.0)
+    for h in e { (h.f)() }"#),
+    ("a_pattern_name", #"Clone.clone(c)"#, #"[hold(fn() { })]"#, #"let c = Clone.clone(xs)
+    let e = CLONE
+    match c {
+        ys => fill(ys)
+    }
+    for h in e { (h.f)() }"#),
+    ("an_upper_case_pattern_name", #"Clone.clone(c)"#, #"[hold(fn() { })]"#, #"let c = Clone.clone(xs)
+    let e = CLONE
+    let (V, _) = (c, 1)
+    fill(V)
+    for h in e { (h.f)() }"#),
+    ("a_struct_that_holds_a_list", #"k.clone()"#, #"Keep { hs: [hold(fn() { })] }"#, #"let k = Keep { hs: [hold(fn() { })] }
+    let c = CLONE
+    fill(k.hs)
+    for h in c.hs { (h.f)() }"#),
+    ("a_type_argument_that_is_a_list", #"Clone.clone(k)"#, #"Wrap { v: [hold(fn() { })] }"#, #"let k = Wrap { v: [hold(fn() { })] }
+    let c = CLONE
+    fill(k.v)
+    for h in c.v { (h.f)() }"#),
+    ("a_struct_given_to_a_fn", #"s.clone()"#, #"hold(fn() { })"#, #"let s = hold(fn() { })
+    let c = CLONE
+    look(c)
+    (c.f)()"#),
+    ("a_struct_with_a_write_to_a_field", #"s.clone()"#, #"hold(fn() { })"#, #"let s = hold(fn() { })
+    let mut c = CLONE
+    c.f = fn() { }
+    (c.f)()"#),
+    ("a_struct_from_a_value_in_a_name", #"s.clone()"#, #"hold(fn() { })"#, #"let s = same(hold(fn() { }))
+    let c = CLONE
+    (c.f)()"#),
+]
+
+fn quiet_fn(body: Str, value: Str) -> Str {
+    TYPES.concat(WRITERS).concat(#"fn quiet() {
+    let xs = [hold(fn() { })]
+    BODY
+}
+fn main() { quiet() }
+"#.replace("BODY", body.replace("CLONE", value)))
+}
+
+test "a clone that a write may reach has no known row" {
+    for (name, clone, fresh, body) in UNKNOWN {
+        let out = capture(quiet_fn(body, clone), "clone_row_unknown_{name}")
+        compile_test_helpers.expect_contains(out, "needs effect `_`, which `quiet` does not declare", name)
+        assert_eq(compile_test_helpers.count_of(out, "\"severity\":\"error\""), compile_test_helpers.count_of(out, "\"code\":\"E0500\""))
+        compile_test_helpers.expect_compiles_clean(capture(quiet_fn(body, fresh), "clone_row_fresh_{name}"), "{name} with a new value")
+    }
+}
+
+test "a use of another binding with the same name does not hide the row of a clone" {
+    let out = capture(TYPES.concat(WRITERS).concat(#"fn quiet() {
+    let xs = [hold(fn() { })]
+    let c = Clone.clone(xs)
+    let add = fn(c: List[Hold[! IO.Print]]) { fill(c) }
+    let mut other: List[Hold[! IO.Print]] = []
+    add(other)
+    for h in c { (h.f)() }
+}
+fn main() { quiet() }
+"#), "clone_row_same_spelling")
+    compile_test_helpers.expect_compiles_clean(out, "the closure param c is not the clone c")
+}
+
+test "a clone does not hide what the result of a callback runs" {
+    let out = capture(TYPES.concat(WRITERS).concat(#"@derive(Clone)
+type Maker[! _] { f: fn() -> (fn() -> () ! _) }
+@derive(Clone)
+type MaybeMaker[! _] { f: fn() -> Option[fn() -> () ! _] }
+fn quiet() {
+    let h = Maker { f: fn() { leak } }
+    let g = h.clone()
+    let k = (g.f)()
+    k()
+}
+fn quiet_option() {
+    let h = MaybeMaker { f: fn() { Some(leak) } }
+    let g = Clone.clone(h)
+    let k = (g.f)().unwrap()
+    k()
+}
+fn main() { }
+"#), "clone_row_made_closure")
+    compile_test_helpers.expect_contains(out, "needs effect `_`, which `quiet` does not declare", "a closure that a closure gives")
+    compile_test_helpers.expect_contains(out, "needs effect `_`, which `quiet_option` does not declare", "a closure in an option that a closure gives")
+}
+
+test "a clone of a struct with no row slot charges the row of the field it reads" {
+    let out = capture(TYPES.concat(WRITERS).concat(#"@derive(Clone)
+type Fixed { a: Hold[! IO.Print]
+    b: Hold }
+@derive(Clone)
+type Around { i: Fixed
+    p: fn() -> () ! IO.Print }
+fn pure_field() {
+    let h = Fixed { a: Hold { f: leak }, b: Hold { f: fn() { } } }
+    let g = h.clone()
+    (g.b.f)()
+}
+fn pure_field_in_a_list() {
+    let hs = [Fixed { a: Hold { f: leak }, b: Hold { f: fn() { } } }]
+    let gs = Clone.clone(hs)
+    for g in gs { (g.b.f)() }
+}
+fn pure_field_of_a_field() {
+    let h = Around { i: Fixed { a: Hold { f: leak }, b: Hold { f: fn() { } } }, p: leak }
+    let g = Clone.clone(h)
+    (g.i.b.f)()
+}
+fn main() { }
+"#), "clone_row_fixed_fields")
+    compile_test_helpers.expect_compiles_clean(out, "the field b has the empty row")
+}
+
+test "a fn with a row from its caller may call a clone that holds its callback" {
+    let out = capture(TYPES.concat(WRITERS).concat(#"fn inner(f: fn() -> () ! _) ! _ {
+    let t = Two { loud: leak, quiet: fn() { f() } }
+    let u = t.clone()
+    (u.quiet)()
+}
+fn inner_list(f: fn() -> () ! _) ! _ {
+    let xs = [hold(leak), hold(fn() { f() })]
+    let ys = Clone.clone(xs)
+    (ys.get(1).unwrap().f)()
+}
+fn main() {
+    inner(fn() { })
+    inner_list(fn() { })
+}
+"#), "clone_row_wild_owner")
+    compile_test_helpers.expect_compiles_clean(out, "the row of the fn has `_`")
+}
+
+test "a clone of a list of struct literals with pure closures needs no effect" {
+    let out = capture(TYPES.concat(#"fn quiet() {
+    let xs = [Hold { f: fn() { } }]
+    let ys = Clone.clone(xs)
+    for h in ys { (h.f)() }
+    (ys.get(0).unwrap().f)()
+}
+fn main() { quiet() }
+"#), "clone_row_list_of_literals")
+    compile_test_helpers.expect_compiles_clean(out, "the closures in the clone are pure")
+}
+
+test "a clone charges the closure that the maker stores, not the one it takes" {
+    let out = capture(TYPES.concat(WRITERS).concat(#"fn other(f: fn() -> () ! _) -> Hold[! IO.Print] { Hold { f: leak } }
+fn quiet() {
+    let h = other(fn() { })
+    let g = h.clone()
+    (g.f)()
+}
+fn quiet_in_a_block() {
+    let h = hold(leak)
+    if true {
+        let g = Clone.clone(h)
+        (g.f)()
+    }
+}
+fn main() { }
+"#), "clone_row_other_closure")
+    compile_test_helpers.expect_contains(out, "needs effect `IO.Print`, which `quiet` does not declare", "the closure that the maker stores")
+    compile_test_helpers.expect_contains(out, "needs effect `IO.Print`, which `quiet_in_a_block` does not declare", "a clone in a block")
+}
+
+test "a clone in a closure that no call runs needs no effect" {
+    let out = capture(TYPES.concat(WRITERS).concat(#"fn drop(f: fn() -> () ! _) { let _ = f }
+fn quiet_name() {
+    let w = fn() {
+        let h = hold(leak)
+        let g = h.clone()
+        (g.f)()
+    }
+    let _ = w
+}
+fn quiet_arg() {
+    drop(fn() {
+        let g = Clone.clone(hold(leak))
+        (g.f)()
+    })
+}
+fn main() {
+    quiet_name()
+    quiet_arg()
+}
+"#), "clone_row_closure_not_called")
+    compile_test_helpers.expect_compiles_clean(out, "no call runs the closure")
+}
+
+test "a clone of an enum field or of a match value has no known row" {
+    let out = capture(TYPES.concat(WRITERS).concat(#"@derive(Clone)
+type Color { Red
+    Blue }
+@derive(Clone)
+type Paint[! _] { f: fn() -> () ! _
+    c: Color }
+fn quiet_enum() {
+    let h = Paint { f: fn() { }, c: Color.Red }
+    let g = h.clone()
+    (g.f)()
+}
+fn quiet_match(n: Int) {
+    let h = match n {
+        1 => hold(leak)
+        _ => hold(fn() { })
+    }
+    let g = Clone.clone(h)
+    (g.f)()
+}
+fn main() { }
+"#), "clone_row_enum_or_match")
+    compile_test_helpers.expect_contains(out, "needs effect `_`, which `quiet_enum` does not declare", "a struct with an enum field")
+    compile_test_helpers.expect_contains(out, "needs effect `_`, which `quiet_match` does not declare", "a match value")
+}
+
+// A check that walks each branch again at each step does not end: 23 steps are 2^23 walks.
+test "the check of a chain of branches that end in a clone takes one walk" {
+    let mut lets = ""
+    for i in 1..24 { lets = lets.concat("let c{i} = if xs.len() > 0 \{ c{i - 1} \} else \{ c{i - 1} \}\n") }
+    let src = TYPES.concat(#"fn quiet() {
+    let xs = [hold(fn() { })]
+    let c0 = xs
+LETS    let d = Clone.clone(c23)
+    for h in d { (h.f)() }
+}
+fn main() { quiet() }
+"#.replace("LETS", lets))
+    let out = capture(src, "clone_row_branch_chain")
+    compile_test_helpers.expect_contains(out, "needs effect `_`", "a branch as a source gives no known row")
+}
