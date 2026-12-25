@@ -151,3 +151,116 @@ test "a panic inside a callee costs one copy at the next write and no more" {
     assert_panics(matching: "boom") { let _ = boom(b) }
     assert(copies_from(b, 50) <= 1)
 }
+
+fn plus(b: Bytes, n: Int) -> Int { b.len() + n }
+
+fn leaves_early(b: Bytes, n: Int) -> Int { plus(b, if n >= 0 { return 1 } else { 2 }) + b.len() }
+
+type Way { Next, Stop, Nested, Leave, Pick }
+
+@trusted(audit: "TEST-BYTES-ADDRESS")
+fn copies_with_an_exit(turns: Int, way: Way) -> Int {
+    let mut b = Bytes.zeroed(64)
+    let mut copies = 0
+    let mut total = 0
+    let mut last = b.with_mut_ptr(fn(p) { p.addr() })
+    for i in 0..turns {
+        b.set(i, 1)
+        let now = b.with_mut_ptr(fn(p) { p.addr() })
+        if now != last { copies = copies + 1 }
+        last = now
+        match way {
+            Way.Next => { total = total + plus(b, if i >= 0 { continue } else { 1 }) }
+            Way.Stop => {
+                for _j in 0..3 { total = total + plus(b, if i >= 0 { break } else { 1 }) }
+            }
+            Way.Nested => { total = total + plus(b, plus(b, if i >= 0 { continue } else { 1 })) }
+            Way.Leave => { total = total + leaves_early(b, i) }
+            Way.Pick => {
+                total = total + plus(b, match i % 3 {
+                    0 => first_byte(b)
+                    1 => i
+                    _ => 2
+                })
+            }
+        }
+    }
+    assert_eq(b.get(turns - 1), Some(1))
+    copies
+}
+
+test "a continue in a later operand makes no copy" { assert_eq(copies_with_an_exit(50, Way.Next), 0) }
+
+test "a break in a later operand makes no copy" { assert_eq(copies_with_an_exit(50, Way.Stop), 0) }
+
+test "a continue in the operand of an inner call makes no copy" { assert_eq(copies_with_an_exit(50, Way.Nested), 0) }
+
+test "a return in a later operand makes no copy" { assert_eq(copies_with_an_exit(50, Way.Leave), 0) }
+
+test "a match in a later operand makes no copy" { assert_eq(copies_with_an_exit(50, Way.Pick), 0) }
+
+fn second_name(turns: Int) -> Int {
+    let mut b = Bytes.zeroed(1)
+    let mut total = 0
+    for i in 0..turns {
+        let before = b
+        b.push(1)
+        total = total + plus(before, i) * 100 + plus(b, i)
+    }
+    total
+}
+
+test "a second name read by a call after a write of the first keeps its value" { assert_eq(second_name(2), 406) }
+
+fn len_and(b: Bytes, n: Int) -> Int { b.len() * 100 + n }
+
+fn grow(mut b: Bytes) -> Int {
+    b.push(9)
+    b.len()
+}
+
+fn written_directly(n: Int) -> (Int, Int) {
+    let mut b = Bytes.zeroed(2)
+    let seen = len_and(b, if n > 0 {
+        b.push(9)
+        b.len()
+    } else { return (0, 0) })
+    (seen, b.len())
+}
+
+fn written_through_a_parameter(n: Int) -> (Int, Int) {
+    let mut b = Bytes.zeroed(2)
+    let seen = len_and(b, if n > 0 { grow(b) } else { return (0, 0) })
+    (seen, b.len())
+}
+
+fn written_through_a_closure(n: Int) -> (Int, Int) {
+    let mut b = Bytes.zeroed(2)
+    let add = fn() {
+        b.push(9)
+        b.len()
+    }
+    let seen = len_and(b, if n > 0 { add() } else { return (0, 0) })
+    (seen, b.len())
+}
+
+fn written_through_a_second_name(n: Int) -> (Int, Int) {
+    let b = Bytes.zeroed(2)
+    let mut c = b
+    let seen = len_and(b, if n > 0 { grow(c) } else { return (0, 0) })
+    (seen, b.len())
+}
+
+test "an operand keeps its value when a later one writes the name" { assert_eq(written_directly(1), (203, 3)) }
+
+test "an operand keeps its value when a later one writes through a mut parameter" {
+    assert_eq(written_through_a_parameter(1), (203, 2))
+}
+
+test "an operand keeps its value when a later one writes through a closure" {
+    assert_eq(written_through_a_closure(1), (203, 3))
+}
+
+test "an operand keeps its value when a later one writes a second name" {
+    assert_eq(written_through_a_second_name(1), (203, 2))
+}
