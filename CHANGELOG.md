@@ -97,6 +97,10 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **A read or write that `set_timeout` ends gives `NetError.Timeout` on `TcpStream` and `TcpConn`.** `read_bytes` and `write_bytes` gave `NetError.IoError`, so a program could not tell a timeout from a broken connection. `std.http` client calls get the same result.
 
+## What's New (unreleased)
+
+- **A variant with a positional payload, written with no argument list, is a function value (section 3.4).** `xs.map(Some)`, `xs.map(Ok)` and `xs.map(Tree.Leaf)` work. The enum's type parameters come from the expected type; when nothing fixes one, the error is `E0301` at the reference. A variant with named fields is not a function value.
+
 ## Breaking Changes (v0.66.0)
 
 - **`trace.log(channel, msg)` keeps its built-in meaning in a file that imports a module named `trace` (sections 4.4, 8.15.7, 10.5).** Before, the call went to the `log` of that module. Any other `trace.x` still uses the module. To call the `log` of the module, import it with an alias, such as `import trace as t`, and write `t.log(..)`.

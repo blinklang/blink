@@ -6008,10 +6008,12 @@ fn tc_note_fn_value(node: Int, sig: Int, tid: Int, binders: List[Int]) {
     tc_calls.open_tids.push(tc_current_fn_node)
 }
 
-// The group of this reference to a generic function's name, or -1 for any other node.
+// The group of this reference to a generic function's name or to a payload variant (tag -8,
+// which lays out its binders the same way), or -1 for any other node.
 fn tc_fn_value_group(node: Int) -> Int {
     let g = tc_calls.open_group.get(node) ?? -1
-    if g >= 0 && tc_calls.open_tids.get(g).unwrap() == -4 { g } else { -1 }
+    let tag = if g >= 0 { tc_calls.open_tids.get(g).unwrap() } else { 0 }
+    if tag == -4 || tag == -8 { g } else { -1 }
 }
 
 // Whether the group at `g` is a conversion call's (tc_note_conversion_call).
@@ -6557,6 +6559,10 @@ fn tc_ud_flush_fn_values() ! TypeCheck.Resolve, Diag.Report {
 // judged here and not at the reference, which has seen none of the types yet.
 fn tc_check_fn_value_bounds(node: Int) ! TypeCheck.Resolve, Diag.Report {
     let g = tc_fn_value_group(node)
+    if tc_calls.open_tids.get(g).unwrap() == -8 {
+        tc_check_variant_value_bounds(node, g)
+        return
+    }
     let sig = tc_calls.open_tids.get(g + 1).unwrap()
     let fs = fnsig_pool.get(sig).unwrap()
     let enclosing = tc_calls.open_tids.get(g + 4 + fs.type_params_count).unwrap()
@@ -6570,6 +6576,33 @@ fn tc_check_fn_value_bounds(node: Int) ! TypeCheck.Resolve, Diag.Report {
     let fn_tid = tc_resolve(tc_lookup_node_tid(node))
     if type_kind(fn_tid) == TyKind.Fn && tc_judge_derived_from_json(sig, tc_fn_tid_ret(fn_tid), enclosing, node) { return }
     tc_check_bounds_in_body(sig, -1, tids, -1, enclosing, node)
+}
+
+// The bounds that the enum declares on its type parameters, as at a call of the constructor.
+fn tc_check_variant_value_bounds(node: Int, g: Int) ! TypeCheck.Resolve, Diag.Report {
+    let code = tc_calls.open_tids.get(g + 1).unwrap()
+    if code < 0 { return }
+    let decl = evar_pool.get(code).unwrap().enum_decl
+    if decl == -1 || node_type_params(decl) == -1 { return }
+    let count = tc_calls.open_tids.get(g + 3).unwrap()
+    let mut args: List[Int] = []
+    for i in 0..count { args.push(tc_resolve(tc_calls.open_tids.get(g + 4 + i).unwrap())) }
+    let frames = tc_enter_body_frames(tc_calls.open_tids.get(g + 4 + count).unwrap())
+    for i in 0..count {
+        let a = args.get(i).unwrap()
+        if tc_tid_is_rigid_here(a) {
+            let _ = tc_check_rigid_declared_bounds(decl, i, args, node)
+        } else if tc_tid_holds_typevar(a) {
+            let _ = tc_check_held_declared_bounds(decl, i, args, node, false)
+        } else {
+            let m = tc_declared_bound_miss(decl, i, args)
+            if m.trait_key != "" {
+                let (line, col, end_col) = tc_written_place(node)
+                tc_report_declared_bound(decl, i, args, m, node, line, col, end_col, [])
+            }
+        }
+    }
+    tc_leave_body_frames(frames)
 }
 
 // A bare type parameter of the body being checked, passed where a binder has bounds: inside
@@ -6799,13 +6832,22 @@ fn tc_report_value_unfixed(node: Int) ! Diag.Report {
     let mut val_tid = tc_lookup_node_tid(node)
     let g = tc_fn_value_group(node)
     if g >= 0 {
-        let fs = fnsig_pool.get(tc_calls.open_tids.get(g + 1).unwrap()).unwrap()
         val_tid = tc_calls.open_tids.get(g + 2).unwrap()
+        let mut declared: List[Str] = []
+        let mut minted = 0
+        if tc_calls.open_tids.get(g).unwrap() == -8 {
+            declared = tc_variant_value_binder_names(tc_calls.open_tids.get(g + 1).unwrap())
+            minted = tc_calls.open_tids.get(g + 3).unwrap()
+        } else {
+            let fs = fnsig_pool.get(tc_calls.open_tids.get(g + 1).unwrap()).unwrap()
+            minted = fs.type_params_count
+            for pi in 0..minted { declared.push(fnsig_type_param_names.get(fs.type_params_start + pi).unwrap()) }
+        }
         let mut names: List[Str] = []
-        for pi in 0..fs.type_params_count {
+        for pi in 0..minted {
             let tid = tc_calls.open_tids.get(g + 4 + pi).unwrap()
             if tc_tid_has_unbound_metavar(tid) != 0 && tc_ud_already_blamed(tid) == 0 {
-                let name = fnsig_type_param_names.get(fs.type_params_start + pi).unwrap()
+                let name = declared.get(pi).unwrap()
                 names.push(name)
                 tids.push(tid)
                 named.insert(tc_resolve(tid), name)
@@ -6857,6 +6899,7 @@ fn tc_written_callee(node: Int) -> Str {
     if node_kind(node) == NodeKind.FieldAccess {
         let obj = node_obj(node)
         if obj != -1 && node_kind(obj) == NodeKind.Ident { return "{node_name(obj)}.{node_name(node)}" }
+        if obj != -1 && node_kind(obj) == NodeKind.FieldAccess { return "{tc_written_callee(obj)}.{node_name(node)}" }
     }
     "f"
 }
@@ -6886,6 +6929,23 @@ fn tc_drop_open_calls() {
     tc_calls.method_value_order = []
 }
 
+fn tc_report_variant_value_source(tid: Int) -> Bool ! Diag.Report {
+    let roots = tc_ud_metavar_roots(tid)
+    for node in tc_calls.open_calls {
+        let g = tc_fn_value_group(node)
+        if g < 0 || tc_calls.open_tids.get(g).unwrap() != -8 { continue }
+        let val_tid = tc_calls.open_tids.get(g + 2).unwrap()
+        for root in roots {
+            if !tc_ud_shares_root(tc_ud_metavar_roots(val_tid), root) { continue }
+            tc_report_value_unfixed(node)
+            if !tc_calls.reported.contains(node) { continue }
+            tc_ud_mark_blamed(tid)
+            return true
+        }
+    }
+    false
+}
+
 // Report a binding whose type is under-determined — HM finished the region with a
 // metavar still unbound (an empty `[]`/`None`/`Map()`/`Set()` never pinned by a
 // constraining use). error[CannotInferType] (E0301), sole repair is annotation.
@@ -6910,6 +6970,9 @@ fn tc_report_under_determined(vname: Str, tid: Int, decl_node: Int) ! Diag.Repor
         tc_report_value_unfixed(val)
         return
     }
+    // A call can carry the open binder of a variant value into the binding, as `xs.map(Ok)`
+    // does. The report belongs at the reference.
+    if tc_report_variant_value_source(tid) { return }
     // A method value's only open parts are its binders, which tc_flush_method_values reports
     // at the reference.
     if val != -1 && tc_calls.method_values.contains(val) { return }
@@ -13916,9 +13979,11 @@ fn tc_report_missing_display_unkeyed(arg: Int, t: Int, leaf: Int, sink: Str, not
     }
     let shown = if text != "" { "{text}.debug()" } else { ".debug()" }
     let debug_note = "use `{shown}` for structural representation"
+    // A function named as a value has no value to call `.debug()` on.
+    let debug_notes: List[Str] = if tc_fn_value_group(arg) >= 0 { [] } else { [debug_note] }
     if lk == TyKind.Struct || lk == TyKind.Enum {
         diag_error_label_at_notes("MissingDisplayImpl", MISSING_DISPLAY_IMPL, msg, arg, label,
-            "implement `Display` for `{ls}` with an `impl Display for {ls}` block", [debug_note])
+            "implement `Display` for `{ls}` with an `impl Display for {ls}` block", debug_notes)
         return
     }
     if lk == TyKind.Void {
@@ -17822,7 +17887,27 @@ fn tc_value_help(val: Int, want: Int, got: Int) -> Str {
         let text = tc_written_operand(val).text
         return "a `Str` is not `Bytes`: write `Bytes.from_str({if text == "" || text.contains("\n") { "text" } else { text }})`"
     }
+    let variant_help = tc_variant_value_mismatch_help(val, want, got)
+    if variant_help != "" { return variant_help }
     tc_fn_value_call_help(val, want, got)
+}
+
+// §3.4: a variant with no payload stays a value, `Ok` always takes one argument, and a bare
+// prelude name is the prelude variant even where a user enum that declares it is expected.
+fn tc_variant_value_mismatch_help(val: Int, want: Int, got: Int) -> Str {
+    if val < 0 { return "" }
+    let kind = node_kind(val)
+    if kind != NodeKind.Ident && kind != NodeKind.FieldAccess { return "" }
+    let w = resolve_alias_tid(tc_resolve(want))
+    let g = resolve_alias_tid(tc_resolve(got))
+    let thunk = type_kind(w) == TyKind.Fn && ty_pool.get(w).unwrap().params_count == 0
+    if type_kind(g) != TyKind.Fn { return if thunk && tc_tid_same_type(tc_fn_tid_ret(w), g) { "write `fn() \{ {tc_written_operand(val).text} }`" } else { "" } }
+    let ok = match tc_local_binder.builtin_ctor.get(val) {
+        Some(BuiltinCtor.OkCtor) => true
+        _ => false
+    }
+    if thunk && ok && type_kind(tc_fn_tid_ret(w)) == TyKind.Result { return "write `fn() \{ Ok(()) }`" }
+    tc_hidden_variant_help(val, want)
 }
 
 fn tc_tid_is_std_net_tls_type(tid: Int, name: Str) -> Bool {
@@ -33732,9 +33817,9 @@ pub fn tc_call_decl_forget(call_node: Int) ! State {
     let _ = tc_call_decl.remove(call_node)
 }
 
-// A payload-free variant read as a value (`Colour.Red`, `Self.Red`) has the record of a call of
-// a variant: lowering builds the value from the declaration, not from the head it spells.
-fn tc_note_unit_variant_value(node: Int, var_idx: Int) {
+// A variant read as a value (`Colour.Red`, `Self.Red`, `Tree.Leaf`) has the record of a call of
+// a variant: lowering builds it from the declaration, not from the head it spells.
+fn tc_note_variant_decl(node: Int, var_idx: Int) {
     let decl = tc_variant_decl_node(var_idx)
     if decl < 0 { return }
     trace.log("blink.tc.unitvariant", "decl {decl} at node {node}")
@@ -37407,43 +37492,135 @@ fn tc_note_carrier_none_value(node: Int) {
 }
 
 // A carrier variant named with no argument list, bare (`None`) or qualified (`Option.None`).
-// Only None is a value on its own. `spelled` is the name as written.
-fn tc_carrier_nullary_tid(variant: Str, spelled: Str, node: Int) -> Int ! TypeCheck.Report, Diag.Report {
-    if variant == "None" { return tc_note_open_value(node, make_option_type(tc_carrier_slot_from_hint(TyKind.Option, 1))) }
-    tc_report_payload_variant_value(variant, "{tc_carrier_field_count(variant)}", "fn(x) \{ {spelled}(x) \}", node)
-}
-
-// A declared variant named with no argument list. One with a payload is no value on its own;
-// the closure the help offers gives each parameter its field's type where that type is
-// concrete, since nothing else would pin it. A variant that mixes named and unnamed fields
-// (E0320) has no settled field list to offer, so its uses report nothing more.
-fn tc_declared_variant_value_tid(enum_tid: Int, var_idx: Int, spelled: Str, node: Int) -> Int ! TypeCheck.Report, Diag.Report {
-    let n = variant_field_count(var_idx)
-    if n == 0 { return tc_note_open_value(node, tc_nullary_variant_tid(enum_tid, var_idx)) }
-    if tc_variant_mixes_fields(var_idx) { return tc_error_recovery_tid() }
-    let mut params: List[Str] = []
-    let mut names: List[Str] = []
-    let mut i = 0
-    while i < n {
-        let pname = if n == 1 { "x" } else { "x{i + 1}" }
-        let ft = lookup_evfield_type_by_index(var_idx, i)
-        let typed = ft >= 0 && tc_tid_has_typevar_among(ft, 0) == 0
-        params.push(if typed { "{pname}: {type_to_str(ft)}" } else { pname })
-        names.push(pname)
-        i = i + 1
+// `head` is the instance an alias head pins, or -1.
+fn tc_carrier_nullary_tid(variant: Str, head: Int, node: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    if variant == "None" {
+        return tc_note_open_value(node, make_option_type(tc_carrier_slot_from_hint(TyKind.Option, 1)))
     }
-    let closure = "fn({params.join(", ")}) \{ {spelled}({names.join(", ")}) \}"
-    tc_report_payload_variant_value(evar_pool.get(var_idx).unwrap().name, "{n}", closure, node)
+    tc_carrier_fn_value_tid(variant, head, node)
 }
 
-// No rule makes a variant constructor a function value, so a payload variant named as one is
-// refused rather than given the enum's type, which would build a variant with no payload.
-fn tc_report_payload_variant_value(variant: Str, want: Str, closure: Str, node: Int) -> Int ! TypeCheck.Report, Diag.Report {
+// A declared variant named with no argument list: a unit variant is a value of the enum, and a
+// payload variant is its constructor as a function value (§3.4).
+fn tc_declared_variant_value_tid(enum_tid: Int, var_idx: Int, spelled: Str, head_pins: Bool, node: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    let n = variant_field_count(var_idx)
+    if n == 0 {
+        tc_note_variant_decl(node, var_idx)
+        if head_pins { return tc_note_open_value(node, enum_tid) }
+        return tc_note_open_value(node, tc_nullary_variant_tid(enum_tid, var_idx))
+    }
+    // A variant that mixes named and unnamed fields (E0320) has no settled field list.
+    if tc_variant_mixes_fields(var_idx) { return tc_error_recovery_tid() }
+    if tc_variant_decl_form(var_idx) == 2 { return tc_report_brace_variant_value(var_idx, spelled, node) }
+    let g = tc_fn_value_group(node)
+    if g >= 0 { return tc_calls.open_tids.get(g + 2).unwrap() }
+    let mut fields: List[Int] = []
+    for i in 0..n { fields.push(lookup_evfield_type_by_index(var_idx, i)) }
+    let mut ret = enum_tid
+    let mut mints: List[Int] = []
+    let decl = evar_pool.get(var_idx).unwrap().enum_decl
+    let tparams_sl = if decl == -1 { -1 } else { node_type_params(decl) }
+    if tparams_sl != -1 && sublist_length(tparams_sl) > 0 {
+        let mut binds: Map[Str, Int] = Map()
+        let pinned = if head_pins { ty_pool.get(tc_resolve(enum_tid)) } else { None }
+        let mut args: List[Int] = []
+        for i in 0..sublist_length(tparams_sl) {
+            let tp = sublist_get(tparams_sl, i)
+            let arg = match pinned {
+                Some(inst) => ty_param_list.get(inst.params_start + i).unwrap()
+                None => {
+                    let meta = make_metavar()
+                    mints.push(meta)
+                    meta
+                }
+            }
+            args.push(arg)
+            binds.insert(node_name(tp), arg)
+            binds.insert(tc_binder_key(tp, node_name(tp)), arg)
+        }
+        if !head_pins { ret = make_enum_instance_type(tc_instance_base_name(enum_tid), args) }
+        for i in 0..n { fields.set(i, substitute_typevar_tid(fields.get(i).unwrap(), binds)) }
+    }
+    tc_note_variant_decl(node, var_idx)
+    tc_note_variant_fn_value(node, var_idx, make_fn_type(ret, fields), mints)
+}
+
+// The carrier code of a variant fn value's record, where a declared variant has its slot.
+const TC_SOME_VALUE: Int = -1
+const TC_OK_VALUE: Int = -2
+const TC_ERR_VALUE: Int = -3
+
+fn tc_carrier_fn_value_tid(variant: Str, head: Int, node: Int) -> Int ! TypeCheck.Report, Diag.Report {
+    let ctor = if variant == "Some" { BuiltinCtor.SomeCtor } else if variant == "Ok" { BuiltinCtor.OkCtor } else { BuiltinCtor.ErrCtor }
+    tc_local_binder.builtin_ctor.insert(node, ctor)
+    tc_local_binder.call_kind.insert(node, CallReach.Builtin)
+    let g = tc_fn_value_group(node)
+    if g >= 0 { return tc_calls.open_tids.get(g + 2).unwrap() }
+    let pinned = if head == -1 { None } else { ty_pool.get(tc_resolve(head)) }
+    let mut mints: List[Int] = []
+    let slots: List[Int] = match pinned {
+        Some(h) => [h.inner1, h.inner2]
+        None => {
+            mints = if variant == "Some" { [make_metavar()] } else { [make_metavar(), make_metavar()] }
+            mints
+        }
+    }
+    let first = slots.get(0).unwrap()
+    let ret = if pinned.is_some() { head } else if variant == "Some" { make_option_type(first) } else { make_result_type(first, slots.get(1).unwrap()) }
+    let param = if variant == "Err" { slots.get(1).unwrap() } else { first }
+    let code = if variant == "Some" { TC_SOME_VALUE } else if variant == "Ok" { TC_OK_VALUE } else { TC_ERR_VALUE }
+    tc_note_variant_fn_value(node, code, make_fn_type(ret, [param]), mints)
+}
+
+// A constructor's value is judged as a generic function's name is: the expected type may solve
+// its binders now, and what stays open is reported at this reference after inference.
+fn tc_note_variant_fn_value(node: Int, code: Int, tid: Int, binders: List[Int]) -> Int {
+    tc_calls.open_calls.push(node)
+    tc_calls.open_group.insert(node, tc_calls.open_tids.len())
+    tc_calls.open_tids.push(-8)
+    tc_calls.open_tids.push(code)
+    tc_calls.open_tids.push(tid)
+    tc_calls.open_tids.push(binders.len())
+    for b in binders { tc_calls.open_tids.push(b) }
+    tc_calls.open_tids.push(tc_current_fn_node)
+    if tc_construct_hint >= 0 {
+        let want = resolve_alias_tid(tc_construct_hint)
+        if type_kind(want) == TyKind.Fn { tc_unify(tid, want) }
+    }
+    tid
+}
+
+// The binder names of the constructor that a variant value's record names.
+fn tc_variant_value_binder_names(code: Int) -> List[Str] {
+    if code == TC_SOME_VALUE { return ["T"] }
+    if code < 0 { return ["T", "E"] }
+    let decl = evar_pool.get(code).unwrap().enum_decl
+    let mut names: List[Str] = []
+    let tps = if decl == -1 { -1 } else { node_type_params(decl) }
+    if tps != -1 {
+        for i in 0..sublist_length(tps) { names.push(node_name(sublist_get(tps, i))) }
+    }
+    names
+}
+
+// A brace variant has no positional form, so it is no function value.
+fn tc_report_brace_variant_value(var_idx: Int, spelled: Str, node: Int) -> Int ! TypeCheck.Report, Diag.Report {
+    let mut params: List[Str] = []
+    let mut inits: List[Str] = []
+    for f in tc_variant_field_nodes(var_idx) {
+        let name = node_name(f)
+        let ft = lookup_evfield_type_by_name(var_idx, name)
+        let typed = ft >= 0 && tc_tid_has_typevar_among(ft, 0) == 0
+        params.push(if typed { "{name}: {type_to_str(ft)}" } else { name })
+        inits.push("{name}: {name}")
+    }
+    let closure = "fn({params.join(", ")}) \{ {spelled} \{ {inits.join(", ")} } }"
+    let shown = "{tc_nominal_type_name(evar_pool.get(var_idx).unwrap().enum_decl)}.{node_name(tc_variant_decl_node(var_idx))}"
     // A prelude name is the prelude variant even where the expected type is a user enum that
     // has a variant of that name, so the help also writes the qualified one.
     let alt = tc_hidden_variant_help(node, tc_construct_hint)
-    let wrap = "wrap the constructor in a closure: `{closure}`"
-    tc_error_at_code("variant `{variant}` takes {want} argument(s) and is not a function value", node,
+    let wrap = "wrap a brace literal in a closure: `{closure}`"
+    tc_error_at_code("variant `{shown}` has named fields and is not a function value", node,
         "TypeError", TYPE_ERROR, if alt == "" { wrap } else { "{alt}; or {wrap}" })
     tc_error_recovery_tid()
 }
@@ -51240,7 +51417,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         match tc_pick_bare_variant(name, node, tc_prelude_carrier_of(name)) {
             BareVariantPick.Carrier(_) => {
                 tc_note_bare_carrier_value(node, name)
-                return tc_carrier_nullary_tid(name, name, node)
+                return tc_carrier_nullary_tid(name, -1, node)
             }
             BareVariantPick.Unqualified(enums) => {
                 tc_report_unqualified_variant(name, enums, node)
@@ -53735,7 +53912,8 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     tc_note_carrier_none_value(node)
                     if tc_head_pins_instance(obj_name) { return tc_note_open_value(node, tc_value_head_tid(obj_name)) }
                 }
-                return tc_carrier_nullary_tid(fname, "{obj_name}.{fname}", node)
+                let head = if tc_head_pins_instance(obj_name) { tc_value_head_tid(obj_name) } else { -1 }
+                return tc_carrier_nullary_tid(fname, head, node)
             }
             if head_is_type {
                 if tc_report_reserved_head(obj_node) { return tc_error_recovery_tid() }
@@ -53770,8 +53948,8 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             let tid = if head_is_type { tc_value_head_tid(obj_name) } else { -1 }
             if tid != -1 && type_kind(tid) == TyKind.Enum {
                 let vi = get_variant_by_name(tc_enum_base_tid(tid), fname)
-                if vi != -1 && variant_field_count(vi) != 0 { return tc_declared_variant_value_tid(tid, vi, "{obj_name}.{fname}", node) }
-                tc_note_unit_variant_value(node, vi)
+                if vi != -1 { return tc_declared_variant_value_tid(tid, vi, "{obj_name}.{fname}", tc_head_pins_instance(obj_name), node) }
+                tc_note_variant_decl(node, vi)
                 if tc_head_pins_instance(obj_name) { return tc_note_open_value(node, tid) }
                 return tc_note_open_value(node, tc_nullary_variant_tid(tid, vi))
             }

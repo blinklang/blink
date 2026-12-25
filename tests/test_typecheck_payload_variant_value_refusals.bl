@@ -1,0 +1,116 @@
+// A variant with a positional payload, named with no argument list, is a function value
+// (sections/03_types.md §3.4). These rows hold what stays refused: a binder that nothing
+// fixes, a variant with named fields or no payload, a wrong parameter count, a bare user
+// variant, and a type argument that misses a bound of the enum.
+
+import compile_test_helpers
+
+fn expect_refused(src: Str, code: Str, tag: Str, msg: Str, help: Str) ! FS.Delete, FS.Read, FS.Write, Process.Spawn, Env.Read, IO.Print {
+    let out = compile_test_helpers.compile_and_capture(src, tag)
+    compile_test_helpers.expect_error(out, code, tag)
+    compile_test_helpers.expect_contains(out, msg, "{tag} message")
+    compile_test_helpers.expect_contains(out, help, "{tag} help")
+    assert(!out.contains("\"severity\":\"ice\""))
+}
+
+fn in_main(decls: Str, body: Str) -> Str {
+    "{decls}fn main() \{\n{body}\n\}\n"
+}
+
+test "a carrier with nothing to fix its binder asks for an annotation" {
+    expect_refused(in_main("", "    let f = Some\n    let _ = f"), "E0301", "value_some_unfixed", "type parameter `T` of `Some`", "let f: fn(T) -> Option[T] = Some")
+}
+
+test "Ok passed to map leaves the error type unfixed" {
+    expect_refused(in_main("", "    let xs = [1].map(Ok)\n    let _ = xs"), "E0301", "value_ok_unfixed", "type parameter `E` of `Ok`", "Ok")
+}
+
+test "a generic user variant with nothing to fix its binder asks for an annotation" {
+    expect_refused(in_main("type Opt[T] \{ No\n Yes(T) \}\n", "    let f = Opt.Yes\n    let _ = f"), "E0301", "value_user_unfixed", "type parameter `T` of `Opt.Yes`", "Opt.Yes")
+}
+
+test "a variant with named fields is not a function value" {
+    expect_refused(in_main("type Shape \{ At \{ x: Float, y: Int \}\n Dot \}\n", "    let f = Shape.At\n    let _ = f"), "E0300", "value_brace", "variant `Shape.At` has named fields and is not a function value", "fn(x: Float, y: Int) \{ Shape.At \{ x: x, y: y \} \}")
+}
+
+test "a variant with no payload is not a function" {
+    expect_refused(in_main("type Color \{ Red\n Rgb(Int) \}\nfn run(f: fn() -> Color) -> Color \{ f() \}\n", "    let _ = run(Color.Red)"), "E0300", "value_unit_thunk", "expects Fn() -> Color, got Color", "write `fn() \{ Color.Red \}`")
+}
+
+test "Ok is never a function that takes no argument" {
+    expect_refused(in_main("fn run(f: fn() -> Result[(), Str]) \{ let _ = f() \}\n", "    run(Ok)"), "E0300", "value_ok_thunk", "expects 0 parameters, got 1", "fn() \{ Ok(()) \}")
+}
+
+test "a two-payload variant does not fit a one-parameter function" {
+    expect_refused(in_main("type Tree \{ Tip\n Node(Tree, Tree) \}\n", "    let g: fn(Tree) -> Tree = Tree.Node\n    let _ = g"), "E0300", "value_arity", "expects 1 parameter, got 2", "")
+}
+
+test "a two-payload variant does not fit a function of one tuple" {
+    expect_refused(in_main("type Pair \{ Two(Int, Str) \}\n", "    let g: fn((Int, Str)) -> Pair = Pair.Two\n    let _ = g"), "E0300", "value_tuple", "expects 1 parameter, got 2", "")
+}
+
+test "a type argument from the call misses a bound of the enum" {
+    expect_refused(in_main("type Box[T: Display] \{ Full(T)\n Void \}\ntype P \{ a: Int \}\n", "    let g = [P \{ a: 1 \}].map(Box.Full)\n    let _ = g"), "E0523", "value_bound", "which `Box` requires", "Display")
+}
+
+test "a type parameter without the bound of the enum is refused in a generic body" {
+    expect_refused(in_main("type Box[T: Display] \{ Full(T)\n Void \}\nfn wrap[T](x: T) -> Int \{ [x].map(Box.Full).len() \}\n", "    let _ = wrap(1)"), "E0523", "value_rigid_bound", "which `Box` requires", "[T: Display]")
+}
+
+test "Ok under a user enum that declares it names the qualified variant" {
+    expect_refused(in_main("type Verdict \{ Ok\n No \}\n", "    let v: Verdict = Ok\n    let _ = v"), "E0300", "value_user_ok", "declared type Verdict", "write `Verdict.Ok` for the variant")
+}
+
+test "a bare user payload variant named as a value is E0554, not a function value" {
+    expect_refused(in_main("type Wrap \{ Leaf(Int) \}\n", "    let f = Leaf\n    let _ = f"), "E0554", "value_bare_user", "Leaf", "write `Wrap.Leaf`")
+}
+
+test "a variant with no payload stays a value" {
+    let src = "type Color \{ Red\n Green \}\nfn main() \{\n    let a: Option[Int] = None\n    let b: Option[Int] = Option.None\n    let c = Color.Red\n    let d = Color.Green\n    let _ = (a, b, c, d)\n\}\n"
+    let out = compile_test_helpers.compile_and_capture(src, "payload_value_nullary_ok")
+    compile_test_helpers.expect_compiles_clean(out, "payload_value_nullary_ok")
+}
+
+test "a type named like its own payload variant still heads a static call" {
+    let src = "type Errno \{ Errno(Int) \}\nimpl From[Int] for Errno \{ fn from(x: Int) -> Errno \{ Errno.Errno(x) \} \}\ntrait Zero \{ fn zero() -> Self \}\nimpl Zero for Errno \{ fn zero() -> Errno \{ Errno.Errno(0) \} \}\ntype Key \{ Char(ch: Char) \}\nfn main() \{\n    let e = Errno.from(3)\n    let z = Errno.zero()\n    let c = Char.from_code_point(97)\n    let k = Key.Char(ch: 'a')\n    let _ = (e, z, c, k)\n\}\n"
+    let out = compile_test_helpers.compile_and_capture(src, "payload_value_type_head")
+    compile_test_helpers.expect_compiles_clean(out, "payload_value_type_head")
+}
+
+test "a bare payload variant named like its type is E0554 as a value" {
+    let src = "type Errno \{ Errno(Int) \}\nfn main() \{\n    let e: Errno = Errno\n    let _ = e\n\}\n"
+    let out = compile_test_helpers.compile_and_capture(src, "payload_value_type_namesake_bare")
+    compile_test_helpers.expect_error(out, "E0554", "payload_value_type_namesake_bare")
+    compile_test_helpers.expect_contains(out, "write `Errno.Errno`", "payload_value_type_namesake_bare writes the enum")
+}
+
+test "a missed bound on a variant value offers no method call on the variant" {
+    let src = in_main("type Box[T: Display] \{ Full(T)\n Void \}\ntype P \{ a: Int \}\n", "    let f = Box.Full\n    let _ = f(P \{ a: 1 \})")
+    let out = compile_test_helpers.compile_and_capture(src, "value_bound_note")
+    compile_test_helpers.expect_contains(out, "Display", "value_bound_note message")
+    assert(!out.contains("Box.Full.debug()"), out)
+}
+
+test "a bare Ok with nothing to fix its binders asks for an annotation" {
+    expect_refused(in_main("", "    let f = Ok\n    let _ = f"), "E0301", "value_ok_bare", "of `Ok`", "Ok")
+}
+
+test "a bare Err with nothing to fix its binders asks for an annotation" {
+    expect_refused(in_main("", "    let f = Err\n    let _ = f"), "E0301", "value_err_bare", "of `Err`", "Err")
+}
+
+test "a qualified Option.Some with nothing to fix its binder asks for an annotation" {
+    expect_refused(in_main("", "    let f = Option.Some\n    let _ = f"), "E0301", "value_q_some", "`T` of `", "Some")
+}
+
+test "a qualified Result.Ok with nothing to fix its binders asks for an annotation" {
+    expect_refused(in_main("", "    let f = Result.Ok\n    let _ = f"), "E0301", "value_q_ok", "of `", "Ok")
+}
+
+test "a payload variant does not fit its enum annotation" {
+    expect_refused(in_main("type Wrap \{ Leaf(Int) \}\n", "    let w: Wrap = Wrap.Leaf\n    let _ = w"), "E0300", "value_enum_annotated", "declared type Wrap but got Fn(Int) -> Wrap", "")
+}
+
+test "a payload variant named like its type does not fit its enum annotation" {
+    expect_refused(in_main("type Errno \{ Errno(Int) \}\n", "    let e: Errno = Errno.Errno\n    let _ = e"), "E0300", "value_namesake_annotated", "declared type Errno but got Fn(Int) -> Errno", "")
+}

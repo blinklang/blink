@@ -20,7 +20,7 @@ import typecheck.{
     TyKind, TYPE_INT, TYPE_STR, TYPE_VOID, make_ffi_scope_type, make_fn_type, make_handler_type, tc_resolve, tc_type_str,
     tc_tid_child_count, impl_instance_policy, impl_policy_is_supported, tc_impl_owner_decl, tc_tid_decl_node, tc_tid_handler_effect, tc_tid_kind, tc_void_tid, tk_name, ty_pool,
     tc_call_decl_node, tc_call_user_effect, tc_decl_ret_tid, tc_effect_ident, tc_handler_effect_root, tc_impl_trait_id, io_op_rows, handles_io_row, is_io_read_derived_op, IO_READ_PRIMITIVE,
-    io_op_renders_its_argument, builtin_op_rows,
+    io_op_renders_its_argument, builtin_op_rows, Decl,
 }
 import layout.{
     BinderMut, LayoutRecord, Position, Slot, SlotForm, async_scope_handles_spelling,
@@ -53,7 +53,7 @@ import cg_trace.{cg_trace_builtin_effect, cg_trace_closure_frame, cg_trace_effec
 import free_names.{closure_read_names}
 import escape.{closure_spawns_unowned}
 import cg_decl.{cg_decl_is_per_instance, cg_decl_note_use, cg_decl_takes_ev}
-import cg_call.{lower_derived_from_str_body, lower_builtin_static_body, lower_method_value_body}
+import cg_call.{lower_derived_from_str_body, lower_builtin_static_body, lower_method_value_body, lower_ctor_value_body}
 import cg_expr.{
     cg_expr_push_pending, lower_expr, lower_expr_as_value, lower_value_as_text,
     cg_expr_pending_count, cg_expr_sequence, x_site_args,
@@ -396,6 +396,9 @@ type PendingThunk {
     // None. Like from_str it has no C function, so the body is the one a call through the
     // head builds from that row, and its parameters are read off fn_tid.
     builtin_static: Option[Int] = None
+    // The constructor a payload variant named as a value builds with: a variant declaration
+    // or a carrier's. It has no C function either, so its parameters are read off fn_tid.
+    ctor: Option[Decl] = None
     // The std trait method named as a value (`Eq.eq`) over a built-in type, read off the
     // value's record. The compiler answers it inline with no C function to forward to, so the
     // body is the one a trait-qualified call inlines, and its parameters are read off fn_tid.
@@ -581,22 +584,28 @@ pub fn cg_eff_lower_fn_value_at(node: Int, decl: Int, symbol: Str, takes_ev: Boo
 // A derived from_str named as a value, which has no C function: a thunk that captures
 // nothing, whose body lower_derived_from_str_body writes.
 pub fn cg_eff_lower_derived_static_value(node: Int, enum_tid: Int) -> Int ! State, Diag.Report {
-    cg_eff_lower_inlined_static_value(node, enum_tid, None, None)
+    cg_eff_lower_inlined_static_value(node, enum_tid, None, None, None)
 }
 
 // A built-in static named as a value (`List.new`), which has no C function either: its
 // thunk's body is the one lower_builtin_static_body writes from the head row `row`.
 pub fn cg_eff_lower_builtin_static_value(node: Int, row: Int) -> Int ! State, Diag.Report {
-    cg_eff_lower_inlined_static_value(node, -1, Some(row), None)
+    cg_eff_lower_inlined_static_value(node, -1, Some(row), None, None)
 }
 
 // A std trait method named as a value over a built-in type (`Eq.eq` at Int), which the
 // compiler answers inline: its thunk's body is the one lower_method_value_body writes.
 pub fn cg_eff_lower_inlined_method_value(node: Int, id: StdTraitMethod) -> Int ! State, Diag.Report {
-    cg_eff_lower_inlined_static_value(node, -1, None, Some(id))
+    cg_eff_lower_inlined_static_value(node, -1, None, Some(id), None)
 }
 
-fn cg_eff_lower_inlined_static_value(node: Int, enum_tid: Int, builtin_row: Option[Int], method: Option[StdTraitMethod]) -> Int ! Diag.Report {
+// A payload variant named as a value (`Some`, `Tree.Leaf`): a thunk that builds the variant
+// from its parameters.
+pub fn cg_eff_lower_ctor_value(node: Int, ctor: Decl) -> Int ! State, Diag.Report {
+    cg_eff_lower_inlined_static_value(node, -1, None, None, Some(ctor))
+}
+
+fn cg_eff_lower_inlined_static_value(node: Int, enum_tid: Int, builtin_row: Option[Int], method: Option[StdTraitMethod], ctor: Option[Decl]) -> Int ! Diag.Report {
     let tid = tid_of_node(node)
     if tid < 0 { return -1 }
     let rec = closure_layout(tid, node)
@@ -607,7 +616,7 @@ fn cg_eff_lower_inlined_static_value(node: Int, enum_tid: Int, builtin_row: Opti
         closure: node, symbol: thunk, fn_tid: tid, cap_names: [], cap_tids: [], cap_nodes: [], cap_celled: [],
         handler_tid: -1, outer_name: "", task_symbol: "", forward_to: -1, forward_symbol: "",
         forward_ev: false, lowered: false, body: -1, from_str_enum: enum_tid, builtin_static: builtin_row,
-        method_value: method,
+        method_value: method, ctor: ctor,
     })
     ir_closure_new(tid, node, rec.c_spelling, thunk, "", "", [])
 }
@@ -1149,10 +1158,10 @@ fn forwards_undeclared(th: PendingThunk) -> Bool {
     (th.forward_symbol != "" || inlines_static(th)) && th.forward_to < 0
 }
 
-// A thunk whose body is an inlined call: a derived from_str, a built-in static, or a std
-// trait method over a built-in type.
+// A thunk whose body is inlined: a derived from_str, a built-in static, a std trait method
+// over a built-in type, or a variant constructor.
 fn inlines_static(th: PendingThunk) -> Bool {
-    th.from_str_enum >= 0 || th.builtin_static.is_some() || th.method_value.is_some()
+    th.from_str_enum >= 0 || th.builtin_static.is_some() || th.method_value.is_some() || th.ctor.is_some()
 }
 
 fn thunk_param_count(th: PendingThunk) -> Int {
@@ -1252,6 +1261,10 @@ pub fn cg_eff_forwarding_body(i: Int) -> Option[Int] ! State, Diag.Report {
     }
     match th.method_value {
         Some(id) => return Some(lower_method_value_body(span, id, args))
+        None => {}
+    }
+    match th.ctor {
+        Some(ctor) => return Some(lower_ctor_value_body(span, ctor, ret_tid, th.fn_tid, args))
         None => {}
     }
     if th.forward_site != "" {

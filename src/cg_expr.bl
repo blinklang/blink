@@ -59,7 +59,7 @@ import cg_call.{
     lower_await_expr, lower_fn_value, lower_method_value, lower_derived_static_value, lower_builtin_static_value, lower_channel_new, cg_call_container_ctor,
     cg_call_spread_copy, cg_record_disagrees, cg_record_incomplete,
 }
-import cg_eff.{cg_eff_lower_closure, cg_eff_lower_handler_expr}
+import cg_eff.{cg_eff_lower_closure, cg_eff_lower_handler_expr, cg_eff_lower_ctor_value}
 import mono.{instance_of_type}
 import diagnostics.{
     Diag, diag_ice, diag_ice_at, diag_is_ice_seg, diag_file_for_node, diag_source_file,
@@ -624,8 +624,7 @@ fn lower_ident(node: Int) -> Int ! Diag.Report {
 }
 
 // A carrier read as a value, bare (`None`) or through a type name (`Option.None`, `O.None`).
-// Only `None` takes no argument, so a record of any other constructor is one lowering cannot
-// build.
+// A constructor with a payload is a function value; only `None` is a value of the carrier.
 fn x_carrier_value(node: Int, tid: Int, name: Str, c: BuiltinCtor) -> Int ! Diag.Report {
     match cg_expr_carrier_ctor(c) {
         Some((ctor, 0)) => {
@@ -640,8 +639,11 @@ fn x_carrier_value(node: Int, tid: Int, name: Str, c: BuiltinCtor) -> Int ! Diag
             lower_none(node, tid)
         }
         Some((ctor, _)) => {
-            cg_record_disagrees(node, "this read records the constructor `{ctor}`, which takes an argument, but a read gives none")
-            -1
+            if x_kind(tid) != TyKind.Fn {
+                cg_record_disagrees(node, "this read records the constructor `{ctor}`, which takes an argument, but typecheck typed it at {tc_type_str(tid)}, which is no function")
+                return -1
+            }
+            cg_eff_lower_ctor_value(node, Decl.Ctor(c))
         }
         None => {
             cg_record_disagrees(node, "this read records a constructor of no carrier")
@@ -887,6 +889,21 @@ fn x_box(node: Int, tid: Int, value: Int, ptr_spelling: Str) -> Int ! Diag.Repor
     let rec = x_local(tid, node)
     if x_stopped(rec) { return -1 }
     ir_box(tid, node, ptr_spelling, rec.c_spelling, value)
+}
+
+// The carrier that constructor `c` builds at `tid` from one parameter of a constructor value.
+pub fn cg_expr_carrier_of_param(node: Int, c: BuiltinCtor, tid: Int, param: Int) -> Int ! State, Diag.Report {
+    let (slot, member, tag) = match c {
+        BuiltinCtor.SomeCtor => (Slot.Inner1, member_value, 1)
+        BuiltinCtor.OkCtor => (Slot.Inner1, member_ok, 0)
+        BuiltinCtor.ErrCtor => (Slot.Inner2, member_err, 1)
+        _ => return -1
+    }
+    let _td = ensure_typedef_for(tid)
+    let mem = x_member(tid, slot, node)
+    if x_stopped(mem) { return -1 }
+    let payload = if x_is_void_like(child_tid(tid, slot)) { ir_const(TYPE_INT, node, mem.c_spelling, "0") } else { param }
+    x_wrap_value(node, tid, slot, member, tag, payload)
 }
 
 // ── Operators ─────────────────────────────────────────────────────────────
@@ -2256,10 +2273,13 @@ fn x_variant_value_of_decl(node: Int, d: Int) -> Int ! Diag.Report {
     }
     let tid = tid_of_node(node)
     if tid < 0 { return -1 }
-    if !x_enum_declares(tid, d) {
+    let is_fn = x_kind(tid) == TyKind.Fn
+    let built = if is_fn { child_tid(tid, Slot.Inner1) } else { tid }
+    if !x_enum_declares(built, d) {
         cg_record_disagrees(node, "typecheck recorded the variant `{node_name(d)}` for this value, but typed it at {tc_type_str(tid)}, which does not declare it")
         return -1
     }
+    if is_fn { return cg_eff_lower_ctor_value(node, Decl.Node(d)) }
     x_variant_from_decl(node, d)
 }
 
