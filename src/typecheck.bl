@@ -38611,7 +38611,11 @@ fn tc_brace_rewrite_of_parens(node: Int, fields: List[Int]) -> BraceRewrite {
 // site writes it, which is also the repair. A bare `A { }` is E0554, as with the parentheses.
 fn tc_report_unit_variant_braces(var_idx: Int, written: Str, node: Int) -> Bool ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     if tc_variant_decl_form(var_idx) != 0 { return false }
-    let vname = node_name(tc_variant_decl_node(var_idx))
+    tc_report_unit_braces(node_name(tc_variant_decl_node(var_idx)), written, tc_unit_braces_rewrite_types(var_idx, node), node)
+    true
+}
+
+fn tc_report_unit_braces(vname: Str, written: Str, rewrite_types: Bool, node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     let msg = "variant `{vname}` has no payload, and the literal has braces"
     let help = "remove the braces: write `{written}`"
     tc_errors.push(msg)
@@ -38623,11 +38627,57 @@ fn tc_report_unit_variant_braces(var_idx: Int, written: Str, node: Int) -> Bool 
         let before = diag_entry_count()
         let start = if open == -1 { node_col(node) } else { open }
         diag_error_in_file_label_notes("TypeError", TYPE_ERROR, msg, diag_file_for_node(node), node_line(node), start, end_line, node_end_col(node), "", help, [])
-        if open != -1 && diag_entry_count() > before && tc_unit_braces_rewrite_types(var_idx, node) {
+        if open != -1 && diag_entry_count() > before && rewrite_types {
             diag_set_last_fix_at("remove the braces", written, node_line(node), node_col(node), end_line, node_end_col(node))
         }
     }
     tc_infer_orphan_field_values(node_fields(node))
+}
+
+// §3.4 *The payload form of a construction*: a brace literal on a variant declared with `( )`
+// and no names is E0525, once, and the help writes the paren payload from the values.
+fn tc_report_positional_braces(shown: Str, written: Str, arity: Int, node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    let labels = tc_lit_labels(node_fields(node))
+    let mut values: List[Str] = []
+    for label in labels {
+        let value = node_value(label)
+        let text = if value == -1 { "" } else { tc_written_operand(value).text }
+        if text != "" { values.push(text) }
+    }
+    if labels.len() != arity || values.len() != arity { values = ["..."] }
+    let vname = written.split(".").get(written.split(".").len() - 1).unwrap()
+    let help = "`{vname}` has positional fields; write `{written}({values.join(", ")})`"
+    let at = labels.get(0) ?? node
+    let msg = match labels.get(0) {
+        Some(l) => "`{shown}` has no field `{node_name(l)}`"
+        None => "`{shown}` has no named fields"
+    }
+    tc_errors.push(msg)
+    diag_error_at("NoSuchField", NO_SUCH_FIELD, msg, at, help)
+    tc_infer_orphan_field_values(node_fields(node))
+}
+
+// A brace literal on a variant of `Option` or `Result`, which have no field names. Says whether
+// `name` is a variant of the carrier `kind`, and so whether it reported.
+fn tc_report_carrier_braces(kind: TyKind, name: Str, written: Str, node: Int) -> Bool ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    match tc_prelude_carrier_of(name) {
+        Some(k) => if k != kind { return false }
+        None => return false
+    }
+    if name == "None" {
+        let hint = if tc_construct_hint < 0 { -1 } else { resolve_alias_tid(tc_resolve(tc_construct_hint)) }
+        let typed = hint != -1 && type_kind(hint) == TyKind.Option && tc_tid_has_unknown(hint) == 0 && tc_tid_has_unbound_metavar(hint) == 0 && tc_tid_has_foreign_typevar(hint) == 0
+        let flds = node_fields(node)
+        tc_report_unit_braces(name, written, typed && (flds == -1 || sublist_length(flds) == 0), node)
+    } else {
+        let spread = tc_lit_spread(node_fields(node))
+        if spread != -1 {
+            tc_report_variant_spread(tc_carrier_literal_owner(name), spread)
+            tc_infer_orphan_field_values(node_fields(node))
+        } else {
+            tc_report_positional_braces("{tc_prelude_carrier_name(kind)}.{name}", written, 1, node)
+        }
+    }
     true
 }
 
@@ -50888,6 +50938,14 @@ fn tc_infer_struct_lit_type(node: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Rep
                 if qvar != -1 {
                     check_deprecated_type(qual, qtid, node)
                     if tc_report_unit_variant_braces(qvar, sname, node) { return tc_error_recovery_tid() }
+                    let positional = tc_variant_decl_form(qvar) == 1 && tc_lit_spread(node_fields(node)) == -1
+                    match tc_variant_literal_owner(qvar) {
+                        Some(o) => if positional && o.rows.len() == 0 {
+                            tc_report_positional_braces(o.shown, sname, variant_field_count(qvar), node)
+                            return tc_error_recovery_tid()
+                        }
+                        None => {}
+                    }
                     tc_check_brace_literal(tc_variant_literal_owner(qvar), node)
                     if tc_head_pins_instance(qual) {
                         return tc_note_open_value(node, tc_alias_brace_variant_tid(qtid, vname, node_fields(node)))
@@ -50897,6 +50955,12 @@ fn tc_infer_struct_lit_type(node: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Rep
                 if tc_report_bad_variant_value(node, qual, vname, 2) {
                     tc_infer_orphan_field_values(node_fields(node))
                     return tc_error_recovery_tid()
+                }
+                let head_kind = if qtid == -1 { None } else { Some(type_kind(resolve_alias_tid(qtid))) }
+                let carrier = if qual == "Option" { Some(TyKind.Option) } else if qual == "Result" { Some(TyKind.Result) } else { head_kind }
+                match carrier {
+                    Some(k) => if tc_report_carrier_braces(k, vname, sname, node) { return tc_error_recovery_tid() }
+                    None => {}
                 }
                 let etid = tc_value_head_tid(sname)
                 if etid != -1 {
@@ -50959,6 +51023,11 @@ fn tc_infer_struct_lit_type(node: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Rep
                 if is_primitive_type(sname) != 0 {
                     tc_report_unconstructible_head(-1, sname, node)
                     return tc_error_recovery_tid()
+                }
+                // A bare prelude name is the prelude variant (§3.4 *The bare list*).
+                match tc_prelude_carrier_of(sname) {
+                    Some(k) => if tc_report_carrier_braces(k, sname, sname, node) { return tc_error_recovery_tid() }
+                    None => {}
                 }
             }
         }

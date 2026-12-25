@@ -135,6 +135,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 ## What's New (unreleased)
 
 - **A variant with a positional payload, written with no argument list, is a function value (section 3.4).** `xs.map(Some)`, `xs.map(Ok)` and `xs.map(Tree.Leaf)` work. The enum's type parameters come from the expected type; when nothing fixes one, the error is `E0301` at the reference. A variant with named fields is not a function value.
+- **A brace literal on a variant with no field names is checked (section 3.4).** `Option.Some { x: 1 }`, `Option.None { }` and `Some { }` stopped the compiler with an internal error, and `W.A { }` on `A(Int)` passed `blink check` and failed to build. A variant with a positional payload is now E0525, with the paren payload in the help. `None` is E0300 on the braces.
 - **A variant with the name of its type, imported from another package, is checked like any other variant (section 3.4).** After `import std.errno.{Errno}`, `Errno(2)` stopped the compiler with an internal error. It is now E0554, with the help `write `Errno.Errno(2)``.
 
 ## Breaking Changes (v0.66.0)
