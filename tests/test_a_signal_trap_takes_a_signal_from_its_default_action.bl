@@ -1,0 +1,360 @@
+// `process.trap(sigs)` takes each listed signal from its default action until the trap closes, and
+// gives it as a number on a channel (sections/04_effects.md §4.4.8 *Trapping signals*). Each row
+// runs a program that signals itself through a shell, whose parent the program is.
+
+import compile_test_helpers.{RunResult, build_bin, clean_bin, compile_and_capture, compile_and_run_within, expect_contains, expect_error}
+import std.process.{ProcessError, SignalTrap, SIGINT, SIGTERM}
+import std.time.{Duration}
+
+fn program(body: Str) -> Str {
+    "import std.process.\{Child, ProcessError, ProcessOp, SignalTrap, SIGHUP, SIGINT, SIGKILL, SIGTERM, SIGXCPU}\nimport std.errno.\{Errno}\nimport std.time.\{Duration}\n\nfn signal_self(name: Str) ! Process.Spawn \{\n    let _ = process.run(\"sh\", [\"-c\", \"kill -\{name} $PPID\"])\n}\n\nfn signal_self_later(name: Str) -> Child ! Process.Spawn \{\n    process.spawn(\"sh\", [\"-c\", \"p=$PPID; sleep 0.4; kill -\{name} $p\"]).unwrap()\n}\n\nfn show(got: Result[SignalTrap, ProcessError]) -> Str \{\n    match got \{\n        Ok(_) => \"ok\"\n        Err(e) => \"\{e}\"\n    }\n}\n\n{body}\n"
+}
+
+fn run_program(body: Str, tag: Str) -> RunResult ! FS.Write, Process.Spawn, FS.Delete, FS.Read, Env.Read {
+    compile_and_run_within(program(body), tag, Duration.seconds(60))
+}
+
+fn ended(r: RunResult, code: Int, out: Str) {
+    assert(r.exit_code == code, "ended with {r.exit_code}, not {code}: {r.out}{r.err_out}")
+    assert_eq(r.out, out)
+}
+
+test "main waits for a trapped signal and goes on, with no other task" {
+    let r = run_program(#"
+fn main() ! IO, Process {
+    with process.trap([SIGINT]).unwrap() as trap {
+        let sigs = trap.channel()
+        let _ = signal_self_later("INT")
+        io.println("got {sigs.recv() == Some(SIGINT)}")
+    }
+    io.println("stopped")
+}
+"#, "_signal_trap_main_waits")
+    ended(r, 0, "got true\nstopped\n")
+}
+
+test "a trapped signal reaches the channel while the program waits for a child" {
+    let r = run_program(#"
+fn main() ! IO, Process {
+    with process.trap([SIGINT, SIGTERM]).unwrap() as trap {
+        signal_self("INT")
+        io.println("{trap.channel().recv() == Some(SIGINT)}")
+        signal_self("TERM")
+        io.println("{trap.channel().recv() == Some(SIGTERM)}")
+    }
+}
+"#, "_signal_trap_during_run")
+    ended(r, 0, "true\ntrue\n")
+}
+
+// The last lines go to stderr: the death by SIGINT drops what stdout still buffers.
+test "a trap opened while a child runs keeps SIGINT after that child ends" {
+    let r = run_program(#"
+fn main() ! IO, Process, Async, Time.Sleep {
+    async.scope {
+        let waits = async.spawn(fn() { process.run("sleep", ["0.6"]).unwrap().success() })
+        time.sleep(Duration.ms(200))
+        with process.trap([SIGINT]).unwrap() as trap {
+            io.eprintln("{waits.await}")
+            signal_self("INT")
+            io.eprintln("{trap.channel().recv() == Some(SIGINT)}")
+        }
+    }
+    signal_self("INT")
+    io.eprintln("not reached by a program that SIGINT ended")
+}
+"#, "_signal_trap_opened_in_run")
+    assert_eq(r.err_out, "true\ntrue\n")
+    assert_eq(r.exit_code, 130)
+}
+
+test "two signals of one kind before a read give one value" {
+    let r = run_program(#"
+fn main() ! IO, Process, Time.Sleep {
+    with process.trap([SIGTERM, SIGHUP]).unwrap() as trap {
+        let sigs = trap.channel()
+        signal_self("TERM")
+        time.sleep(Duration.ms(100))
+        signal_self("TERM")
+        time.sleep(Duration.ms(100))
+        signal_self("HUP")
+        io.println("{sigs.recv() == Some(SIGTERM)} {sigs.recv() == Some(SIGHUP)}")
+        let more = match sigs.recv_timeout(Duration.ms(100)) {
+            TimedOut => "no more"
+            _ => "one more"
+        }
+        io.println(more)
+    }
+}
+"#, "_signal_trap_merges")
+    ended(r, 0, "true true\nno more\n")
+}
+
+test "a closed trap gives the default action back and closes its channel" {
+    let r = run_program(#"
+fn main() ! IO, Process, Time.Sleep {
+    let mut sigs = channel.new[Int](buffer: 1)
+    with process.trap([SIGTERM]).unwrap() as trap { sigs = trap.channel() }
+    io.eprintln("closed {sigs.recv().is_none()}")
+    signal_self("TERM")
+    time.sleep(Duration.seconds(5))
+    io.eprintln("still here")
+}
+"#, "_signal_trap_closed")
+    assert(r.exit_code == 143, "ended with {r.exit_code}: {r.err_out}")
+    assert_eq(r.err_out, "closed true\n")
+}
+
+test "a trap that an early return leaves is closed" {
+    let r = run_program(#"
+fn leaves(early: Bool) -> Int ! Process {
+    with process.trap([SIGTERM]).unwrap() as _trap {
+        if early { return 1 }
+    }
+    2
+}
+
+fn main() ! IO, Process {
+    io.println("{leaves(true)}")
+    io.println(show(process.trap([SIGTERM])).replace("ok", "free after a return"))
+}
+"#, "_signal_trap_early_return")
+    ended(r, 0, "1\nfree after a return\n")
+}
+
+test "a signal that no trap can take is EINVAL and names the signal" {
+    let r = run_program(#"
+fn main() ! IO, Process {
+    io.println(show(process.trap([SIGKILL])))
+    io.println(show(process.trap([999])))
+    io.println(show(process.trap([0])))
+    io.println(show(process.trap([-1])))
+    match process.trap([999]) {
+        Ok(_) => io.println("ok")
+        Err(ProcessError { op: ProcessOp.Trap, cmd, code: Errno(_) }) => io.println("trap of {cmd}")
+        Err(_) => io.println("another op")
+    }
+}
+"#, "_signal_trap_einval")
+    ended(r, 0, "trap SIGKILL: Invalid argument\ntrap SIG999: Invalid argument\ntrap SIG0: Invalid argument\ntrap SIG-1: Invalid argument\ntrap of SIG999\n")
+}
+
+test "a signal has one trap at a time, and a trap that fails takes none" {
+    let r = run_program(#"
+fn main() ! IO, Process {
+    with process.trap([SIGTERM]).unwrap() as trap {
+        io.println(show(process.trap([SIGINT, SIGTERM])))
+        with process.trap([SIGINT]).unwrap() as other {
+            signal_self("INT")
+            io.println("{other.channel().recv() == Some(SIGINT)}")
+        }
+        signal_self("TERM")
+        io.println("{trap.channel().recv() == Some(SIGTERM)}")
+    }
+    with process.trap([SIGTERM, SIGTERM]).unwrap() as again {
+        again.close()
+        io.println(show(process.trap([SIGTERM])))
+    }
+    io.println(show(process.trap([SIGTERM])))
+}
+"#, "_signal_trap_ebusy")
+    ended(r, 0, "trap SIGTERM: Device or resource busy\ntrue\ntrue\nok\ntrap SIGTERM: Device or resource busy\n")
+}
+
+test "a task that takes a trapped signal ends the program with its own code" {
+    let r = run_program(#"
+fn main() ! IO, Process, Async, Env.Exit {
+    with process.trap([SIGTERM]).unwrap() as trap {
+        let sigs = trap.channel()
+        async.scope {
+            async.spawn(fn() {
+                sigs.recv()
+                env.exit(7)
+            })
+            let _ = signal_self_later("TERM")
+            let never = channel.new[Int](buffer: 1)
+            let _ = never.recv()
+        }
+    }
+}
+"#, "_signal_trap_in_a_task")
+    ended(r, 7, "")
+}
+
+test "a program can trap the signals that the collector uses by default" {
+    let r = run_program(#"
+fn busy(n: Int) -> Int {
+    let mut total = 0
+    for i in 0..n {
+        let parts = "{i},{i + 1},{i + 2}".split(",")
+        total = total + parts.len()
+    }
+    total
+}
+
+fn main() ! IO, Process, Async {
+    with process.trap([SIGXCPU]).unwrap() as trap {
+        async.scope {
+            let a = async.spawn(fn() { busy(300000) })
+            let b = async.spawn(fn() { busy(300000) })
+            io.println("{a.await + b.await}")
+        }
+        let early = match trap.channel().recv_timeout(Duration.ms(50)) {
+            TimedOut => "quiet"
+            _ => "the collector sent one"
+        }
+        io.println(early)
+        signal_self("XCPU")
+        io.println("{trap.channel().recv() == Some(SIGXCPU)}")
+    }
+}
+"#, "_signal_trap_gc_signals")
+    ended(r, 0, "1800000\nquiet\ntrue\n")
+}
+
+test "a wait that no signal can end is still a deadlock once the trap is closed" {
+    let r = run_program(#"
+fn main() ! Process {
+    with process.trap([SIGTERM]).unwrap() as _trap { }
+    let never = channel.new[Int](buffer: 1)
+    let _ = never.recv()
+}
+"#, "_signal_trap_then_deadlock")
+    assert(r.exit_code != 0)
+    expect_contains(r.err_out, "deadlock: 1 task waits", "a wait after the trap")
+}
+
+test "a wait on another channel is a deadlock while a trap is open" {
+    let alone = run_program(#"
+fn main() ! Process {
+    with process.trap([SIGTERM]).unwrap() as _trap {
+        let never = channel.new[Int](buffer: 1)
+        let _ = never.recv()
+    }
+}
+"#, "_signal_trap_open_deadlock")
+    assert(alone.exit_code != 0)
+    expect_contains(alone.err_out, "deadlock: 1 task waits", "main alone")
+    let two = run_program(#"
+fn main() ! Process, Async {
+    with process.trap([SIGTERM]).unwrap() as _trap {
+        let never = channel.new[Int](buffer: 1)
+        async.scope {
+            let a = async.spawn(fn() { never.recv() ?? 0 })
+            let _ = a.await
+        }
+    }
+}
+"#, "_signal_trap_open_deadlock_task")
+    assert(two.exit_code != 0)
+    expect_contains(two.err_out, "deadlock: 2 tasks wait", "main and a task")
+}
+
+test "a task that waits on the trap's channel keeps the others from a deadlock" {
+    let r = run_program(#"
+fn main() ! IO, Process, Async {
+    with process.trap([SIGTERM]).unwrap() as trap {
+        let sigs = trap.channel()
+        let relay = channel.new[Int](buffer: 1)
+        async.scope {
+            let _ = async.spawn(fn() { relay.send(sigs.recv() ?? 0) })
+            let child = signal_self_later("TERM")
+            io.println("{relay.recv() == Some(SIGTERM)}")
+            let _ = process.wait(child)
+        }
+    }
+}
+"#, "_signal_trap_relay")
+    ended(r, 0, "true\n")
+}
+
+test "a trapped signal does not end a sleep early" {
+    let r = run_program(#"
+fn main() ! IO, Process, Time {
+    with process.trap([SIGTERM]).unwrap() as trap {
+        let child = signal_self_later("TERM")
+        let start = time.monotonic()
+        time.sleep(Duration.ms(1200))
+        io.println("{time.monotonic().since(start) >= Duration.ms(1200)}")
+        io.println("{trap.channel().recv() == Some(SIGTERM)}")
+        let _ = process.wait(child)
+    }
+}
+"#, "_signal_trap_sleep")
+    ended(r, 0, "true\ntrue\n")
+}
+
+// A shell cannot change a signal that was ignored when it started, so the line after its own
+// SIGHUP shows what the child got.
+test "a child of a program that ignores a signal ignores it while a trap holds it" {
+    let bin = build_bin(#"
+import std.process.{ChildLimits, SIGHUP}
+import std.time.{Duration}
+
+fn main() ! IO, Process, Env.Exit {
+    let line = "kill -HUP $$; echo alive"
+    with process.trap([SIGHUP]).unwrap() as _trap {
+        io.println("{process.run("sh", ["-c", line]).unwrap().out.trim()}")
+        let limited = process.run("sh", ["-c", line], limits: ChildLimits { timeout: Some(Duration.seconds(20)) })
+        io.println("{limited.unwrap().out.trim()}")
+        match process.exec("no-such-program-here", []) {
+            Err(_) => io.println("not replaced")
+        }
+        let _ = process.exec("sh", ["-c", line])
+    }
+}
+"#, "_signal_trap_ignored", [])
+    let r = process.run("sh", ["-c", "trap '' HUP; exec {bin}"]).unwrap()
+    clean_bin("_signal_trap_ignored")
+    assert_eq(r.out, "alive\nalive\nnot replaced\nalive\n")
+    assert(r.success())
+}
+
+// The kernel queues no real-time signal at this limit, and the collector has to stop the threads
+// all the same.
+test "the collector works when no signal can be queued" {
+    let bin = build_bin(#"
+fn busy(n: Int) -> Int {
+    let mut total = 0
+    for i in 0..n {
+        total = total + "{i},{i + 1},{i + 2}".split(",").len()
+    }
+    total
+}
+
+fn main() ! IO, Async {
+    async.scope {
+        let a = async.spawn(fn() { busy(300000) })
+        let b = async.spawn(fn() { busy(300000) })
+        io.println("{a.await + b.await}")
+    }
+}
+"#, "_signal_queue_limit", [])
+    let r = process.run("bash", ["-c", "ulimit -i 0 2>/dev/null; exec {bin}"]).unwrap()
+    clean_bin("_signal_queue_limit")
+    assert_eq(r.out, "1800000\n", r.err_out)
+}
+
+test "a handler answers process.trap with a mock on its own channel" {
+    let fake = channel.new[Int](buffer: 2)
+    let mock = handler Process {
+        fn trap(sigs: List[Int]) -> Result[SignalTrap, ProcessError] {
+            for sig in sigs { fake.send(sig) }
+            Ok(SignalTrap.mock(fake))
+        }
+    }
+    with mock {
+        with process.trap([SIGTERM, SIGINT]).unwrap() as trap {
+            let sigs = trap.channel()
+            assert_eq(sigs.recv(), Some(SIGTERM))
+            assert_eq(sigs.recv(), Some(SIGINT))
+        }
+    }
+    assert(fake.recv().is_none(), "the close of a mock closes its channel")
+}
+
+test "process.trap needs Process.Trap in the row" {
+    let out = compile_and_capture("import std.process.\{Child, ProcessError, ProcessOp, SignalTrap, SIGHUP, SIGINT, SIGKILL, SIGTERM, SIGXCPU}\nfn hold() ! Process.Spawn, Process.Signal \{\n    let _ = process.trap([SIGTERM])\n}\nfn main() ! Process \{\n    hold()\n}\n", "_signal_trap_row")
+    expect_error(out, "E0500", "a trap with no Process.Trap")
+    expect_contains(out, "Process.Trap", "a trap with no Process.Trap")
+}

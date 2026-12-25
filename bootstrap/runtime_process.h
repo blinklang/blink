@@ -121,9 +121,12 @@ static struct sigaction blink_sigint_saved;
 #endif
 
 #ifndef BLINK_RUNTIME_DECLS_ONLY
+static int blink_signal_note_if_held(int sig);
+static void blink_signal_child_reset(void);
+static int blink_signal_exec(const char* cmd, char** argv);
+
 static void blink_sigint_handler(int sig) {
-    (void)sig;
-    blink_got_sigint = 1;
+    if (!blink_signal_note_if_held(sig)) blink_got_sigint = 1;
     pid_t p = blink_child_pid;
     if (p > 0) kill(p, SIGINT);
 }
@@ -441,11 +444,21 @@ static int blink_child_read_report(int report_fd) {
 static int blink_child_fork_exec(char** argv, int stdin_fd, int out_fd, int err_fd, pid_t* pid_out) {
     int report[2] = {-1, -1};
     if (blink_child_pipe(report) < 0) return errno;
+    /* No handler of this program runs in the child before its exec: the pipe of the signals is
+     * shared, so a signal to the child would count as one to the program. The mutex comes first,
+     * as a thread that waits for it must let the collector stop it. */
+    sigset_t all, mask;
+    sigfillset(&all);
+    pthread_mutex_lock(&blink_sigint_mu);
+    pthread_sigmask(SIG_BLOCK, &all, &mask);
     pid_t pid = fork();
+    int fork_err = errno;
+    if (pid == 0) blink_signal_child_reset();
+    pthread_sigmask(SIG_SETMASK, &mask, NULL);
+    if (pid != 0) pthread_mutex_unlock(&blink_sigint_mu);
     if (pid < 0) {
-        int e = errno;
         blink_child_close_pair(report);
-        return e;
+        return fork_err;
     }
     if (pid == 0) {
         close(report[0]);
@@ -1538,9 +1551,19 @@ static void blink_limits_fork_locked(blink_limit_req* req) {
     }
 #endif
     pid_t parent = getpid();
+    /* The order of the mutex and the mask is the one of blink_child_fork_exec. */
+    sigset_t all, mask;
+    sigfillset(&all);
+    pthread_mutex_lock(&blink_sigint_mu);
+    pthread_sigmask(SIG_BLOCK, &all, &mask);
     pid_t pid = blink_limits_fork(cg_fd);
+    int fork_err = errno;
+    if (pid != 0) {
+        pthread_sigmask(SIG_SETMASK, &mask, NULL);
+        pthread_mutex_unlock(&blink_sigint_mu);
+    }
     if (pid < 0) {
-        req->err = errno;
+        req->err = fork_err;
         if (cg_fd >= 0) close(cg_fd);
         if (procs_fd >= 0) close(procs_fd);
         if (rec->cg != NULL) {
@@ -1576,6 +1599,7 @@ static void blink_limits_fork_locked(blink_limit_req* req) {
 #else
         (void)parent;
 #endif
+        blink_signal_child_reset();
         pthread_sigmask(SIG_SETMASK, &req->mask, NULL);
         blink_child_exec_or_report(req->argv, req->stdin_fd, req->out_fd, req->err_fd, req->report_fd);
     }
@@ -2365,8 +2389,7 @@ BLINK_RT_FN int64_t blink_child_exec(const char* cmd, const blink_list* args) {
     char** argv = blink_process_build_argv(cmd, args);
     fflush(stdout);
     fflush(stderr);
-    execvp(cmd, argv);
-    return errno;
+    return blink_signal_exec(cmd, argv);
 }
 #endif
 

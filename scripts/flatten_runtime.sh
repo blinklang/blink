@@ -19,6 +19,7 @@ cat "$src/runtime_core.h" \
     "$src/runtime_unix_socket.h" \
     "$src/runtime_thread.h" \
     "$src/runtime_process.h" \
+    "$src/runtime_signal.h" \
     "$src/runtime_test.h" \
     "$src/runtime_db.h" \
     "$src/runtime_stdio.h" \

@@ -170,6 +170,10 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **The error handler of a server takes a `ServerError`, and a route may have its own (section 4.4.2).** `server_on_error` takes `fn(Request, ServerError) -> Response`, not `fn(Request, Str) -> Response`, and `Server.error_handler` is that function and no longer an `ErrorHandler` record, so `srv.error_handler.on_error(..)` is now `srv.error_handler(..)`. `ServerError` has `HandlerPanic`, `Timeout`, `Internal` and `Bind`. The default handler answers a plain-text 500 (503 for `Timeout`) and its body no longer holds the error text. `server_route_on_error` sets the handler of the route added last.
 
+- **`ProcessOp` has the variant `Trap` (section 4.4.8).** A `match` on `ProcessError.op` that names each variant needs a `ProcessOp.Trap` arm.
+
+- **A handler that answers `Process` has `Process.Trap` in its row (section 4.4.8).** A type that names each effect of such a handler, such as `Handler[Process ! (Process.Signal, Process.Spawn)]`, needs `Process.Trap` too, if the handler leaves `trap` to the enclosing one.
+
 ## Fixes (unreleased)
 
 - **`map` works on `Option` and `Result`.** `o.map(f)` and `r.map(f)` were `UnresolvedMethod`. `None` and `Err` pass through and `f` does not run. The effects of `f` are charged to the caller.
@@ -181,6 +185,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 - **A read or write that `set_timeout` ends gives `NetError.Timeout` on `TcpStream` and `TcpConn`.** `read_bytes` and `write_bytes` gave `NetError.IoError`, so a program could not tell a timeout from a broken connection. `std.http` client calls get the same result.
 
 ## What's New (unreleased)
+
+- **`process.trap(sigs)` takes signals from their default action (section 4.4.8).** `with process.trap([SIGINT, SIGTERM])? as trap { .. }` gives each listed signal as its number on `trap.channel()`, and the end of the `with` gives back the action from before. The effect is `Process.Trap`. `Err` has `op: ProcessOp.Trap` and the name of the signal in `cmd`: `EINVAL` for a signal that nothing can trap, `EBUSY` for one that another trap or the garbage collector holds. `SignalTrap.mock(ch)` makes a trap for a handler in a test.
 
 - **A variant with a positional payload, written with no argument list, is a function value (section 3.4).** `xs.map(Some)`, `xs.map(Ok)` and `xs.map(Tree.Leaf)` work. The enum's type parameters come from the expected type; when nothing fixes one, the error is `E0301` at the reference. A variant with named fields is not a function value.
 - **A brace literal on a variant with no field names is checked (section 3.4).** `Option.Some { x: 1 }`, `Option.None { }` and `Some { }` stopped the compiler with an internal error, and `W.A { }` on `A(Int)` passed `blink check` and failed to build. A variant with a positional payload is now E0525, with the paren payload in the help. `None` is E0300 on the braces.

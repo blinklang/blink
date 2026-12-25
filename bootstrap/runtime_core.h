@@ -5793,7 +5793,8 @@ BLINK_RT_FN void blink_time_default_sleep(void* __self, blink_Duration d) {
     ts.tv_sec  = (time_t)(ns / 1000000000LL);
     ts.tv_nsec = (long)(ns % 1000000000LL);
     int w = blink_foreign_wait_enter();
-    nanosleep(&ts, NULL);
+    /* A signal that a handler took ends a nanosleep early, also with SA_RESTART. */
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
     blink_foreign_wait_exit(w);
 }
 #endif

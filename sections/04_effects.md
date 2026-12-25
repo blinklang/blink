@@ -4914,10 +4914,10 @@ pub fn SignalTrap.mock(ch: Channel[Int]) -> SignalTrap
 
 While the trap is open, each listed signal arrives on the channel as its number, and its default action does not run. Two signals of one kind that arrive before the program reads one give one value, as POSIX merges them. `close()` gives back the default action and closes the channel, on each exit of the `with` (§4.7). A Ctrl-C that ends a script cleanly:
 
-```blink pending
-import std.process.{SIGINT}
+```blink
+import std.process.{ProcessError, SIGINT}
 
-fn count_until_stopped() -> Result[(), ProcessError] ! Process.Trap, IO.Print {
+fn count_until_stopped() -> Result[(), ProcessError] ! Process.Trap, Async, IO.Print {
     with process.trap([SIGINT])? as trap {
         let sigs = trap.channel()
         sigs.recv()          // waits for Ctrl-C
@@ -4930,12 +4930,13 @@ fn count_until_stopped() -> Result[(), ProcessError] ! Process.Trap, IO.Print {
 A server with its own trap passes the channel to `stop_on` (§4.4.2 *Stopping a server*). Its trap takes the signal from `serve`, so a program that traps SIGTERM and does not pass the channel to `stop_on` turns off the drain on SIGTERM:
 
 ```blink pending
-import std.process.{SIGTERM}
+import std.http.{Server}
+import std.process.{ProcessError, SIGTERM}
 
 fn run(server: Server[! _]) -> Result[(), ProcessError] ! Net.Listen, Process.Trap, IO.Print, _ {
     with process.trap([SIGTERM])? as trap {
         match net.serve(server.stop_on(trap.channel())) {
-            Ok(()) => io.println("drained")
+            Ok(_) => io.println("drained")
             Err(_) => io.println("serve failed")
         }
     }
@@ -4959,8 +4960,9 @@ A trap stays open until its `with` ends. A trap that `main` opens around the who
 
 A server that must end at once on SIGTERM, with no drain, traps the signal and exits when it arrives. Exit code 143 is 128 + 15, the code that the default action gives:
 
-```blink pending
-import std.process.{SIGTERM}
+```blink
+import std.http.{Server}
+import std.process.{ProcessError, SIGTERM}
 
 fn run_no_drain(server: Server[! _]) -> Result[(), ProcessError] ! Net.Listen, Process.Trap, Env.Exit, Async, _ {
     with process.trap([SIGTERM])? as trap {

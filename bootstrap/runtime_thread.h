@@ -47,7 +47,7 @@ typedef struct blink_wait_rec {
     pthread_cond_t* cond;
     int is_main;
     int doomed;
-    /* 1 for a wait that ends by itself at a time limit (blink_wait_enter_timed). */
+    /* 1 for a wait that ends with no help from a task (blink_wait_enter_timed). */
     int timed;
     struct blink_deadlock* report;
     struct blink_wait_rec* inline_below;
@@ -160,6 +160,8 @@ typedef struct {
     int64_t tail;
     int64_t count;
     int closed;
+    /* 1 for the channel of an open process.trap: a signal, not a task, ends a recv on it. */
+    int from_signals;
     blink_waitq send_waiters;
     blink_waitq recv_waiters;
     pthread_mutex_t mutex;
@@ -892,8 +894,8 @@ BLINK_RT_FN int blink_wait_enter(pthread_mutex_t* held, pthread_cond_t* cond, bl
     return blink_wait_enter_kind(held, cond, q, rec, op, file, line, col, 0);
 }
 
-/* A wait that ends at a time limit: the task wakes with no help from another task, so the
-   deadlock check reports nothing while it waits. */
+/* A wait that ends at a time limit or when a signal comes: the task wakes with no help from
+   another task, so the deadlock check reports nothing while it waits. */
 BLINK_RT_FN int blink_wait_enter_timed(pthread_mutex_t* held, pthread_cond_t* cond, blink_waitq* q, blink_wait_rec* rec,
                                        const char* op, const char* file, int64_t line, int64_t col) {
     return blink_wait_enter_kind(held, cond, q, rec, op, file, line, col, 1);
@@ -2051,6 +2053,7 @@ BLINK_RT_FN blink_channel* blink_channel_new(int64_t capacity) {
     ch->tail = 0;
     ch->count = 0;
     ch->closed = 0;
+    ch->from_signals = 0;
     pthread_mutex_init(&ch->mutex, NULL);
     pthread_cond_init(&ch->send_cond, NULL);
     blink_cond_init_monotonic(&ch->recv_cond);
@@ -2236,7 +2239,7 @@ BLINK_RT_FN int blink_channel_recv_value_op(blink_channel* ch, void* out, const 
     int entered = 0;
     blink_wait_rec rec;
     while (ch->count == 0 && !ch->closed && !blink_stop_now()) {
-        if (!entered) entered = blink_wait_enter(&ch->mutex, &ch->recv_cond, &ch->recv_waiters, &rec, "recv", file, line, col);
+        if (!entered) entered = blink_wait_enter_kind(&ch->mutex, &ch->recv_cond, &ch->recv_waiters, &rec, "recv", file, line, col, ch->from_signals);
         else blink_wait_requeue(&ch->mutex, &ch->recv_waiters, &rec);
         if (blink_stop_now()) break;
         pthread_cond_wait(&ch->recv_cond, &ch->mutex);

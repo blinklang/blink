@@ -1100,6 +1100,26 @@ match r.end {
   at once. A SIGKILL to this program leaves the descendants of a limited child running, on
   every OS.
 
+## Signal Traps (signals, trap, sigterm, sigint)
+
+`process.trap(sigs)` takes each listed signal from its default action until the `with` ends (effect `Process.Trap`). The signal then arrives on a channel as its number:
+
+```blink fragment
+import std.process.{SIGINT, SIGTERM}
+with process.trap([SIGINT, SIGTERM])? as trap {
+    let sigs = trap.channel()        // Channel[Int]
+    match sigs.recv() {              // waits for Ctrl-C or SIGTERM
+        Some(sig) => io.println("got {signal_name(sig)}")
+        None => {}                   // the trap closed
+    }
+}                                    // each signal has its action from before again
+```
+
+- Two signals of one kind that arrive before the program reads one give one value.
+- `Err` has `op: ProcessOp.Trap`, and `cmd` names the signal: EINVAL for SIGKILL, SIGSTOP and a number that is no signal; EBUSY while another trap holds the signal, and on Linux always for 16 (SIGSTKFLT) and 30 (SIGPWR), which the garbage collector uses. On `Err` no signal is taken.
+- A child gets the action from before the trap: the default one, or ignored as under `nohup`.
+- `SignalTrap.mock(ch)` makes a trap in a handler clause for `trap`. It holds no signal: a test sends a number on `ch`.
+
 ## Duration Methods
 
 | Method | Returns | Purpose |
