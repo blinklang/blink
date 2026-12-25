@@ -1,0 +1,97 @@
+// `blink audit` typechecks the program first (§9.1.4 *Completeness*). A program that does not
+// typecheck gets its errors and no inventory, so a partial list never reads as a clean one.
+import compile_test_helpers.{scratch_root}
+import std.process.{ProcessResult, ChildEnd}
+
+let FFI = "@ffi(\"m\", \"fabs\")\nfn c_abs(x: Float) -> Float ! ()\n\n"
+
+fn bad_program() -> Str {
+    "{FFI}fn main() \{\n    let n: Int = \"no\"\n    io.println(\"\{n}\")\n}\n"
+}
+
+fn warning_program() -> Str {
+    "import std.net.\{TlsVerify}\n\n{FFI}fn main() \{\n    io.println(\"ok\")\n}\n"
+}
+
+fn audit(tag: Str, src: Str, flags: List[Str]) -> ProcessResult ! FS.Write, FS.Delete, Process.Spawn, Env.Read {
+    let path = "{scratch_root()}/audit_front_end_{tag}.bl"
+    fs.write(path, src).unwrap()
+    let mut args = ["audit"]
+    for f in flags { args.push(f) }
+    args.push(path)
+    let r = process.run("build/blink", args).unwrap()
+    let _ = fs.delete(path)
+    r
+}
+
+fn assert_stopped(r: ProcessResult) {
+    assert_eq(r.end, ChildEnd.Exited(1))
+    assert_eq(r.out, "")
+    assert(r.err_out.contains("TypeError"), "got: {r.err_out}")
+    assert(r.err_out.contains("blink audit needs a program that typechecks"), "got: {r.err_out}")
+}
+
+test "a type error stops the text audit with no inventory" {
+    assert_stopped(audit("text", bad_program(), []))
+}
+
+test "a type error stops the JSON audit with no inventory" {
+    let r = audit("json", bad_program(), ["--json"])
+    assert_stopped(r)
+    assert(r.err_out.contains("\"severity\":\"error\""), "got: {r.err_out}")
+}
+
+test "a type error stops the audit under --ffi and --require-all" {
+    assert_stopped(audit("ffi", bad_program(), ["--ffi"]))
+    assert_stopped(audit("require", bad_program(), ["--require-all"]))
+    assert_stopped(audit("require_json", bad_program(), ["--require-all", "--json"]))
+}
+
+test "a type error in the default entry src/main.bl stops the audit" {
+    let dir = "{scratch_root()}/audit_front_end_default"
+    let _ = process.run("mkdir", ["-p", "{dir}/src"]).unwrap()
+    fs.write("{dir}/src/main.bl", bad_program()).unwrap()
+    let r = process.run("sh", ["-c", "B=$(pwd)/build/blink; cd {dir} && $B audit --ffi"]).unwrap()
+    let _ = process.run("rm", ["-rf", dir]).unwrap()
+    assert_stopped(r)
+}
+
+test "a program with warnings only still gets the inventory" {
+    let r = audit("warn", warning_program(), [])
+    assert_eq(r.end, ChildEnd.Exited(0))
+    assert(r.out.contains("c_abs"), "got: {r.out}{r.err_out}")
+    assert(r.err_out.contains("warning"), "the fixture must warn, got: {r.err_out}")
+}
+
+// W0701 comes from an analysis that runs after the typecheck.
+fn late_warning_program() -> Str {
+    "{FFI}fn consume(xs: List[Int]) -> Int ! Arena \{\n    xs.len()\n}\n\nfn wrapper() -> Int ! Arena \{\n    let mut result = 0\n    with arena \{\n        let xs = [1, 2, 3]\n        result = consume(xs)\n    }\n    result\n}\n\nfn main() \{\n    io.println(\"\{wrapper()}\")\n}\n"
+}
+
+fn assert_warns_as_check_does(tag: Str, flags: List[Str]) ! FS.Write, FS.Delete, Process.Spawn, Env.Read {
+    let path = "{scratch_root()}/audit_front_end_{tag}.bl"
+    fs.write(path, late_warning_program()).unwrap()
+    let mut audit_args = ["audit"]
+    let mut check_args = ["check"]
+    for f in flags {
+        audit_args.push(f)
+        check_args.push(f)
+    }
+    audit_args.push(path)
+    check_args.push(path)
+    let audited = process.run("build/blink", audit_args).unwrap()
+    let checked = process.run("build/blink", check_args).unwrap()
+    let _ = fs.delete(path)
+    assert_eq(audited.end, ChildEnd.Exited(0))
+    assert(audited.out.contains("c_abs"), "got: {audited.out}{audited.err_out}")
+    assert(checked.err_out.contains("ArenaEffectRedundant"), "the fixture must warn, got: {checked.err_out}")
+    assert_eq(audited.err_out, checked.err_out)
+}
+
+test "the text audit prints the warnings that check finds after the typecheck" {
+    assert_warns_as_check_does("late_text", [])
+}
+
+test "the JSON audit prints the warnings that check finds after the typecheck" {
+    assert_warns_as_check_does("late_json", ["--json"])
+}

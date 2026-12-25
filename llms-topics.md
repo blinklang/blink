@@ -267,7 +267,7 @@ build/blink audit --require-all src/main.bl  # exit 1 when an @ffi fn is unaudit
 build/blink audit pin K                # write the pins of record K in audits.toml
 ```
 
-Lists all `@ffi` calls, their audit status (`@trusted` or unaudited), and pointer operations.
+Lists all `@ffi` calls, their audit status (`@trusted` or unaudited), and pointer operations. The audit typechecks the program first: one that does not compile gets its errors, no inventory and a non-zero exit (§9.1.4).
 
 ## Types: Time, Pointer, Template and Errno Rows (types, instant, ptr, errno)
 
