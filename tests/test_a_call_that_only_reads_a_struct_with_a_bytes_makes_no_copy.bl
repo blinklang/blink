@@ -1,0 +1,111 @@
+// A call lends each Bytes that lies inside a struct, enum, tuple or Option argument, so a callee
+// that only reads the argument leaves the caller's buffers with one name each. The tests read the
+// address of a buffer through a write pin, which first gives a shared place its own buffer.
+
+type Packet { buf: Bytes, tag: Int }
+type Frame { head: Packet, tail: Bytes }
+type Shape { Raw(b: Bytes), Empty }
+type Pair[T] { left: T, right: Int }
+
+trait Sizes {
+    fn size(self) -> Int
+}
+
+impl Sizes for Packet {
+    fn size(self) -> Int { self.buf.len() + self.tag }
+}
+
+fn size_of(p: Packet) -> Int { p.buf.len() }
+fn size_through(p: Packet) -> Int { size_of(p) + p.size() }
+fn frame_size(f: Frame) -> Int { size_of(f.head) + f.tail.len() }
+fn both(p: Packet, b: Bytes) -> Int { p.buf.len() + b.len() }
+fn left_of(p: Pair[Bytes]) -> Int { p.left.len() }
+fn shape_size(s: Shape) -> Int {
+    match s {
+        Raw(b) => b.len()
+        Empty => 0
+    }
+}
+fn maybe_size(o: Bytes?) -> Int {
+    match o {
+        Some(b) => b.len()
+        None => 0
+    }
+}
+fn tuple_size(t: (Bytes, Int)) -> Int { t.0.len() + t.1 }
+
+@trusted(audit: "TEST-BYTES-ADDRESS")
+fn copies_of_a_field(turns: Int, read: Int) -> Int {
+    let mut p = Packet { buf: Bytes.zeroed(64), tag: 1 }
+    let mut copies = 0
+    let mut total = 0
+    let mut last = p.buf.with_mut_ptr(fn(m) { m.addr() })
+    for i in 0..turns {
+        p.buf.set(i, 1)
+        if read == 0 { total = total + p.size() }
+        if read == 1 { total = total + size_of(p) }
+        if read == 2 { total = total + size_through(p) }
+        if read == 3 { total = total + both(p, p.buf) }
+        let now = p.buf.with_mut_ptr(fn(m) { m.addr() })
+        if now != last { copies = copies + 1 }
+        last = now
+    }
+    assert(total > 0)
+    assert_eq(p.buf.get(turns - 1), Some(1))
+    copies
+}
+
+test "a method that reads its struct makes no copy of the field" { assert_eq(copies_of_a_field(50, 0), 0) }
+
+test "a function that reads a struct makes no copy of the field" { assert_eq(copies_of_a_field(50, 1), 0) }
+
+test "a reader that calls readers of the struct makes no copy" { assert_eq(copies_of_a_field(50, 2), 0) }
+
+test "a struct and its own field passed to one reader make no copy" { assert_eq(copies_of_a_field(50, 3), 0) }
+
+@trusted(audit: "TEST-BYTES-ADDRESS")
+fn copies_in_a_frame(turns: Int) -> Int {
+    let mut f = Frame { head: Packet { buf: Bytes.zeroed(64), tag: 1 }, tail: Bytes.zeroed(64) }
+    let mut copies = 0
+    let mut head = f.head.buf.with_mut_ptr(fn(m) { m.addr() })
+    let mut tail = f.tail.with_mut_ptr(fn(m) { m.addr() })
+    for i in 0..turns {
+        f.head.buf.set(i, 1)
+        f.tail.set(i, 1)
+        assert_eq(frame_size(f), 128)
+        let h = f.head.buf.with_mut_ptr(fn(m) { m.addr() })
+        let t = f.tail.with_mut_ptr(fn(m) { m.addr() })
+        if h != head || t != tail { copies = copies + 1 }
+        head = h
+        tail = t
+    }
+    copies
+}
+
+test "a struct in a struct makes no copy" { assert_eq(copies_in_a_frame(50), 0) }
+
+@trusted(audit: "TEST-BYTES-ADDRESS")
+fn copies_in_an_instance(turns: Int) -> Int {
+    let mut p = Pair { left: Bytes.zeroed(64), right: 1 }
+    let mut copies = 0
+    let mut last = p.left.with_mut_ptr(fn(m) { m.addr() })
+    for i in 0..turns {
+        p.left.set(i, 1)
+        assert_eq(left_of(p), 64)
+        let now = p.left.with_mut_ptr(fn(m) { m.addr() })
+        if now != last { copies = copies + 1 }
+        last = now
+    }
+    copies
+}
+
+test "an instance of a generic struct makes no copy" { assert_eq(copies_in_an_instance(50), 0) }
+
+test "readers of an Option, a tuple and an empty enum read the right value" {
+    let o: Bytes? = Some(Bytes.zeroed(3))
+    let t = (Bytes.zeroed(4), 1)
+    let none: Bytes? = None
+    assert_eq((maybe_size(o), maybe_size(o), maybe_size(none)), (3, 3, 0))
+    assert_eq((tuple_size(t), tuple_size(t)), (5, 5))
+    assert_eq((shape_size(Shape.Empty), shape_size(Shape.Empty)), (0, 0))
+}

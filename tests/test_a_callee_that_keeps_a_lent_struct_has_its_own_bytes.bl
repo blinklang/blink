@@ -1,0 +1,196 @@
+// A call lends the Bytes that lie inside a struct argument. A callee that gives one of them, or
+// the struct, a name which can outlive the call, or that writes one, gets a value of its own
+// (sections/03_types.md 3.2.3, 3.6).
+
+type Packet { buf: Bytes, tag: Int }
+type Frame { head: Packet, tail: Bytes }
+type Shape { Raw(b: Bytes), Named(p: Packet), Empty }
+type Node { buf: Bytes, next: Node? }
+
+fn at(b: Bytes, i: Int) -> Int { b.get(i) ?? -1 }
+fn fresh() -> Packet { Packet { buf: Bytes.zeroed(2), tag: 0 } }
+
+fn whole(p: Packet) -> Packet { p }
+fn whole_by_inner(p: Packet) -> Packet { whole(p) }
+fn field(p: Packet) -> Bytes { p.buf }
+fn field_by_name(p: Packet) -> Bytes {
+    let q = p
+    let c = q.buf
+    c
+}
+fn wrapped(p: Packet) -> Frame { Frame { head: p, tail: p.buf } }
+fn head_of(f: Frame) -> Packet { f.head }
+fn in_list(p: Packet) -> List[Packet] { [p] }
+fn in_some(p: Packet) -> Packet? { Some(p) }
+fn in_enum(p: Packet) -> Shape { Shape.Named(p) }
+fn in_closure(p: Packet) -> fn() -> Int { fn() { at(p.buf, 0) } }
+fn with_tag(p: Packet, tag: Int) -> Packet {
+    let mut q = p
+    q.tag = tag
+    q
+}
+fn written(p: Packet) -> Int {
+    let mut q = p
+    q.buf.set(0, 7)
+    at(q.buf, 0)
+}
+fn written_param(mut b: Bytes, p: Packet) -> Int {
+    b.set(0, 7)
+    at(b, 0) * 10 + at(p.buf, 0)
+}
+fn payload(s: Shape) -> Bytes {
+    match s {
+        Raw(b) => b
+        Named(p) => p.buf
+        Empty => Bytes.new()
+    }
+}
+fn unwrapped(o: Bytes?) -> Bytes { o ?? Bytes.new() }
+fn first_of(t: (Bytes, Int)) -> Bytes { t.0 }
+
+trait Gives {
+    fn give(self) -> Bytes
+    fn me(self) -> Self
+}
+
+impl Gives for Packet {
+    fn give(self) -> Bytes { self.buf }
+    fn me(self) -> Self { self }
+}
+
+test "a struct or field that a callee returns is not the caller's" {
+    let mut p = fresh()
+    let a = whole(p)
+    let b = whole_by_inner(p)
+    let c = field(p)
+    let d = field_by_name(p)
+    let e = p.give()
+    let f = p.me()
+    p.buf.set(0, 9)
+    assert_eq((at(a.buf, 0), at(b.buf, 0), at(c, 0), at(d, 0), at(e, 0), at(f.buf, 0)), (0, 0, 0, 0, 0, 0))
+    assert_eq(at(p.buf, 0), 9)
+}
+
+test "a returned field that the caller writes leaves the struct alone" {
+    let p = fresh()
+    let mut c = field(p)
+    c.set(0, 9)
+    let mut q = whole(p)
+    q.buf.set(1, 8)
+    assert_eq((at(p.buf, 0), at(p.buf, 1), at(c, 0), at(q.buf, 1)), (0, 0, 9, 8))
+}
+
+test "a struct that a callee stores is not the caller's" {
+    let mut p = fresh()
+    let f = wrapped(p)
+    let l = in_list(p)
+    let o = in_some(p)
+    let e = in_enum(p)
+    let t = with_tag(p, 5)
+    let read = in_closure(p)
+    p.buf.set(0, 9)
+    assert_eq((at(f.head.buf, 0), at(f.tail, 0)), (0, 0))
+    assert_eq(at(l.get(0).unwrap().buf, 0), 0)
+    assert_eq(at(o.unwrap().buf, 0), 0)
+    assert_eq(at(payload(e), 0), 0)
+    assert_eq((at(t.buf, 0), t.tag, p.tag), (0, 5, 0))
+    assert_eq(read(), 0)
+}
+
+test "a struct inside a struct that a callee returns is not the caller's" {
+    let mut f = Frame { head: fresh(), tail: Bytes.zeroed(1) }
+    let h = head_of(f)
+    f.head.buf.set(0, 9)
+    assert_eq((at(h.buf, 0), at(f.head.buf, 0)), (0, 9))
+}
+
+test "a write in a callee stays in the callee" {
+    let p = fresh()
+    assert_eq(written(p), 7)
+    assert_eq(at(p.buf, 0), 0)
+}
+
+test "a field and the struct that holds it are two values in a callee" {
+    let p = fresh()
+    assert_eq(written_param(p.buf, p), 70)
+    assert_eq(at(p.buf, 0), 0)
+    let q = fresh()
+    assert_eq(written_param(q.buf, q), 70)
+}
+
+test "a payload that a callee returns is not the caller's" {
+    let mut b = Bytes.zeroed(2)
+    let s = Shape.Raw(b)
+    let mut one = payload(s)
+    one.set(0, 9)
+    let two = payload(s)
+    b.set(0, 8)
+    assert_eq((at(one, 0), at(two, 0), at(b, 0)), (9, 0, 8))
+    let o: Bytes? = Some(Bytes.zeroed(2))
+    let mut three = unwrapped(o)
+    three.set(0, 9)
+    assert_eq((at(three, 0), at(unwrapped(o), 0)), (9, 0))
+    let t = (Bytes.zeroed(2), 1)
+    let mut four = first_of(t)
+    four.set(0, 9)
+    assert_eq((at(four, 0), at(first_of(t), 0)), (9, 0))
+}
+
+test "tasks that capture one struct do not meet" {
+    let p = fresh()
+    let mut total = 0
+    async.scope {
+        let a = async.spawn(fn() -> Int { written(p) + at(p.buf, 0) })
+        let b = async.spawn(fn() -> Int { written(p) + at(p.buf, 0) })
+        total = a.await + b.await
+    }
+    assert_eq((total, at(p.buf, 0)), (14, 0))
+}
+
+fn send_on(ch: Channel[Packet], p: Packet) ! Async { ch.send(p) }
+
+test "a struct that a callee sends is not the caller's" {
+    let ch = channel.new[Packet](buffer: 2)
+    let mut p = fresh()
+    send_on(ch, p)
+    p.buf.set(0, 9)
+    assert_eq(at(ch.recv().unwrap().buf, 0), 0)
+}
+
+fn kept_then_panic(p: Packet) {
+    KEPT = p
+    panic("boom")
+}
+
+let mut KEPT: Packet = Packet { buf: Bytes.new(), tag: 0 }
+
+test "a struct that a callee keeps before a panic is not the caller's" {
+    let mut p = fresh()
+    assert_panics(matching: "boom") { kept_then_panic(p) }
+    p.buf.set(0, 9)
+    assert_eq((at(KEPT.buf, 0), at(p.buf, 0)), (0, 9))
+}
+
+fn node_buf(n: Node) -> Bytes { n.buf }
+fn next_buf(n: Node) -> Bytes {
+    match n.next {
+        Some(m) => m.buf
+        None => Bytes.new()
+    }
+}
+
+test "a Bytes behind a box that a callee returns is not the caller's" {
+    let n = Node { buf: Bytes.zeroed(2), next: Some(Node { buf: Bytes.zeroed(2), next: None }) }
+    let mut a = node_buf(n)
+    let mut b = next_buf(n)
+    a.set(0, 9)
+    b.set(0, 9)
+    assert_eq((at(node_buf(n), 0), at(next_buf(n), 0)), (0, 0))
+}
+
+test "a struct that leaves an arena in a callee is not the caller's" {
+    let mut p = fresh()
+    let kept = with arena { whole(p) }
+    p.buf.set(0, 9)
+    assert_eq((at(kept.buf, 0), at(p.buf, 0)), (0, 9))
+}

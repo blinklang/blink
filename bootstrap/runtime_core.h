@@ -2468,8 +2468,9 @@ static inline blink_bytes* blink_bytes_lend(blink_bytes* b) {
     b->lent++;
     return b;
 }
-static inline void blink_bytes_give_back(blink_bytes* b) {
+static inline blink_bytes* blink_bytes_give_back(blink_bytes* b) {
     if (b && !__atomic_load_n(&b->shared, __ATOMIC_RELAXED) && b->lent > 0) b->lent--;
+    return b;
 }
 
 /* A callee's last use of a parameter that gives it another name. The caller can have lent it. */

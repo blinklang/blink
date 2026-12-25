@@ -14,17 +14,18 @@
 //
 // A call of a Blink function lends: an argument read again after the call is counted for the
 // time of the call, not marked. The callee writes a copy while the count is up, and marks a
-// parameter it gives another name. So a callee that only reads costs its caller no copy.
+// parameter it gives another name. So a callee that only reads costs its caller no copy. A
+// struct lends each Bytes that lies in it, and one that holds a Bytes in a box is marked.
 
 import diagnostics.{Diag, diag_ice_at, diag_ice_count, diag_is_ice_seg, UNSOLVED_TYPEVAR_AT_CODEGEN}
 import layout.{
     LayoutRecord, Position, SlotForm, Slot, child_tid, carrier_member_layout, enum_tag_tid,
     field_layout_of, layout_of, ensure_typedef_for,
-    HoldKind, box_holder_tid, erased_pointer_spelling, hold_kind_of, pointer_spelling, tid_holds_bytes, tid_holds_itself,
+    HoldKind, box_holder_tid, erased_pointer_spelling, hold_kind_of, pointer_spelling, tid_holds_bytes, tid_holds_bytes_inline, tid_holds_itself,
 }
 import cname.{
     c_field_name, c_runtime_helper, c_tuple_member, c_variant_discriminant, c_variant_field_path, c_enum_tag_member,
-    c_share_walker_name, c_share_box_walker_name, c_share_items_walker_name, c_symbol_only_reads, c_element_flow, ElementFlow, c_mint_local,
+    c_share_walker_name, c_lend_walker_name, c_give_back_walker_name, c_keep_walker_name, c_share_box_walker_name, c_share_items_walker_name, c_symbol_only_reads, c_element_flow, ElementFlow, c_mint_local,
 }
 import cg_promote.{
     cg_promote_on_demand_claim, cg_promote_on_demand_settle, cg_promote_on_demand_queue, PROMOTE_TAG_SOME,
@@ -631,7 +632,7 @@ fn settle(mut p: Pass, after: Live) -> Live ! State, Diag.Report {
     }
     for r in wraps { wrap(p, r.parent, r.kid) }
     for r in lends { lend(r.parent, r.kid) }
-    for r in keeps { keep(r.parent, r.kid) }
+    for r in keeps { keep(p, r.parent, r.kid) }
     if p.reads.is_empty() { return after }
     let mut live = with_read(after, p.reads.get(0).unwrap().path)
     let mut i = 1
@@ -644,9 +645,9 @@ fn settle(mut p: Pass, after: Live) -> Live ! State, Diag.Report {
 
 // Whether this body alone decides who reads the local while the call runs. A captured local
 // is not such a one: a task can read it at the same time, and the count has no lock.
-fn can_lend(p: Pass, r: Read) -> Bool ! State {
+fn can_lend(mut p: Pass, r: Read) -> Bool ! State {
     let owner = root_name(r.path)
-    if p.pinned.contains(owner) || p.held.contains(owner) || !is_bytes(ir_kid(r.parent, r.kid)) { return false }
+    if p.pinned.contains(owner) || p.held.contains(owner) || !lies_inline(p, ir_kid(r.parent, r.kid)) { return false }
     // An operand held in an early temporary is counted only at the call, after a later
     // operand has written the buffer.
     if ir_must_materialize(ir_kid(r.parent, r.kid)) == 0 { return true }
@@ -658,9 +659,8 @@ fn can_lend(p: Pass, r: Read) -> Bool ! State {
     true
 }
 
-fn is_bytes(id: Int) -> Bool ! State {
-    tc_tid_kind(tc_resolve(ir_tid(id))) == TyKind.Bytes && ir_c_spelling(id) == layout_of(ir_tid(id), Position.Return).c_spelling
-}
+// Whether `id` is a value that holds each of its buffers in itself.
+fn lies_inline(mut p: Pass, id: Int) -> Bool ! State { holds_buffer(p, id) && tid_holds_bytes_inline(ir_tid(id)) }
 
 fn moves(p: Pass, at: Int, r: Read, after: Live) -> Bool {
     if p.pinned.contains(root_name(r.path)) || p.held.contains(root_name(r.path)) || is_live(after, r.path) { return false }
@@ -727,11 +727,32 @@ fn join(a: Live, b: Live) -> Live {
 
 // ── The mark ──────────────────────────────────────────────────────────────
 
+// What a call does to each buffer that a value holds.
+type Mark { Share, Lend, GiveBack, Keep }
+
+fn runtime_entry(mark: Mark) -> Str {
+    c_runtime_helper(match mark {
+        Mark.Share => "bytes_share"
+        Mark.Lend => "bytes_lend"
+        Mark.GiveBack => "bytes_give_back"
+        Mark.Keep => "bytes_keep"
+    })
+}
+
+fn walker_name(mark: Mark, tid: Int) -> Str ! State {
+    match mark {
+        Mark.Share => c_share_walker_name(tid)
+        Mark.Lend => c_lend_walker_name(tid)
+        Mark.GiveBack => c_give_back_walker_name(tid)
+        Mark.Keep => c_keep_walker_name(tid)
+    }
+}
+
 fn wrap(mut p: Pass, parent: Int, i: Int) ! State, Diag.Report {
     let value = ir_kid(parent, i)
     let boxed = holds_box(p, value)
     if boxed && !keeps_box(ir_kind(parent)) { return }
-    let marked = if boxed { share_box(ir_tid(value), value, ir_span(value)) } else { share_value(ir_tid(value), value, ir_span(value)) }
+    let marked = if boxed { share_box(ir_tid(value), value, ir_span(value)) } else { mark_value(Mark.Share, ir_tid(value), value, ir_span(value)) }
     if marked < 0 { return }
     if ir_must_materialize(value) == 1 && !read_twice(p, value) { ir_mark_materialize(marked) }
     ir_set_kid(parent, i, marked)
@@ -743,7 +764,10 @@ fn lend(parent: Int, i: Int) ! State, Diag.Report {
     let value = ir_kid(parent, i)
     let tid = ir_tid(value)
     let rec = layout_of(tid, Position.Return)
-    ir_set_kid(parent, i, ir_lend(tid, ir_span(value), rec.c_spelling, rec.slot_form, c_runtime_helper("bytes_lend"), c_runtime_helper("bytes_give_back"), value))
+    let start = marker(Mark.Lend, tid, ir_span(value))
+    let end = marker(Mark.GiveBack, tid, ir_span(value))
+    if start == "" || end == "" { return }
+    ir_set_kid(parent, i, ir_lend(tid, ir_span(value), rec.c_spelling, rec.slot_form, start, end, value))
     let answer = tc_resolve(ir_tid(parent))
     let kind = tc_tid_kind(answer)
     if kind == TyKind.Void || kind == TyKind.Never { ir_respell_call(parent, layout_of(answer, Position.Return).c_spelling) }
@@ -751,25 +775,24 @@ fn lend(parent: Int, i: Int) ! State, Diag.Report {
 
 // Marks a parameter at its last use when that use is anything but a read or a call that marks
 // what it keeps.
-fn keep(parent: Int, i: Int) ! State, Diag.Report {
+fn keep(mut p: Pass, parent: Int, i: Int) ! State, Diag.Report {
     let value = ir_kid(parent, i)
-    if !is_bytes(value) { return }
-    let tid = ir_tid(value)
-    let rec = layout_of(tid, Position.Return)
-    let kept = ir_call_runtime(tid, ir_span(value), rec.c_spelling, c_runtime_helper("bytes_keep"), rec.slot_form, [value])
+    if !lies_inline(p, value) { return }
+    let kept = mark_value(Mark.Keep, ir_tid(value), value, ir_span(value))
+    if kept < 0 { return }
     if ir_must_materialize(value) == 1 { ir_mark_materialize(kept) }
     ir_set_kid(parent, i, kept)
 }
 
-fn share_value(tid: Int, value: Int, span: Int) -> Int ! Diag.Report {
+fn mark_value(mark: Mark, tid: Int, value: Int, span: Int) -> Int ! Diag.Report {
     let rec = layout_of(tid, Position.Return)
-    if tc_tid_kind(tc_resolve(tid)) == TyKind.Bytes {
-        return ir_call_runtime(tid, span, rec.c_spelling, c_runtime_helper("bytes_share"), rec.slot_form, [value])
-    }
-    let symbol = share_walker(tid, span)
+    let symbol = marker(mark, tid, span)
+    if is_bytes(tid) { return ir_call_runtime(tid, span, rec.c_spelling, symbol, rec.slot_form, [value]) }
     if symbol == "" { return -1 }
     ir_call_direct(tid, span, rec.c_spelling, symbol, rec.slot_form, [value])
 }
+
+fn is_bytes(tid: Int) -> Bool ! State { tc_tid_kind(tc_resolve(tid)) == TyKind.Bytes }
 
 fn share_box(tid: Int, value: Int, span: Int) -> Int ! Diag.Report {
     let symbol = queued_walker(tid, c_share_box_walker_name(tid), span, build_box_walker)
@@ -794,8 +817,10 @@ fn mark_items(parent: Int, i: Int) ! State, Diag.Report {
 // The walker's parameter, which it answers with each member marked.
 let SHARE_VALUE = "value"
 
-fn share_walker(tid: Int, span: Int) -> Str ! Diag.Report {
-    queued_walker(tid, c_share_walker_name(tid), span, build_walker)
+// The function that puts `mark` on each buffer of a value of this type, or "".
+fn marker(mark: Mark, tid: Int, span: Int) -> Str ! Diag.Report {
+    if is_bytes(tid) { return runtime_entry(mark) }
+    queued_walker(tid, walker_name(mark, tid), span, fn(t: Int, symbol: Str, at: Int) -> Bool { build_walker(mark, t, symbol, at) })
 }
 
 fn queued_walker(tid: Int, symbol: Str, span: Int, build: fn(Int, Str, Int) -> Bool ! (State, Diag.Report)) -> Str ! State, Diag.Report {
@@ -813,6 +838,7 @@ fn queued_walker(tid: Int, symbol: Str, span: Int, build: fn(Int, Str, Int) -> B
 }
 
 type Walker {
+    mark: Mark
     tid: Int
     span: Int
     rec: LayoutRecord
@@ -822,9 +848,9 @@ fn value_ref(w: Walker) -> Int { ir_var_ref(w.tid, w.span, w.rec.c_spelling, SHA
 
 fn int_const(span: Int, text: Str) -> Int { ir_const(TYPE_INT, span, layout_of(TYPE_INT, Position.Local).c_spelling, text) }
 
-fn build_walker(tid: Int, symbol: Str, span: Int) -> Bool ! Diag.Report {
+fn build_walker(mark: Mark, tid: Int, symbol: Str, span: Int) -> Bool ! Diag.Report {
     let _ = ensure_typedef_for(tid)
-    let w = Walker { tid: tid, span: span, rec: layout_of(tid, Position.Local) }
+    let w = Walker { mark: mark, tid: tid, span: span, rec: layout_of(tid, Position.Local) }
     let mut stmts = member_marks(w)
     stmts.push(ir_return(span, value_ref(w)))
     queue_walker(symbol, layout_of(tid, Position.Return).c_spelling, layout_of(tid, Position.Param).c_spelling, stmts, span)
@@ -846,7 +872,7 @@ fn build_box_walker(tid: Int, symbol: Str, span: Int) -> Bool ! Diag.Report {
     let rec = layout_of(tid, Position.Local)
     let ptr = pointer_spelling(rec.c_spelling)
     let held = ir_unbox(tid, span, rec.c_spelling, rec.slot_form, ir_var_ref(tid, span, ptr, SHARE_VALUE, SlotForm.PointerBoxed))
-    let marked = share_value(tid, held, span)
+    let marked = mark_value(Mark.Share, tid, held, span)
     if marked < 0 { return false }
     queue_walker(symbol, ptr, ptr, [ir_expr_stmt(span, marked),
         ir_return(span, ir_var_ref(tid, span, ptr, SHARE_VALUE, SlotForm.PointerBoxed))], span)
@@ -854,14 +880,14 @@ fn build_box_walker(tid: Int, symbol: Str, span: Int) -> Bool ! Diag.Report {
 
 fn build_items_walker(tid: Int, symbol: Str, span: Int) -> Bool ! Diag.Report {
     let _ = ensure_typedef_for(tid)
-    let w = Walker { tid: tid, span: span, rec: layout_of(tid, Position.Local) }
+    let w = Walker { mark: Mark.Share, tid: tid, span: span, rec: layout_of(tid, Position.Local) }
     let ints = layout_of(TYPE_INT, Position.Local)
     let i = c_mint_local("i")
     let at = ir_var_ref(TYPE_INT, span, ints.c_spelling, i, ints.slot_form)
     let item = child_tid(tc_resolve(tid), Slot.Inner1)
     let read = cg_call_element_from_runtime(span, item, c_runtime_helper("list_get"), [value_ref(w), at])
     if read < 0 { return false }
-    let marked = share_value(item, read, span)
+    let marked = mark_value(Mark.Share, item, read, span)
     if marked < 0 { return false }
     let count = ir_call_runtime(TYPE_INT, span, ints.c_spelling, c_runtime_helper("list_len"), ints.slot_form, [value_ref(w)])
     let done = ir_binary(TYPE_BOOL, span, layout_of(TYPE_BOOL, Position.Local).c_spelling, ">=",
@@ -901,11 +927,11 @@ fn mark_member(w: Walker, mtid: Int, mrec: LayoutRecord, path: Str, mut out: Lis
         if tid_holds_itself(mtid) { return }
         let held = layout_of(mtid, Position.Local)
         let ptr = ir_cast(mtid, w.span, pointer_spelling(held.c_spelling), read)
-        let under = share_value(mtid, ir_unbox(mtid, w.span, held.c_spelling, held.slot_form, ptr), w.span)
+        let under = mark_value(w.mark, mtid, ir_unbox(mtid, w.span, held.c_spelling, held.slot_form, ptr), w.span)
         if under >= 0 { out.push(ir_expr_stmt(w.span, under)) }
         return
     }
-    let marked = share_value(mtid, read, w.span)
+    let marked = mark_value(w.mark, mtid, read, w.span)
     if marked < 0 { return }
     // The mark answers another buffer for a pinned one.
     let member = ir_field_get(mtid, w.span, mrec.c_spelling, path, mrec.slot_form, value_ref(w))
