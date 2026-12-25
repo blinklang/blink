@@ -2359,27 +2359,32 @@ BLINK_RT_FN int blink_channel_recv_timeout_value_op(blink_channel* ch, void* out
 #endif
 
 /* A sleep under an async.scope is a timed wait on a private condition, so the stop of the scope
-   wakes it. A thread under no scope sleeps as before. */
+   wakes it. A thread under no scope sleeps as before. The stop locks its copy of these pointers
+   after the sleep may have ended, so each sleep has its own block of GC memory, never destroys it
+   and never uses it again: the copy keeps it alive. */
 #ifndef BLINK_RUNTIME_DECLS_ONLY
+typedef struct {
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    blink_waitq waiters;
+} blink_sleep_wait;
+
 BLINK_RT_FN int blink_sleep_scoped(int64_t ns) {
     if (!__blink_scope_cur) return 0;
     if (blink_stop_now()) blink_stop_unwind();
-    pthread_mutex_t mu;
-    pthread_cond_t cv;
-    pthread_mutex_init(&mu, NULL);
-    blink_cond_init_monotonic(&cv);
-    blink_waitq q;
-    memset(&q, 0, sizeof(q));
+    blink_sleep_wait* w = (blink_sleep_wait*)blink_alloc_shared(sizeof(blink_sleep_wait));
+    pthread_mutex_init(&w->mutex, NULL);
+    blink_cond_init_monotonic(&w->cond);
     blink_wait_rec rec;
     int entered = 0;
     int64_t start = blink_chan_now_ns();
     int64_t end = ns > INT64_MAX - start ? INT64_MAX : start + ns;
-    pthread_mutex_lock(&mu);
+    pthread_mutex_lock(&w->mutex);
     while (!blink_stop_now()) {
         int64_t left = end - blink_chan_now_ns();
         if (left <= 0) break;
-        if (!entered) entered = blink_wait_enter_timed(&mu, &cv, &q, &rec, "sleep", NULL, 0, 0);
-        else blink_wait_requeue(&mu, &q, &rec);
+        if (!entered) entered = blink_wait_enter_timed(&w->mutex, &w->cond, &w->waiters, &rec, "sleep", NULL, 0, 0);
+        else blink_wait_requeue(&w->mutex, &w->waiters, &rec);
         if (blink_stop_now()) break;
         if (left > 86400LL * 1000000000LL) left = 86400LL * 1000000000LL;
         struct timespec deadline;
@@ -2390,13 +2395,11 @@ BLINK_RT_FN int blink_sleep_scoped(int64_t ns) {
             deadline.tv_sec++;
             deadline.tv_nsec -= 1000000000L;
         }
-        pthread_cond_timedwait(&cv, &mu, &deadline);
+        pthread_cond_timedwait(&w->cond, &w->mutex, &deadline);
     }
-    if (entered) blink_wait_leave(&q, &rec);
-    pthread_mutex_unlock(&mu);
+    if (entered) blink_wait_leave(&w->waiters, &rec);
+    pthread_mutex_unlock(&w->mutex);
     blink_wait_exit(entered);
-    pthread_cond_destroy(&cv);
-    pthread_mutex_destroy(&mu);
     if (blink_stop_now()) blink_stop_unwind();
     return 1;
 }
