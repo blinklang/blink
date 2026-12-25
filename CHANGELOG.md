@@ -188,6 +188,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **The order of the arguments does not change whether a closure gets its type (section 3.3).** With `fn two[U](g: fn(U) -> Int, f: fn() -> U) -> Int`, the call `two(fn(s) { s.len() }, fn() { "abc" })` was `CannotInferType`, or stopped the compiler with an internal error, because the closure that gives `U` its type is second. It now works, as it did with the two parameters in the other order. This is also true of a closure in a list, a tuple, `Some(..)`, `Ok(..)` or a variant.
 
+- **A bounded call in a `let` of an impl method finds the impl (section 3.3).** In `impl[T: Eq] Ck for Hd[T]`, with `impl[T: Eq] Same for List[T]`, the line `let a = all_same([self.v])` was `E0306` for `List[?]`, while the same call as the last expression of the method worked. Both work now.
+
 - **`map` works on `Option` and `Result`.** `o.map(f)` and `r.map(f)` were `UnresolvedMethod`. `None` and `Err` pass through and `f` does not run. The effects of `f` are charged to the caller.
 
 - **A clone of a new struct keeps the row of the callbacks in it (section 4.15.5).** With `let h = hold(fn() { })` and `let g = h.clone()`, the call `(g.f)()` was E0500 for the effect `_`; it is now charged the row of the closure in `h`. This works when the struct is new in the same fn, its fields are scalars, `Str` and `_` callbacks that take and give scalars, and the fn only reads the clone and its source. A clone that a closure makes or calls, and any other clone, is checked as before. So is a list read after `Clone.clone(xs)`: it can still give E0500.
