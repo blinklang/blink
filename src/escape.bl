@@ -27,7 +27,7 @@ import typecheck.{
     tc_call_head_name,
 }
 import arena_flow.{
-    ArenaFlow, arena_flow_depth, arena_flow_home, arena_flow_of, block_tail_node,
+    ArenaFlow, arena_flow_calls_with, arena_flow_depth, arena_flow_home, arena_flow_of, block_tail_node,
     call_builds_variant, interp_is_pure_literal, is_container_ctor, place_root, with_opens_arena,
 }
 import layout.{tid_holds_box}
@@ -497,8 +497,9 @@ let mut ea_fn_arena_any_call: Int = 0
 let mut ea_fn_arena_bare_call: Int = 0
 
 // One open `with arena { }` block: the binders whose value is allocated inside it, and the flow
-// of the outermost block, which the blocks inside it share.
-type ArenaFrame { locals: Map[Int, Int], flow: ArenaFlow }
+// of the outermost block, which the blocks inside it share. `refused` holds each call
+// argument that has an error, so the assignment of the call's result gives no second one.
+type ArenaFrame { locals: Map[Int, Int], flow: ArenaFlow, refused: Set[Int] }
 
 // Arena frame scope stack. Popping a frame drops its names.
 let mut ea_frames: List[ArenaFrame] = []
@@ -514,7 +515,7 @@ fn ea_push_frame(with_node: Int) {
         Some(outermost) => outermost.flow
         None => arena_flow_of(with_node)
     }
-    ea_frames.push(ArenaFrame { locals: Map(), flow: flow })
+    ea_frames.push(ArenaFrame { locals: Map(), flow: flow, refused: Set.new() })
 }
 
 fn ea_pop_frame() {
@@ -918,6 +919,12 @@ fn ea_arg_escapes(node: Int, arg: Int, tail_flag: Int) -> Bool {
     node_is_alloc_expr(arg) == 0
 }
 
+fn refuse_argument(arg: Int) ! Diag.Report {
+    emit_escape(arg, "function argument")
+    let mut refused = ea_frames.last().unwrap().refused
+    refused.insert(arg)
+}
+
 fn infer_alloc_type(node: Int) -> Str {
     let k = node_kind(node)
     if ea_is_ctor_call(node) || is_container_ctor(node) { return tc_type_str(tc_lookup_node_tid(node)) }
@@ -976,7 +983,7 @@ fn emit_escape(node: Int, category: Str) ! Diag.Report {
         "ArenaValueEscapes", ARENA_VALUE_ESCAPES,
         "value allocated in `with arena \{ }` escapes via {category}; would be promoted into: {target}",
         node,
-        "copy the value explicitly before it leaves the arena scope, or remove `! Arena` and let it be GC-managed"
+        "make the value the result of the `with arena` block, which copies it out, or remove `! Arena` and let it be GC-managed"
     )
     diag_source_file = saved
 }
@@ -2254,14 +2261,15 @@ fn check_arena_store(node: Int) ! Diag.Report {
         arena_flow_depth(value, depth, flow)
     }
     if value_depth <= arena_flow_home(target, flow) { return }
+    if arena_flow_calls_with(value, ea_frames.last().unwrap().refused) { return }
     emit_escape(node, if root == target { "global assignment" } else { "field store" })
 }
 
 fn walk_assignment(node: Int) ! Diag.Report {
     let target = node_target(node)
     if target != -1 && node_kind(target) == NodeKind.Ident { ea_note_assigned(node_name(target)) }
-    if ea_in_arena() != 0 && target != -1 && node_value(node) != -1 { check_arena_store(node) }
     walk_expr(node_value(node), 0)
+    if ea_in_arena() != 0 && target != -1 && node_value(node) != -1 { check_arena_store(node) }
     if target != -1 {
         let tk = node_kind(target)
         if tk == NodeKind.FieldAccess || tk == NodeKind.IndexExpr {
@@ -2297,7 +2305,7 @@ fn walk_method_call(node: Int, tail_flag: Int) ! Diag.Report {
                 while ai < sublist_length(args_sl) {
                     let arg = sublist_get(args_sl, ai)
                     if expr_is_arena_value(arg) != 0 && ea_arg_escapes(node, arg, tail_flag) {
-                        emit_escape(arg, "function argument")
+                        refuse_argument(arg)
                     }
                     ai = ai + 1
                 }
@@ -2348,7 +2356,7 @@ fn walk_call(node: Int, tail_flag: Int) ! Diag.Report {
                         while ai < sublist_length(args_sl) {
                             let arg = sublist_get(args_sl, ai)
                             if expr_is_arena_value(arg) != 0 && ea_arg_escapes(node, arg, tail_flag) {
-                                emit_escape(arg, "function argument")
+                                refuse_argument(arg)
                             }
                             ai = ai + 1
                         }
