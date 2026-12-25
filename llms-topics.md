@@ -220,7 +220,7 @@ type Stat {
 
 `@ffi.struct(header, name)` declares the Blink type as the layout twin of the named C struct. Codegen emits `_Static_assert` for `sizeof` and each field's `offsetof` so a drift in field order or padding fails the C compile rather than silently corrupting memory. Fields are restricted to non-GC-managed types (`E0812` rejects `Str`, `Bytes`, `List`, `Map`, `Set`, `Result`, `Option`, traits, non-`@ffi.struct` types). Headers must be declared in `[native-dependencies].<dep>.headers` in `blink.toml`, otherwise `W0812` fires (escalates to error under `--strict-struct-layout`).
 
-## Bytes.with_ptr (Bytes ↔ Ptr[U8] alias) (ffi)
+## Bytes.with_ptr and with_mut_ptr (Bytes ↔ Ptr[U8] alias) (ffi)
 
 
 ```blink
@@ -231,9 +231,19 @@ fn c_write(fd: I32, buf: Ptr[U8], n: U64) -> I64 ! IO
 fn send_all(fd: I32, data: Bytes) -> I64 ! IO {
     data.with_ptr(fn(p) -> I64 { c_write(fd, p, data.len().to_bits()) })
 }
+
+@ffi("c", "read")
+fn c_read(fd: I32, buf: Ptr[U8], n: U64) -> I64 ! IO
+
+@trusted(audit: "READ-SOME")
+fn read_some(fd: I32, n: Int) -> Bytes ! IO {
+    let mut buf = Bytes.zeroed(n)
+    let got = buf.with_mut_ptr(fn(p) -> I64 { c_read(fd, p, n.to_bits()) })
+    buf.slice(0, got.to_int())
+}
 ```
 
-`Bytes.with_ptr(fn(p) { ... })` is the only sanctioned path from a `Bytes` to a `Ptr[U8]`. The closure's `p` is a `Ptr[U8]`, so a `with_ptr` call is legal only inside an FFI region: an `@ffi` or `@trusted` fn body, or a `with ffi.scope()` block (§9.1.1). Outside one, the closure is `E0811`. The closure body pins the buffer and may hold statements. A no-grow check rejects a call on the receiver to a method that the `Bytes` table marks *grows*, `push` and the `write_*_le/be` family (`E0814`); `concat` and `slice` return a new `Bytes` and do not grow. Passing the receiver as an argument is `E0815`. Calling `Bytes.as_ptr()` outside a `with_ptr` closure is `E0817`. For plain syscalls, prefer the `std.libc.*_bytes` wrappers, which need no pointer.
+A pin is the only sanctioned path from a `Bytes` to a `Ptr[U8]`. Use `with_ptr` when C only reads: C must not write through its pointer. Use `with_mut_ptr` when C writes: it takes `mut self`, so the receiver needs a `mut` root (`E0610`), and the write changes only that receiver, never another name for the same bytes. The closure's `p` is a `Ptr[U8]`, so a pin is legal only inside an FFI region: an `@ffi` or `@trusted` fn body, or a `with ffi.scope()` block (§9.1.1). Outside one, the closure is `E0811`. The closure body pins the buffer and may hold statements. A no-grow check rejects a call on the receiver to a method that the `Bytes` table marks *grows*, `push` and the `write_*_le/be` family (`E0814`); `concat` and `slice` return a new `Bytes` and do not grow. Passing the receiver as an argument is `E0815`. There is no `Bytes.as_ptr()` (`E0817`). For plain syscalls, prefer the `std.libc.*_bytes` wrappers, which need no pointer.
 
 ## blink shim init (third-tier FFI escape hatch) (ffi)
 
@@ -849,7 +859,10 @@ A type parameter used as a key needs a `Hash` bound: `fn count[K: Hash](xs: List
 | `.set_u64_le(off, v)` | Result[(), Str] | In-place write unsigned 64-bit little-endian at offset (no growth, bounds-checked); `v: U64` |
 | `.set_i64_be(off, v)` | Result[(), Str] | In-place write signed 64-bit big-endian at offset (no growth, bounds-checked); `v: Int` |
 | `.set_i64_le(off, v)` | Result[(), Str] | In-place write signed 64-bit little-endian at offset (no growth, bounds-checked); `v: Int` |
-| `.with_ptr(fn(p) { ... })` | T | Pin buffer and call closure with `Ptr[U8]` (FFI alias path; only inside an FFI region; no growth allowed inside) |
+| `.with_ptr(fn(p) { ... })` | T | Pin buffer and call closure with `Ptr[U8]` for C to read (only inside an FFI region; no growth allowed inside) |
+| `.with_mut_ptr(fn(p) { ... })` | T | As `with_ptr`, but C may write through `p`; `mut self` |
+
+A `Bytes` is a value: a write through one name never shows through another. Each writer (`set`, `set_*`, `push`, `write_*`, `with_mut_ptr`) takes `mut self`, so its root must be `mut` (`E0610`).
 
 The value of a fixed-width method has the type in its name (`i64` is `Int`), and the offset is an `Int`. A literal must fit the type: `b.write_u16_be(70000)` is `IntLiteralOutOfRange`. An `Int` length converts where it enters or leaves the buffer: `b.write_u16_be(n.to_u16_checked().unwrap())`, and `b.read_u16_be(0)?.to_int()`. `read_i64_be(o)` is `Int.from_bits(read_u64_be(o)?)`, and the same holds for 32 and 16 bits. A did-you-mean for a name of this form never offers another width, sign or byte order.
 

@@ -1,27 +1,28 @@
 import compile_test_helpers
 
 test "with_ptr body that pushes on receiver emits E0814" {
-    let src = "@trusted(audit: \"TEST-WITH-PTR-PIN-RULES\")\nfn main() \{ let b = Bytes.new()\n b.push(1)\n let n = b.with_ptr(fn(p) \{ b.push(2)\n 0 }) }\n"
+    let src = "@trusted(audit: \"TEST-WITH-PTR-PIN-RULES\")\nfn main() \{ let mut b = Bytes.new()\n b.push(1)\n let n = b.with_ptr(fn(p) \{ b.push(2)\n 0 }) }\n"
     compile_test_helpers.expect_compile_error(src, "with_ptr_push", "E0814")
 }
 
-test "with_ptr body that calls clear on receiver emits E0814" {
-    let src = "@trusted(audit: \"TEST-WITH-PTR-PIN-RULES\")\nfn main() \{ let b = Bytes.new()\n b.push(1)\n let n = b.with_ptr(fn(p) \{ b.clear()\n 0 }) }\n"
-    compile_test_helpers.expect_compile_error(src, "with_ptr_clear", "E0814")
+// `Bytes` has no `clear` (sections/03_types.md §3.2.3), in a pin or out of it.
+test "with_ptr body that calls clear on receiver names no method of Bytes" {
+    let src = "@trusted(audit: \"TEST-WITH-PTR-PIN-RULES\")\nfn main() \{ let mut b = Bytes.new()\n b.push(1)\n let n = b.with_ptr(fn(p) \{ b.clear()\n 0 }) }\n"
+    compile_test_helpers.expect_compile_error(src, "with_ptr_clear", "UnresolvedMethod")
 }
 
 test "with_ptr body that calls write_u32_le on receiver emits E0814" {
-    let src = "@trusted(audit: \"TEST-WITH-PTR-PIN-RULES\")\nfn main() \{ let b = Bytes.new()\n b.push(1)\n let n = b.with_ptr(fn(p) \{ b.write_u32_le(0)\n 0 }) }\n"
+    let src = "@trusted(audit: \"TEST-WITH-PTR-PIN-RULES\")\nfn main() \{ let mut b = Bytes.new()\n b.push(1)\n let n = b.with_ptr(fn(p) \{ b.write_u32_le(0)\n 0 }) }\n"
     compile_test_helpers.expect_compile_error(src, "with_ptr_write_le", "E0814")
 }
 
 test "with_ptr body that passes receiver as arg emits E0815" {
-    let src = "fn helper(x: Bytes) \{ }\n@trusted(audit: \"TEST-WITH-PTR-PIN-RULES\")\nfn main() \{ let b = Bytes.new()\n b.push(1)\n let n = b.with_ptr(fn(p) \{ helper(b)\n 0 }) }\n"
+    let src = "fn helper(x: Bytes) \{ }\n@trusted(audit: \"TEST-WITH-PTR-PIN-RULES\")\nfn main() \{ let mut b = Bytes.new()\n b.push(1)\n let n = b.with_ptr(fn(p) \{ helper(b)\n 0 }) }\n"
     compile_test_helpers.expect_compile_error(src, "with_ptr_pass_arg", "E0815")
 }
 
 test "with_ptr body that only reads receiver compiles" {
-    let src = "@trusted(audit: \"TEST-WITH-PTR-PIN-RULES\")\nfn main() \{ let b = Bytes.new()\n b.push(1)\n let n = b.with_ptr(fn(p) \{ b.len() })\n }\n"
+    let src = "@trusted(audit: \"TEST-WITH-PTR-PIN-RULES\")\nfn main() \{ let mut b = Bytes.new()\n b.push(1)\n let n = b.with_ptr(fn(p) \{ b.len() })\n }\n"
     compile_test_helpers.expect_no_error(src, "with_ptr_read_ok", "E0814")
 }
 
@@ -30,6 +31,112 @@ test "with_ptr body that only reads receiver compiles" {
 // (uint8_t*, not the outer pointee) is proven against the emitted C in
 // test_ptr_offset_with_ptr_shadow_steps_by_param_pointee.bl.
 test "with_ptr param shadowing an outer ffi ptr cannot borrow its offset stride" {
-    let src = "@ffi.struct(header: \"poll.h\", name: \"pollfd\")\npub type Pollfd \{ fd: I32, events: I16, revents: I16 }\nfn go() \{ with ffi.scope() as scope \{ let p: Ptr[Pollfd] = scope.alloc_n(2)\n let b = Bytes.new()\n b.push(1)\n let _r = b.with_ptr(fn(p) \{ p.offset(1) }) } }\nfn main() \{ }\n"
+    let src = "@ffi.struct(header: \"poll.h\", name: \"pollfd\")\npub type Pollfd \{ fd: I32, events: I16, revents: I16 }\nfn go() \{ with ffi.scope() as scope \{ let p: Ptr[Pollfd] = scope.alloc_n(2)\n let mut b = Bytes.new()\n b.push(1)\n let _r = b.with_ptr(fn(p) \{ p.offset(1) }) } }\nfn main() \{ }\n"
     compile_test_helpers.expect_no_error(src, "with_ptr_shadow_offset", "E0838")
+}
+
+// One program for both pins: `body` runs inside the pin of `place`.
+fn in_pin(pin: Str, place: Str, body: Str) -> Str {
+    #"type Packet { id: Int, buf: Bytes }
+fn helper(x: Bytes) -> Int { x.len() }
+fn keyed(*, x: Bytes) -> Int { x.len() }
+
+@trusted(audit: "TEST-PIN-RULES")
+fn run() -> Int {
+    let mut b = Bytes.zeroed(4)
+    let mut other = Bytes.zeroed(4)
+    let mut pkt = Packet { id: 1, buf: Bytes.zeroed(4) }
+    #{place}.#{pin}(fn(p) {
+        #{body}
+        0
+    })
+}
+fn main() { run() }
+"#
+}
+
+fn count_code(pin: Str, place: Str, body: Str, code: Str, tag: Str) -> Int ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    let out = compile_test_helpers.check_via_cli(in_pin(pin, place, body), "{pin}_{tag}")
+    compile_test_helpers.expect_no_ice(out, tag)
+    let hits = compile_test_helpers.count_of(out, "\"code\":\"{code}\"")
+    let errors = compile_test_helpers.count_of(out, "\"severity\":\"error\"")
+    assert(errors == hits, "FAIL: {pin} {tag} has an error that is not {code}:\n{out}")
+    hits
+}
+
+fn both_pins(place: Str, body: Str, code: Str, want: Int, tag: Str) ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    for pin in ["with_ptr", "with_mut_ptr"] {
+        assert_eq(count_code(pin, place, body, code, tag), want, "{pin} {tag}")
+    }
+}
+
+test "every method that grows is refused in both pins" {
+    let mut body = "b.push(1)"
+    for width in ["i16", "u16", "i32", "u32", "i64", "u64"] {
+        body = body.concat("\n        b.write_{width}_le(1)\n        b.write_{width}_be(1)")
+    }
+    both_pins("b", body, "E0814", 13, "grow_all")
+}
+
+test "a write in place and a method that returns new bytes are accepted in both pins" {
+    both_pins("b", "b.set(0, 1)\n        let _ = b.set_u16_le(0, 1)\n        let _ = b.concat(other)\n        let _ = b.slice(0, 1)", "E0814", 0, "no_grow")
+}
+
+test "growing another Bytes is accepted in both pins" {
+    both_pins("b", "other.push(1)\n        pkt.buf.push(1)", "E0814", 0, "grow_other")
+}
+
+test "a receiver that is a field path is pinned as that path" {
+    both_pins("pkt.buf", "pkt.buf.push(1)", "E0814", 1, "grow_path")
+    both_pins("pkt.buf", "helper(pkt.buf)", "E0815", 1, "escape_path")
+    both_pins("pkt.buf", "b.push(1)", "E0814", 0, "grow_beside_path")
+}
+
+test "the pinned receiver is no argument, with a label or without" {
+    both_pins("b", "helper(b)", "E0815", 1, "escape_plain")
+    both_pins("b", "keyed(x: b)", "E0815", 1, "escape_label")
+    both_pins("b", "helper(other)", "E0815", 0, "escape_other")
+}
+
+test "the two pin errors point at the call and name the pin" {
+    let grow = compile_test_helpers.check_via_cli(in_pin("with_mut_ptr", "b", "b.push(1)"), "pin_text_grow")
+    compile_test_helpers.expect_contains(grow, "cannot grow Bytes inside its pin closure", "grow message")
+    compile_test_helpers.expect_contains(grow, "`with_mut_ptr` at line 10 pins the `Bytes`", "grow note")
+    let escape = compile_test_helpers.check_via_cli(in_pin("with_mut_ptr", "b", "helper(b)"), "pin_text_escape")
+    compile_test_helpers.expect_contains(escape, "pinned Bytes cannot escape its pin closure as argument", "escape message")
+    compile_test_helpers.expect_contains(escape, "`with_mut_ptr` at line 10 pins the `Bytes`", "escape note")
+}
+
+// The call has the effects of its closure, so a caller that does not declare them is refused.
+fn row_of(pin: Str, effects: Str) -> Str {
+    #"@trusted(audit: "TEST-PIN-RULES")
+fn run() -> Int#{effects} {
+    let mut b = Bytes.zeroed(4)
+    b.#{pin}(fn(_p) {
+        io.println("in the pin")
+        0
+    })
+}
+fn main() ! IO { let _ = run() }
+"#
+}
+
+test "each pin forwards the effects of its closure" {
+    for pin in ["with_ptr", "with_mut_ptr"] {
+        let declared = compile_test_helpers.check_via_cli(row_of(pin, " ! IO"), "{pin}_row_declared")
+        compile_test_helpers.expect_clean(declared, "{pin} declared")
+        let missing = compile_test_helpers.check_via_cli(row_of(pin, ""), "{pin}_row_missing")
+        compile_test_helpers.expect_contains(missing, "\"code\":\"E0500\"", "{pin} missing")
+    }
+}
+
+test "a binding of the body that hides the receiver is not the pinned Bytes" {
+    both_pins("b", "let mut b = Bytes.new()\n        b.push(1)\n        helper(b)", "E0814", 0, "hidden_by_let")
+    both_pins("b", "for b in [other] \{ helper(b) }", "E0815", 0, "hidden_by_for")
+    both_pins("b", "let f = fn(b: Bytes) \{ helper(b) }\n        f(other)", "E0815", 0, "hidden_by_param")
+}
+
+test "the pinned Bytes is still refused before a binding hides it" {
+    both_pins("b", "b.push(1)\n        let mut b = Bytes.new()\n        b.push(1)", "E0814", 1, "grow_before_let")
+    both_pins("b", "let b = helper(b)", "E0815", 1, "escape_in_let_value")
 }

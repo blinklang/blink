@@ -247,9 +247,9 @@ ICE codes use the `I` prefix. `@allow` and `[lints]` take warning names only, so
 | PtrOutsideFfiContext | E0811 | `Ptr[T]` used outside FFI context | FFI | §9.1.1 |
 | FfiStructGcField | E0812 | `@ffi.struct` field uses GC-managed or non-FFI type | FFI | §9.1.3 |
 | FfiOffsetOnSingleton | E0813 | `Ptr.offset(i)` called on single-cell allocation | FFI | §9.1.1 |
-| BytesGrowInWithPtr | E0814 | Bytes-growing call inside `bytes.with_ptr` closure | FFI | §9.1.3 |
-| PinnedBytesEscape | E0815 | Pinned Bytes receiver escapes its `with_ptr` closure | FFI | §9.1.3 |
-| BytesPtrCastForbidden | E0817 | Bytes coerced to `Ptr[U8]` outside `with_ptr` | FFI | §9.1.3 |
+| BytesGrowInWithPtr | E0814 | Bytes-growing call on the pinned receiver inside a `with_ptr` or `with_mut_ptr` closure | FFI | §9.1.3 |
+| PinnedBytesEscape | E0815 | Pinned Bytes receiver passed as an argument inside its `with_ptr` or `with_mut_ptr` closure | FFI | §9.1.3 |
+| BytesPtrCastForbidden | E0817 | Bytes coerced to `Ptr[U8]` outside `with_ptr` and `with_mut_ptr` | FFI | §9.1.3 |
 | FfiScopeNotWithResource | E0819 | An `FfiScope` value occurs somewhere other than as a `with ... as` resource — bound by `let`, passed, returned, stored, or written as a type argument (its libc arena would never be freed); or a scope binder is used as anything but the receiver of `alloc`, `alloc_n`, `cstr` or `take`, including as the resource of another `with` (`with s as t`) | FFI | §9.1.1 |
 | MissingNativeDep | E0820 | `@ffi` references undeclared native dependency. When the name is in the `libs` of another entry, the help names the key that owns it | FFI | §9.1.2 |
 | NativeDepUnavailableCrossTarget | E0821 | Native dependency unavailable for cross-target: a `system` entry with no `link = "dynamic"`, or a `pkg-config` entry with no `libs` | FFI | §9.1.2 |

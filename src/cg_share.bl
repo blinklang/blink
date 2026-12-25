@@ -77,6 +77,8 @@ type Pass {
     reached: Map[Int, Int]
     // Locals whose life this body does not show: lent, captured, or their address taken.
     pinned: Set[Str]
+    // Locals whose buffer a raw pointer reads or writes where the walk stands: in a pin's body.
+    held: Set[Str]
     addressed: Set[Str]
     copied: Set[Str]
     assigned: Set[Str]
@@ -94,7 +96,7 @@ type Pass {
 pub fn cg_share_body(root: Int, pinned: List[Str]) -> Int ! State, Diag.Report {
     if root < 0 || diag_ice_count > 0 { return root }
     let mut p = Pass {
-        forms: Map(), walked: Map(), reached: Map(), pinned: Set(), addressed: Set(), copied: Set(), assigned: Set(),
+        forms: Map(), walked: Map(), reached: Map(), pinned: Set(), held: Set(), addressed: Set(), copied: Set(), assigned: Set(),
         filled: Map(), alias: Map(),
         reads: [], breaks: [], continues: [],
     }
@@ -425,7 +427,18 @@ fn walk_block(mut p: Pass, id: Int, after: Live) -> Live ! State, Diag.Report {
         note_alias(p, id, i)
         i = i + 1
     }
-    walk_down(p, id, 0, after)
+    let held = held_by(p, id)
+    if held == "" || p.held.contains(held) { return walk_down(p, id, 0, after) }
+    p.held.insert(held)
+    let live = walk_down(p, id, 0, after)
+    let _ = p.held.remove(held)
+    live
+}
+
+// The local whose buffer a raw pointer reads while the block runs, or "".
+fn held_by(p: Pass, block: Int) -> Str ! State {
+    let local = ir_c_name(block)
+    if local == "" { "" } else { root_name(p.alias.get(local) ?? "{local}{PLACE_END}") }
 }
 
 // The kids of `id` from the last down to `first`, each of which runs on its own.
@@ -441,8 +454,7 @@ fn walk_down(mut p: Pass, id: Int, first: Int, after: Live) -> Live ! State, Dia
 }
 
 fn walk_step(mut p: Pass, id: Int, i: Int, after: Live) -> Live ! State, Diag.Report {
-    let kid = ir_kid(id, i)
-    if is_statement(ir_kind(kid)) { walk(p, kid, after) } else { take_kid(p, id, i, true, after) }
+    if is_statement(ir_kind(ir_kid(id, i))) { walk(p, ir_kid(id, i), after) } else { take_kid(p, id, i, true, after) }
 }
 
 // `let t = b`, where the block only reads `t` and does not write `b` before the last of those
@@ -458,6 +470,7 @@ fn note_alias(mut p: Pass, block: Int, at: Int) ! State {
     let path = origin(p, value)
     if path == FRESH || path == HELD_ELSEWHERE { return }
     let owner = root_name(path)
+    if p.held.contains(owner) { return }
     if p.addressed.contains(owner) { return }
     if p.assigned.contains(owner) && (p.pinned.contains(owner) || written_before_last_read(block, at, name, owner)) { return }
     p.alias.insert(name, path)
@@ -611,7 +624,7 @@ fn settle(mut p: Pass, after: Live) -> Live ! State, Diag.Report {
 }
 
 fn moves(p: Pass, at: Int, r: Read, after: Live) -> Bool {
-    if p.pinned.contains(root_name(r.path)) || is_live(after, r.path) { return false }
+    if p.pinned.contains(root_name(r.path)) || p.held.contains(root_name(r.path)) || is_live(after, r.path) { return false }
     let hi = if r.hi < 0 { p.reads.len() } else { r.hi }
     let mut k = 0
     while k < p.reads.len() {
@@ -715,7 +728,7 @@ fn mark_items(parent: Int, i: Int) ! State, Diag.Report {
 
 // ── The walker of an aggregate ────────────────────────────────────────────
 
-// The walker's parameter, which it answers unchanged.
+// The walker's parameter, which it answers with each member marked.
 let SHARE_VALUE = "value"
 
 fn share_walker(tid: Int, span: Int) -> Str ! Diag.Report {
@@ -830,7 +843,10 @@ fn mark_member(w: Walker, mtid: Int, mrec: LayoutRecord, path: Str, mut out: Lis
         return
     }
     let marked = share_value(mtid, read, w.span)
-    if marked >= 0 { out.push(ir_expr_stmt(w.span, marked)) }
+    if marked < 0 { return }
+    // The mark answers another buffer for a pinned one.
+    let member = ir_field_get(mtid, w.span, mrec.c_spelling, path, mrec.slot_form, value_ref(w))
+    out.push(ir_assign(w.span, member, marked))
 }
 
 fn record_marks(w: Walker, r: Int) -> List[Int] ! Diag.Report {

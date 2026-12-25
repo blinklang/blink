@@ -2380,12 +2380,18 @@ typedef struct {
     /* Set once a second name may read this header, and never cleared. A writer that
        finds it set writes a fresh copy, so no other name sees the write (§3.2.3). */
     int32_t shared;
+    /* How many open with_mut_ptr pins hold this header. C can write the storage until each
+       one closes. A pinned header has one name, so only the thread of that name reads this. */
+    int32_t pins;
 } blink_bytes;
 
 /* A bind, pass, return or store of a Bytes that keeps its source readable. It marks the
    header and hands back the same pointer; no byte is copied. Two tasks can mark one
-   header at once, so the bit is atomic. */
+   header at once, so the bit is atomic. A pinned header is copied instead, because C can
+   still write it and the new name must keep the bytes it was given. */
+BLINK_RT_FN blink_bytes* blink_bytes_copy(const blink_bytes* b);
 static inline blink_bytes* blink_bytes_share(blink_bytes* p) {
+    if (p && p->pins > 0) return blink_bytes_copy(p);
     if (p && !__atomic_load_n(&p->shared, __ATOMIC_RELAXED)) __atomic_store_n(&p->shared, 1, __ATOMIC_RELAXED);
     return p;
 }
@@ -2399,7 +2405,6 @@ static inline int blink_bytes_grows_here(const blink_bytes* b) {
     return a != NULL;
 }
 
-BLINK_RT_FN blink_bytes* blink_bytes_copy(const blink_bytes* b);
 /* The header a writer may write through: `b` itself when no second name reads it and its
    storage can grow on this thread, else a copy. The copy lives where `b` lives, so it lasts
    as long as the name that takes it, or on the GC heap when `b` cannot grow here. */
@@ -2407,12 +2412,23 @@ static inline blink_bytes* blink_bytes_unshare(blink_bytes* b) {
     if (b == NULL) return b;
     return __atomic_load_n(&b->shared, __ATOMIC_RELAXED) || !blink_bytes_grows_here(b) ? blink_bytes_copy(b) : b;
 }
+
+/* A panic can leave a pin open. Its count then stays up, which costs a copy for each new
+   name and changes no result. */
+static inline blink_bytes* blink_bytes_pin(blink_bytes* b) {
+    if (b) b->pins++;
+    return b;
+}
+static inline void blink_bytes_unpin(blink_bytes* b) {
+    if (b && b->pins > 0) b->pins--;
+}
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN blink_bytes* blink_bytes_copy(const blink_bytes* b) {
     blink_arena_t* owner = blink_bytes_grows_here(b) ? b->owner : NULL;
     blink_bytes* out = (blink_bytes*)blink_alloc_in(owner, (int64_t)sizeof(blink_bytes));
     out->owner = owner;
     out->shared = 0;
+    out->pins = 0;
     out->len = b->len;
     out->cap = b->len > 16 ? b->len : 16;
     out->data = (uint8_t*)blink_alloc_atomic_in(out->owner, out->cap);
@@ -2427,6 +2443,7 @@ BLINK_RT_FN blink_bytes* blink_bytes_new(void) {
     blink_bytes* b = (blink_bytes*)blink_alloc(sizeof(blink_bytes));
     b->owner = __blink_current_arena;
     b->shared = 0;
+    b->pins = 0;
     b->cap = 16;
     b->len = 0;
     b->data = (uint8_t*)blink_alloc_atomic_in(b->owner, (int64_t)b->cap);
@@ -2975,6 +2992,7 @@ BLINK_RT_FN blink_bytes* blink_bytes_zeroed(int64_t n) {
     blink_bytes* b = (blink_bytes*)blink_alloc(sizeof(blink_bytes));
     b->owner = __blink_current_arena;
     b->shared = 0;
+    b->pins = 0;
     b->cap = n > 16 ? n : 16;
     b->len = n;
     b->data = (uint8_t*)blink_alloc_atomic_in(b->owner, (int64_t)b->cap);
@@ -4784,6 +4802,7 @@ BLINK_RT_FN blink_bytes* blink_bytes_copy_shell(blink_promote_ctx* ctx, const bl
     out->owner = ctx->target;
     /* The names that shared the source share the promoted header. */
     out->shared = b->shared;
+    out->pins = 0;
     out->len = b->len;
     out->cap = b->cap;
     out->data = (uint8_t*)blink_promote_ctx_alloc_atomic(ctx, (int64_t)(b->cap > 0 ? b->cap : 1));

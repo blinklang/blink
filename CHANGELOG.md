@@ -71,6 +71,24 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   buf = filled(buf)
   ```
 
+- **The no-grow check of a byte pin names the methods that grow (section 9.1.3.1).** Inside `with_ptr` and `with_mut_ptr`, `push` and every `write_*_le/be` on the pinned receiver is `E0814`, the 16-bit and 64-bit writers and a receiver that is a field path included. A labelled argument that passes the receiver is `E0815`. `concat` returns a new `Bytes`, so a pin now accepts it. A local of the closure body that takes the name of the receiver is not the pinned `Bytes`, so a call on it is no longer refused.
+
+- **C writes to a `Bytes` through `Bytes.with_mut_ptr` (section 9.1.3).** It declares `mut self`, so its receiver needs a mutable root, and the write changes only that receiver. `with_ptr` is for C code that reads. A write through its pointer can show through every name that shares the bytes.
+
+  Before:
+
+  ```blink fragment
+  let buf = Bytes.zeroed(n)
+  buf.with_ptr(fn(p) { c_read(fd, p, n.to_bits()) })
+  ```
+
+  After:
+
+  ```blink fragment
+  let mut buf = Bytes.zeroed(n)
+  buf.with_mut_ptr(fn(p) { c_read(fd, p, n.to_bits()) })
+  ```
+
 - **`net.listen` and `net.serve` are operations of `Net.Listen`, and `server_new`, `server_serve` and `server_serve_async` are removed (section 4.4.2).** `net.listen(host, port)` makes a `Server` and binds nothing; its Int form is gone. `net.serve(server)` binds, serves each connection on its own task and returns `Result[(), ServerError]`; a bind failure is `Err(ServerError.Bind("host:port: reason"))`. A `handler Net.Listen { .. }` can answer either one. A caller of `net.serve` is charged `Net.Listen` plus the row slot of `server`, and no other effect. `Server` has a default `error_handler` and `max_connections`, so a literal needs only `host`, `port`, `routes` and `middleware`. `server_max_connections` stays.
 
   Before:

@@ -23,7 +23,7 @@ import parser.{
     node_methods, node_type_params,
     node_module, node_source_module, node_trait_name, node_params, node_fields, node_value, node_str_val,
     sublist_get, sublist_length, fn_def_owner,
-    get_annotation,
+    get_annotation, node_value_child_ids,
 }
 import ast.{NodeKind, node_kind_name, compiler_gates}
 import builtin_effects.{is_builtin_op_root}
@@ -42,7 +42,7 @@ import typecheck.{
     tc_lookup_node_tid, tc_unclaimed_call_tid, tc_tid_iter_elem,
     tc_owner_tid, tc_owner_head_tid, tc_call_decl_node, tc_call_decl_is_fn, tc_call_is_through_value, tc_value_call_let_tid, tc_value_call_let_decl, tc_call_is_range_bounds, tc_call_is_call_site, tc_decl_has_call_site_param, tc_tid_name, tc_type_name_shown, tc_mc_obj_is_value, tc_call_is_trace_log,
     tc_decl_trait, tc_tparam_head_tid, tc_where_head_tid, tc_call_trait_head, tc_impl_answers_call, tc_names_a_trait, tc_conversion_impl_for, tc_conversion_target_of, tc_conversion_trait_of, tc_mirror_conversion_trait, tc_mirror_conversion_method, CONVERSION_IS_IDENTITY, tc_call_bound_args_of,
-    tc_builtin_method_writes_receiver, tc_decl_has_mut_self, tc_let_mut_root,
+    tc_builtin_method_writes_receiver, tc_is_pinned_place, tc_decl_has_mut_self, tc_let_mut_root,
     tc_tid_same_type, make_option_type, make_fn_type, range_repr_tid,
     TYPE_INT, TYPE_BOOL, TYPE_STR, TYPE_VOID, TYPE_NEVER,
     type_bit_width, TYPE_U8, TYPE_U16, TYPE_U32, TYPE_U64,
@@ -70,7 +70,7 @@ import cname.{
 }
 import ir.{
     ir_line_text, ir_col, ir_note_source, ir_call_direct, ir_call_runtime, ir_call_closure, ir_call_indirect, ir_cast, ir_unary, ir_unbox, ir_box, ir_box_into, ir_box_in, ir_container_owner,
-    ir_assign, ir_binary, ir_block, ir_break, ir_carrier_tag, ir_carrier_wrap,
+    ir_assign, ir_binary, ir_block, ir_pin_block, ir_place_name, ir_break, ir_carrier_tag, ir_carrier_wrap,
     ir_const, ir_global_ref, ir_if, ir_let, ir_loop, ir_struct_new, ir_var_ref, ir_field_get,
     ir_field_set, ir_enum_new, ir_container_new, ir_container_spread, ir_sized_alloc, ir_heap_alloc, ir_select, ir_switch, ir_expr_stmt,
     ir_return, ir_verify_in_frame, ir_kind, ir_c_name, ir_c_spelling, ir_slot_form, ir_span, ir_tid, IrKind,
@@ -83,7 +83,8 @@ import cg_expr.{
     x_lower_default, cg_expr_pending_leaves_from, cg_expr_field_value, cg_expr_field_stored, x_panic_at, x_panic_what, x_site_args, x_site_text, x_site_string,
     x_operand_spec, x_promote_for_varargs, cg_expr_carrier_of_param, cg_expr_bind_temp,
 }
-import cg_stmt.{enum_tag_word, lower_block_into, cg_stmt_materialise_where_run, cg_stmt_is_write_place, cg_stmt_place_ref, cg_stmt_unshare_place}
+import cg_stmt.{enum_tag_word, lower_block_into, cg_stmt_materialise_where_run, cg_stmt_is_write_place, cg_stmt_place_is_shared, cg_stmt_place_ref, cg_stmt_unshare_place}
+import free_names.{closure_outer_reads}
 import cg_eff.{
     cg_eff_ev_argument, cg_eff_ev_value, cg_eff_lower_builtin_perform, cg_eff_lower_time_perform, cg_eff_lower_user_perform,
     cg_eff_lower_builtin_default_perform, cg_eff_lower_builtin_op_perform,
@@ -2248,7 +2249,11 @@ pub fn cg_call_written_operands(node: Int) -> List[Int] ! State, Diag.Report {
                 decl = cc_stdlib_fn_named(node, std_row_module_key(module), name)
                 lead = 1
             }
-            BuiltinLower.ByHand(_) | BuiltinLower.Runtime(_) | BuiltinLower.StdGeneric(_, _) | BuiltinLower.StdImpl(_, _) => { return out }
+            BuiltinLower.ByHand(op) => {
+                if op == BuiltinHand.BytesWithMutPtr { out.push(node_obj(node)) }
+                return out
+            }
+            BuiltinLower.Runtime(_) | BuiltinLower.StdGeneric(_, _) | BuiltinLower.StdImpl(_, _) => { return out }
         }
         None => { if tc_call_decl_is_fn(node) { decl = tc_call_decl_node(node) } }
     }
@@ -2599,7 +2604,7 @@ fn cc_hand_head_op(op: BuiltinHand) -> Option[HeadOp] {
             BuiltinHand.FloatBits(_) | BuiltinHand.ScalarFmt | BuiltinHand.IntToStr | BuiltinHand.CharText |
             BuiltinHand.Keyed(_) | BuiltinHand.ListHand(_) | BuiltinHand.Carrier(_) | BuiltinHand.PtrHand(_) |
             BuiltinHand.ScopeHand(_) | BuiltinHand.ChannelHand(_) | BuiltinHand.SbWrite(_) | BuiltinHand.StrAsCstr |
-            BuiltinHand.BytesWithPtr | BuiltinHand.IterSelf | BuiltinHand.EnumOp(_) => None
+            BuiltinHand.BytesWithPtr | BuiltinHand.BytesWithMutPtr | BuiltinHand.IterSelf | BuiltinHand.EnumOp(_) => None
     }
 }
 
@@ -4958,7 +4963,8 @@ fn cc_lower_hand_row(node: Int, obj: Int, recv_tid: Int, kind: TyKind, row: Buil
         BuiltinHand.ChannelHand(ch) => cc_channel_hand(node, obj, ch)
         BuiltinHand.SbWrite(w) => cc_sb_write_by_hand(node, obj, w, name)
         BuiltinHand.StrAsCstr => cc_str_as_cstr(node, obj, kind, name)
-        BuiltinHand.BytesWithPtr => cc_bytes_with_ptr(node, obj, kind, name)
+        BuiltinHand.BytesWithPtr => cc_bytes_pin(node, obj, kind, name, cc_pin_body_writes(node, obj))
+        BuiltinHand.BytesWithMutPtr => cc_bytes_pin(node, obj, kind, name, true)
         BuiltinHand.IterSelf => lower_expr(obj)
         BuiltinHand.EnumOp(e) => match e {
             EnumOp.Tag => cc_enum_to_int(node, obj, recv_tid)
@@ -6488,7 +6494,10 @@ fn cc_str_as_cstr(node: Int, obj: Int, kind: TyKind, method: Str) -> Int ! Diag.
 // in cg_stmt.bl); the difference is that a with_ptr call always reaches this seam
 // directly; it is never itself a value-position construct the statement stage has to
 // spot ahead of time.
-fn cc_bytes_with_ptr(node: Int, obj: Int, kind: TyKind, method: Str) -> Int ! Diag.Report {
+//
+// `writes` says that C or the body writes the buffer. The receiver then gets a buffer of its
+// own first, and the pin count keeps it the only name of that buffer until the body ends.
+fn cc_bytes_pin(node: Int, obj: Int, kind: TyKind, method: Str, writes: Bool) -> Int ! Diag.Report {
     let args = node_args(node)
     let given = sublist_length(args)
     if given != 1 { return cc_intrinsic_arity_wrong(node, kind, method, 1, given) }
@@ -6501,8 +6510,16 @@ fn cc_bytes_with_ptr(node: Int, obj: Int, kind: TyKind, method: Str) -> Int ! Di
     if ptid < 0 { return -1 }
     let precord = cc_local(ptid, param)
     if cc_stopped(precord) { return -1 }
-    let ptr_init = cc_with_ptr_data(node, obj, ptid, precord)
+    let recv = if writes { cc_own_receiver(node, obj) } else { lower_expr(obj) }
+    if recv < 0 { return -1 }
+    let ptr_init = cc_with_ptr_data(node, obj, ptid, precord, recv)
     if ptr_init < 0 { return -1 }
+    // Built before the body binds its parameter, which can hide the receiver's name.
+    let mut unpin = -1
+    if writes {
+        cg_expr_push_pending(node, ir_expr_stmt(node, cc_pin_call(node, "bytes_pin", cc_reread_receiver(node, obj, recv))))
+        unpin = ir_expr_stmt(node, cc_pin_call(node, "bytes_unpin", cc_reread_receiver(node, obj, recv)))
+    }
     let tid = tid_of_node(node)
     if tid < 0 { return -1 }
     let rec = cc_local(tid, node)
@@ -6518,8 +6535,71 @@ fn cc_bytes_with_ptr(node: Int, obj: Int, kind: TyKind, method: Str) -> Int ! Di
     cg_eff_leave_inline_frame(outer)
     binder_scope_pop()
     if body < 0 { return -1 }
-    cg_expr_push_pending(node, body)
+    cg_expr_push_pending(node, ir_pin_block(node, ir_place_name(recv), body))
+    if unpin >= 0 { cg_expr_push_pending(node, unpin) }
     cc_temp_ref(node, tid, rec, dest)
+}
+
+fn cc_pin_call(node: Int, helper: Str, value: Int) -> Int {
+    ir_call_runtime(ir_tid(value), node, ir_c_spelling(value), c_runtime_helper(helper), ir_slot_form(value), [value])
+}
+
+// The receiver of a pin that writes, with a buffer no other name reads. A receiver that is
+// no place is held in a temp, which the pin then writes.
+fn cc_own_receiver(node: Int, obj: Int) -> Int ! Diag.Report {
+    if cg_stmt_is_write_place(obj) {
+        let own = cg_stmt_unshare_place(node, obj)
+        if own < 0 { return -1 }
+        cg_expr_push_pending(node, own)
+        return cg_stmt_place_ref(obj)
+    }
+    let value = lower_expr(obj)
+    if value < 0 { return -1 }
+    let temp = cg_expr_bind_temp(value)
+    cg_expr_push_pending(node, cc_unshare_temp(node, temp))
+    temp
+}
+
+fn cc_reread_receiver(node: Int, obj: Int, recv: Int) -> Int ! Diag.Report {
+    if cg_stmt_is_write_place(obj) { cg_stmt_place_ref(obj) } else { cc_reread_temp(node, recv) }
+}
+
+// Whether the body of a read-only pin can write its receiver. The first such write can give
+// the receiver a fresh buffer, and the memory must not move while the body runs. A receiver that
+// other code can reach, a global or a binding shared with a closure, is written by any call.
+fn cc_pin_body_writes(pin: Int, recv: Int) -> Bool ! State {
+    let args = node_args(pin)
+    if args == -1 || sublist_length(args) != 1 { return false }
+    let cls = sublist_get(args, 0)
+    if node_kind(cls) != NodeKind.Closure { return false }
+    if cg_stmt_place_is_shared(recv) && cc_calls_out(node_body(cls), cls) { return true }
+    cc_writes_place_by_method(node_body(cls), recv, closure_outer_reads(cls))
+}
+
+fn cc_writes_place_by_method(node: Int, place: Int, outer: List[Int]) -> Bool ! State {
+    if node < 0 { return false }
+    if node_kind(node) == NodeKind.MethodCall && tc_is_pinned_place(node_obj(node), place, outer) && tc_builtin_method_writes_receiver(TyKind.Bytes, node_method(node)) { return true }
+    for kid in node_value_child_ids(node) {
+        if cc_writes_place_by_method(kid, place, outer) { return true }
+    }
+    false
+}
+
+// Whether a pin body runs a fn or a method, other than a method of the pointer it is given.
+fn cc_calls_out(node: Int, cls: Int) -> Bool ! State {
+    if node < 0 { return false }
+    if node_kind(node) == NodeKind.Call { return true }
+    if node_kind(node) == NodeKind.MethodCall && !cc_is_pin_param(node_obj(node), cls) { return true }
+    for kid in node_value_child_ids(node) {
+        if cc_calls_out(kid, cls) { return true }
+    }
+    false
+}
+
+fn cc_is_pin_param(node: Int, cls: Int) -> Bool ! State {
+    let params = node_params(cls)
+    if node < 0 || params == -1 || sublist_length(params) != 1 { return false }
+    node_kind(node) == NodeKind.Ident && node_name(node) == node_name(sublist_get(params, 0))
 }
 
 // The buffer pointer a with_ptr body is handed, read off the receiver.
@@ -6531,9 +6611,7 @@ fn cc_bytes_with_ptr(node: Int, obj: Int, kind: TyKind, method: Str) -> Int ! Di
 // (the pointer value sits directly in the slot, nothing boxes it further), so an
 // unwrapped FieldGet would print '.' where C needs '->'. Deref first so the field read
 // goes through a value node and prints '.', same as the runtime helper's `b->data`.
-fn cc_with_ptr_data(node: Int, obj: Int, ptid: Int, precord: LayoutRecord) -> Int ! Diag.Report {
-    let recv = lower_expr(obj)
-    if recv < 0 { return -1 }
+fn cc_with_ptr_data(node: Int, obj: Int, ptid: Int, precord: LayoutRecord, recv: Int) -> Int ! Diag.Report {
     let bytes_tid = tid_of_node(obj)
     if bytes_tid < 0 { return -1 }
     let deref = ir_unbox(bytes_tid, node, handle_pointee_spelling(bytes_tid), SlotForm.Inline, recv)
@@ -7181,15 +7259,15 @@ fn cc_intrinsic_arity_wrong(node: Int, kind: TyKind, method: Str, want: Int, got
     -1
 }
 
-// `b.with_ptr(f)` inlines `f`'s body at the call site (cc_bytes_with_ptr), which needs
+// `b.with_ptr(f)` inlines `f`'s body at the call site (cc_bytes_pin), which needs
 // `f` written as a one-parameter closure literal right there in the call: that is the one
 // shape typecheck admits (sections/07_trust_modules_metadata.md), and the only shape this
 // stage has a body to inline. A stored closure value or the wrong arity reaches here
 // instead of a body, and there is nothing to inline.
 fn cc_pointer_body_not_lowered(node: Int) -> Int ! Diag.Report {
     diag_ice_at("PointerBodyNotLowered", CODEGEN_STAGE_NOT_BUILT,
-        "`Bytes.with_ptr` needs a one-parameter closure literal written at the call site to inline",
-        node, "pass a closure literal with exactly one parameter directly to with_ptr")
+        "`Bytes.{node_method(node)}` needs a one-parameter closure literal written at the call site to inline",
+        node, "pass a closure literal with exactly one parameter directly to `{node_method(node)}`")
     -1
 }
 
