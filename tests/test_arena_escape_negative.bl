@@ -1037,6 +1037,19 @@ test "a handler clause may not assign out an arena value that a variable got aft
 "#)
 }
 
+test "a handler clause may not assign out what a function gave a variable of the block" {
+    assert_handler_rows("handler_fn_result", #"
+        let made = fn(v: Int) { "item {v}" }
+        let mut a = "x {n}"
+        a = made(n)
+        with handler Note.Put {
+            fn put(_s: Str) {
+                s = a // out
+            }
+        } { work() }
+"#)
+}
+
 test "a write after a handler is made does not make its assignment legal" {
     assert_handler_rows("handler_write_after", #"
         let mut a = "x {n}"
@@ -1121,5 +1134,181 @@ test "an arena value that a variable starts with reaches the reads that no write
         read()
         d = "static"
         if quiet { io.println(d) }
+"#)
+}
+
+test "the result of a function may not be assigned out of the arena that is open at the call" {
+    assert_program_escapes_at_marks("fn_results", #"type Shelf { items: List[Int] }
+trait Items { fn all(self) -> List[Int] }
+impl Items for Shelf {
+    fn all(self) -> List[Int] { self.items.map(fn(i) { i }) }
+}
+fn pair(v: Int) -> List[Int] { [v, v] }
+fn filled(size: Int, v: Int) -> Bytes {
+    let mut b = Bytes.zeroed(size)
+    for i in 0..size { b.set(i, v) }
+    b
+}
+fn label(v: Int) -> Str { "label {v}" }
+fn main() {
+    let shelf = Shelf { items: [1] }
+    let mut text = ""
+    let mut o = pair(1)
+    let mut by = Bytes.new()
+    let mut kept = Shelf { items: [] }
+    with arena {
+        o = pair(98) // out
+        by = filled(40, 5) // out
+        o = shelf.all() // out
+        kept.items = pair(98) // out
+        let near = pair(98)
+        o = near // out
+        let mut word = "item {near.len()}"
+        word = label(5)
+        text = word // out
+        let mut here = pair(1)
+        here = pair(2)
+        with arena {
+            here = pair(3) // out
+            let deep = here
+            io.println("{deep.len()}")
+        }
+    }
+    io.println("{o.len()} {by.len()} {kept.items.len()} {text}")
+}
+"#)
+}
+
+test "the error for a value that the compiler cannot place says that it can be in the arena" {
+    let src = #"fn pair(v: Int) -> List[Int] { [v, v] }
+fn main() {
+    let mut o = pair(1)
+    with arena { o = pair(98) }
+    io.println("{o.len()}")
+}
+"#
+    let out = compile_test_helpers.compile_and_capture(src, "_arena_possible_escape_text")
+    assert(out.contains("value can be in the arena of `with arena \{ }`"), out)
+    assert(!out.contains("value allocated in"), out)
+}
+
+test "what a closure gives a built-in method may not leave the arena when the closure makes it there" {
+    assert_program_escapes_at_marks("closure_results", #"fn early(v: Int) -> Option[Str] { if v > 3 { Some("v{v}") } else { None } }
+fn main() {
+    let n = 7
+    let mut o: Option[Str] = None
+    let mut s = ""
+    with arena {
+        o = Some(1).map(fn(_x) { "t {n}" }) // out
+        o = Some(1).map(fn(_x) { "text" })
+        o = Some(1).map(fn(_x) { if n > 3 { return "t {n}" } else { "text" } }) // out
+        o = [1].map(fn(x) -> Option[Str] { if early(x)? == "" { None } else { Some("text") } }).get(0).unwrap() // out
+        s = [1].map(fn(x) { "t {x}" }).get(0).unwrap() // out
+        s = ["t {n}"].map(fn(x) { x }).get(0).unwrap() // out
+        s = [1].flat_map(fn(x) { ["t {x}"] }).get(0).unwrap() // out
+        s = [1].flat_map(fn(_x) { ["text"] }).get(0).unwrap()
+        s = ["t {n}"].fold("", fn(acc, x) { if acc == "" { x } else { acc } }) // out
+        s = [1, 2].fold("", fn(acc, x) { "{acc}{x}" }) // out
+    }
+    io.println("{s}{o ?? ""}")
+}
+"#)
+}
+
+test "an element made in the arena may not leave it through a closure, also when the closure is in another" {
+    assert_program_escapes_at_marks("closure_elements", #"fn label(v: Int) -> Str { "label {v}" }
+fn main() {
+    let n = 7
+    let outer = ["outer {n}"]
+    let mut s = ""
+    with arena {
+        let made = ["in {n}"]
+        let mut named: Map[Str, Str] = Map()
+        named.insert("key {n}", "value {n}")
+        s = named.fold("", fn(_acc, key, _value) { key }) // out
+        s = named.fold("", fn(_acc, _key, value) { value }) // out
+        s = named.map_values(fn(_key, value) { value }).get("key 7").unwrap() // out
+        s = made.into_iter().map(fn(x) { x }).collect().get(0).unwrap() // out
+        s = outer.fold(label(n), fn(acc, _x) { acc }) // out
+        s = outer.map(fn(x) { outer.fold(x, fn(acc, y) { "{acc}{y}" }) }).get(0).unwrap() // out
+        s = made.map(fn(x) { outer.map(fn(_y) { x }).get(0).unwrap() }).get(0).unwrap() // out
+        s = outer.map(fn(x) { outer.fold(x, fn(_acc, y) { y }) }).get(0).unwrap()
+    }
+    io.println(s)
+}
+"#)
+}
+
+// Only `blink check` looks for arena errors in a program that has a type error; blinkc stops first.
+test "a call that does not resolve gives its own error and no arena error" {
+    let src = #"fn main() {
+    let words = ["a", "b"]
+    let mut one = ""
+    let mut all: List[Str] = []
+    with arena {
+        one = words.into_iter().next().unwrap()
+        all = words.nosuch()
+    }
+    io.println("{one}{all.len()}")
+}
+"#
+    let out = compile_test_helpers.check_via_cli(src, "_arena_unresolved_call")
+    let errors = out.split("\n").filter(fn(record) { record.contains("\"severity\":\"error\"") })
+    assert_eq(errors.len(), 2, out)
+    for error in errors { assert(error.contains("UnresolvedMethod"), error) }
+}
+
+test "replace gives its receiver back when the search text can be empty" {
+    assert_program_escapes_at_marks("replace_empty", #"fn main() {
+    let n = 7
+    let none = ""
+    let mut s = ""
+    with arena {
+        let made = "x {n}"
+        s = made.replace("", "-") // out
+        s = made.replace(none, "-") // out
+        s = made.replace("x", "-")
+    }
+    io.println(s)
+}
+"#)
+}
+
+test "a method named map that is not the built-in one does not show what it gives" {
+    assert_program_escapes_at_marks("written_map", #"type Later { f: fn(Int) -> Str }
+trait Kept { fn map(self, f: fn(Int) -> Str) -> Str }
+impl Kept for Later {
+    fn map(self, f: fn(Int) -> Str) -> Str { "{(self.f)(1)}{f(2)}" }
+}
+fn main() {
+    let later = Later { f: fn(x) { "a{x}" } }
+    let mut s = ""
+    with arena {
+        s = later.map(fn(_x) { "text" }) // out
+    }
+    io.println(s)
+}
+"#)
+}
+
+test "a task gives back only what is not in the arena" {
+    assert_program_escapes_at_marks("task_results", #"fn label(v: Int) -> Str { "label {v}" }
+fn main() {
+    let n = 7
+    let mut s = ""
+    with arena {
+        let cut = "cap {n} ".trim()
+        let word = label(n)
+        async.scope {
+            let a = async.spawn(fn() -> Str { cut })
+            let b = async.spawn(fn() -> Str { word })
+            let c = async.spawn(fn() -> Str { "made {n}" })
+            s = a.await // out
+            s = b.await // out
+            s = c.await
+        }
+    }
+    io.println(s)
+}
 "#)
 }

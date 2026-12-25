@@ -11,7 +11,7 @@ import parser.{
 import diagnostics.{
     Diag, diag_error_at, diag_error_at_notes, diag_error_span_at_notes, diag_warn_at, diag_set_last_fix,
     diag_source_file, diag_file_for_node, diag_error_label_at_notes, diag_add_label_since, diag_entry_count,
-    diag_source_line,
+    diag_source_line, diag_count,
     diag_push_allows, diag_clear_allows,
     ARENA_VALUE_ESCAPES, ARENA_TYPE_CONTAINS_CYCLE, ARENA_EFFECT_REDUNDANT,
     ARENA_CLOSURE_TAIL_NONLITERAL, CLOSEABLE_ESCAPES_SCOPE, MUTABLE_CAPTURE_IN_SPAWN, SPAWN_OUTSIDE_SCOPE,
@@ -23,13 +23,13 @@ import typecheck.{
     tc_type_str, tc_decl_param_count, tc_decl_param_name, tc_decl_param_tid,
     tc_struct_field_slots, tc_sfield_name, tc_sfield_tid, tc_member_tid_at_instance, tc_declared_field_tids, tc_tid_decl_grows,
     tc_declared_field_slots, tc_evar_name, tc_evfield_name, tc_evfield_tid,
-    tc_tid_child_count, tc_tid_is_no_info, tc_tid_has_bare_typevar, tc_arg_value_at, tc_ptr_pointee_is_void, tc_decl_is_ffi_fn,
+    tc_tid_child_count, tc_tid_is_no_info, tc_tid_has_unknown, tc_tid_has_bare_typevar, tc_arg_value_at, tc_ptr_pointee_is_void, tc_decl_is_ffi_fn,
     tc_call_head_name,
 }
 import arena_flow.{
-    ArenaFlow, arena_flow_calls_with, arena_flow_depth, arena_flow_home, arena_flow_names_block_value, arena_flow_of, arena_flow_reassigned, arena_flow_std_receiver,
+    ArenaDepths, ArenaFlow, arena_flow_calls_with, arena_flow_depths, arena_flow_home, arena_flow_names_block_value, arena_flow_of, arena_flow_reassigned, arena_flow_std_receiver,
     block_tail_node,
-    call_builds_variant, interp_is_pure_literal, is_container_ctor, place_root, with_opens_arena,
+    call_builds_variant, interp_is_pure_literal, is_async_spawn, is_container_ctor, place_root, with_opens_arena,
 }
 import layout.{tid_holds_box}
 import free_names.{closure_read_idents, handler_read_idents, pattern_names, push_param_names}
@@ -975,17 +975,28 @@ fn ea_promotion_target() -> Str {
     if ea_frames.len() > 1 { "outer arena" } else { "GC heap" }
 }
 
-@allow(UnrestoredMutation, IncompleteStateRestore)
 fn emit_escape(node: Int, category: Str) ! Diag.Report {
-    let saved = diag_source_file
-    diag_source_file = diag_file_for_node(node)
-    let target = ea_promotion_target()
-    diag_error_at(
-        "ArenaValueEscapes", ARENA_VALUE_ESCAPES,
-        "value allocated in `with arena \{ }` escapes via {category}; would be promoted into: {target}",
+    report_escape(
         node,
+        "value allocated in `with arena \{ }` escapes via {category}; would be promoted into: {ea_promotion_target()}",
         "make the value the result of the `with arena` block, which copies it out, or remove `! Arena` and let it be GC-managed"
     )
+}
+
+// For a value that the compiler cannot place, such as the result of a function.
+fn emit_possible_escape(node: Int, category: Str) ! Diag.Report {
+    report_escape(
+        node,
+        "value can be in the arena of `with arena \{ }`, and escapes via {category}",
+        "make the value the result of the `with arena` block, which copies it out"
+    )
+}
+
+@allow(UnrestoredMutation, IncompleteStateRestore)
+fn report_escape(node: Int, message: Str, help: Str) ! Diag.Report {
+    let saved = diag_source_file
+    diag_source_file = diag_file_for_node(node)
+    diag_error_at("ArenaValueEscapes", ARENA_VALUE_ESCAPES, message, node, help)
     diag_source_file = saved
 }
 
@@ -1226,14 +1237,6 @@ fn emit_with_binder_leaves(node: Int, binder: Int, how: Str) ! Diag.Report {
         "copy the data you need out of `{name}` inside the block"
     )
     diag_source_file = saved
-}
-
-// `async.spawn(...)` with `async` not rebound by a local.
-pub fn is_async_spawn(node: Int) -> Bool ! State {
-    if node_method(node) != "spawn" { return false }
-    let obj = node_obj(node)
-    if obj == -1 || node_kind(obj) != NodeKind.Ident { return false }
-    node_name(obj) == "async" && tc_ident_binder_node(obj) < 0
 }
 
 fn check_spawn_scoped_capture(node: Int) ! Diag.Report {
@@ -2254,16 +2257,20 @@ fn check_arena_store(node: Int) ! Diag.Report {
     let depth = ea_frames.len()
     let mut flow = ea_frames.last().unwrap().flow
     let in_closure = depth <= (ea_body_frame_base.last() ?? 0)
-    let value_depth = if expr_is_arena_value(value) != 0 && !arena_flow_reassigned(value, flow) {
-        depth
+    let value_depths = if expr_is_arena_value(value) != 0 && !arena_flow_reassigned(value, flow) {
+        ArenaDepths { sure: depth, possible: 0 }
     } else if in_closure && !arena_flow_names_block_value(value, flow) {
-        0
+        ArenaDepths { sure: 0, possible: 0 }
     } else {
-        arena_flow_depth(value, depth, flow)
+        arena_flow_depths(value, depth, flow)
     }
-    if value_depth <= arena_flow_home(target, flow) { return }
+    let home = arena_flow_home(target, flow)
+    if value_depths.sure <= home && value_depths.possible <= home { return }
     if arena_flow_calls_with(value, ea_frames.last().unwrap().refused) { return }
-    emit_escape(node, if root == target { "global assignment" } else { "field store" })
+    // A value whose type an error left unknown has its error.
+    if value_depths.sure <= home && diag_count > 0 && tc_tid_has_unknown(tc_lookup_node_tid(value)) != 0 { return }
+    let category = if root == target { "global assignment" } else { "field store" }
+    if value_depths.sure > home { emit_escape(node, category) } else { emit_possible_escape(node, category) }
 }
 
 fn walk_assignment(node: Int) ! Diag.Report {

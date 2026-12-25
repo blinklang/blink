@@ -399,3 +399,194 @@ test "a variable that starts with an arena value may hold a static text later" {
     let r = compile_test_helpers.compile_and_run(src, "_arena_declared_then_static")
     assert_eq(r.exit_code, 0, "{r.out}{r.err_out}")
 }
+
+test "a function result that can hold no arena memory may be assigned out of the block" {
+    let src = #"type Color {
+    Red
+    Green
+}
+type Point { x: Int, y: Float }
+fn count(xs: List[Str]) -> Int { xs.len() }
+fn half(v: Int) -> Float { v.to_float() / 2.0 }
+fn is_big(v: Int) -> Bool { v > 3 }
+fn letter(v: Int) -> Char { if v > 3 { 'b' } else { 'a' } }
+fn color(v: Int) -> Color { if v > 3 { Color.Green } else { Color.Red } }
+fn point(v: Int) -> Point { Point { x: v, y: 1.5 } }
+fn made(v: Int) -> List[Str] { ["x{v}"] }
+fn same[T](v: T) -> T { v }
+fn main() {
+    let n = 7
+    let ext = ["a"]
+    let mut i = 0
+    let mut f = 0.0
+    let mut b = false
+    let mut c = 'z'
+    let mut k = Color.Red
+    let mut p = Point { x: 0, y: 0.0 }
+    let mut g = 0
+    let mut o: Option[Int] = None
+    with arena {
+        i = count(ext)
+        f = half(n)
+        b = is_big(n)
+        c = letter(n)
+        k = color(n)
+        p = point(n)
+        g = same(n)
+        o = same(Some(n))
+        let mut here = made(n)
+        here = made(n + 1)
+        io.println("{here.len()}")
+    }
+    let kn = match k {
+        Red => "red"
+        Green => "green"
+    }
+    io.println("{i} {f} {b} {c} {kn} {p.x} {p.y} {g} {o.unwrap()}")
+}
+"#
+    let r = compile_test_helpers.compile_and_run(src, "_arena_plain_fn_results")
+    assert(r.exit_code == 0, "compile or run failed: {r.out}{r.err_out}")
+    assert_eq(r.out, "1\n1 3.5 true b green 7 1.5 7 7\n")
+}
+
+test "a function result that is the block's value is copied out" {
+    let src = #"type Shelf { items: List[Int] }
+fn pair(v: Int) -> List[Int] { [v, v] }
+fn main() {
+    let mut o = pair(1)
+    let mut kept = Shelf { items: [] }
+    o = with arena { pair(98) }
+    kept.items = with arena { pair(97) }
+    with arena {
+        let _x = pair(5)
+    }
+    io.println("{o.debug()} {kept.items.debug()}")
+}
+"#
+    let r = compile_test_helpers.compile_and_run(src, "_arena_fn_result_as_block_value")
+    assert(r.exit_code == 0, "compile or run failed: {r.out}{r.err_out}")
+    assert_eq(r.out, "[98, 98] [97, 97]\n")
+}
+
+test "text that a closure, a task or a builder gives from outside the arena may leave the block" {
+    let src = #"fn fixed() -> Str { "fixed" }
+fn main() {
+    let n = 7
+    let ext = ["outer {n}"]
+    let mut o: Option[Str] = None
+    let mut upper = ""
+    let mut swapped = ""
+    let mut unset = ""
+    let mut made = ""
+    let mut named = ""
+    let mut taken = ""
+    with arena {
+        o = Some(1).map(fn(_x) { "text" })
+        upper = "x {n}".to_upper()
+        let made_here = "a,{n}"
+        swapped = made_here.replace(",", "-")
+        unset = env.var("BLINK_NO_SUCH_NAME") ?? "unset"
+        async.scope {
+            let a = async.spawn(fn() -> Str { "made {n}" })
+            let b = async.spawn(fixed)
+            let c = async.spawn(fn() -> Str { ext.get(0).unwrap() })
+            made = a.await
+            named = b.await
+            taken = c.await
+        }
+    }
+    let mut junk: List[Str] = []
+    for i in 0..20000 { junk.push("junkjunkjunk{i}") }
+    with arena {
+        let mut j: List[Str] = []
+        for i in 0..20000 { j.push("ZZZZZZZZZZZZ{i}") }
+    }
+    io.println("{o ?? ""}|{upper}|{swapped}|{unset}|{made}|{named}|{taken}|{junk.len()}")
+}
+"#
+    let r = compile_test_helpers.compile_and_run(src, "_arena_results_from_outside")
+    assert(r.exit_code == 0, "compile or run failed: {r.out}{r.err_out}")
+    assert_eq(r.out, "text|X 7|a-7|unset|made 7|fixed|outer 7|20000\n")
+}
+
+test "what a task makes is outside the arena, also when the task runs on the thread that waits" {
+    // More work than any pool takes at once, so the last tasks are still queued at their await.
+    let src = #"fn mk(v: Int) -> Str { "made {v} abcdefgh" }
+fn busy(seed: Int) -> Int {
+    let mut x = seed
+    for k in 0..200000 { x = (x * 31 + k) % 1000003 }
+    x
+}
+fn main() {
+    let n = 7
+    let mut s = ""
+    let mut t = ""
+    let mut l: List[Str] = []
+    with arena {
+        async.scope {
+            for i in 0..300 { let _b = async.spawn(fn() { busy(i) }) }
+            let h = async.spawn(fn() -> Str { mk(n) })
+            let g = async.spawn(fn() -> List[Str] { ["a {n} abcdefgh", mk(n)] })
+            let k = async.spawn(fn() -> Str {
+                with arena {
+                    let q = "in {n} abcdefgh"
+                    q.concat("!")
+                }
+            })
+            s = h.await
+            l = g.await
+            t = k.await
+        }
+    }
+    let mut junk: List[Str] = []
+    for i in 0..20000 { junk.push("junkjunkjunk{i}") }
+    with arena {
+        let mut j: List[Str] = []
+        for i in 0..20000 { j.push("ZZZZZZZZZZZZ{i}") }
+    }
+    io.println("{s}|{t}|{l.join(",")}|{junk.len()}")
+}
+"#
+    let r = compile_test_helpers.compile_and_run(src, "_arena_inline_task_results")
+    assert(r.exit_code == 0, "compile or run failed: {r.out}{r.err_out}")
+    assert_eq(r.out, "made 7 abcdefgh|in 7 abcdefgh!|a 7 abcdefgh,made 7 abcdefgh|20000\n")
+}
+
+test "an outer element that a built-in method takes through its closure may leave the block" {
+    let src = #"fn main() {
+    let n = 7
+    let ext = ["outer {n}", "last {n}"]
+    let mut mapped = ""
+    let mut folded = ""
+    let mut kept = ""
+    let mut taken = ""
+    let mut picked: Option[Str] = None
+    let mut named: Map[Str, Str] = Map()
+    named.insert("key {n}", "value {n}")
+    let mut key = ""
+    let mut value = ""
+    let mut nested = ""
+    with arena {
+        key = named.fold("", fn(_acc, k, _v) { k })
+        value = named.map_values(fn(_k, v) { v }).get("key 7").unwrap()
+        nested = ext.map(fn(x) { ext.fold(x, fn(_acc, y) { y }) }).get(0).unwrap()
+        mapped = ext.map(fn(x) { x }).get(0).unwrap()
+        folded = ext.fold("", fn(acc, x) { if acc == "" { x } else { acc } })
+        kept = ext.filter(fn(x) { x.starts_with("last") }).get(0).unwrap()
+        taken = ext.take(1).get(0).unwrap()
+        picked = ext.get(1).map(fn(x) { x })
+    }
+    let mut junk: List[Str] = []
+    for i in 0..20000 { junk.push("junkjunkjunk{i}") }
+    with arena {
+        let mut j: List[Str] = []
+        for i in 0..20000 { j.push("ZZZZZZZZZZZZ{i}") }
+    }
+    io.println("{mapped}|{folded}|{kept}|{taken}|{picked ?? ""}|{key}|{value}|{nested}|{junk.len()}")
+}
+"#
+    let r = compile_test_helpers.compile_and_run(src, "_arena_outer_element_through_closure")
+    assert(r.exit_code == 0, "compile or run failed: {r.out}{r.err_out}")
+    assert_eq(r.out, "outer 7|outer 7|last 7|outer 7|last 7|key 7|value 7|last 7|20000\n")
+}

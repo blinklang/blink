@@ -27,13 +27,14 @@ import builtin_methods.{
 import free_names.{closure_read_idents}
 import layout.{tid_holds_box}
 import parser.{
+    is_literal_string_part,
     node_args, node_arms, node_body, node_condition, node_elements, node_else_body, node_fields, node_for_binder,
     node_guard, node_handlers, node_is_mut, node_iterable, node_kind, node_left, node_method, node_name,
     node_obj, node_op, node_params, node_pattern, node_right, node_scrutinee, node_stmts, node_str_val,
     node_target, node_then_body, node_value, node_value_child_ids, sublist_get, sublist_length,
 }
 import typecheck.{
-    BuiltinFn, Decl, TyKind, tc_arg_value_at, tc_call_decl_is_fn, tc_call_decl_node, tc_call_is_trace_log, tc_call_unwritten_std_method, tc_decl_of, tc_declared_field_tids,
+    BuiltinFn, Decl, TyKind, tc_arg_value_at, tc_call_decl_is_fn, tc_call_decl_node, tc_call_is_trace_log, tc_call_performs_op, tc_call_unwritten_std_method, tc_decl_of, tc_declared_field_tids,
     tc_ident_binder_node, tc_is_builtin_head_call, tc_is_never_value, tc_lookup_node_tid, tc_member_tid_at_instance,
     tc_node_is_empty_ctor, tc_qualified_carrier, tc_resolve, tc_tid_child, tc_tid_child_count,
     tc_tid_decl_grows, tc_tid_decl_node, tc_tid_has_bare_typevar, tc_tid_kind,
@@ -150,12 +151,15 @@ fn take(taken: Taken, source: Int, depth: Int, mut flow: ArenaFlow) -> Int {
 // `source`, which is -1 where no expression gives the value. Put(place, value) and PutKey(place, key): `place` holds the
 // value. SetField(version, place, value): in `version`, the field `place` is the value; a struct is
 // a copy, so no other name of it sees that. Merge(into, from): `into` may be the value of `from`.
+// Give(closure, value): a call of `closure` may give `value`. A read of the result takes it from the
+// closure, as from a binder, so the time does not double with each closure in another.
 type FlowAct {
     Bind(binder: Int, source: Int, levels: Int, taken: Taken)
     Put(place: Int, value: Int)
     PutKey(place: Int, key: Int)
     SetField(version: Int, place: Int, value: Int)
     Merge(into: Int, from: Int)
+    Give(closure: Int, value: Int)
 }
 
 type FlowStep { act: FlowAct, depth: Int }
@@ -288,17 +292,20 @@ pub fn arena_flow_calls_with(node: Int, args: Set[Int]) -> Bool ! State {
 fn reaches_the_result(method: Option[BuiltinMethod], arg: Int) -> Bool {
     match method {
         Some(id) => match builtin_result_arg_flow(id, arg) {
-            BuiltinArgFlow.Whole | BuiltinArgFlow.Returned(_) => true
+            BuiltinArgFlow.Whole | BuiltinArgFlow.Returned(_) | BuiltinArgFlow.ReturnedIn(_) => true
             BuiltinArgFlow.NoFlow => false
         }
         None => true
     }
 }
 
-// The deepest arena that `node`, read at block depth `depth`, points into. 0 is outside, or a
-// value that this pass cannot place for certain.
-pub fn arena_flow_depth(node: Int, depth: Int, mut flow: ArenaFlow) -> Int ! State {
-    deepest_level(reach_of(node, depth, false, flow)) >> 4
+// The deepest arena that a value points into, and the deepest one that it may point into. 0 is
+// outside.
+pub type ArenaDepths { sure: Int, possible: Int }
+
+pub fn arena_flow_depths(node: Int, depth: Int, mut flow: ArenaFlow) -> ArenaDepths ! State {
+    let deepest = deepest_level(reach_of(node, depth, false, flow))
+    ArenaDepths { sure: deepest >> 4, possible: deepest & 0xF }
 }
 
 // The block depth of the variable that `target` names or whose field it names.
@@ -351,6 +358,7 @@ fn collect(node: Int, depth: Int, mut flow: ArenaFlow) {
     if collect_control(node, k, depth, flow) { return }
     let stopped = is_stopped(flow)
     if runs_apart(k) { flow.body_depths.push(depth) }
+    if k == NodeKind.MethodCall && depth > 0 { bind_closure_params(node, depth, flow) }
     for child in node_value_child_ids(node) { collect(child, depth, flow) }
     if runs_apart(k) {
         let _ = flow.body_depths.pop()
@@ -372,7 +380,9 @@ fn collect(node: Int, depth: Int, mut flow: ArenaFlow) {
     } else if k == NodeKind.MethodCall {
         collect_put(node, depth, flow)
     } else if k == NodeKind.Closure || k == NodeKind.FnDef {
-        for param in items(node_params(node)) { flow.holds.insert(param, maybe(depth)) }
+        for param in items(node_params(node)) {
+            if !flow.home.contains(param) { flow.holds.insert(param, maybe(depth)) }
+        }
     }
 }
 
@@ -471,6 +481,40 @@ fn bind_loop_names(node: Int, depth: Int, mut flow: ArenaFlow) {
     bind(node, from, levels, taken, depth, flow)
     bind_pattern(node_for_binder(node), from, levels, taken, depth, flow)
     bind_pattern(node_elements(node), from, levels, taken, depth, flow)
+}
+
+// A closure written in a call of a built-in method takes what the receiver holds, and for a `fold`
+// also the seed or what the closure gave before.
+fn bind_closure_params(call: Int, depth: Int, mut flow: ArenaFlow) {
+    let id = match builtin_method_of(call) {
+        Some(method) => method
+        None => return
+    }
+    let source = node_obj(call)
+    let of_map = kind_of(source) == TyKind.Map
+    for (i, closure) in items(node_args(call)).enumerate() {
+        let element = match builtin_result_arg_flow(id, i) {
+            BuiltinArgFlow.Returned(at) | BuiltinArgFlow.ReturnedIn(at) => at
+            _ => -1
+        }
+        if element == -1 || node_kind(closure) != NodeKind.Closure { continue }
+        flow.home.insert(closure, depth)
+        for value in returned_values(closure) {
+            flow.steps.push(FlowStep { act: FlowAct.Give(closure, value), depth: depth })
+        }
+        for (j, param) in items(node_params(closure)).enumerate() {
+            if j < element {
+                bind(param, argument(call, 0), 0, Taken.Itself, depth, flow)
+                for value in returned_values(closure) {
+                    flow.steps.push(FlowStep { act: FlowAct.Bind(param, value, 0, Taken.Itself), depth: depth })
+                }
+            } else if of_map {
+                bind(param, source, 0, if j == element { Taken.MapKey } else { Taken.MapValue }, depth, flow)
+            } else {
+                bind(param, source, 1, Taken.Itself, depth, flow)
+            }
+        }
+    }
 }
 
 fn collect_store(node: Int, depth: Int, mut flow: ArenaFlow) {
@@ -846,6 +890,10 @@ fn run_step(step: FlowStep, mut flow: ArenaFlow) {
             raise(flow, flow.puts, from, put)
             raise(flow, flow.holds, from, put)
         }
+        FlowAct.Give(closure, value) => {
+            raise(flow, flow.holds, closure, reach_of(value, depth, false, flow))
+            raise(flow, flow.puts, closure, reach_of(value, depth, true, flow))
+        }
         FlowAct.SetField(version, place, value) => {
             let mut r = reach_of(value, depth, false, flow)
             let mut put = flow.puts.get(version) ?? 0
@@ -996,7 +1044,8 @@ fn raw_reach(node: Int, depth: Int, puts_only: Bool, mut flow: ArenaFlow) -> Int
         // A channel lies outside every arena. What a send puts in it is a put.
         NodeKind.ChannelNew => 0
         NodeKind.IntLit | NodeKind.FloatLit | NodeKind.BoolLit | NodeKind.CharLit | NodeKind.RangeLit => 0
-        NodeKind.IndexExpr | NodeKind.LoopExpr | NodeKind.AsyncSpawn | NodeKind.AwaitExpr => unknown
+        NodeKind.AwaitExpr => held_by(reach_of(node_obj(node), depth, puts_only, flow))
+        NodeKind.IndexExpr | NodeKind.LoopExpr | NodeKind.AsyncSpawn => unknown
         NodeKind.HandlerExpr | NodeKind.AssertPanics | NodeKind.AssertMatches | NodeKind.SpreadExpr => unknown
         // A statement gives no value.
         NodeKind.LetBinding | NodeKind.Assignment | NodeKind.CompoundAssign | NodeKind.Return | NodeKind.Break | NodeKind.Continue => 0
@@ -1034,6 +1083,9 @@ fn call_reach(node: Int, depth: Int, puts_only: Bool, mut flow: ArenaFlow) -> In
         }
         return join(own, held)
     }
+    if is_async_spawn(node) { return handle_reach(node, depth, puts_only, flow) }
+    // The handler that runs decides who makes the value, and the call does not show the handler.
+    if tc_call_performs_op(node) { return 0 }
     match builtin_method_of(node) {
         Some(id) => return method_reach(node, id, depth, puts_only, flow)
         None => {}
@@ -1097,11 +1149,21 @@ fn method_reach(call: Int, id: BuiltinMethod, depth: Int, puts_only: Bool, mut f
         ResultMemory.BuiltOfBuilt => join(own, own * 256)
         ResultMemory.BuiltOfUnknown => join(own, contents(unknown))
         ResultMemory.HoldsBuilt => join(own, own * 256)
-        ResultMemory.HeapOrReceiver => unsure(reach_of(node_obj(call), depth, puts_only, flow))
+        ResultMemory.HeapOrReceiver => if has_written_text(argument(call, 0)) { 0 } else { unsure(reach_of(node_obj(call), depth, puts_only, flow)) }
         ResultMemory.Unknown => join(unknown, given_reach(call, id, gives.receiver, false, depth, puts_only, flow))
         ResultMemory.Built => join(own, given_reach(call, id, gives.receiver, true, depth, puts_only, flow))
         ResultMemory.Given => given_reach(call, id, gives.receiver, false, depth, puts_only, flow)
     }
+}
+
+// Whether `node` is a text literal with a part that is not empty, so the text is not empty.
+// `replace` gives its receiver back only for an empty search text.
+fn has_written_text(node: Int) -> Bool {
+    if node == -1 || node_kind(node) != NodeKind.InterpString { return false }
+    for part in items(node_elements(node)) {
+        if is_literal_string_part(part) != 0 && node_str_val(part) != "" { return true }
+    }
+    false
 }
 
 // The part of the result of a built-in method that its receiver and its arguments give. With
@@ -1128,13 +1190,54 @@ fn given_reach(call: Int, id: BuiltinMethod, receiver: ReceiverReach, builds: Bo
     for (i, a) in items(node_args(call)).enumerate() {
         let given = match builtin_result_arg_flow(id, i) {
             BuiltinArgFlow.Whole => reach_of(a, depth, puts_only, flow)
-            BuiltinArgFlow.Returned(_) => if puts_only { 0 } else { maybe(depth) }
+            BuiltinArgFlow.Returned(_) => returned_reach(a, depth, puts_only, flow)
+            BuiltinArgFlow.ReturnedIn(_) => holding(returned_reach(a, depth, puts_only, flow))
             BuiltinArgFlow.NoFlow => 0
         }
         r = join(r, if builds { contents(given) } else { given })
     }
     // `xs.get(i)` gives an Option of the cell in the list.
     if whole && !builds { join(r, (r & HELD) >> 8) } else { r }
+}
+
+// What a function value gives when a built-in method calls it. Only a closure literal shows its body.
+fn returned_reach(function: Int, depth: Int, puts_only: Bool, mut flow: ArenaFlow) -> Int {
+    if !flow.home.contains(function) { return if puts_only { 0 } else { maybe(depth) } }
+    flow.read.push(function)
+    (if puts_only { flow.puts.get(function) } else { flow.holds.get(function) }) ?? 0
+}
+
+fn returned_values(closure: Int) -> List[Int] {
+    let body = node_body(closure)
+    let mut given: List[Int] = [body]
+    push_early_results(body, given)
+    given
+}
+
+// The values that leave a function body before its end: what a `return` gives, and the operand
+// of a `?`, whose `None` or `Err` is the result.
+fn push_early_results(node: Int, mut out: List[Int]) {
+    if node == -1 { return }
+    let k = node_kind(node)
+    if k == NodeKind.Closure || k == NodeKind.HandlerExpr { return }
+    if k == NodeKind.Return { out.push(node_value(node)) }
+    if k == NodeKind.UnaryOp && node_op(node) == "?" { out.push(node_left(node)) }
+    for child in node_value_child_ids(node) { push_early_results(child, out) }
+}
+
+// A handle lies outside every arena, and what its task makes is on the heap. So the result of
+// the task is in an arena only as a part of what the task was given.
+fn handle_reach(spawn: Int, depth: Int, puts_only: Bool, mut flow: ArenaFlow) -> Int {
+    let handle = tc_resolve(tc_lookup_node_tid(spawn))
+    if tc_tid_kind(handle) == TyKind.Handle && storage_of(tc_tid_child(handle, 0), flow) == Storage.Plain { return 0 }
+    let task = argument(spawn, 0)
+    let mut given = 0
+    if node_kind(task) == NodeKind.Closure {
+        for read in closure_read_idents(task) { given = join(given, reach_of(read, depth, puts_only, flow)) }
+    } else {
+        given = reach_of(task, depth, puts_only, flow)
+    }
+    holding(unsure(deepest_level(given) * EVERY_LEVEL))
 }
 
 fn gives_a_result(k: NodeKind) -> Bool {
@@ -1226,6 +1329,14 @@ fn memory_walk(r: Int, mut seen: Map[Int, Bool]) -> Bool {
 }
 
 // ── Shapes the escape pass reads too ────────────────────────────────
+
+// `async.spawn(...)` with `async` not rebound by a local.
+pub fn is_async_spawn(node: Int) -> Bool ! State {
+    if node_method(node) != "spawn" { return false }
+    let obj = node_obj(node)
+    if obj == -1 || node_kind(obj) != NodeKind.Ident { return false }
+    node_name(obj) == "async" && tc_ident_binder_node(obj) < 0
+}
 
 pub fn with_opens_arena(with_node: Int) -> Bool ! State {
     for item in items(node_handlers(with_node)) {
