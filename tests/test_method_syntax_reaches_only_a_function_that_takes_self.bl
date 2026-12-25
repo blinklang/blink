@@ -1,0 +1,310 @@
+// Method syntax `b.mk()` reaches a function that takes `self`. A trait or type-scoped function
+// with no `self` belongs to its type: only `T.mk(..)` calls it, and only `T.mk` names it.
+
+import compile_test_helpers.{compile_and_capture, compile_and_run}
+
+fn refused_with(src: Str, fixture: Str, wants: List[Str]) ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
+    let r = compile_and_capture(src, fixture)
+    assert(r.contains("UnresolvedMethod") || r.contains("NoSuchField"), r)
+    assert(!r.contains("\"severity\":\"ice\""), r)
+    for w in wants { assert(r.contains(w), "missing: {w}\n{r}") }
+}
+
+test "a dot call of a trait function with no self is refused and the help calls it on the type" {
+    refused_with(#"
+trait Mk {
+    fn mk(s: Self) -> Int
+    fn dflt(s: Self) -> Int { 7 }
+}
+trait Mz { fn mz() -> Int }
+trait Mn { fn mn(n: Int, *, by: Int) -> Int }
+type Bx { v: Int }
+type Gx[T] { v: T }
+impl Mk for Bx { fn mk(s: Self) -> Int { s.v } }
+impl Mz for Bx { fn mz() -> Int { 3 } }
+impl Mn for Bx { fn mn(n: Int, *, by: Int) -> Int { n + by } }
+impl[T] Mk for Gx[T] { fn mk(s: Self) -> Int { 5 } }
+fn main() {
+    let b = Bx { v: 4 }
+    let g = Gx { v: 4 }
+    io.println("{b.mk()}")
+    io.println("{g.mk()}")
+    io.println("{b.dflt()}")
+    io.println("{b.mz()}")
+    io.println("{b.mn(3, by: 2)}")
+}
+"#, "_dot_call_no_self_user_type", [
+        "unresolved method `.mk` on type Bx: `mk` takes no `self`, so only a call on the type reaches it",
+        "write `Bx.mk(b)`",
+        "write `Gx.mk(g)`",
+        "write `Bx.dflt(b)`",
+        "write `Bx.mz()`",
+        "write `Bx.mn(3, by: 2)`",
+    ])
+}
+
+test "a dot call of a trait function with no self on a builtin value is refused" {
+    refused_with(#"
+trait Mk { fn mk(s: Self) -> Int }
+impl Mk for Int { fn mk(s: Self) -> Int { s + 1 } }
+impl[T] Mk for List[T] { fn mk(s: Self) -> Int { s.len() } }
+fn main() {
+    let n = 3
+    io.println("{n.mk()}")
+    io.println("{[1, 2].mk()}")
+}
+"#, "_dot_call_no_self_builtin", ["write `Int.mk(n)`", "write `List.mk([1, 2])`"])
+}
+
+test "a dot call through a bound or on self does not reach a trait function with no self" {
+    refused_with(#"
+trait Mk {
+    fn mk(s: Self) -> Int
+    fn use_it(self) -> Int { self.mk() }
+}
+type Bx { v: Int }
+impl Mk for Bx { fn mk(s: Self) -> Int { s.v } }
+fn go[T: Mk](t: T) -> Int { t.mk() }
+fn main() { io.println("{go(Bx { v: 4 })}") }
+"#, "_dot_call_no_self_bound", ["on type parameter `T`", "write `T.mk(t)`", "write `Self.mk(self)`"])
+}
+
+test "a dot call of a type-scoped function is refused" {
+    refused_with(#"
+type P { v: Int }
+fn P.sc(p: P) -> Int { p.v }
+fn main() {
+    let p = P { v: 4 }
+    io.println("{p.sc()}")
+}
+"#, "_dot_call_type_scoped", ["unresolved method `.sc` on type P", "write `P.sc(p)`"])
+}
+
+test "a function with no self is not a value of the receiver" {
+    refused_with(#"
+trait Mk { fn mk(s: Self) -> Int }
+type Bx { v: Int }
+impl Mk for Bx { fn mk(s: Self) -> Int { s.v } }
+fn main() {
+    let b = Bx { v: 4 }
+    let f = b.mk
+    io.println("{f(b)}")
+}
+"#, "_dot_value_no_self", ["`mk` takes no `self`, so only the type names it: `Bx.mk`"])
+}
+
+test "the help names each trait when two give the type the function with no self" {
+    refused_with(#"
+trait A { fn mk(s: Self) -> Int }
+trait B { fn mk(s: Self) -> Int }
+type P { v: Int }
+impl A for P { fn mk(s: Self) -> Int { 1 } }
+impl B for P { fn mk(s: Self) -> Int { 2 } }
+fn main() {
+    let p = P { v: 4 }
+    io.println("{p.mk()}")
+}
+"#, "_dot_call_no_self_two_traits", ["`A` and `B` each give `P` a function `mk`, so `P.mk` is ambiguous; give each function its own name"])
+}
+
+test "a function with no self does not hide or tie with a method of the same name" {
+    let r = compile_and_run(#"
+trait Mk { fn mk(s: Self) -> Int }
+trait Sm { fn mk(self) -> Int }
+trait Eqq { fn eq(a: Self, b: Self) -> Bool }
+trait Ln { fn len(a: Self) -> Int }
+@derive(Eq)
+type P { v: Int }
+impl Mk for P { fn mk(s: Self) -> Int { 1 } }
+impl Sm for P { fn mk(self) -> Int { 2 } }
+impl Mk for Int { fn mk(s: Self) -> Int { 1 } }
+impl Sm for Int { fn mk(self) -> Int { 2 } }
+impl[T] Mk for List[T] { fn mk(s: Self) -> Int { 1 } }
+impl[T] Sm for List[T] { fn mk(self) -> Int { 2 } }
+impl Eqq for P { fn eq(a: Self, b: Self) -> Bool { false } }
+impl[T] Ln for List[T] { fn len(a: Self) -> Int { 99 } }
+impl Ln for Str { fn len(a: Self) -> Int { 99 } }
+fn f[T: Mk + Sm](t: T) -> Int { t.mk() }
+fn main() {
+    let p = P { v: 4 }
+    io.println("{p.mk()} {3.mk()} {[1].mk()} {f(p)} {f(3)}")
+    io.println("{p.eq(p)} {[1, 2].len()} {"abc".len()}")
+}
+"#, "_dot_call_method_beside_no_self")
+    assert(r.out.contains("2 2 2 2 2\ntrue 2 3"), "{r.out}{r.err_out}")
+}
+
+test "a call on the type reaches a function with no self in each kind of impl" {
+    let r = compile_and_run(#"
+trait Mk { fn mk(s: Self) -> Int }
+trait Def {
+    fn base(self) -> Int
+    fn dm(s: Self) -> Int { 7 }
+    fn both(self) -> Int { Self.dm(self) }
+}
+type Gx[T] { v: T }
+type P { v: Int }
+impl Mk for P { fn mk(s: Self) -> Int { s.v } }
+impl Def for P { fn base(self) -> Int { 1 } }
+impl[T] Mk for Gx[T] { fn mk(s: Self) -> Int { 5 } }
+impl Mk for Int { fn mk(s: Self) -> Int { s + 1 } }
+impl[T] Mk for List[T] { fn mk(s: Self) -> Int { s.len() } }
+fn f[T: Mk](t: T) -> Int { T.mk(t) }
+fn main() {
+    let p = P { v: 4 }
+    let g = P.mk
+    io.println("{P.mk(p)} {P.dm(p)} {p.both()} {f(p)} {g(p)}")
+    io.println("{Int.mk(3)} {List.mk([1, 2])} {Gx.mk(Gx { v: 1 })}")
+}
+"#, "_type_call_no_self")
+    assert(r.out.contains("4 7 7 4 4\n4 2 5"), "{r.out}{r.err_out}")
+}
+
+test "a self written with its type is the same receiver as a bare self" {
+    let r = compile_and_run(#"
+trait Same {
+    fn same(self: Self, other: Self) -> Bool
+    fn dbl(self: Self) -> Int { 2 }
+}
+type Bare { v: Int }
+type Full { v: Int }
+type Named { v: Int }
+impl Same for Bare { fn same(self, other: Self) -> Bool { self.v == other.v } }
+impl Same for Full { fn same(self: Self, other: Self) -> Bool { self.v == other.v } }
+impl Same for Named { fn same(self: Named, other: Named) -> Bool { self.v == other.v } }
+fn by_dot[T: Same](a: T, b: T) -> Bool { a.same(b) }
+fn by_trait[T: Same](a: T, b: T) -> Bool { Same.same(a, b) }
+fn main() {
+    let b = Bare { v: 1 }
+    let f = Full { v: 2 }
+    let n = Named { v: 3 }
+    io.println("{b.same(b)} {f.same(f)} {n.same(n)} {b.dbl()} {f.dbl()}")
+    io.println("{Same.same(b, b)} {Same.dbl(f)} {by_dot(n, n)} {by_trait(f, f)}")
+}
+"#, "_self_with_its_type")
+    assert(r.out.contains("true true true 2 2\ntrue 2 true true"), "{r.out}{r.err_out}")
+}
+
+test "a call through the type of a method whose self has its type written is refused" {
+    let r = compile_and_capture(#"
+trait Same { fn same(self: Self, other: Self) -> Bool }
+type Full { v: Int }
+impl Same for Full { fn same(self: Self, other: Self) -> Bool { self.v == other.v } }
+fn main() {
+    let f = Full { v: 2 }
+    io.println("{Full.same(f, f)}")
+}
+"#, "_self_with_its_type_through_type")
+    assert(r.contains("MethodThroughTypeName"), r)
+    assert(r.contains("`f.same(f)`"), r)
+}
+
+test "the help names each instance of one generic trait, and a sized integer by its type" {
+    refused_with(#"
+trait Conv[T] { fn mk(s: Self) -> Int }
+trait Mk {
+    fn low(s: Self) -> Int
+    fn dflt(s: Self) -> Int { 7 }
+}
+type P { v: Int }
+impl Conv[Int] for P { fn mk(s: Self) -> Int { 1 } }
+impl Conv[Str] for P { fn mk(s: Self) -> Int { 2 } }
+impl Mk for I32 { fn low(s: Self) -> Int { 1 } }
+trait Pick[T] { fn pick(s: Self, v: T) -> Int }
+impl Pick[Int] for P { fn pick(s: Self, v: Int) -> Int { v } }
+impl Pick[Str] for P { fn pick(s: Self, v: Str) -> Int { v.byte_len() } }
+fn f(p: P) -> Int { p.mk() + p.pick(4) }
+fn g(x: I32) -> Int { x.low() + x.dflt() }
+fn main() {}
+"#, "_dot_call_no_self_instances", [
+        "`Conv[Int]` and `Conv[Str]` each give `P` a function `mk`, so `P.mk` is ambiguous; give `mk` a parameter whose type differs between them",
+        "write `P.pick(p, 4)`",
+        "write `I32.low(x)`",
+        "write `I32.dflt(x)`",
+    ])
+}
+
+test "a fn field or a method of the same name keeps the help off the type" {
+    let r = compile_and_capture(#"
+trait Mk { fn mk(s: Self) -> Int }
+trait Sm { fn sm(s: Self) -> Int }
+trait Tk { fn sm(self, n: Int) -> Int }
+type P { mk: fn(Int) -> Int }
+impl Mk for P { fn mk(s: Self) -> Int { 1 } }
+impl Sm for P { fn sm(s: Self) -> Int { 1 } }
+impl Tk for P { fn sm(self, n: Int) -> Int { n } }
+fn f(p: P) -> Int { p.mk(1) }
+fn main() {
+    let p = P { mk: fn(x: Int) -> Int { x } }
+    let g = p.sm
+}
+"#, "_no_self_beside_field_or_method")
+    assert(r.contains("(p.mk)(1)"), r)
+    assert(r.contains("`P` has no field `sm`"), r)
+    assert(!r.contains("takes no `self`"), r)
+}
+
+test "a method of the same name in another trait leaves the call on the type with one owner" {
+    let r = compile_and_run(#"
+trait Mk { fn mk(s: Self) -> Int }
+trait Sm { fn mk(self, n: Int) -> Int }
+trait Dflt {
+    fn low(self) -> Int
+    fn mk(s: Self) -> Int { 30 }
+}
+type P { v: Int }
+type Q { v: Int }
+impl Mk for P { fn mk(s: Self) -> Int { s.v } }
+impl Sm for P { fn mk(self, n: Int) -> Int { n } }
+impl Dflt for Q { fn low(self) -> Int { 1 } }
+impl Mk for Int { fn mk(s: Self) -> Int { s + 20 } }
+impl Sm for Int { fn mk(self, n: Int) -> Int { self * n } }
+impl Sm for Q { fn mk(self, n: Int) -> Int { n } }
+fn via[T: Mk + Sm](t: T) -> Int { T.mk(t) * 100 + t.mk(2) }
+fn main() {
+    let p = P { v: 7 }
+    let q = Q { v: 1 }
+    let fp = P.mk
+    let fq = Q.mk
+    io.println("{P.mk(p)} {p.mk(3)} {Sm.mk(p, 4)} {fp(p)} {via(p)}")
+    io.println("{Q.mk(q)} {q.mk(5)} {fq(q)}")
+    let fi = Int.mk
+    io.println("{Int.mk(5)} {5.mk(6)} {fi(1)}")
+}
+"#, "_no_self_one_owner_on_type")
+    assert(r.out.contains("7 3 4 7 702"), "{r.out}{r.err_out}")
+    assert(r.out.contains("30 5 30"), "{r.out}{r.err_out}")
+    assert(r.out.contains("25 30 21"), "{r.out}{r.err_out}")
+}
+
+test "a trait function with no self and the name of a built-in enum method leaves both callable" {
+    let r = compile_and_run(#"
+trait Mk { fn to_int(s: Self) -> Int }
+type E { A, B }
+impl Mk for E { fn to_int(s: Self) -> Int { 77 } }
+fn main() {
+    let e = E.B
+    io.println("{e.to_int()} {E.to_int(e)}")
+}
+"#, "_no_self_beside_builtin_enum_method")
+    assert(r.out.contains("1 77"), "{r.out}{r.err_out}")
+}
+
+test "a function with no self is not suggested for a misspelled method or a call through a trait" {
+    let r = compile_and_capture(#"
+trait Mk { fn make(s: Self) -> Int }
+trait Sm { fn m(self) -> Int }
+type P { v: Int }
+impl Mk for P { fn make(s: Self) -> Int { 1 } }
+fn P.m(a: P, b: P) -> Int { a.v + b.v }
+fn main() {
+    let p = P { v: 1 }
+    io.println("{p.mak()}")
+    io.println("{Sm.m(p)}")
+}
+"#, "_no_self_not_suggested")
+    assert(r.contains("unresolved method `.mak` on type P"), r)
+    assert(r.contains("unresolved method `.m` on type P"), r)
+    assert(!r.contains("did you mean"), r)
+    assert(!r.contains("P.m("), r)
+}
