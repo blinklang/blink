@@ -1,7 +1,7 @@
-// A build keys its objects by the compiler's sha256. The daemon serves only a client that runs
-// its own compiler, so it hashes that compiler once, at its start, and each build child it forks
-// keeps that hash: no build child hashes the compiler again. Each build's output stays what a
-// cold build gives.
+// A build keys its objects by the compiler's identity, which a compiler without a build-id gives
+// only as the hash of its whole file. The daemon serves only a client that runs its own compiler,
+// so it reads the identity once, at its start, and each build child it forks keeps it: no build
+// child reads the compiler again. Each build's output stays what a cold build gives.
 import std.process.{ProcessResult}
 import std.testing.{cleanup}
 import compile_test_helpers
@@ -12,7 +12,7 @@ fn sh(cmd: Str) -> Str ! Process.Spawn {
 
 fn dev_tree(root: Str, tree: Str) ! Process.Spawn, FS.Write {
     process.run("sh", ["-c", "rm -rf {tree}"]).unwrap()
-    process.run("sh", ["-c", "mkdir -p {tree}/build {tree}/app/src {tree}/shim"]).unwrap()
+    process.run("sh", ["-c", "mkdir -p {tree}/build {tree}/app/src"]).unwrap()
     // A copy, not a link: the install root comes from realpath(argv[0]).
     process.run("sh", ["-c", "cp {sh("readlink -f build/blink")} {tree}/build/blink"]).unwrap()
     process.run("sh", ["-c", "ln -s {root}/lib {tree}/build/lib"]).unwrap()
@@ -21,14 +21,6 @@ fn dev_tree(root: Str, tree: Str) ! Process.Spawn, FS.Write {
     }
     // A dev build/ can hold runtime.h only beside the archive it links to.
     process.run("sh", ["-c", "[ -e {tree}/build/runtime.h ] || cp -L $(dirname $(readlink -f {root}/build/libblink_std.h))/runtime.h {tree}/build/runtime.h"]).unwrap()
-    // Each sh found on PATH logs the command line of the process that started it, then its script.
-    fs.write("{tree}/shim/sh", [
-        #"#!/bin/sh"#,
-        #"printf '%s\t%s\n' "$(tr '\000' ' ' < /proc/$PPID/cmdline)" "$(printf '%s' "$2" | tr '\n' ' ')" >> "$(dirname "$0")/../sh.log""#,
-        #"exec /bin/sh "$@""#,
-        #""#,
-    ].join("\n")).unwrap()
-    process.run("sh", ["-c", "chmod +x {tree}/shim/sh"]).unwrap()
     fs.write("{tree}/app/blink.toml", "[package]\nname = \"daemon_child_sha_app\"\nversion = \"0.1.0\"\n").unwrap()
     // A lock no older than blink.toml keeps "resolving dependencies..." out of every build.
     fs.write("{tree}/app/blink.lock", "[metadata]\nlockfile-version = 1\n").unwrap()
@@ -52,7 +44,7 @@ fn dev_tree(root: Str, tree: Str) ! Process.Spawn, FS.Write {
 // a build one unit, so the run drops both, and the module filters. The daemon starts under
 // the same env, since it serves only a client whose env is its own.
 fn env_of(tree: Str) -> Str {
-    "env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE BLINK_CACHE_DIR={tree}/objcache PATH={tree}/shim:$PATH"
+    "env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE BLINK_CACHE_DIR={tree}/objcache BLINK_TRACE_CHANNELS=blink.build.compiler_id"
 }
 
 fn client(tree: Str, args: Str) -> ProcessResult ! Process.Spawn {
@@ -97,12 +89,16 @@ fn served(tree: Str, field: Str) -> Int ! Process.Spawn {
     }
 }
 
-// What a command printed, with its tree's path and a build's private units directory's random
+// What a command printed, less each line that says it read the compiler, as only the cold build
+// has one, with its tree's path and a build's private units directory's random
 // name spelled the same in every tree.
 fn plain(tree: Str, s: Str) -> Str {
-    let t = s.replace(tree, "TREE")
+    let mut kept: List[Str] = []
+    for line in s.replace(tree, "TREE").split("\n") {
+        if !is_identity_read(line) { kept.push(line) }
+    }
     let mut out = ""
-    let mut rest = t
+    let mut rest = kept.join("\n")
     loop {
         match rest.byte_index_of(".units.", 0) {
             Some(at) => {
@@ -129,13 +125,19 @@ fn output_differ(a_tree: Str, b_tree: Str) -> Str ! Process.Spawn {
     sh("cd {b_tree}/app/out/app.units && for f in *.c *.h; do cmp -s $f {a_tree}/app/out/app.units/$f || echo $f; done; cd {a_tree}/app/out/app.units && for f in *.c *.h; do [ -e {b_tree}/app/out/app.units/$f ] || echo extra:$f; done; cmp -s {a_tree}/app/out/app {b_tree}/app/out/app || echo program").split("\n").join(" ")
 }
 
-// The compiler hashes a build child ran: each logged line whose parent is the daemon and whose
-// script runs sha256sum on the compiler.
-fn child_compiler_hashes(tree: Str) -> Str ! Process.Spawn {
-    sh("grep -F 'daemon start' {tree}/sh.log 2>/dev/null | grep -F 'sha256sum {tree}/build/blink '").split("\n").join(" | ")
+fn is_identity_read(line: Str) -> Bool {
+    line.starts_with("[trace:blink.build.compiler_id] ")
 }
 
-test "no daemon build child hashes the compiler again, and each build matches a cold build" {
+fn identity_reads(text: Str) -> Int {
+    let mut n = 0
+    for line in text.split("\n") {
+        if is_identity_read(line) { n = n + 1 }
+    }
+    n
+}
+
+test "no daemon build child reads the compiler again, and each build matches a cold build" {
     let root = sh("pwd -P")
     let warm = "{compile_test_helpers.scratch_root()}/_daemon_child_sha_warm_{env.pid()}"
     let cold = "{compile_test_helpers.scratch_root()}/_daemon_child_sha_cold_{env.pid()}"
@@ -143,26 +145,37 @@ test "no daemon build child hashes the compiler again, and each build matches a 
     dev_tree(root, cold)
     let pid = start_daemon(warm)
     let mut problems: List[Str] = []
-    let mut hashes = ""
+    let mut at_start = 0
+    let mut by_daemon = 0
+    let mut warm_reads: List[Int] = []
+    let mut cold_without_read: List[Str] = []
     let mut builds = -1
     with cleanup(fn() { stop_daemon(pid) }) {
         assert(pid > 0, "the daemon did not start: {fs.read("{warm}/daemon.log").unwrap()}")
-        process.run("sh", ["-c", "rm -f {warm}/sh.log"])?
+        at_start = identity_reads(fs.read("{warm}/daemon.log").unwrap())
         let mut i = 0
         for args in ["build src/main.bl -o out/app", "run src/main.bl"] {
             // Each build compiles an edit, so none can reuse what the one before it wrote.
             i = i + 1
             for t in [warm, cold] { fs.write("{t}/app/src/leaf.bl", "pub fn leaf_value() -> Str \{\n    \"leaf {i}\"\n\}\n").unwrap() }
-            let d = differ(warm, client(warm, args), cold, client(cold, args))
+            let w = client(warm, args)
+            let c = client(cold, args)
+            warm_reads.push(identity_reads(w.err_out))
+            if identity_reads(c.err_out) == 0 { cold_without_read.push(args) }
+            let d = differ(warm, w, cold, c)
             if d != "" { problems.push("{args}: {d}") }
         }
         let o = output_differ(warm, cold)
         if o != "" { problems.push(o) }
-        hashes = child_compiler_hashes(warm)
+        by_daemon = identity_reads(fs.read("{warm}/daemon.log").unwrap()) - at_start
         builds = served(warm, "builds")
     }
     process.run("sh", ["-c", "rm -rf {warm} {cold}"])?
     assert_eq(problems.join("\n"), "")
     assert_eq(builds, 2)
-    assert_eq(hashes, "")
+    // The trace shows a read where there is one, so the two zeros below mean something.
+    assert_eq(cold_without_read.join(", "), "")
+    assert_eq(warm_reads, [0, 0])
+    assert_eq(by_daemon, 0)
+    assert(at_start > 0, "the daemon did not read its compiler at its start")
 }
