@@ -1,0 +1,151 @@
+// A `let mut` may be assigned a value whose parts hold a branch that reads the same variable. The
+// row of the variable is then the union of the rows of all its other parts
+// (sections/04_effects.md 4.15.5): the check ends, and no effect of a part is lost.
+import compile_test_helpers
+
+let RUN = "fn run(f: fn() -> () ! _) ! _ \{ f() \}\n\nfn quiet() \{\}\n\nfn loud() ! IO.Print \{ io.println(\"LOUD\") \}\n\n"
+
+// The three ways that a value is read out of a larger value, each around one branch.
+fn wraps(branch: Str, other: Str) -> List[Str] {
+    ["None ?? {branch}", "Some({branch}).unwrap()", "[{branch}, {other}].get(0).unwrap()"]
+}
+
+fn branches(name: Str, other: Str) -> List[Str] {
+    [
+        "if true \{ {name} \} else \{ {other} \}",
+        "match true \{ true => {name} false => {other} \}",
+        "\{ {name} \}"
+    ]
+}
+
+fn int_program(assign: Str) -> Str {
+    "fn use(f: fn() -> Int ! _) -> Int ! _ \{ f() \}\nfn main() \{\n    let mut v = 1\n    let w = use(fn() -> Int \{ v \})\n    {assign}\n    io.println(\"\{v\} \{w\}\")\n\}\n"
+}
+
+// `loud` comes in by the assigned value, beside the branch, or by the first value of the
+// variable, which only the branch reaches.
+fn effect_program(first: Str, value: Str, body: Str) -> Str {
+    "{RUN}fn go() \{\n    let mut f = fn() \{ {first}() \}\n    let g = fn() \{ f() \}\n    f = {value}\n    {body}\n\}\n\nfn main() \{ go() \}\n"
+}
+
+fn check_effect(
+    first: Str,
+    value: Str,
+    body: Str,
+    want: Bool,
+    tag: Str
+) ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    let out = compile_test_helpers.check_via_cli(effect_program(first, value, body), tag)
+    compile_test_helpers.expect_no_ice(out, "{value} then {body}")
+    // A closure written in an arm is refused at the arm (E0574). Any other effect is refused where
+    // the variable is called or given on (E0500).
+    let refused = out.contains("\"code\":\"E0500\"") || out.contains("\"code\":\"E0574\"")
+    let hit = refused && out.contains("IO.Print")
+    assert(hit == want, "FAIL: {first}, {value}, {body} — got:\n{out}")
+}
+
+fn slot_program(first: Str, value: Str) -> Str {
+    "type Hold[! _] \{ f: fn() -> () ! _ \}\nfn hold(f: fn() -> () ! _) -> Hold[! _] \{ Hold \{ f: f \} \}\nfn run(h: Hold[! _]) ! _ \{ (h.f)() \}\nfn quiet() \{\}\nfn loud() ! IO.Print \{ io.println(\"LOUD\") \}\nfn go() \{\n    let mut h = hold({first})\n    let g = fn() \{ run(h) \}\n    h = {value}\n    run(h)\n\}\nfn main() \{ go() \}\n"
+}
+
+test "a check ends for a variable assigned from a branch that reads it" {
+    let mut n = 0
+    for b in branches("v", "2") {
+        for value in wraps(b, "2") {
+            for assign in ["v = {value}", "let x = {value}\n    v = x"] {
+                let out = compile_test_helpers.check_via_cli(
+                    int_program(assign),
+                    "branch_reads_{n}"
+                )
+                compile_test_helpers.expect_compiles_clean(out, assign)
+                n = n + 1
+            }
+        }
+    }
+    assert_eq(n, 18)
+}
+
+test "a check ends for an index of a list that holds such a branch" {
+    for b in branches("v", "2") {
+        let assign = "v = [{b}, 2][0]"
+        let out = compile_test_helpers.check_via_cli(int_program(assign), "branch_reads_index")
+        compile_test_helpers.expect_error(out, "E0313", assign)
+    }
+}
+
+test "a program that assigns a variable from a branch that reads it runs" {
+    let r = compile_test_helpers.run_via_cli(
+        int_program("v = Some(1) ?? if true \{ v \} else \{ 2 \}"),
+        "branch_reads_run",
+        ""
+    )
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.out, "1 1\n")
+}
+
+test "an effect of a part of a value that reads itself is reported" {
+    let mut n = 0
+    for body in ["run(f)", "f()", "run(g)", "run(f)\n    run(f)"] {
+        for b in branches("f", "fn() \{ loud() \}") {
+            for value in wraps(b, "fn() \{ loud() \}") {
+                // A block has no second arm, so only the list holds `loud` there.
+                if b.starts_with("\{") && !value.starts_with("[") {
+                    continue
+                }
+                check_effect("quiet", value, body, true, "effect_part_{n}")
+                n = n + 1
+            }
+        }
+        for b in branches("f", "fn() \{ quiet() \}") {
+            for value in wraps(b, "fn() \{ quiet() \}") {
+                check_effect("loud", value, body, true, "effect_first_{n}")
+                n = n + 1
+            }
+        }
+    }
+    assert_eq(n, 64)
+}
+
+test "a slotted value that reads itself has the effects of its other parts" {
+    let mut n = 0
+    for first in ["quiet", "loud"] {
+        for other in ["quiet", "loud"] {
+            for b in branches("h", "hold({other})") {
+                for value in wraps(b, "hold({other})") {
+                    let has_other = !b.starts_with("\{") || value.starts_with("[")
+                    let want = first == "loud" || other == "loud" && has_other
+                    let out = compile_test_helpers.check_via_cli(
+                        slot_program(first, value),
+                        "slot_part_{n}"
+                    )
+                    compile_test_helpers.expect_no_ice(out, value)
+                    let hit = out.contains("\"severity\":\"error\"") && out.contains("IO.Print")
+                    assert(hit == want, "FAIL: {first}, {value} — got:\n{out}")
+                    n = n + 1
+                }
+            }
+        }
+    }
+    assert_eq(n, 36)
+}
+
+test "a pure value that reads itself gives no effect" {
+    let mut n = 0
+    for b in branches("f", "fn() \{ quiet() \}") {
+        for value in wraps(b, "fn() \{ quiet() \}") {
+            check_effect("quiet", value, "run(f)\n    run(g)", false, "pure_{n}")
+            n = n + 1
+        }
+    }
+    assert_eq(n, 9)
+}
+
+// Two variables that read each other: the read of either one has the parts of both.
+test "an effect in a cycle of two variables is reported at each of them" {
+    for name in ["a", "b"] {
+        let src = "{RUN}fn go(c: Bool) \{\n    let mut a = fn() \{ quiet() \}\n    let mut b = fn() \{ quiet() \}\n    a = None ?? if c \{ b \} else \{ fn() \{ quiet() \} \}\n    b = None ?? if c \{ a \} else \{ fn() \{ loud() \} \}\n    run({name})\n\}\n\nfn main() \{ go(true) \}\n"
+        let out = compile_test_helpers.check_via_cli(src, "two_vars_{name}")
+        compile_test_helpers.expect_error(out, "E0500", "the row of `{name}`")
+        compile_test_helpers.expect_contains(out, "IO.Print", "the row of `{name}`")
+    }
+}

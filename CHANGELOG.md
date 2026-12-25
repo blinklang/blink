@@ -216,6 +216,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **A relative path in `blink.toml` or `blink.lock` is relative to the dir of that file (section 6.7.2).** A path dependency or a vendored native dependency was looked up from the working directory, so a command run outside the package root failed. An absolute path dependency was joined to `./` and was not found. `check`, `build`, `run` and `test` now resolve the dependencies of the package that holds the entry file, not of the working directory. Two projects that name one relative git URL no longer share a cached clone, so neither locks the commit of the other. A lock of a package outside the working directory is now rewritten when its last dependency is removed.
 
+- **`blink check` ends for a variable assigned from a branch that reads it (section 4.15.5).** `v = Some(1) ?? if c { v } else { 2 }` stopped the compiler with a segmentation fault when a closure reads `v`. The same happened with `match` or a block in place of `if`, and with a call such as `.unwrap()` in place of `??`. The row of such a variable is now the union of the rows of its other parts, so an effect that one of them has is still reported.
+
 ## What's New (unreleased)
 
 - **`server.stop_on(ch)` stops an HTTP server from the program (section 4.4.2).** It returns a new `Server`. A value on `ch`, or its close, starts the same drain as SIGTERM. `ch` is a `Channel[T]` of any `T`, so `server.stop_on(trap.channel())` gives a server the signals of a trap. The server writes a line to stderr when a drain starts, at its deadline, and when it ends, with the counts of 408, 413 and 431 answers.
