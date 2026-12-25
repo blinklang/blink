@@ -19017,17 +19017,17 @@ fn arith_backing_method(op: Str, is_unary: Int) -> Str {
 // parameter reports the missing bound (E0300). Fails open only when the name is not an
 // active type parameter (unmodeled builtin lowered to a typevar) — matching the
 // arithmetic check (reject_non_numeric_arith_operand).
-fn reject_unlicensed_comparison(op: Str, tid0: Int, node: Int) ! TypeCheck.Report, TypeCheck.Resolve, Diag.Report {
+fn reject_unlicensed_comparison(op: Str, tid0: Int, node: Int) -> Bool ! TypeCheck.Report, TypeCheck.Resolve, Diag.Report {
     let tid = resolve_alias_tid(tc_resolve(tid0))
-    if type_kind(tid) != TyKind.Typevar { return }
+    if type_kind(tid) != TyKind.Typevar { return false }
     let name = type_to_str(tid)
     let traits = if name == "Self" { tc_tparam_bound_traits(name) } else { tc_typevar_bound_set(tid) }
-    if traits == "" { return }
+    if traits == "" { return false }
     let relational = if op == "==" || op == "!=" { 0 } else { 1 }
     if relational != 0 {
-        if tc_pipe_has(traits, "Ord") != 0 { return }
+        if tc_pipe_has(traits, "Ord") != 0 { return false }
     } else {
-        if tc_pipe_has(traits, "Eq") != 0 || tc_pipe_has(traits, "Ord") != 0 { return }
+        if tc_pipe_has(traits, "Eq") != 0 || tc_pipe_has(traits, "Ord") != 0 { return false }
     }
     let bt = if relational != 0 { "Ord" } else { "Eq" }
     let bm = if relational != 0 { "Ord.cmp" } else { "Eq.eq" }
@@ -19038,14 +19038,14 @@ fn reject_unlicensed_comparison(op: Str, tid0: Int, node: Int) ! TypeCheck.Repor
             "`{op}` on `Self` is not licensed by `{tc_self_now.trait_name}` (`{op}` desugars to {bm}, but `{tc_self_now.trait_name}` does not require {tc_core_trait_shown(bt)})", node,
             "{lead}declare the supertrait so every implementor provides `{op}`: trait {tc_self_now.trait_name}: {tc_core_name_in(bt, nr_current_module)} \{ ... \}",
             tc_shadowed_trait_notes(bt))
-        return
+        return true
     }
     if tc_is_projection(tid) {
         diag_error_at("TypeError", TYPE_ERROR, tc_projection_refusal(tid, "comparison `{op}` is not defined on it"), node, tc_projection_use_help(name, "use `{op}`"))
-        return
+        return true
     }
-    if tc_report_shadowed_operator_bound(op, name, bt, bt, traits, node) { return }
-    if relational == 0 && tc_report_shadowed_operator_bound(op, name, bt, "Ord", traits, node) { return }
+    if tc_report_shadowed_operator_bound(op, name, bt, bt, traits, node) { return true }
+    if relational == 0 && tc_report_shadowed_operator_bound(op, name, bt, "Ord", traits, node) { return true }
     let tv = resolve_alias_tid(tid)
     let help = if tc_shadowing_trait_key(bt, nr_current_module) == "" {
         tc_add_to_binder_help(tv, bt)
@@ -19055,6 +19055,7 @@ fn reject_unlicensed_comparison(op: Str, tid0: Int, node: Int) ! TypeCheck.Repor
     tc_report_body_obligation(tv, bt, node,
         "`{op}` needs `{name}: {bt}`, and `{name}` has no `{bt}` bound (`{op}` desugars to {bm})", help,
         tc_shadowed_trait_notes(bt), tc_bound_fix_name(bt))
+    true
 }
 
 // An operator on a type parameter whose bounds give a local trait that shadows `bound_tr`:
@@ -49383,18 +49384,13 @@ fn tc_refuse_unordered_sort(node: Int, recv: Int, elem: Int) -> Int ! TypeCheck.
     1
 }
 
-// The spec enum-vs-Int comparison exception (03_types.md:1093). An
-// enum value stays comparable to an Int (shared tag representation), in EITHER
-// operand order. This is what keeps the compiler's own `node_kind(x) ==
-// NodeKind.Y` comparisons legal after operand type-checking lands.
-fn cmp_is_enum_int_pair(lt: Int, rt: Int) -> Int {
-    let lk = type_kind(lt)
-    let rk = type_kind(rt)
-    // Int side may be plain Int OR a sized int; the enum side is TyKind.Enum.
-    let l_int = lk == TyKind.Int || is_sized_int(lk)
-    let r_int = rk == TyKind.Int || is_sized_int(rk)
-    if lk == TyKind.Enum && r_int { return 1 }
-    if rk == TyKind.Enum && l_int { return 1 }
+// A fieldless enum compares with Int by its tag, in either operand order (*Tag Operations*).
+// No other integer type and no payload enum does.
+fn cmp_is_enum_int_pair(lt: Int, rt: Int) -> Int ! State {
+    let a = resolve_alias_tid(tc_resolve(lt))
+    let b = resolve_alias_tid(tc_resolve(rt))
+    if a == TYPE_INT && type_kind(b) == TyKind.Enum && tc_enum_meets(b, EnumShape.Fieldless) { return 1 }
+    if b == TYPE_INT && type_kind(a) == TyKind.Enum && tc_enum_meets(a, EnumShape.Fieldless) { return 1 }
     0
 }
 
@@ -49408,17 +49404,16 @@ fn cmp_operands_ok(lt: Int, rt: Int, relational: Int) -> Int {
     let kb = type_kind(b)
 
     // Fail-open on types we cannot model here, mirroring types_compatible:
-    //   - TyKind.Typevar: a type-parameter operand's Ord/Eq licensing is decided at
-    //     the definition by reject_unlicensed_comparison (the caller runs it first),
-    //     so returning 1 here avoids a redundant "incompatible types" report on top of
-    //     the missing-bound diagnostic; a licensed `[T: Ord]` compare is genuinely ok.
     //   - TyKind.Void: an under-inferred value (e.g. an un-annotated closure return
     //     flowing through Bytes.with_ptr) types as Void; rejecting it would
     //     break programs that compiled before operand checking landed.
     //   - An unbound metavar: compatible pending its binding, as in types_compatible. A
     //     statement whose value read one before a walk bound it infers the value again
     //     (tc_value_awaits_closure_ret), and the compare is judged then.
-    if ka == TyKind.Typevar || kb == TyKind.Typevar { return 1 }
+    // `Never` has no values, so the comparison never runs (§3.3).
+    if ka == TyKind.Never || kb == TyKind.Never { return 1 }
+    // A rigid type parameter is only its own type; the bound decides the rest.
+    if ka == TyKind.Typevar || kb == TyKind.Typevar { return types_compatible(a, b) }
     if ka == TyKind.Void || kb == TyKind.Void { return 1 }
     if ka == TyKind.Unknown || kb == TyKind.Unknown { return 1 }
 
@@ -49466,7 +49461,7 @@ fn cmp_operands_ok(lt: Int, rt: Int, relational: Int) -> Int {
         let an = tc_type_name(a)
         let bn = tc_type_name(b)
         if an == "" || an != bn { return 0 }
-        return 1
+        return types_compatible(a, b)
     }
 
     // Bytes is a kind, not a declaration, so no derive or impl can give it a
@@ -49482,7 +49477,7 @@ fn cmp_operands_ok(lt: Int, rt: Int, relational: Int) -> Int {
     if ka == TyKind.Struct && kb == TyKind.Struct {
         let an = tc_type_name(a)
         let bn = tc_type_name(b)
-        if an != bn || an == "" { return 0 }
+        if an != bn || an == "" || types_compatible(a, b) == 0 { return 0 }
         let tr = if relational != 0 { "Ord" } else { "Eq" }
         if tc_trait_need(a, tr, []).len() == 0 { return 1 }
         return 0
@@ -49873,6 +49868,19 @@ fn tc_infer_comparison(node: Int, op: Str) -> Int ! TypeCheck.Resolve, TypeCheck
     return TYPE_BOOL
 }
 
+fn tc_is_self_tid(tid0: Int) -> Bool ! State {
+    let tid = resolve_alias_tid(tc_resolve(tid0))
+    type_kind(tid) == TyKind.Typevar && type_to_str(tid) == "Self"
+}
+
+// Two known types of which one is a type parameter and the other is not that parameter.
+fn tc_is_rigid_type_mismatch(lt: Int, rt: Int) -> Bool ! State {
+    if tc_tid_is_no_info(lt) != 0 || tc_tid_is_no_info(rt) != 0 { return false }
+    let a = resolve_alias_tid(tc_resolve(lt))
+    let b = resolve_alias_tid(tc_resolve(rt))
+    (type_kind(a) == TyKind.Typevar || type_kind(b) == TyKind.Typevar) && types_compatible(a, b) == 0
+}
+
 // The operand checks of a comparison; see tc_check_arith_operands.
 fn tc_check_comparison_operands(node: Int, op: Str, lt: Int, rt: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     // A comparison on a type-parameter operand is licensed only by that
@@ -49880,9 +49888,16 @@ fn tc_check_comparison_operands(node: Int, op: Str, lt: Int, rt: Int) ! TypeChec
     // the guarantee set (E0305), any other type parameter by its `[T: Ord]` /
     // `[T: Eq]` bound (E0300). Report on the left operand; on the right only
     // when the left is not itself the same `Self`, so `self < other` reports once.
-    reject_unlicensed_comparison(op, lt, node)
-    if type_kind(resolve_alias_tid(lt)) != TyKind.Typevar || type_to_str(lt) != "Self" {
-        reject_unlicensed_comparison(op, rt, node)
+    // Operands of two types report only that, since no bound would make them comparable.
+    // An unlicensed operation on `Self` is the exception: it is E0305 whatever is beside it.
+    if tc_is_rigid_type_mismatch(lt, rt) {
+        if tc_is_self_tid(lt) && reject_unlicensed_comparison(op, lt, node) { return }
+        if tc_is_self_tid(rt) && reject_unlicensed_comparison(op, rt, node) { return }
+    } else {
+        let _ = reject_unlicensed_comparison(op, lt, node)
+        if !tc_is_self_tid(lt) {
+            let _ = reject_unlicensed_comparison(op, rt, node)
+        }
     }
     // Comparison operators desugar to Eq.eq / Ord.cmp and require
     // same-type operands (spec 03_types.md:1809). Validate when both sides

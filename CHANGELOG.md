@@ -16,6 +16,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **A call of `a ?? b` is charged the row of `b` (section 4.15).** `(o ?? say)()`, `let g = o ?? say; g()` and `xs.map(o ?? say)` passed the check when `say` performed an effect that the type of `o` does not name, and the effect ran undeclared. Each is now E0500, or E0552 for `State`. Declare the effect on the caller. A call of such a value read back from a list, a tuple, `Some` or a loop is not yet checked.
 
+- **A comparison of two types is `error[E0300]` (section 3.4).** `blink check` accepted these, and the build then failed or gave a bad program: a payload enum with `Int`, a fieldless enum with a sized integer such as `U8`, two instances of one generic type such as `Gen[Int]` and `Gen[Str]`, and a type parameter with any type but itself. Match on a payload enum, and use `.to_int()` to compare a sized integer with an `Int`. A comparison with a `Never` value now checks.
+
 - **`net.listen` and `net.serve` are operations of `Net.Listen`, and `server_new`, `server_serve` and `server_serve_async` are removed (section 4.4.2).** `net.listen(host, port)` makes a `Server` and binds nothing; its Int form is gone. `net.serve(server)` binds, serves each connection on its own task and returns `Result[(), ServerError]`; a bind failure is `Err(ServerError.Bind("host:port: reason"))`. A `handler Net.Listen { .. }` can answer either one. A caller of `net.serve` is charged `Net.Listen` plus the row slot of `server`, and no other effect. `Server` has a default `error_handler` and `max_connections`, so a literal needs only `host`, `port`, `routes` and `middleware`. `server_max_connections` stays.
 
   Before:
