@@ -20,7 +20,8 @@ import ir.{
     ir_sources_read, ir_track_sources, ir_line_text, ir_pos_begin, ir_pos_take,
     ir_verify_in_frame, ir_begin_body, ir_operand_stable, ir_does_work, ir_binds_statement,
     ir_kind_is_name, ir_sources_pause, ir_sources_resume, ir_tag_member, ir_payload_member,
-    ir_gc_layout, ir_with_first_kid, ir_lends, ir_mark_lends, ir_place_name, ir_names, ir_pin_block,
+    ir_gc_layout, ir_with_first_kid, ir_lends, ir_mark_lends, ir_callee_marks, ir_mark_callee_marks,
+    ir_lend, ir_end_symbol, ir_place_name, ir_names, ir_pin_block,
     ir_writes_place, ir_set_kid, ir_takes_address,
 }
 import layout.{SlotForm, pointer_spelling, layout_reset}
@@ -538,9 +539,9 @@ fn assert_kind(id: Int, want: IrKind, kids: Int) ! IO.Print {
 }
 
 
-test "the kind set is exactly the 54 kinds of the schema, each with a unique name" {
+test "the kind set is exactly the 55 kinds of the schema, each with a unique name" {
     let kinds = ir_all_kinds()
-    assert_eq_int("kind count", kinds.len(), 54)
+    assert_eq_int("kind count", kinds.len(), 55)
     let mut seen: Map[Str, Int] = Map()
     for k in kinds {
         let name = ir_kind_name(k)
@@ -554,13 +555,13 @@ test "the kind set is exactly the 54 kinds of the schema, each with a unique nam
     assert_eq_int("unknown name", match ir_kind_from_name("Nope") { Some(_k) => 1 None => 0 }, 0)
 }
 
-test "values and statements partition the kinds 33 to 21" {
+test "values and statements partition the kinds 34 to 21" {
     let mut values = 0
     let mut stmts = 0
     for k in ir_all_kinds() {
         if ir_kind_is_value(k) { values += 1 } else { stmts += 1 }
     }
-    assert_eq_int("values", values, 33)
+    assert_eq_int("values", values, 34)
     assert_eq_int("statements", stmts, 21)
     assert_eq_int("Const is a value", if ir_kind_is_value(IrKind.Const) { 1 } else { 0 }, 1)
     assert_eq_int("Block is a statement", if ir_kind_is_value(IrKind.Block) { 1 } else { 0 }, 0)
@@ -799,6 +800,63 @@ test "the lends mark and the materialise mark of one node do not change each oth
     assert(ir_lends(c))
     assert_eq_int("both marks", ir_must_materialize(c), 1)
     assert_eq_int("the record shows one of them", ir_node(c).must_materialize, 1)
+}
+
+test "the three marks of a call do not change each other" {
+    ir_reset()
+    let c = ir_call_direct(1, 0, "int64_t", "main_f", SlotForm.InlineWord, [int_const("1")])
+    assert(!ir_callee_marks(c))
+    ir_mark_callee_marks(c)
+    ir_mark_callee_marks(c)
+    assert(ir_callee_marks(c))
+    assert(!ir_lends(c))
+    assert_eq_int("still inline", ir_must_materialize(c), 0)
+    ir_mark_materialize(c)
+    ir_mark_lends(c)
+    assert(ir_callee_marks(c))
+    assert(ir_lends(c))
+    assert_eq_int("materialised", ir_must_materialize(c), 1)
+    let again = ir_with_first_kid(c, int_const("2"))
+    assert(ir_callee_marks(again))
+    assert(ir_lends(again))
+}
+
+fn lend_of(name: Str) -> Int {
+    ir_lend(9, 0, "blink_bytes*", SlotForm.InlineWord, "blink_bytes_lend", "blink_bytes_give_back", ir_var_ref(9, 0, "blink_bytes*", name, SlotForm.InlineWord))
+}
+
+fn call_that_lends(name: Str) -> Int { ir_call_direct(1, 0, "int64_t", "main_f", SlotForm.InlineWord, [lend_of(name)]) }
+
+test "a Lend is a value kid of a CallDirect that names both of its functions" {
+    ir_reset()
+    let l = lend_of("b")
+    assert_kind(l, IrKind.Lend, 1)
+    assert_eq_str("before the call", ir_c_name(l), "blink_bytes_lend")
+    assert_eq_str("after the call", ir_end_symbol(l), "blink_bytes_give_back")
+    assert_eq_str("no other kind names one", ir_end_symbol(int_const("1")), "")
+    let held = ir_var_ref(9, 0, "blink_bytes*", "held", SlotForm.InlineWord)
+    assert_eq_str("kept on a swap", ir_end_symbol(ir_with_first_kid(l, held)), "blink_bytes_give_back")
+    assert_valid("a call that lends", ir_expr_stmt(0, call_that_lends("b")))
+}
+
+test "a Lend anywhere but directly under a CallDirect is rejected" {
+    ir_reset()
+    let needle = "Lend outside a CallDirect"
+    assert_rejects("as a Let initialiser", ir_let(9, 0, "blink_bytes*", "x", SlotForm.InlineWord, lend_of("b")), needle)
+    assert_rejects("as a runtime call argument", ir_expr_stmt(0, ir_call_runtime(1, 0, "int64_t", "blink_bytes_len", SlotForm.InlineWord, [lend_of("b")])), needle)
+    assert_rejects("as the root", lend_of("b"), needle)
+    let bare = ir_new(IrKind.Lend, 9, 0, "blink_bytes*", "blink_bytes_lend", SlotForm.InlineWord, [ir_var_ref(9, 0, "blink_bytes*", "b", SlotForm.InlineWord)])
+    assert_rejects("with no end", ir_expr_stmt(0, ir_call_direct(1, 0, "int64_t", "main_f", SlotForm.InlineWord, [bare])), "names no function that takes the argument back")
+}
+
+test "a call that lends round-trips through dump and parse" {
+    ir_reset()
+    let text = ir_dump(call_that_lends("b"))
+    assert(text.contains("\"blink_bytes_lend\" end=\"blink_bytes_give_back\""))
+    let back = ir_parse(text)
+    assert(back >= 0)
+    assert_eq_str("re-dump is stable", ir_dump(back), text)
+    assert_valid("parsed tree verifies", ir_expr_stmt(0, back))
 }
 
 test "a place answers the name of its root, and a value that is no place answers none" {

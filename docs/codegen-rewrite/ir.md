@@ -121,6 +121,7 @@ a value node; *stmt* any statement; *Block* the `Block` kind; *Const* the
 | `CarrierUnwrap` | `ir_carrier_unwrap(tid, span, c_spelling, member, slot_form, carrier)` | `[carrier: value]` | the member read | caller |
 | `CarrierTag` | `ir_carrier_tag(tid, span, c_spelling, carrier)` | `[carrier: value]` | empty | `InlineWord` |
 | `CallDirect` | `ir_call_direct(tid, span, c_spelling, symbol, slot_form, args)` | `[arg_0 .. : value]` | the C function symbol | caller |
+| `Lend` | `ir_lend(tid, span, c_spelling, slot_form, lend_symbol, end_symbol, place)` | `[place: value]` | the function that counts the argument before the call; `end_symbol`, one more slot, names the one that takes it back | caller |
 | `CallIndirect` | `ir_call_indirect(tid, span, c_spelling, slot_form, callee, args)` | `[callee: value, arg_0 .. : value]` | empty | caller |
 | `CallClosure` | `ir_call_closure(tid, span, c_spelling, fn_type, slot_form, closure, args)` | `[closure: value, arg_0 .. : value]` | the C function-pointer type the `fn_ptr` is cast to | caller |
 | `CallVirtual` | `ir_call_virtual(tid, span, c_spelling, slot, slot_form, receiver, args)` | `[receiver: value, arg_0 .. : value]` | the vtable slot name | caller |
@@ -139,6 +140,11 @@ destination it extends is the container the printer is building and no node
 has to name it. Its tid and c_spelling are the source container's. The printer
 writes it as `<extend_symbol>(<tmp>, <source>)` in place of the append for that
 kid; a `ContainerSpread` reached anywhere else is a misplaced-kind ICE.
+
+`Lend` is an argument that the caller reads again after the call. It is legal only as a
+direct kid of `CallDirect`. The sharing pass (src/cg_share.bl) writes it in place of a share
+when the call has the `ir_callee_marks` mark, which says that the callee marks each argument
+it keeps. A `Lend` reached anywhere else is a misplaced-kind ICE.
 
 `EvidenceAddress` is what a call to an effectful function passes for the vector
 parameter when the caller reads the running task's vector inline rather than a
@@ -237,12 +243,14 @@ begins `root <r>: `. It rejects:
 | non-Const CarrierWrap tag | `kid <i> tag must be a Const` |
 | non-lvalue Assign target | `kid <i> target must be an lvalue` |
 | ContainerSpread not directly under ContainerNew | `ContainerSpread outside a ContainerNew` |
+| Lend not directly under CallDirect | `Lend outside a CallDirect` |
+| Lend with an empty end symbol | `names no function that takes the argument back` |
 | value reached twice, flag clear | `value reached twice without must_materialize` |
 | statement reached twice | `statement reached twice, a statement has one owner` |
 
 The kinds that print a c_name: `Const`, `VarRef`, `GlobalRef`, `Unary`,
 `Binary`, `FieldGet`, `FieldSet`, `ContainerNew`, `ContainerSpread`, `Box`, `CarrierUnwrap`,
-`CallDirect`, `CallClosure`, `CallVirtual`, `CallRuntime`, `ClosureNew`,
+`CallDirect`, `Lend`, `CallClosure`, `CallVirtual`, `CallRuntime`, `ClosureNew`,
 `EvidenceVector`, `EffectPerform`, `HandlerInstall`, `PanicHook`, `Let`, and `CarrierWrap` with a payload.
 `CarrierWrap` without a payload and `WithScope` take a c_name that may be empty.
 

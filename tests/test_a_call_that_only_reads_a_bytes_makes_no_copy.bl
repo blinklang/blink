@@ -1,0 +1,153 @@
+// A call lends a Bytes to its callee, so a callee that only reads it leaves the caller its one
+// name and the next write goes to the same buffer. `at` reads the address of a buffer through
+// a write pin, which first gives a shared place its own buffer, so two equal addresses show
+// that nothing between them made a second name.
+
+fn count(b: Bytes) -> Int { b.len() }
+
+fn first_byte(b: Bytes) -> Int { b.get(0) ?? -1 }
+
+fn through_two(b: Bytes) -> Int { count(b) + first_byte(b) }
+
+fn both(a: Bytes, b: Bytes) -> Int { a.len() + b.len() }
+
+fn depth(b: Bytes, n: Int) -> Int { if n == 0 { b.len() } else { depth(b, n - 1) } }
+
+fn positive(b: Bytes) -> Bool { b.len() > 0 }
+
+fn length_of[T](b: Bytes, _x: T) -> Int { b.len() }
+
+fn checked(b: Bytes) -> Result[Int, Str] { if b.is_empty() { Err("empty") } else { Ok(b.len()) } }
+
+fn checked_length(b: Bytes) -> Int {
+    match checked(b) {
+        Ok(n) => n
+        Err(_) => 0
+    }
+}
+
+fn seen(b: Bytes, mut into: List[Int]) { into.push(b.len()) }
+
+type Reader { base: Int }
+
+trait Sums {
+    fn sum(self, b: Bytes) -> Int
+}
+
+impl Sums for Reader {
+    fn sum(self, b: Bytes) -> Int { self.base + b.len() }
+}
+
+type Packet { buf: Bytes, tag: Int }
+
+@trusted(audit: "TEST-BYTES-ADDRESS")
+fn copies_in_turns(turns: Int, read: Int) -> Int {
+    let mut b = Bytes.zeroed(64)
+    let mut copies = 0
+    let mut last = b.with_mut_ptr(fn(p) { p.addr() })
+    let mut total = 0
+    let r = Reader { base: 1 }
+    let mut lengths: List[Int] = []
+    for i in 0..turns {
+        b.set(i, 1)
+        if read == 0 { total = total + count(b) }
+        if read == 1 { total = total + through_two(b) }
+        if read == 2 { total = total + both(b, b) }
+        if read == 3 { total = total + depth(b, 3) }
+        if read == 4 && positive(b) && count(b) > 0 { total = total + 1 }
+        if read == 5 { total = total + length_of(b, "x") }
+        if read == 6 { total = total + checked_length(b) }
+        if read == 7 { total = total + r.sum(b) }
+        if read == 8 { total = total + (if count(b) > 2 || positive(b) { count(b) } else { 0 }) }
+        if read == 9 {
+            seen(b, lengths)
+            total = total + lengths.len()
+        }
+        let now = b.with_mut_ptr(fn(p) { p.addr() })
+        if now != last { copies = copies + 1 }
+        last = now
+    }
+    assert(total > 0)
+    assert_eq(b.get(turns - 1), Some(1))
+    copies
+}
+
+test "a call of a reader makes no copy" { assert_eq(copies_in_turns(50, 0), 0) }
+
+test "a reader that calls readers makes no copy" { assert_eq(copies_in_turns(50, 1), 0) }
+
+test "one value passed twice to a reader makes no copy" { assert_eq(copies_in_turns(50, 2), 0) }
+
+test "a recursive reader makes no copy" { assert_eq(copies_in_turns(50, 3), 0) }
+
+test "readers under && make no copy" { assert_eq(copies_in_turns(50, 4), 0) }
+
+test "an instance of a generic reader makes no copy" { assert_eq(copies_in_turns(50, 5), 0) }
+
+test "a reader that answers a Result makes no copy" { assert_eq(copies_in_turns(50, 6), 0) }
+
+test "a method that reads its argument makes no copy" { assert_eq(copies_in_turns(50, 7), 0) }
+
+test "readers under || and in an if answer make no copy" { assert_eq(copies_in_turns(50, 8), 0) }
+
+test "a reader that answers nothing makes no copy" { assert_eq(copies_in_turns(50, 9), 0) }
+
+@trusted(audit: "TEST-BYTES-ADDRESS")
+fn copies_of_a_field(turns: Int) -> Int {
+    let mut p = Packet { buf: Bytes.zeroed(64), tag: 0 }
+    let mut copies = 0
+    let mut last = p.buf.with_mut_ptr(fn(m) { m.addr() })
+    for i in 0..turns {
+        p.buf.set(i, 1)
+        p.tag = p.tag + count(p.buf)
+        let now = p.buf.with_mut_ptr(fn(m) { m.addr() })
+        if now != last { copies = copies + 1 }
+        last = now
+    }
+    copies
+}
+
+test "a field passed to a reader makes no copy" { assert_eq(copies_of_a_field(50), 0) }
+
+fn read_or(b: Bytes, n: Result[Int, Str]) -> Result[Int, Str] {
+    let mut mine = b
+    mine.push(1)
+    let total = both_ok(mine, n?)
+    mine.push(2)
+    Ok(total + mine.len())
+}
+
+fn both_ok(b: Bytes, n: Int) -> Int { b.len() + n }
+
+test "a later operand that leaves the function leaves the buffer whole" {
+    let b = Bytes.zeroed(2)
+    assert_eq(read_or(b, Ok(4)), Ok(11))
+    assert_eq(read_or(b, Err("no")), Err("no"))
+    assert_eq(b.len(), 2)
+}
+
+fn boom(b: Bytes) -> Int {
+    if b.len() > 1 { panic("boom") }
+    0
+}
+
+@trusted(audit: "TEST-BYTES-ADDRESS")
+fn copies_from(b: Bytes, turns: Int) -> Int {
+    let mut mine = b
+    let mut copies = 0
+    let mut last = mine.with_ptr(fn(p) { p.addr() })
+    for i in 0..turns {
+        mine.set(i, 1)
+        assert_eq(count(mine), 64)
+        let now = mine.with_ptr(fn(p) { p.addr() })
+        if now != last { copies = copies + 1 }
+        last = now
+    }
+    copies
+}
+
+test "a panic inside a callee costs one copy at the next write and no more" {
+    let b = Bytes.zeroed(64)
+    assert_panics(matching: "boom") { let _ = boom(b) }
+    assert(copies_from(b, 50) <= 1)
+}

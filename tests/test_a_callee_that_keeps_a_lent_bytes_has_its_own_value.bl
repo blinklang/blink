@@ -1,0 +1,329 @@
+// A call lends a Bytes to its callee. A callee that gives the value a name which can outlive
+// the call, or that writes it, gets a value of its own (sections/03_types.md 3.2.3, 3.6).
+
+type Packet { buf: Bytes, tag: Int }
+type Shape { Raw(b: Bytes), Empty }
+
+let mut KEPT: Bytes = Bytes.new()
+
+fn at(b: Bytes, i: Int) -> Int { b.get(i) ?? -1 }
+fn returned(b: Bytes) -> Bytes { b }
+fn returned_by_inner(b: Bytes) -> Bytes { returned(b) }
+fn returned_by_name(b: Bytes) -> Bytes {
+    let c = b
+    let d = c
+    d
+}
+fn in_struct(b: Bytes) -> Packet { Packet { buf: b, tag: 1 } }
+fn in_list(b: Bytes) -> List[Bytes] { [b] }
+fn pushed(b: Bytes) -> List[Bytes] {
+    let mut l: List[Bytes] = []
+    l.push(b)
+    l
+}
+fn in_map(b: Bytes) -> Map[Str, Bytes] {
+    let mut m: Map[Str, Bytes] = Map()
+    m.insert("k", b)
+    m
+}
+fn in_some(b: Bytes) -> Bytes? { Some(b) }
+fn in_enum(b: Bytes) -> Shape { Shape.Raw(b) }
+fn in_tuple(b: Bytes) -> (Bytes, Int) { (b, 1) }
+fn in_closure(b: Bytes) -> fn() -> Int { fn() { at(b, 0) } }
+fn in_global(b: Bytes) { KEPT = b }
+fn in_field(b: Bytes, tag: Int) -> Packet {
+    let mut p = Packet { buf: Bytes.new(), tag: tag }
+    p.buf = b
+    p
+}
+fn on_one_branch(b: Bytes, keep: Bool) -> Bytes { if keep { b } else { Bytes.new() } }
+fn after_calls(b: Bytes, n: Int) -> Bytes { if n == 0 { b } else { after_calls(b, n - 1) } }
+fn written(b: Bytes) -> Int {
+    let mut c = b
+    c.set(0, 7)
+    at(c, 0)
+}
+fn written_param(mut b: Bytes) -> Int {
+    b.push(7)
+    b.set(0, 7)
+    at(b, 0)
+}
+fn first_written_second_read(mut a: Bytes, b: Bytes) -> Int {
+    a.set(0, 7)
+    at(a, 0) * 10 + at(b, 0)
+}
+fn first_read_second_written(a: Bytes, mut b: Bytes) -> Int {
+    b.set(0, 7)
+    at(a, 0) * 10 + at(b, 0)
+}
+
+test "a value that a callee returns is not the caller's" {
+    let mut b = Bytes.zeroed(2)
+    let one = returned(b)
+    let two = returned_by_inner(b)
+    let three = returned_by_name(b)
+    b.set(0, 9)
+    assert_eq((at(one, 0), at(two, 0), at(three, 0), at(b, 0)), (0, 0, 0, 9))
+}
+
+test "a returned value that the caller writes leaves the argument alone" {
+    let b = Bytes.zeroed(2)
+    let mut one = returned(b)
+    one.set(0, 9)
+    let mut two = after_calls(b, 3)
+    two.set(1, 8)
+    assert_eq((at(b, 0), at(b, 1), at(one, 0), at(two, 1)), (0, 0, 9, 8))
+}
+
+test "a value that a callee stores is not the caller's" {
+    let mut b = Bytes.zeroed(2)
+    let p = in_struct(b)
+    let q = in_field(b, 2)
+    let l = in_list(b)
+    let k = pushed(b)
+    let m = in_map(b)
+    let o = in_some(b)
+    let t = in_tuple(b)
+    let e = in_enum(b)
+    in_global(b)
+    b.set(0, 9)
+    assert_eq((at(p.buf, 0), at(q.buf, 0)), (0, 0))
+    assert_eq(at(l.get(0).unwrap(), 0), 0)
+    assert_eq(at(k.get(0).unwrap(), 0), 0)
+    assert_eq(at(m.get("k").unwrap(), 0), 0)
+    assert_eq(at(o.unwrap(), 0), 0)
+    assert_eq(at(t.0, 0), 0)
+    match e {
+        Raw(x) => assert_eq(at(x, 0), 0)
+        Empty => assert(false)
+    }
+    assert_eq(at(KEPT, 0), 0)
+    assert_eq(at(b, 0), 9)
+}
+
+test "a value kept on one branch only is not the caller's" {
+    let mut b = Bytes.zeroed(2)
+    let none = on_one_branch(b, false)
+    b.set(0, 1)
+    let kept = on_one_branch(b, true)
+    b.set(0, 9)
+    assert_eq((none.len(), at(kept, 0), at(b, 0)), (0, 1, 9))
+}
+
+test "a value that a callee captures is not the caller's" {
+    let mut b = Bytes.zeroed(2)
+    let read = in_closure(b)
+    b.set(0, 9)
+    assert_eq(read(), 0)
+}
+
+test "a write in a callee stays in the callee" {
+    let b = Bytes.zeroed(2)
+    assert_eq((written(b), written_param(b)), (7, 7))
+    assert_eq((at(b, 0), b.len()), (0, 2))
+}
+
+test "two parameters that hold one value are two values" {
+    let b = Bytes.zeroed(2)
+    assert_eq(first_written_second_read(b, b), 70)
+    assert_eq(first_read_second_written(b, b), 7)
+    assert_eq(at(b, 0), 0)
+}
+
+test "two parameters are two values at the last use of their argument" {
+    let b = Bytes.zeroed(2)
+    assert_eq(first_written_second_read(b, b), 70)
+    let c = Bytes.zeroed(2)
+    assert_eq(first_read_second_written(c, c), 7)
+}
+
+test "a value and the field that holds it are two values in a callee" {
+    let b = Bytes.zeroed(2)
+    let p = Packet { buf: b, tag: 1 }
+    assert_eq(first_written_second_read(b, p.buf), 70)
+    let q = Packet { buf: Bytes.zeroed(2), tag: 1 }
+    assert_eq(first_written_second_read(q.buf, q.buf), 70)
+}
+
+test "a write of the argument in a later operand does not reach the callee" {
+    let mut b = Bytes.zeroed(2)
+    let seen = first_written_second_read(b, {
+        b.set(0, 5)
+        b
+    })
+    assert_eq((seen, at(b, 0)), (75, 5))
+}
+
+test "a first argument keeps the value it had before a later operand writes the name" {
+    let mut b = Bytes.zeroed(2)
+    let seen = first_read_second_written(b, {
+        b.set(0, 5)
+        b
+    })
+    assert_eq((seen, at(b, 0)), (7, 5))
+}
+
+fn writes_global(b: Bytes) -> Int {
+    KEPT.set(0, 6)
+    at(b, 0)
+}
+
+test "a callee that writes the global it was passed reads its old value" {
+    KEPT = Bytes.zeroed(1)
+    assert_eq(writes_global(KEPT), 0)
+    assert_eq(at(KEPT, 0), 6)
+}
+
+fn sent(ch: Channel[Bytes], b: Bytes) ! Async { ch.send(b) }
+
+test "a value that a callee sends is not the caller's" {
+    let ch = channel.new[Bytes](buffer: 1)
+    let mut b = Bytes.zeroed(1)
+    sent(ch, b)
+    b.set(0, 9)
+    assert_eq(at(ch.recv().unwrap(), 0), 0)
+}
+
+fn own_writes(b: Bytes, v: Int) -> Int {
+    let mut wrong = 0
+    for _ in 0..5000 {
+        let mut c = b
+        c.set(0, v)
+        if at(c, 0) != v { wrong = wrong + 1 }
+    }
+    wrong
+}
+
+fn read_in_tasks(b: Bytes) -> Int ! Async {
+    async.scope {
+        let one = async.spawn(fn() { own_writes(b, 1) })
+        let two = async.spawn(fn() { own_writes(b, 2) })
+        one.await + two.await + at(b, 0)
+    }
+}
+
+test "tasks that a callee spawns over its argument do not meet" {
+    let mut b = Bytes.zeroed(1)
+    assert_eq(read_in_tasks(b), 0)
+    b.set(0, 9)
+    assert_eq(at(b, 0), 9)
+}
+
+fn kept_past_arena(b: Bytes) -> Int {
+    let kept = with arena {
+        let mut inner = Bytes.zeroed(1)
+        let l = [inner, returned(inner), b]
+        inner.set(0, 4)
+        l
+    }
+    at(kept.get(0).unwrap(), 0) * 100 + at(kept.get(1).unwrap(), 0) * 10 + at(kept.get(2).unwrap(), 0)
+}
+
+test "a value that leaves an arena in a callee is not the caller's" {
+    let mut b = Bytes.zeroed(1)
+    assert_eq(kept_past_arena(b), 0)
+    b.set(0, 9)
+    assert_eq(at(b, 0), 9)
+}
+
+@trusted(audit: "TEST-WITH-MUT-PTR-WRITES")
+fn pinned_write(b: Bytes) -> Int {
+    let mut c = b
+    c.with_mut_ptr(fn(p) { p.write(5) })
+    at(c, 0)
+}
+
+test "a write through a pin in a callee stays in the callee" {
+    let b = Bytes.zeroed(1)
+    assert_eq((pinned_write(b), at(b, 0)), (5, 0))
+}
+
+fn written_by_closure(mut b: Bytes) -> Int {
+    let write = fn() { b.set(0, 7) }
+    write()
+    at(b, 0)
+}
+
+test "a parameter that a closure of the callee writes is not the caller's" {
+    let b = Bytes.zeroed(1)
+    assert_eq((written_by_closure(b), at(b, 0)), (7, 0))
+}
+
+trait Wipe {
+    fn wiped(self, v: Int) -> Bytes
+}
+
+impl Wipe for Bytes {
+    fn wiped(self, v: Int) -> Bytes {
+        let mut c = self
+        c.set(0, v)
+        c
+    }
+}
+
+test "a method on a Bytes that writes a copy of self leaves the receiver" {
+    let mut b = Bytes.zeroed(1)
+    let c = b.wiped(7)
+    b.set(0, 1)
+    assert_eq((at(b, 0), at(c, 0)), (1, 7))
+}
+
+fn renamed_in_loop(b: Bytes, turns: Int) -> List[Bytes] {
+    let mut out: List[Bytes] = []
+    let mut c = b
+    for i in 0..turns {
+        out.push(c)
+        c.set(0, i + 1)
+    }
+    out.push(c)
+    out
+}
+
+test "each name that a loop of the callee makes has its own value" {
+    let mut b = Bytes.zeroed(1)
+    let l = renamed_in_loop(b, 3)
+    b.set(0, 9)
+    let seen = l.map(fn(x) { at(x, 0) })
+    assert_eq(seen, [0, 1, 2, 3])
+    assert_eq(at(b, 0), 9)
+}
+
+fn writes_after_lending(b: Bytes) -> Int {
+    let mut c = b
+    let before = at(c, 0)
+    c.set(0, 8)
+    before * 10 + at(c, 0)
+}
+
+fn lends_then_reads(b: Bytes) -> Int { writes_after_lending(b) * 10 + at(b, 0) }
+
+test "a callee lends its argument on and each caller reads its own value" {
+    let b = Bytes.zeroed(1)
+    assert_eq(lends_then_reads(b) * 10 + at(b, 0), 800)
+}
+
+fn kept_then_boom(b: Bytes) {
+    KEPT = b
+    panic("boom")
+}
+
+test "a value that a callee keeps before a panic is not the caller's" {
+    let mut b = Bytes.zeroed(1)
+    assert_panics(matching: "boom") { kept_then_boom(b) }
+    b.set(0, 9)
+    assert_eq((at(KEPT, 0), at(b, 0)), (0, 9))
+}
+
+fn arena_lender() -> Int {
+    with arena {
+        let mut inner = Bytes.zeroed(1)
+        in_global(inner)
+        inner.set(0, 4)
+        at(inner, 0)
+    }
+}
+
+test "an arena value that a callee keeps past the arena is not the caller's" {
+    assert_eq(arena_lender(), 4)
+    assert_eq(at(KEPT, 0), 0)
+}

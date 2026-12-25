@@ -36,7 +36,7 @@ pub type IrKind {
     Const, VarRef, GlobalRef,
     Unary, Binary, Cast, Select,
     FieldGet, FieldSet, StructNew, TupleNew, EnumNew, ContainerNew, ContainerSpread,
-    Box, Unbox, SizedAlloc, HeapAlloc, CarrierWrap, CarrierUnwrap, CarrierTag, CellRef,
+    Box, Unbox, SizedAlloc, HeapAlloc, CarrierWrap, CarrierUnwrap, CarrierTag, CellRef, Lend,
     CallDirect, CallIndirect, CallClosure, CallVirtual, CallRuntime,
     ClosureNew, EvidenceVector, EvidenceAddress, ArenaTarget, PromoteCtx, RehomeWork, EffectPerform, HandlerInstall, PanicHook,
     Let, CellLet, VolatileLet, Assign, ExprStmt, Return, If, Loop, Break, Continue, Block, Switch, WithScope,
@@ -81,6 +81,8 @@ pub type IrNode {
     // the collector scans only the copy's pointer words; "" on every other kind, and on a
     // Box whose copy is scanned whole.
     gc_layout: Str
+    // The function that takes a lent argument back after the call; "" on every other kind.
+    end_symbol: Str
 }
 
 // The fields few nodes set, kept out of the columns every node pays for. A node gets a
@@ -94,10 +96,11 @@ type IrSlots {
     capture_descs: Str
     promoter: Str
     gc_layout: Str
+    end_symbol: Str
 }
 
 fn no_slots() -> IrSlots {
-    IrSlots { decl: -1, tag_member: "", payload_member: "", kops_table: "", userdata_member: "", capture_descs: "", promoter: "", gc_layout: "" }
+    IrSlots { decl: -1, tag_member: "", payload_member: "", kops_table: "", userdata_member: "", capture_descs: "", promoter: "", gc_layout: "", end_symbol: "" }
 }
 
 // One part of the arena, a column per field and a row per node. A list of records boxes
@@ -423,6 +426,7 @@ pub fn ir_with_first_kid(id: Int, kid: Int) -> Int ! State {
     if part_of(id).slot_rows.get(index_in_part(id)).unwrap() >= 0 { set_slots(out, slots_of(id)) }
     if ir_must_materialize(id) == 1 { ir_mark_materialize(out) }
     if ir_lends(id) { ir_mark_lends(out) }
+    if ir_callee_marks(id) { ir_mark_callee_marks(out) }
     out
 }
 
@@ -447,9 +451,9 @@ fn set_slots(id: Int, s: IrSlots) {
 
 // ── Accessors ─────────────────────────────────────────────────────────────
 
-// The marks column holds two marks as one sum: 1 to materialise, and this one for a call
-// that lends.
+// The marks column holds three marks as one sum: 1 to materialise, and these two for a call.
 let LENDS_MARK = 2
+let CALLEE_MARKS_MARK = 4
 
 // The whole node as one record, kids copied. Every stage reads a node through the field
 // accessors below instead, which read the columns in place.
@@ -462,7 +466,7 @@ pub fn ir_node(id: Int) -> IrNode ! State {
         c_name: p.c_names.get(at).unwrap(), slot_form: p.slot_forms.get(at).unwrap(), must_materialize: p.marks.get(at).unwrap() % LENDS_MARK,
         kids: ir_kids(id), decl: s.decl, tag_member: s.tag_member, payload_member: s.payload_member,
         kops_table: s.kops_table, userdata_member: s.userdata_member,
-        capture_descs: s.capture_descs, promoter: s.promoter, gc_layout: s.gc_layout,
+        capture_descs: s.capture_descs, promoter: s.promoter, gc_layout: s.gc_layout, end_symbol: s.end_symbol,
     }
 }
 pub fn ir_kind(id: Int) -> IrKind ! State { part_of(id).kinds.get(index_in_part(id)).unwrap() }
@@ -484,6 +488,7 @@ pub fn ir_capture_descs(id: Int) -> Str ! State { slots_of(id).capture_descs }
 pub fn ir_promoter(id: Int) -> Str ! State { slots_of(id).promoter }
 
 pub fn ir_gc_layout(id: Int) -> Str ! State { slots_of(id).gc_layout }
+pub fn ir_end_symbol(id: Int) -> Str ! State { slots_of(id).end_symbol }
 pub fn ir_slot_form(id: Int) -> SlotForm ! State { part_of(id).slot_forms.get(index_in_part(id)).unwrap() }
 // The printer's one type-shaped question, asked without importing SlotForm.
 pub fn ir_held_by_pointer(id: Int) -> Bool ! State {
@@ -494,7 +499,10 @@ pub fn ir_held_by_pointer(id: Int) -> Bool ! State {
 }
 pub fn ir_must_materialize(id: Int) -> Int ! State { part_of(id).marks.get(index_in_part(id)).unwrap() % LENDS_MARK }
 // Whether a call only reads or writes its arguments where they lie, and keeps none of them.
-pub fn ir_lends(id: Int) -> Bool ! State { part_of(id).marks.get(index_in_part(id)).unwrap() >= LENDS_MARK }
+pub fn ir_lends(id: Int) -> Bool ! State { part_of(id).marks.get(index_in_part(id)).unwrap() % CALLEE_MARKS_MARK >= LENDS_MARK }
+// Whether the callee of this call marks each Bytes argument that it keeps (src/cg_share.bl),
+// so the caller can lend the argument in place of marking it.
+pub fn ir_callee_marks(id: Int) -> Bool ! State { part_of(id).marks.get(index_in_part(id)).unwrap() >= CALLEE_MARKS_MARK }
 pub fn ir_decl(id: Int) -> Int ! State { slots_of(id).decl }
 pub fn ir_kid_count(id: Int) -> Int ! State { part_of(id).kid_lens.get(index_in_part(id)).unwrap() }
 
@@ -571,6 +579,17 @@ pub fn ir_mark_materialize(id: Int) ! State {
 
 pub fn ir_mark_lends(id: Int) ! State {
     if !ir_lends(id) { add_mark(id, LENDS_MARK) }
+}
+
+// Gives the C call `id` the spelling of what it answers in C. Lowering spells a call of a Void
+// function as the word that holds the place of its value, which C cannot assign the call to.
+pub fn ir_respell_call(id: Int, c_spelling: Str) ! State {
+    let mut p = part_of(id)
+    p.c_spellings.set(index_in_part(id), c_spelling)
+}
+
+pub fn ir_mark_callee_marks(id: Int) ! State {
+    if !ir_callee_marks(id) { add_mark(id, CALLEE_MARKS_MARK) }
 }
 
 fn add_mark(id: Int, mark: Int) {
@@ -774,7 +793,7 @@ pub fn ir_all_kinds() -> List[IrKind] {
         IrKind.Unary, IrKind.Binary, IrKind.Cast, IrKind.Select,
         IrKind.FieldGet, IrKind.FieldSet, IrKind.StructNew, IrKind.TupleNew, IrKind.EnumNew, IrKind.ContainerNew,
         IrKind.ContainerSpread, IrKind.Box, IrKind.Unbox, IrKind.SizedAlloc, IrKind.HeapAlloc,
-        IrKind.CarrierWrap, IrKind.CarrierUnwrap, IrKind.CarrierTag, IrKind.CellRef,
+        IrKind.CarrierWrap, IrKind.CarrierUnwrap, IrKind.CarrierTag, IrKind.CellRef, IrKind.Lend,
         IrKind.CallDirect, IrKind.CallIndirect, IrKind.CallClosure, IrKind.CallVirtual, IrKind.CallRuntime,
         IrKind.ClosureNew, IrKind.EvidenceVector, IrKind.EvidenceAddress, IrKind.ArenaTarget, IrKind.PromoteCtx, IrKind.RehomeWork,
         IrKind.EffectPerform, IrKind.HandlerInstall, IrKind.PanicHook,
@@ -808,6 +827,7 @@ pub fn ir_kind_name(kind: IrKind) -> Str {
         IrKind.CarrierUnwrap => "CarrierUnwrap"
         IrKind.CarrierTag => "CarrierTag"
         IrKind.CellRef => "CellRef"
+        IrKind.Lend => "Lend"
         IrKind.CallDirect => "CallDirect"
         IrKind.CallIndirect => "CallIndirect"
         IrKind.CallClosure => "CallClosure"
@@ -898,6 +918,7 @@ fn kind_needs_c_name(kind: IrKind) -> Bool {
         IrKind.HeapAlloc => true
         IrKind.CarrierUnwrap => true
         IrKind.CellRef => true
+        IrKind.Lend => true
         IrKind.CellLet => true
         IrKind.CallDirect => true
         IrKind.CallClosure => true
@@ -931,6 +952,7 @@ fn kind_min_kids(kind: IrKind) -> Int {
         IrKind.FieldSet => 2
         IrKind.EnumNew => 1
         IrKind.ContainerSpread => 1
+        IrKind.Lend => 1
         IrKind.Box => 1
         IrKind.Unbox => 1
         IrKind.SizedAlloc => 2
@@ -970,6 +992,7 @@ fn kind_max_kids(kind: IrKind) -> Int {
         IrKind.FieldGet => 1
         IrKind.FieldSet => 2
         IrKind.ContainerSpread => 1
+        IrKind.Lend => 1
         IrKind.Box => 2
         IrKind.Unbox => 1
         IrKind.SizedAlloc => 2
@@ -1178,6 +1201,20 @@ pub fn ir_carrier_unwrap(tid: Int, span: Int, c_spelling: Str, member: Str, slot
 
 pub fn ir_carrier_tag(tid: Int, span: Int, c_spelling: Str, carrier: Int) -> Int ! State {
     stamp_tagged_members(node1(IrKind.CarrierTag, tid, span, c_spelling, "", SlotForm.InlineWord, carrier))
+}
+
+// An argument that a call lends: the callee gets the pointer or the value of `place`, which
+// lend_symbol counts first, and end_symbol takes the same one back after the call. It is a kid
+// of a CallDirect and of nothing else.
+pub fn ir_lend(tid: Int, span: Int, c_spelling: Str, slot_form: SlotForm, lend_symbol: Str, end_symbol: Str, place: Int) -> Int ! State {
+    set_end_symbol(node1(IrKind.Lend, tid, span, c_spelling, lend_symbol, slot_form, place), end_symbol)
+}
+
+fn set_end_symbol(id: Int, end_symbol: Str) -> Int {
+    if end_symbol == "" { return id }
+    let s = slots_of(id)
+    set_slots(id, IrSlots { end_symbol: end_symbol, ..s })
+    id
 }
 
 pub fn ir_call_direct(tid: Int, span: Int, c_spelling: Str, symbol: Str, slot_form: SlotForm, args: List[Int]) -> Int ! State {
@@ -1445,6 +1482,7 @@ fn verify_root(root: Int, declared: List[Str], scoped: Bool) -> List[Str] {
     if ir_kind(root) == IrKind.ContainerSpread {
         errs.push("root {root} (ContainerSpread): {SPREAD_MISPLACED}")
     }
+    if ir_kind(root) == IrKind.Lend { errs.push("root {root} (Lend): {LEND_MISPLACED}") }
     // -1 is the scope outside every Block. A body is always a Block, so it is only ever the
     // frame a bare fragment sits in, and it encloses everything.
     let mut blocks: List[Int] = [-1]
@@ -1613,6 +1651,8 @@ fn verify_frame_exits(id: Int, frame: Str, loops: Int, mut errs: List[Str]) {
 }
 
 let SPREAD_MISPLACED: Str = "ContainerSpread outside a ContainerNew, it extends only the container that holds it"
+let LEND_MISPLACED: Str = "Lend outside a CallDirect, only a call takes its argument back"
+let LEND_UNENDED: Str = "names no function that takes the argument back"
 let VARREF_UNDECLARED: Str = "no enclosing Let, parameter or global declares it"
 let MATERIALIZE_SECOND_BLOCK: Str = "reached from a second block"
 
@@ -1855,6 +1895,10 @@ fn verify_kid_shape(id: Int, kind: IrKind, i: Int, n: Int, kid: Int, mut errs: L
     if kid_kind == IrKind.ContainerSpread && kind != IrKind.ContainerNew {
         errs.push("{node_label(id)}: kid {i} is a {SPREAD_MISPLACED}")
     }
+    if kid_kind == IrKind.Lend {
+        if kind != IrKind.CallDirect { errs.push("{node_label(id)}: kid {i} is a {LEND_MISPLACED}") }
+        if ir_end_symbol(kid) == "" { errs.push("{node_label(kid)}: {LEND_UNENDED}") }
+    }
     match kid_slot(kind, i, n) {
         KidSlot.Value => {
             if !kid_is_value { errs.push("{node_label(id)}: kid {i} is a statement where a value is required") }
@@ -2042,6 +2086,10 @@ fn dump_node(mut sb: StringBuilder, id: Int, depth: Int, refs: List[Int], mut la
         sb.write(" gclayout=")
         sb.write(quote(n.gc_layout))
     }
+    if n.end_symbol != "" {
+        sb.write(" end=")
+        sb.write(quote(n.end_symbol))
+    }
     for kid in n.kids {
         sb.write("\n")
         dump_node(sb, kid, depth + 1, refs, labels, next_label)
@@ -2123,6 +2171,7 @@ fn parse_node(mut labels: List[Int]) -> Int {
     let mut descs = ""
     let mut promoter = ""
     let mut gc_layout = ""
+    let mut end_symbol = ""
     skip_ws()
     while !peek_is(")") && !peek_is("(") && !peek_is("#") {
         if pr_pos >= pr_text.byte_len() { return fail() }
@@ -2138,6 +2187,8 @@ fn parse_node(mut labels: List[Int]) -> Int {
             promoter = text
         } else if field == "gclayout" {
             gc_layout = text
+        } else if field == "end" {
+            end_symbol = text
         } else {
             return fail()
         }
@@ -2161,7 +2212,8 @@ fn parse_node(mut labels: List[Int]) -> Int {
         Some(f) => f
         None => return fail()
     }
-    let id = set_gc_layout(set_named_slots(stamp_tagged_members(ir_new(kind, tid, span, spelling, name, slot, kids)), kops, descs, promoter), gc_layout)
+    let built = set_gc_layout(set_named_slots(stamp_tagged_members(ir_new(kind, tid, span, spelling, name, slot, kids)), kops, descs, promoter), gc_layout)
+    let id = set_end_symbol(built, end_symbol)
     if mat == 1 { ir_mark_materialize(id) }
     if decl >= 0 { set_decl(id, decl) }
     if label >= 0 { bind_label(labels, label, id) }

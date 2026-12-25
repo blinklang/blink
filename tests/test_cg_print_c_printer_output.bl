@@ -16,7 +16,7 @@ import cg_print.{
 }
 import ir.{
     ir_var_ref, ir_const, ir_block, ir_expr_stmt, ir_let, ir_call_runtime, ir_container_new,
-    ir_container_spread, IrKind, ir_new, ir_reset, ir_verify, ir_all_kinds, ir_kind_name,
+    ir_container_spread, ir_lend, ir_respell_call, IrKind, ir_new, ir_reset, ir_verify, ir_all_kinds, ir_kind_name,
     ir_kind_is_value, ir_kind, ir_held_by_pointer, ir_global_ref, ir_unary, ir_binary, ir_cast,
     ir_select, ir_field_get, ir_struct_new, ir_tuple_new, ir_enum_new, ir_box, ir_box_into, ir_box_in, ir_container_owner,
     ir_unbox, ir_carrier_wrap, ir_carrier_unwrap, ir_carrier_tag, ir_call_direct,
@@ -155,6 +155,51 @@ fn sp_var() -> Int { ir_var_ref(7, 0, "blink_S*", "sp", SlotForm.PointerBoxed) }
 fn opt_var() -> Int { ir_var_ref(8, 0, "blink_Option_int", "o", SlotForm.Inline) }
 fn cl_var() -> Int { ir_var_ref(9, 0, "blink_closure*", "cl", SlotForm.PointerBoxed) }
 
+fn lend_of(name: Str) -> Int {
+    ir_lend(9, 0, "blink_bytes*", SlotForm.InlineWord, "blink_bytes_lend", "blink_bytes_give_back", ir_var_ref(9, 0, "blink_bytes*", name, SlotForm.InlineWord))
+}
+
+// The value given back is the temporary, not the name: the callee can give the name another.
+test "a call that lends gives back the pointer it lent, after the call" {
+    with handler Diag {} {
+        ir_reset()
+        diag_reset()
+        print_reset()
+        let text = print_expr(ir_call_direct(1, 0, "int64_t", "main_f", SlotForm.InlineWord, [lend_of("b"), int_var("a")]))
+        let pre = print_take()
+        let l = text.byte_slice(1, text.byte_index_of(" = ", 0) ?? 1)
+        let after_lend = text.byte_index_of("), ", 0) ?? 0
+        let r = text.byte_slice(after_lend + 3, text.byte_index_of(" = ", after_lend) ?? 0)
+        assert_eq(text, "({l} = blink_bytes_lend(b), {r} = main_f({l}, a), blink_bytes_give_back({l}), {r})")
+        assert(pre.contains("blink_bytes* {l};"))
+        assert(pre.contains("int64_t {r};"))
+        assert_eq(diag_ice_count, 0)
+    }
+}
+
+test "a call with no answer that lends binds only the pointer" {
+    with handler Diag {} {
+        ir_reset()
+        diag_reset()
+        print_reset()
+        let call = ir_call_direct(0, 0, "int64_t", "main_f", SlotForm.InlineWord, [lend_of("b")])
+        ir_respell_call(call, "void")
+        let text = print_expr(call)
+        let l = text.byte_slice(1, text.byte_index_of(" = ", 0) ?? 1)
+        assert_eq(text, "({l} = blink_bytes_lend(b), main_f({l}), blink_bytes_give_back({l}))")
+    }
+}
+
+test "a Lend reached on its own is an ICE, it prints only through its call" {
+    with handler Diag {} {
+        ir_reset()
+        diag_reset()
+        print_reset()
+        assert(print_expr(lend_of("b")).contains("I0003"))
+        assert_eq(diag_ice_count, 1)
+    }
+}
+
 fn spread_sample() -> Int { ir_container_spread(4, 0, "blink_list*", "blink_list_extend", ir_var_ref(4, 0, "blink_list*", "xs", SlotForm.PointerBoxed)) }
 
 // One node of every value kind, as a `(kind, node)` pair, in the same order as ir_all_kinds.
@@ -174,6 +219,7 @@ fn value_sample(k: IrKind) -> Int {
         IrKind.EnumNew => ir_enum_new(12, 0, "blink_Shape", 0, "Rect", ir_const(5, 0, "int", "blink_Shape_Rect_TAG"), [int_const("1"), int_var("a")])
         IrKind.ContainerNew => ir_container_new(4, 0, "blink_list*", "blink_list_new", "", [int_var("a"), spread_sample()])
         IrKind.ContainerSpread => spread_sample()
+        IrKind.Lend => lend_of("b")
         IrKind.Box => ir_box(7, 0, "blink_S*", "blink_S", s_var())
         IrKind.Unbox => ir_unbox(6, 0, "blink_S", SlotForm.Inline, sp_var())
         IrKind.CarrierWrap => ir_carrier_wrap(8, 0, "blink_Option_int", "value", int_const("1"), int_var("a"))
@@ -235,15 +281,15 @@ fn expect_c(label: Str, got: Str, needle: Str) ! IO.Print {
     assert(got.contains(needle))
 }
 
-// ContainerSpread is the one value kind that never prints on its own: its ContainerNew
-// writes it, so it is left out here and checked as an ICE below.
+// A ContainerSpread and a Lend never print on their own: the node over them writes them, so
+// they are left out here and checked as an ICE below.
 test "every value kind prints in value position without an ICE" {
     with handler Diag {} {
         ir_reset()
         diag_reset()
         let mut seen = 0
         for k in ir_all_kinds() {
-            if !ir_kind_is_value(k) || k == IrKind.ContainerSpread { continue }
+            if !ir_kind_is_value(k) || k == IrKind.ContainerSpread || k == IrKind.Lend { continue }
             let n = value_sample(k)
             assert(n >= 0)
             assert_eq(ir_kind(n), k)

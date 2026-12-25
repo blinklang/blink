@@ -2424,6 +2424,11 @@ typedef struct {
     /* How many open with_mut_ptr pins hold this header. C can write the storage until each
        one closes. A pinned header has one name, so only the thread of that name reads this. */
     int32_t pins;
+    /* How many open calls were given this header by a caller that still reads it. The callee
+       writes a fresh copy while it is not 0, and sets `shared` before it keeps the header.
+       Another thread gets a header only through a share or a keep, and nothing here counts
+       once `shared` is set, so one thread uses this at a time. */
+    int32_t lent;
 } blink_bytes;
 
 /* A bind, pass, return or store of a Bytes that keeps its source readable. It marks the
@@ -2451,7 +2456,25 @@ static inline int blink_bytes_grows_here(const blink_bytes* b) {
    as long as the name that takes it, or on the GC heap when `b` cannot grow here. */
 static inline blink_bytes* blink_bytes_unshare(blink_bytes* b) {
     if (b == NULL) return b;
-    return __atomic_load_n(&b->shared, __ATOMIC_RELAXED) || !blink_bytes_grows_here(b) ? blink_bytes_copy(b) : b;
+    return __atomic_load_n(&b->shared, __ATOMIC_RELAXED) || b->lent > 0 || !blink_bytes_grows_here(b) ? blink_bytes_copy(b) : b;
+}
+
+/* An argument whose caller reads it after the call. blink_bytes_give_back takes the same
+   header after the call. A panic can leave the call without that. The count then stays up,
+   which costs one copy at the next write and changes no result. */
+static inline blink_bytes* blink_bytes_lend(blink_bytes* b) {
+    if (b == NULL || __atomic_load_n(&b->shared, __ATOMIC_RELAXED)) return b;
+    if (b->pins > 0) return blink_bytes_copy(b);
+    b->lent++;
+    return b;
+}
+static inline void blink_bytes_give_back(blink_bytes* b) {
+    if (b && !__atomic_load_n(&b->shared, __ATOMIC_RELAXED) && b->lent > 0) b->lent--;
+}
+
+/* A callee's last use of a parameter that gives it another name. The caller can have lent it. */
+static inline blink_bytes* blink_bytes_keep(blink_bytes* b) {
+    return b && !__atomic_load_n(&b->shared, __ATOMIC_RELAXED) && b->lent > 0 ? blink_bytes_share(b) : b;
 }
 
 /* A panic can leave a pin open. Its count then stays up, which costs a copy for each new
@@ -2470,6 +2493,7 @@ BLINK_RT_FN blink_bytes* blink_bytes_copy(const blink_bytes* b) {
     out->owner = owner;
     out->shared = 0;
     out->pins = 0;
+    out->lent = 0;
     out->len = b->len;
     out->cap = b->len > 16 ? b->len : 16;
     out->data = (uint8_t*)blink_alloc_atomic_in(out->owner, out->cap);
@@ -2485,6 +2509,7 @@ BLINK_RT_FN blink_bytes* blink_bytes_new(void) {
     b->owner = __blink_current_arena;
     b->shared = 0;
     b->pins = 0;
+    b->lent = 0;
     b->cap = 16;
     b->len = 0;
     b->data = (uint8_t*)blink_alloc_atomic_in(b->owner, (int64_t)b->cap);
@@ -3034,6 +3059,7 @@ BLINK_RT_FN blink_bytes* blink_bytes_zeroed(int64_t n) {
     b->owner = __blink_current_arena;
     b->shared = 0;
     b->pins = 0;
+    b->lent = 0;
     b->cap = n > 16 ? n : 16;
     b->len = n;
     b->data = (uint8_t*)blink_alloc_atomic_in(b->owner, (int64_t)b->cap);
@@ -4842,9 +4868,11 @@ BLINK_RT_FN blink_bytes* blink_bytes_copy_shell(blink_promote_ctx* ctx, const bl
     if (!b) return NULL;
     blink_bytes* out = (blink_bytes*)blink_promote_ctx_alloc(ctx, sizeof(blink_bytes));
     out->owner = ctx->target;
-    /* The names that shared the source share the promoted header. */
-    out->shared = b->shared;
+    /* The names that shared the source share the promoted header. A caller that lent the
+       source gives back that one, so the copy must not count on it. */
+    out->shared = b->shared || b->lent > 0;
     out->pins = 0;
+    out->lent = 0;
     out->len = b->len;
     out->cap = b->cap;
     out->data = (uint8_t*)blink_promote_ctx_alloc_atomic(ctx, (int64_t)(b->cap > 0 ? b->cap : 1));

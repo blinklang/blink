@@ -105,6 +105,7 @@ row names the helper in `cg_emit.bl` or the kind in `cg_print.bl` that writes it
 | Closure thunk | `static RET __closure_N(const blink_closure* __self, params)` | `closure_thunk_params` |
 | Closure new | `blink_closure_new_typed((void*)sym, caps, NULL, n, NULL)` | `ClosureNew` |
 | Closure call | `((fn_type)cl->fn_ptr)(cl, args)`; a non-name closure binds first | `CallClosure` |
+| Call that lends | `(_l = lend(place), _r = f(_l, args), take_back(_l), _r)`, with `_l` and `_r` declared before the statement; no `_r` when the call answers `void` | `Lend` under `CallDirect` |
 | Virtual call | `(recv)->slot(args)` | `CallVirtual` |
 | Box | `T* p = (T*)blink_alloc(sizeof(T)); *p = v;` | `Box` |
 | Unbox | `(*(p))` | `Unbox` |

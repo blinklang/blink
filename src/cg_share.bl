@@ -11,6 +11,10 @@
 // and the bit stays clear. That is what lets `b = grown(b)` in a loop write one buffer. The
 // pass walks each body backwards with the set of places read later, and moves only out of a
 // place it can see the whole life of. Every other read that makes a name sets the bit.
+//
+// A call of a Blink function lends: an argument read again after the call is counted for the
+// time of the call, not marked. The callee writes a copy while the count is up, and marks a
+// parameter it gives another name. So a callee that only reads costs its caller no copy.
 
 import diagnostics.{Diag, diag_ice_at, diag_ice_count, diag_is_ice_seg, UNSOLVED_TYPEVAR_AT_CODEGEN}
 import layout.{
@@ -30,8 +34,8 @@ import cg_call.{cg_call_element_from_runtime}
 import cg_reg.{cg_reg_tid_for_decl}
 import ir.{
     IrKind, ir_assign, ir_binary, ir_block, ir_break, ir_c_name, ir_cast, ir_let, ir_loop, ir_unbox, ir_c_spelling, ir_call_direct, ir_call_runtime, ir_carrier_tag, ir_const,
-    ir_does_work, ir_expr_stmt, ir_field_get, ir_if, ir_kid, ir_kid_count, ir_kind, ir_lends, ir_mark_materialize,
-    ir_must_materialize, ir_names, ir_return, ir_set_kid, ir_span, ir_switch, ir_takes_address, ir_tid, ir_var_ref, ir_verify_in_frame,
+    ir_does_work, ir_expr_stmt, ir_field_get, ir_if, ir_kid, ir_kid_count, ir_kind, ir_lend, ir_lends, ir_callee_marks, ir_mark_materialize,
+    ir_must_materialize, ir_names, ir_return, ir_set_kid, ir_span, ir_respell_call, ir_switch, ir_takes_address, ir_tid, ir_var_ref, ir_verify_in_frame,
     ir_writes_place,
 }
 import typecheck.{
@@ -77,6 +81,8 @@ type Pass {
     reached: Map[Int, Int]
     // Locals whose life this body does not show: lent, captured, or their address taken.
     pinned: Set[Str]
+    // Parameters. A caller can have lent the buffer of one and read it after the call.
+    params: Set[Str]
     // Locals whose buffer a raw pointer reads or writes where the walk stands: in a pin's body.
     held: Set[Str]
     addressed: Set[Str]
@@ -92,16 +98,17 @@ type Pass {
 }
 
 // The body with every second name of a buffer marked. `pinned` lists the locals of its frame
-// that this body does not own.
-pub fn cg_share_body(root: Int, pinned: List[Str]) -> Int ! State, Diag.Report {
+// that this body does not own. `params` lists the parameters a caller can lend it.
+pub fn cg_share_body(root: Int, pinned: List[Str], params: List[Str]) -> Int ! State, Diag.Report {
     if root < 0 || diag_ice_count > 0 { return root }
     let mut p = Pass {
-        forms: Map(), walked: Map(), reached: Map(), pinned: Set(), held: Set(), addressed: Set(), copied: Set(), assigned: Set(),
+        forms: Map(), walked: Map(), reached: Map(), pinned: Set(), params: Set(), held: Set(), addressed: Set(), copied: Set(), assigned: Set(),
         filled: Map(), alias: Map(),
         reads: [], breaks: [], continues: [],
     }
     if !survey(p, root, true) { return root }
     for name in pinned { p.pinned.insert(name) }
+    for name in params { p.params.insert(name) }
     let _ = walk(p, root, nothing_live())
     root
 }
@@ -606,13 +613,25 @@ fn take_operands(mut p: Pass, id: Int, copies: Bool) ! State, Diag.Report {
 // Decides each read of the expression just taken, and answers what is live before it.
 fn settle(mut p: Pass, after: Live) -> Live ! State, Diag.Report {
     let mut wraps: List[Read] = []
+    let mut lends: List[Read] = []
+    let mut keeps: List[Read] = []
     let mut k = 0
     while k < p.reads.len() {
         let r = p.reads.get(k).unwrap()
-        if r.copies && !moves(p, k, r, after) { wraps.push(r) }
+        if r.copies {
+            let last = moves(p, k, r, after)
+            let marked_there = ir_kind(r.parent) == IrKind.CallDirect && ir_callee_marks(r.parent)
+            if !last {
+                if marked_there && can_lend(p, r) { lends.push(r) } else { wraps.push(r) }
+            } else if !marked_there && p.params.contains(root_name(r.path)) {
+                keeps.push(r)
+            }
+        }
         k = k + 1
     }
     for r in wraps { wrap(p, r.parent, r.kid) }
+    for r in lends { lend(r.parent, r.kid) }
+    for r in keeps { keep(r.parent, r.kid) }
     if p.reads.is_empty() { return after }
     let mut live = with_read(after, p.reads.get(0).unwrap().path)
     let mut i = 1
@@ -621,6 +640,26 @@ fn settle(mut p: Pass, after: Live) -> Live ! State, Diag.Report {
         i = i + 1
     }
     live
+}
+
+// Whether this body alone decides who reads the local while the call runs. A captured local
+// is not such a one: a task can read it at the same time, and the count has no lock.
+fn can_lend(p: Pass, r: Read) -> Bool ! State {
+    let owner = root_name(r.path)
+    if p.pinned.contains(owner) || p.held.contains(owner) || !is_bytes(ir_kid(r.parent, r.kid)) { return false }
+    // An operand held in an early temporary is counted only at the call, after a later
+    // operand has written the buffer.
+    if ir_must_materialize(ir_kid(r.parent, r.kid)) == 0 { return true }
+    let mut k = r.kid + 1
+    while k < ir_kid_count(r.parent) {
+        if ir_writes_place(ir_kid(r.parent, k), owner) { return false }
+        k = k + 1
+    }
+    true
+}
+
+fn is_bytes(id: Int) -> Bool ! State {
+    tc_tid_kind(tc_resolve(ir_tid(id))) == TyKind.Bytes && ir_c_spelling(id) == layout_of(ir_tid(id), Position.Return).c_spelling
 }
 
 fn moves(p: Pass, at: Int, r: Read, after: Live) -> Bool {
@@ -696,6 +735,30 @@ fn wrap(mut p: Pass, parent: Int, i: Int) ! State, Diag.Report {
     if marked < 0 { return }
     if ir_must_materialize(value) == 1 && !read_twice(p, value) { ir_mark_materialize(marked) }
     ir_set_kid(parent, i, marked)
+}
+
+// The callee marks what it keeps of a lent argument, so a callee that only reads leaves the
+// caller's buffer with one name.
+fn lend(parent: Int, i: Int) ! State, Diag.Report {
+    let value = ir_kid(parent, i)
+    let tid = ir_tid(value)
+    let rec = layout_of(tid, Position.Return)
+    ir_set_kid(parent, i, ir_lend(tid, ir_span(value), rec.c_spelling, rec.slot_form, c_runtime_helper("bytes_lend"), c_runtime_helper("bytes_give_back"), value))
+    let answer = tc_resolve(ir_tid(parent))
+    let kind = tc_tid_kind(answer)
+    if kind == TyKind.Void || kind == TyKind.Never { ir_respell_call(parent, layout_of(answer, Position.Return).c_spelling) }
+}
+
+// Marks a parameter at its last use when that use is anything but a read or a call that marks
+// what it keeps.
+fn keep(parent: Int, i: Int) ! State, Diag.Report {
+    let value = ir_kid(parent, i)
+    if !is_bytes(value) { return }
+    let tid = ir_tid(value)
+    let rec = layout_of(tid, Position.Return)
+    let kept = ir_call_runtime(tid, ir_span(value), rec.c_spelling, c_runtime_helper("bytes_keep"), rec.slot_form, [value])
+    if ir_must_materialize(value) == 1 { ir_mark_materialize(kept) }
+    ir_set_kid(parent, i, kept)
 }
 
 fn share_value(tid: Int, value: Int, span: Int) -> Int ! Diag.Report {
