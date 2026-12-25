@@ -32,6 +32,11 @@ fn full_hash(path: Str) -> Str ! Process.Spawn {
     "sha256:{sh("sha256sum < {path} | cut -c1-64")}"
 }
 
+// Where the build-id note starts in the file.
+fn note_offset(exe: Str) -> Int ! Process.Spawn {
+    sh("LC_ALL=C grep -abo -P '\\x04\\x00\\x00\\x00\\x14\\x00\\x00\\x00\\x03\\x00\\x00\\x00GNU\\x00' {exe} | head -1 | cut -d: -f1").parse_int().unwrap()
+}
+
 test "two compilers that differ in one emitted string have different identities" {
     if !on_linux() { return }
     let dir = probe_dir("differ")
@@ -133,7 +138,7 @@ test "a build-id note with a wrong size is named by its full hash" {
     if !on_linux() { return }
     let dir = probe_dir("note")
     let exe = link(dir, "a", "emit", "sha1")
-    let note = sh("LC_ALL=C grep -abo -P '\\x04\\x00\\x00\\x00\\x14\\x00\\x00\\x00\\x03\\x00\\x00\\x00GNU\\x00' {exe} | head -1 | cut -d: -f1").parse_int().unwrap()
+    let note = note_offset(exe)
     let mut wrong: List[Str] = []
     for octal in ["377", "020"] {
         sh("cp {exe} {dir}/odd && printf '\\{octal}' | dd of={dir}/odd bs=1 seek={note + 4} conv=notrunc 2>/dev/null")
@@ -141,6 +146,29 @@ test "a build-id note with a wrong size is named by its full hash" {
         if got != full_hash("{dir}/odd") { wrong.push("size {octal}: {got}") }
     }
     sh("rm -rf {dir}")
+    assert_eq(wrong.join(", "), "")
+}
+
+// The segment is made to end a few bytes after the build-id note, which is 36 bytes. A program
+// header is 56 bytes from byte 64 on: the type (4 is PT_NOTE) at 0, the offset at 8, the size at 32.
+test "a note segment that ends inside a note header gives the full hash" {
+    if !on_linux() { return }
+    let dir = probe_dir("header")
+    let exe = link(dir, "a", "emit", "sha1")
+    let note = note_offset(exe)
+    let found = sh("od -An -v -t u8 -w56 -j64 -N1120 {exe} | awk -v n={note} '$1 % 4294967296 == 4 && $2 <= n && n < $2 + $5 \{ print NR - 1, $2; exit }'")
+    let index = found.split(" ").get(0).unwrap().parse_int().unwrap()
+    let start = found.split(" ").get(1).unwrap().parse_int().unwrap()
+    let want = compiler_identity(exe)
+    let mut wrong: List[Str] = []
+    for extra in [0, 1, 4, 8, 11] {
+        let size = note - start + 36 + extra
+        sh("cp {exe} {dir}/odd && printf \"$(printf '\\\\%03o' {size})\" | dd of={dir}/odd bs=1 seek={64 + index * 56 + 32} conv=notrunc 2>/dev/null")
+        let got = compiler_identity("{dir}/odd")
+        if got != (if extra == 0 { want } else { full_hash("{dir}/odd") }) { wrong.push("{extra} bytes: {got}") }
+    }
+    sh("rm -rf {dir}")
+    assert(want.starts_with("buildid:"), want)
     assert_eq(wrong.join(", "), "")
 }
 
