@@ -1,0 +1,186 @@
+// `map` on Option and Result (the method tables of sections/05_memory_compile_errors.md).
+import compile_test_helpers
+
+effect Counter {
+    effect Inc {
+        fn inc(n: Int) -> Int
+    }
+}
+
+type Point {
+    x: Int
+    y: Int
+}
+
+fn double(n: Int) -> Int {
+    n * 2
+}
+
+fn some_three() -> Option[Int] {
+    Some(3)
+}
+
+fn ok_two() -> Result[Int, Str] {
+    Ok(2)
+}
+
+fn err_boom() -> Result[Int, Str] {
+    Err("boom")
+}
+
+fn shown(o: Option[Int]) -> Str {
+    match o {
+        Some(v) => "Some({v})"
+        None => "None"
+    }
+}
+
+fn shown_r(r: Result[Int, Str]) -> Str {
+    match r {
+        Ok(v) => "Ok({v})"
+        Err(e) => "Err({e})"
+    }
+}
+
+fn map_in_generic[T, U](o: Option[T], f: fn(T) -> U) -> Option[U] {
+    o.map(f)
+}
+
+fn map_result_in_generic[T](r: Result[T, Str]) -> Result[(T, T), Str] {
+    r.map(fn(x) { (x, x) })
+}
+
+fn counted_maps() -> Str ! Counter.Inc {
+    let a = shown(some_three().map(fn(x) { counter.inc(x) }))
+    let b = shown_r(ok_two().map(fn(x) { counter.inc(x) }))
+    "{a} {b}"
+}
+
+fn capture(src: Str, tag: Str) -> Str ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
+    let out = compile_test_helpers.compile_and_capture(src, tag)
+    assert(!out.contains("UnexpectedToken"), "{tag} does not parse:\n{out}")
+    out
+}
+
+test "an unannotated closure maps the value of Some and of Ok" {
+    assert_eq(shown(some_three().map(fn(x) { x + 1 })), "Some(4)")
+    assert_eq(shown(Some(3).map(fn(x) { x + 1 })), "Some(4)")
+    assert_eq(shown_r(ok_two().map(fn(x) { x * 5 })), "Ok(10)")
+}
+
+test "a named fn and a capturing closure work as the callback" {
+    let k = 10
+    assert_eq(shown(some_three().map(double)), "Some(6)")
+    assert_eq(shown_r(ok_two().map(double)), "Ok(4)")
+    assert_eq(shown(some_three().map(fn(x) { x + k })), "Some(13)")
+    assert_eq(shown_r(ok_two().map(fn(x) { x + k })), "Ok(12)")
+}
+
+test "None and Err pass through and the closure does not run" {
+    let mut runs = 0
+    let none: Option[Int] = None
+    assert_eq(
+        shown(none.map(fn(x) {
+            runs = runs + 1
+            x
+        })),
+        "None"
+    )
+    assert_eq(
+        shown_r(err_boom().map(fn(x) {
+            runs = runs + 1
+            x
+        })),
+        "Err(boom)"
+    )
+    assert_eq(runs, 0)
+}
+
+test "map changes the type, chains and keeps the error type" {
+    let s = some_three().map(fn(x) { "n={x}" }).map(fn(t) { t.len() })
+    assert_eq(shown(s), "Some(3)")
+    let r = ok_two().map(fn(x) { "{x}{x}" }).map(fn(t) { t.len() })
+    assert_eq(shown_r(r), "Ok(2)")
+    let e: Result[Str, Str] = err_boom().map(fn(x) { "{x}" })
+    match e {
+        Ok(_) => assert(false, "want Err")
+        Err(m) => assert_eq(m, "boom")
+    }
+}
+
+test "map over a nested Option, a Unit result and a struct payload" {
+    let nested = some_three().map(fn(x) { Some(x + 1) })
+    match nested {
+        Some(inner) => assert_eq(shown(inner), "Some(4)")
+        None => assert(false, "want Some")
+    }
+    let mut seen = 0
+    let u = some_three().map(fn(x) {
+        seen = x
+    })
+    assert(u.is_some(), "want Some(())")
+    let ru = ok_two().map(fn(x) {
+        seen = seen + x
+    })
+    assert(ru.is_ok(), "want Ok(())")
+    assert_eq(seen, 5)
+    let p = some_three().map(fn(x) { Point { x: x, y: x + 1 } })
+    assert_eq(shown(p.map(fn(q) { q.x * q.y })), "Some(12)")
+    let rp = ok_two().map(fn(x) { Point { x: x, y: x } }).map(fn(q) { q.x + q.y })
+    assert_eq(shown_r(rp), "Ok(4)")
+}
+
+test "map in a generic body" {
+    assert_eq(shown(map_in_generic(some_three(), double)), "Some(6)")
+    match map_result_in_generic(ok_two()) {
+        Ok(pair) => assert_eq(pair.0 + pair.1, 4)
+        Err(_) => assert(false, "want Ok")
+    }
+}
+
+test "an effect of the callback reaches the caller" {
+    with handler Counter {
+        fn inc(n: Int) -> Int {
+            n + 100
+        }
+    } {
+        assert_eq(counted_maps(), "Some(103) Ok(102)")
+    }
+}
+
+test "an effectful callback in a fn with no row is E0500 once" {
+    for (recv, tag) in [("Some(1)", "opt_map_row"), ("r()", "res_map_row")] {
+        let out = capture(
+            "fn r() -> Result[Int, Str] \{\n    Ok(1)\n\}\nfn f() \{\n    let _a = {recv}.map(fn(x) \{\n        io.println(\"hi\")\n        x\n    \})\n\}\nfn main() \{\n    f()\n\}\n",
+            tag
+        )
+        assert_eq(compile_test_helpers.count_of(out, "\"code\":\"E0500\""), 1)
+    }
+}
+
+test "a callback over the wrong type is one error that names both types" {
+    for (recv, tag) in [("Some(1)", "opt_map_type"), ("r()", "res_map_type")] {
+        let out = capture(
+            "fn r() -> Result[Int, Str] \{\n    Ok(1)\n\}\nfn main() \{\n    let _a = {recv}.map(fn(x: Str) -> Str \{ x \})\n\}\n",
+            tag
+        )
+        assert_eq(compile_test_helpers.count_of(out, "\"severity\":\"error\""), 1)
+        assert(out.contains("Str") && out.contains("Int"), "{tag}:\n{out}")
+    }
+}
+
+test "a trace message may map with a generic named fn that is pure for the payload" {
+    let impls = "trait Label \{ fn label(self) -> Str ! _ \}\nimpl Label for Int \{ fn label(_self) -> Str \{ \"int\" \} \}\nimpl Label for Str \{\n    fn label(self) -> Str ! IO \{\n        io.println(\"eff\")\n        self\n    \}\n\}\nfn show[T: Label](x: T) -> Str ! _ \{ x.label() \}\nfn r() -> Result[Int, Str] \{ Ok(1) \}\nfn s() -> Result[Str, Str] \{ Ok(\"a\") \}\n"
+    for (recv, rows, tag) in [
+        ("Some(1)", 0, "opt_trace_pure"),
+        ("r()", 0, "res_trace_pure"),
+        ("Some(\"a\")", 1, "opt_trace_eff"),
+        ("s()", 1, "res_trace_eff")
+    ] {
+        let out = capture(
+            "{impls}fn main() \{\n    let v = {recv}\n    trace.log(\"c\", \"\{v.map(show).is_some()\}\")\n\}\n".replace("is_some", if recv == "r()" || recv == "s()" { "is_ok" } else { "is_some" }),
+            tag
+        )
+        assert_eq(compile_test_helpers.count_of(out, "\"code\":\"E0"), rows)
+    }
+}

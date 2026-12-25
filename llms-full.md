@@ -247,6 +247,8 @@ A `t` before the quote (`t"..."`, `t#"..."#`) makes a `Template[C]`: each hole s
 | `&` `\|` `^` `~` | Int, sized ints | Bitwise AND / OR / XOR / NOT. Shifts and each of `&` `^` `\|` are separate groups: mixing two groups, or a group with `+ - * / %`, needs parentheses (`(d << 24) \| (d << 16)`, error E1127 otherwise). All bind tighter than comparison: `flags & 0x0F == 0` is `(flags & 0x0F) == 0` |
 | `<<` `>>` | Int, sized ints | Shift (amount is `U32`; arithmetic on signed, logical on unsigned). Out-of-range literal shifts caught at compile time; non-literal amounts get a runtime bounds check. |
 
+`o.map(f)` on an `Option[T]` and `r.map(f)` on a `Result[T, E]` apply `f` to the value in `Some` or `Ok`; `None` and `Err` pass through: `xs.get(0).map(fn(n) { n * 2 }) ?? 0`.
+
 ## Async Tasks and async.spawn
 
 `async.spawn(f)` starts `f` as a task and returns a `Handle`; `h.await` gives its result.

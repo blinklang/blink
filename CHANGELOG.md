@@ -124,6 +124,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 ## Fixes (unreleased)
 
+- **`map` works on `Option` and `Result`.** `o.map(f)` and `r.map(f)` were `UnresolvedMethod`. `None` and `Err` pass through and `f` does not run. The effects of `f` are charged to the caller.
+
 - **A read or write that `set_timeout` ends gives `NetError.Timeout` on `TcpStream` and `TcpConn`.** `read_bytes` and `write_bytes` gave `NetError.IoError`, so a program could not tell a timeout from a broken connection. `std.http` client calls get the same result.
 
 ## What's New (unreleased)

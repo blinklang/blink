@@ -8,7 +8,7 @@ import unparse.{unparse_covers, type_ann_text, type_ann_text_renamed, fn_type_ro
 import free_names.{closure_read_names}
 import formatter.{effect_op_sig_text, format_param_renamed, fn_sig_text, fn_sig_text_renamed, type_param_list_text, format_type_param_binder, format_pattern}
 import layout.{tid_has_c_shape}
-import module_table.{entry_module_key, module_is_entry, module_is_unnamed_entry, toolchain_module_key, std_key, module_row_of_key, module_package_of_key, module_package_of_file, BLINK_CORE_KEY, STD_CHANNEL_KEY, STD_DB_KEY, STD_DIGEST_KEY, STD_FS_KEY, STD_IO_DERIVED_KEY, STD_ITER_KEY, STD_JSON_KEY, STD_LIST_KEY, STD_MAP_KEY, STD_NET_KEY, STD_NET_TCP_KEY, STD_PANIC_KEY, STD_PROCESS_KEY, STD_TERM_KEY, STD_TESTING_KEY, STD_TIME_KEY, STD_TRAITS_KEY}
+import module_table.{entry_module_key, module_is_entry, module_is_unnamed_entry, toolchain_module_key, std_key, module_row_of_key, module_package_of_key, module_package_of_file, BLINK_CORE_KEY, STD_CARRIER_KEY, STD_CHANNEL_KEY, STD_DB_KEY, STD_DIGEST_KEY, STD_FS_KEY, STD_IO_DERIVED_KEY, STD_ITER_KEY, STD_JSON_KEY, STD_LIST_KEY, STD_MAP_KEY, STD_NET_KEY, STD_NET_TCP_KEY, STD_PANIC_KEY, STD_PROCESS_KEY, STD_TERM_KEY, STD_TESTING_KEY, STD_TIME_KEY, STD_TRAITS_KEY}
 import diag_catalog.{diag_catalog_name}
 import import_edit.{ImportEdit, ImportNeed, import_aliased_edit, import_module_edit, import_need}
 import parser.{
@@ -780,6 +780,14 @@ fn tc_map_generic_adapter(kind: TyKind, method: Str) -> Str {
 
 fn tc_map_generic_adapter_module() -> Str { STD_MAP_KEY }
 
+// The std.carrier generic an Option or Result method stands for, or "".
+fn tc_carrier_generic_adapter(kind: TyKind, method: Str) -> Str {
+    if method != "map" { return "" }
+    if kind == TyKind.Option { return "option_map" }
+    if kind == TyKind.Result { return "result_map" }
+    ""
+}
+
 // The module that declares the `list_<method>` generic each sealed List HOF and eager List
 // adapter stands for. The generic is looked up in it alone, so a program's own fn spelled
 // like one cannot take the method over.
@@ -806,6 +814,8 @@ fn tc_stdlib_route(recv_tid: Int, method: Str) -> StdlibRoute ! State {
     }
     let map_fn = tc_map_generic_adapter(kind, method)
     if map_fn != "" { return StdlibRoute { module: tc_map_generic_adapter_module(), name: map_fn } }
+    let carrier_fn = tc_carrier_generic_adapter(kind, method)
+    if carrier_fn != "" { return StdlibRoute { module: STD_CARRIER_KEY, name: carrier_fn } }
     StdlibRoute { module: iterator_route_module(), name: iterator_route_name(recv_tid, method) }
 }
 
@@ -5740,6 +5750,26 @@ fn tc_with_impl_binder_keys(binds: Map[Str, Int], sig: Int, impl_binds: Map[Str,
     out
 }
 
+// A built-in method that is typed by the signature of the std generic it stands for, with the
+// receiver as its first parameter, so a closure result and the callback's effects are solved as
+// for a call written to that generic.
+fn tc_call_std_adapter(label: Str, obj_t: Int, method: Str, node: Int, args_sl: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    let route = tc_stdlib_route(obj_t, method)
+    let sig = match nr_module_names.get(route.module) {
+        Some(names) => names.sigs.get(route.name) ?? -1
+        None => -1
+    }
+    if sig < 0 {
+        diag_ice_at("MethodAdapterSignatureMissing", UNSOLVED_TYPEVAR_AT_CODEGEN,
+            "{label} has no std generic {route.module}.{route.name} to take its signature from", node,
+            "these methods are typed by prelude generics, which the loader always brings in; this is a compiler defect, not a program error")
+        return TYPE_UNKNOWN
+    }
+    let mut binds: Map[Str, Int] = Map()
+    unify_value_typevar_binds(fnsig_param_list.get(fnsig_pool.get(sig).unwrap().params_start).unwrap(), obj_t, binds)
+    tc_call_receiver_generic(label, sig, node, args_sl, binds)
+}
+
 // A call of generic `sig` whose first parameter is the receiver, which has given `binds`:
 // the call's own arguments are read against them, the method's own bounds are judged, and each
 // closure argument is seeded again once every argument has been read. A type parameter the
@@ -10086,6 +10116,7 @@ fn tc_link_builtin_result(call: Int) ! State {
         ReceiverReach.TakenWhole => tc_link_slot_takes(tc_link_receiver_key(call))
         ReceiverReach.TakenArg(i) => tc_link_slot_takes(tc_link_slot(tc_link_receiver_key(call), i))
         ReceiverReach.TakenArgIn(i) => tc_link_join(tc_link_result_arg(), tc_link_slot(tc_link_receiver_key(call), i))
+        ReceiverReach.TakenSameArg(i) => tc_link_join(tc_link_slot(tc_link_result_arg(), i), tc_link_slot(tc_link_receiver_key(call), i))
         ReceiverReach.TakenEntries => {
             let rk = tc_link_receiver_key(call)
             let pair = tc_link_result_arg()
@@ -11413,12 +11444,16 @@ fn tc_node_has_ret_mint(n: Int) -> Int {
 // Minting HERE and not in build_typevar_binds: that function runs more than once per
 // call site (bounds, return type, pin), so it would produce unrelated α for one slot and
 // only one of them could ever be bound. `self_offset` as in build_typevar_binds.
-fn instantiate_return_type(sig: Int, args_sl: Int, arg_tids: List[Int], call_node: Int, self_offset: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+fn instantiate_return_type(sig: Int, args_sl: Int, arg_tids: List[Int], call_node: Int, self_offset: Int, outer: Map[Str, Int]) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     let fs = fnsig_pool.get(sig).unwrap()
     let ret = fs.ret
     if ret < 0 || ret >= ty_pool.len() { return ret }
     tc_report_unsourced_binders(sig, call_node, self_offset)
     let mut binds = build_typevar_binds(sig, args_sl, arg_tids, self_offset)
+    // A binder that only the receiver names is not open, so it must not get a metavariable.
+    for (k, v) in outer {
+        if !binds.contains(k) { binds.insert(k, v) }
+    }
     tc_bind_call_mints(sig, call_node, args_sl, binds, arg_tids)
     tc_note_generic_call(sig, call_node, self_offset, binds)
     tc_note_void_infer_call(sig, args_sl, call_node, self_offset)
@@ -11431,7 +11466,7 @@ fn instantiate_return_type(sig: Int, args_sl: Int, arg_tids: List[Int], call_nod
 // `outer` holds what the receiver fixed (an impl's or a trait's binders), which the arguments
 // do not bind.
 fn tc_instantiate_generic_call(sig: Int, args_sl: Int, arg_tids: List[Int], call_node: Int, self_offset: Int, outer: Map[Str, Int]) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
-    let ret_t = instantiate_return_type(sig, args_sl, arg_tids, call_node, self_offset)
+    let ret_t = instantiate_return_type(sig, args_sl, arg_tids, call_node, self_offset, outer)
     tc_pin_generic_args_from_binds(sig, call_node, args_sl, arg_tids, self_offset, outer)
     ret_t
 }
@@ -11451,10 +11486,10 @@ fn tc_pin_generic_args_from_binds(sig: Int, call_node: Int, args_sl: Int, arg_ti
     let param_start = fs.params_start
     let param_count = fs.params_count
     let mut binds = build_typevar_binds(sig, args_sl, arg_tids, self_offset)
-    tc_bind_call_mints(sig, call_node, args_sl, binds, arg_tids)
     for (k, v) in outer {
         if !binds.contains(k) { binds.insert(k, v) }
     }
+    tc_bind_call_mints(sig, call_node, args_sl, binds, arg_tids)
     let tids = tc_seed_closure_args_with_binds(sig, args_sl, arg_tids, self_offset, binds)
     let mut i = 0
     while i < tids.len() {
@@ -52652,12 +52687,18 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
         if obj_k == TyKind.Option {
             if method == "unwrap" { return ty_pool.get(obj_t).unwrap().inner1 }
             if method == "is_some" || method == "is_none" { return TYPE_BOOL }
+            if tc_carrier_generic_adapter(obj_k, method) != "" {
+                return tc_call_std_adapter("Option.{method}", obj_t, method, node, args_sl)
+            }
         }
 
         if obj_k == TyKind.Result {
             if method == "unwrap" { return ty_pool.get(obj_t).unwrap().inner1 }
             if method == "unwrap_err" { return ty_pool.get(obj_t).unwrap().inner2 }
             if method == "is_ok" || method == "is_err" { return TYPE_BOOL }
+            if tc_carrier_generic_adapter(obj_k, method) != "" {
+                return tc_call_std_adapter("Result.{method}", obj_t, method, node, args_sl)
+            }
         }
 
         if obj_k == TyKind.Map {
@@ -52694,20 +52735,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             // the receiver as its first parameter, so a closure result and the callback's
             // effects are solved as for a call written to that generic.
             if tc_map_generic_adapter(obj_k, method) != "" {
-                let route = tc_stdlib_route(obj_t, method)
-                let adapter_sig = match nr_module_names.get(route.module) {
-                    Some(names) => names.sigs.get(route.name) ?? -1
-                    None => -1
-                }
-                if adapter_sig >= 0 {
-                    let mut adapter_binds: Map[Str, Int] = Map()
-                    unify_value_typevar_binds(fnsig_param_list.get(fnsig_pool.get(adapter_sig).unwrap().params_start).unwrap(), obj_t, adapter_binds)
-                    return tc_call_receiver_generic("Map.{method}", adapter_sig, node, args_sl, adapter_binds)
-                }
-                diag_ice_at("MapAdapterSignatureMissing", UNSOLVED_TYPEVAR_AT_CODEGEN,
-                    "Map.{method} has no std generic {route.module}.{route.name} to take its signature from", node,
-                    "the Map adapters are typed by the std.map generics, which the loader always brings in; this is a compiler defect, not a program error")
-                return TYPE_UNKNOWN
+                return tc_call_std_adapter("Map.{method}", obj_t, method, node, args_sl)
             }
         }
 
@@ -59848,10 +59876,12 @@ fn tc_tm_callback_binds(call: Int, fndef: Int, binds: Map[Str, Int]) -> Map[Str,
     let fs = fnsig_pool.get(idx).unwrap()
     let recv = resolve_alias_tid(tc_resolve(substitute_typevar_tid(tc_lookup_node_tid(node_obj(call)), binds)))
     if recv < 0 || tc_tid_is_no_info(recv) != 0 { return out }
-    if tc_tid_kind(recv) != TyKind.List && tc_tid_kind(recv) != TyKind.Iterator { return out }
+    let kind = tc_tid_kind(recv)
+    let method = node_method(call)
+    let carrier = tc_carrier_generic_adapter(kind, method) != ""
+    if kind != TyKind.List && kind != TyKind.Iterator && !carrier { return out }
     let elem = ty_pool.get(recv).unwrap().inner1
     let mut given: List[Int] = [elem]
-    let method = node_method(call)
     if method == "sort_by" { given.push(elem) }
     if method == "fold" {
         let init = tc_tm_fold_init(call)
@@ -59870,7 +59900,7 @@ fn tc_tm_callback_binds(call: Int, fndef: Int, binds: Map[Str, Int]) -> Map[Str,
     let res = resolve_alias_tid(tc_resolve(substitute_typevar_tid(tc_lookup_node_tid(call), binds)))
     if res < 0 || tc_tid_has_unknown(res) != 0 || tc_tid_has_unbound_metavar(res) != 0 || tc_tid_is_no_info(res) != 0 { return out }
     if method == "map" {
-        if tc_tid_kind(res) == TyKind.List || tc_tid_kind(res) == TyKind.Iterator { unify_typevar_binds(fs.ret, ty_pool.get(res).unwrap().inner1, out) }
+        if tc_tid_kind(res) == TyKind.List || tc_tid_kind(res) == TyKind.Iterator || carrier { unify_typevar_binds(fs.ret, ty_pool.get(res).unwrap().inner1, out) }
     } else if method == "flat_map" || method == "fold" {
         unify_typevar_binds(fs.ret, res, out)
     }
