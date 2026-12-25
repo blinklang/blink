@@ -1,11 +1,11 @@
 // sections/04_effects.md §4.13: with one run slot, a task that wakes from a Blink wait gets the
 // slot before queued work does, and a program that ends while such a task waits for its slot
-// still lets it finish. Each program runs under `taskset -c 0`, so the pool has one slot.
+// still lets it finish. A program under `taskset -c 0` has a pool with one slot.
 
 import compile_test_helpers
 import std.process.{ProcessResult}
 
-fn run_one_slot(src: Str, stem: Str) -> ProcessResult ! FS.Read, FS.Write, Process.Spawn, Env.Read {
+fn run_on_cpus(src: Str, stem: Str, cpus: Str) -> ProcessResult ! FS.Read, FS.Write, Process.Spawn, Env.Read {
     let dir = "{compile_test_helpers.scratch_root()}/{stem}_{env.pid()}"
     compile_test_helpers.sh("rm -rf {dir} && mkdir -p {dir}")
     let path = "{dir}/{stem}.bl"
@@ -13,9 +13,13 @@ fn run_one_slot(src: Str, stem: Str) -> ProcessResult ! FS.Read, FS.Write, Proce
     fs.write(path, src).unwrap()
     let b = process.run("sh", ["-c", "env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE BLINK_CACHE_DIR={dir}/objcache build/blink build {path} -o {bin}"]).unwrap()
     assert(b.success(), "build failed: {b.out}{b.err_out}")
-    let r = process.run("timeout", ["60", "taskset", "-c", "0", bin]).unwrap()
+    let r = process.run("timeout", ["60", "taskset", "-c", cpus, bin]).unwrap()
     compile_test_helpers.sh("rm -rf {dir}")
     r
+}
+
+fn run_one_slot(src: Str, stem: Str) -> ProcessResult ! FS.Read, FS.Write, Process.Spawn, Env.Read {
+    run_on_cpus(src, stem, "0")
 }
 
 test "a program that ends while a woken task waits for the only slot lets the task finish" {
@@ -92,4 +96,182 @@ fn main() ! Async, IO {
         Ok(v) => assert(v < 150, "the waiter got the slot after {v} of 300 queued tasks")
         Err(_) => assert(false, r.out)
     }
+}
+
+test "a loop of spawns lets the first task run" {
+    let r = run_one_slot(#"
+fn work() -> Int { 1 }
+
+fn main() ! Async {
+    async.scope {
+        async.spawn(fn() { panic("bad row") })
+        for _ in 0..200000 {
+            async.spawn(work)
+        }
+        panic("the loop came to its end")
+    }
+}
+"#, "one_slot_spawn_loop")
+    assert(!r.success(), "out [{r.out}] err [{r.err_out}]")
+    assert(r.err_out.contains("bad row"), r.err_out)
+    assert(!r.err_out.contains("the loop came to its end"), r.err_out)
+}
+
+test "tasks that each spawn thousands of tasks all end on one slot" {
+    let r = run_one_slot(#"
+fn group() -> Int ! Async {
+    async.scope {
+        let mut hs: List[Handle[Int]] = []
+        for i in 0..5000 {
+            hs.push(async.spawn(fn() { i % 2 }))
+        }
+        let mut n = 0
+        for h in hs {
+            n += h.await
+        }
+        n
+    }
+}
+
+fn main() ! Async, IO {
+    async.scope {
+        let a = async.spawn(group)
+        let b = async.spawn(group)
+        let c = group()
+        io.println("{a.await + b.await + c}")
+    }
+}
+"#, "one_slot_spawn_groups")
+    assert(r.success(), "out [{r.out}] err [{r.err_out}]")
+    assert_eq(r.out, "7500\n")
+}
+
+// Prints whether fewer than 2000 tasks were in the queue each time the loop looked.
+let short_queue = #"
+fn main() ! Async, IO {
+    let ended = channel.new[Int](buffer: 200000)
+    let mut most = 0
+    async.scope {
+        let mut seen = 0
+        for i in 0..200000 {
+            async.spawn(fn() { ended.send(i) })
+            if i % 100 == 99 {
+                ended.send(-1)
+                loop {
+                    let v = ended.recv() ?? -1
+                    if v < 0 { break }
+                    seen += 1
+                }
+                let queued = i + 1 - seen
+                if queued > most { most = queued }
+            }
+        }
+    }
+    io.println("{most < 2000} {most}")
+}
+"#
+
+test "a loop of spawns keeps the queue short" {
+    let r = run_one_slot(short_queue, "one_slot_short_queue")
+    assert(r.success(), "out [{r.out}] err [{r.err_out}]")
+    assert(r.out.contains("true "), r.out)
+}
+
+test "a loop of spawns keeps the queue short also when a second slot is free" {
+    let r = run_on_cpus(short_queue, "two_slot_short_queue", "0,1")
+    assert(r.success(), "out [{r.out}] err [{r.err_out}]")
+    assert(r.out.contains("true "), r.out)
+}
+
+let spawn_many = #"
+fn work() -> Int { 1 }
+
+fn spawn_many() -> Int ! Async {
+    let mut n = 0
+    async.scope {
+        for _ in 0..20000 {
+            async.spawn(work)
+            n += 1
+        }
+    }
+    n
+}
+
+effect Fill {
+    effect One {
+        fn fill() -> Int
+    }
+}
+"#
+
+test "a stop that comes at a spawn unwinds there, and a close that spawns runs to its end" {
+    let stem = "one_slot_spawn_stop"
+    let dir = "{compile_test_helpers.scratch_root()}/{stem}_{env.pid()}"
+    compile_test_helpers.sh("rm -rf {dir} && mkdir -p {dir}")
+    fs.write("{dir}/{stem}.bl", spawn_many.concat(#"
+type Spawns { closed: Channel[Int] }
+
+impl Closeable for Spawns {
+    fn close(self) ! Async {
+        self.closed.send(spawn_many())
+    }
+}
+
+test "endless spawns" {
+    let closed = channel.new[Int](buffer: 1)
+    assert_panics(matching: "bad row") {
+        async.scope {
+            async.spawn(fn() { panic("bad row") })
+            with Spawns { closed: closed } as _s {
+                loop {
+                    async.spawn(work)
+                }
+            }
+        }
+    }
+    closed.close()
+    assert_eq(closed.recv() ?? 0, 20000)
+}
+"#)).unwrap()
+    let r = process.run("timeout", ["60", "taskset", "-c", "0", "build/blink", "test", "--json", "{dir}/{stem}.bl"]).unwrap()
+    compile_test_helpers.sh("rm -rf {dir}")
+    assert(r.out.contains(#""name":"endless spawns","status":"passed""#), "out [{r.out}] err [{r.err_out}]")
+}
+
+test "a loop of spawns ends in a task on the thread that awaits it and in a handler" {
+    let r = run_one_slot(spawn_many.concat(#"
+fn use_fill() -> Int ! Fill { fill.fill() }
+
+fn main() ! Async, IO {
+    async.scope {
+        let h = async.spawn(fn() { spawn_many() })
+        io.println("task {h.await}")
+    }
+    with handler Fill { fn fill() -> Int { spawn_many() } } {
+        io.println("handler {use_fill()}")
+    }
+}
+"#), "one_slot_spawn_places")
+    assert(r.success(), "out [{r.out}] err [{r.err_out}]")
+    assert_eq(r.out, "task 20000\nhandler 20000\n")
+}
+
+test "a deadlock report names no spawn" {
+    let r = run_one_slot(spawn_many.concat(#"
+fn main() ! Async, IO {
+    let never = channel.new[Int](buffer: 1)
+    async.scope {
+        async.spawn(fn() { let _ = never.recv() })
+        let h = async.spawn(fn() {
+            io.println("spawned {spawn_many()}")
+            never.recv() ?? 0
+        })
+        let _ = h.await
+    }
+}
+"#), "one_slot_spawn_deadlock")
+    assert(!r.success(), "out [{r.out}] err [{r.err_out}]")
+    assert_eq(r.out, "spawned 20000\n")
+    assert(r.err_out.contains("deadlock: 3 tasks wait"), r.err_out)
+    assert(!r.err_out.contains("waits in spawn"), r.err_out)
 }

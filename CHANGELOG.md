@@ -290,6 +290,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **A panic hook no longer waits for a run slot.** A hook that reached a foreign wait, such as `process.run`, gave its slot away and then waited for one. When the other tasks held every slot for good, the program did not end.
 
+- **A loop of `async.spawn` no longer keeps every other task from running on one CPU (section 4.13).** The loop held the only run slot, so a task that had to panic and stop the loop never started, and the program used all memory. A spawn now gives its slot to the queued tasks when 1024 or more tasks wait to start. A loop of 100,000 very short tasks can take about 5% longer on 12 CPUs.
+
 ## What's New (unreleased)
 
 - **`server.stop_on(ch)` stops an HTTP server from the program (section 4.4.2).** It returns a new `Server`. A value on `ch`, or its close, starts the same drain as SIGTERM. `ch` is a `Channel[T]` of any `T`, so `server.stop_on(trap.channel())` gives a server the signals of a trap. The server writes a line to stderr when a drain starts, at its deadline, and when it ends, with the counts of 408, 413 and 431 answers.

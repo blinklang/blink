@@ -65,6 +65,20 @@ or handle mutex, or other waiters stall behind it.
   hold all places; the warning line itself takes no place. A `! ()` call is not a wait and holds its
   slot.
 
+**Spawns.** A spawn is not a wait, but a loop of spawns on the only slot would keep every other task
+from running, and the queue would grow without limit. So a spawn that finds 1024 tasks queued
+(`BLINK_SPAWN_QUEUE_MAX`) gives its slot to the oldest of them, also when another slot is free. When
+fewer than 512 are left, or its scope stops, it takes a slot again and checks for a stop. It counts
+as `pending` in between, so the deadlock check reports nothing. A task that gave its slot this way
+keeps its thread, so the number doubles for each 8 tasks that wait like this: 2000 tasks that each
+spawn 200 tasks need fewer than 50 threads, not one thread each. A loop that spawns no more and never
+waits still holds its slot.
+
+Why 1024: each hand-over costs a thread switch, so a small number makes a loop of short tasks slow.
+A loop of 100,000 empty tasks on one CPU, median of 5 runs, took 0.67 s with a limit of 1, 0.09 s
+with 16 or 64, 0.05 s with 256, 0.04 s with 1024, and 0.24 s with no limit. 1024 was the fastest
+number tried, and a queue of 1024 tasks is still small: 12 MB at most at the peak, against 49 MB with no limit.
+
 **Handoff is eager**: `enter` gives the slot back at once (no monitor thread). When nothing is
 queued it costs one lock pair and wakes no thread, so a short C call pays little. If profiles
 show the cost, add Go's lazy handoff (a monitor takes a slot only after ~20 µs) later.

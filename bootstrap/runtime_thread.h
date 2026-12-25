@@ -105,6 +105,8 @@ typedef struct {
     /* Tasks signalled out of a Blink wait or leaving one, that have not yet taken a slot. */
     int pending;
     int64_t spawned;
+    /* Tasks that wait in a spawn until the queue is shorter; each counts as pending. */
+    int queue_waiters;
     blink_wait_rec* waits;
     int deadlocked;
     pthread_t main_thread;
@@ -118,6 +120,7 @@ typedef struct {
     pthread_cond_t cond;
     pthread_cond_t slot_cond;
     pthread_cond_t foreign_cond;
+    pthread_cond_t queue_cond;
     pthread_cond_t exited_cond;
     int shutdown;
 } blink_threadpool;
@@ -506,6 +509,26 @@ BLINK_RT_FN void blink_threadpool_grow_failed(int workers) {
     __blink_panic_dispatch(msg);
 }
 
+/* A spawn is no wait, so a loop of spawns that holds the only slot would keep every task from
+   running while the queue grows. A spawn that finds this many tasks queued gives its slot to the
+   oldest of them, also when a slot is free: a loop can spawn faster than the workers wake. It goes
+   on when half are left. A much smaller number costs a thread switch for each spawn. */
+#define BLINK_SPAWN_QUEUE_MAX 1024
+/* A task that gave its slot at a spawn keeps its thread. Each time this many of them wait, the
+   number of queued tasks that the next spawn accepts doubles. Without that, a thousand tasks that
+   spawn would need a thousand threads. */
+#define BLINK_SPAWN_WAITERS_STEP 8
+
+static int64_t blink_spawn_queue_limit(const blink_threadpool* pool) {
+    int doublings = pool->queue_waiters / BLINK_SPAWN_WAITERS_STEP;
+    return (int64_t)BLINK_SPAWN_QUEUE_MAX << (doublings < 32 ? doublings : 32);
+}
+
+/* Caller holds pool->mutex and has taken a task out of the queue. */
+static void blink_queue_shrunk_locked(blink_threadpool* pool) {
+    if (pool->queue_waiters > 0 && pool->queued < BLINK_SPAWN_QUEUE_MAX / 2) pthread_cond_broadcast(&pool->queue_cond);
+}
+
 BLINK_RT_FN void* blink_threadpool_worker(void* arg) {
     blink_threadpool* pool = (blink_threadpool*)arg;
     pthread_mutex_lock(&pool->mutex);
@@ -532,6 +555,7 @@ BLINK_RT_FN void* blink_threadpool_worker(void* arg) {
         if (!pool->queue_head) pool->queue_tail = NULL;
         if (task->handle) task->handle->task = NULL;
         pool->queued--;
+        blink_queue_shrunk_locked(pool);
         pool->idle--;
         pool->slots_free--;
         __blink_holds_slot = 1;
@@ -549,7 +573,7 @@ BLINK_RT_FN void* blink_threadpool_worker(void* arg) {
         }
         pool->idle++;
         if (pool->slot_waiters > 0) pthread_cond_signal(&pool->slot_cond);
-        if (pool->queued > 1) pthread_cond_signal(&pool->cond);
+        if (pool->queued > 1 && pool->slots_free > pool->slot_waiters + 1) pthread_cond_signal(&pool->cond);
         blink_deadlock* deadlock = blink_deadlock_check_locked(pool);
         if (deadlock) {
             pthread_mutex_unlock(&pool->mutex);
@@ -592,6 +616,7 @@ BLINK_RT_FN blink_threadpool* blink_threadpool_init(int thread_count) {
     pool->timed_waiting = 0;
     pool->pending = 0;
     pool->spawned = 0;
+    pool->queue_waiters = 0;
     pool->waits = NULL;
     pool->deadlocked = 0;
     pool->main_thread = pthread_self();
@@ -606,6 +631,7 @@ BLINK_RT_FN blink_threadpool* blink_threadpool_init(int thread_count) {
     pthread_cond_init(&pool->cond, NULL);
     pthread_cond_init(&pool->slot_cond, NULL);
     pthread_cond_init(&pool->foreign_cond, NULL);
+    pthread_cond_init(&pool->queue_cond, NULL);
     pthread_cond_init(&pool->exited_cond, NULL);
     __blink_holds_slot = 1;
     pthread_mutex_lock(&pool->mutex);
@@ -623,6 +649,33 @@ BLINK_RT_FN void blink_threadpool_submit_task_sited(blink_threadpool* pool, void
                                                     const char* file, int64_t line, int64_t col);
 BLINK_RT_FN void blink_threadpool_submit_task(blink_threadpool* pool, void (*fn)(void*), void* arg, blink_handle* handle);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
+BLINK_RT_FN void blink_slot_give_locked(blink_threadpool* pool);
+BLINK_RT_FN void blink_slot_take_locked(blink_threadpool* pool);
+/* Caller holds pool->mutex. Returns 1 when the caller gave its slot back and took one again. It
+   counts as pending in between, so the deadlock check stays quiet. A thread that holds no slot and
+   the panic hook do not wait: the hook must end while other tasks hold every slot. */
+static int blink_spawn_make_room_locked(blink_threadpool* pool) {
+    if (!__blink_holds_slot || __blink_in_panic_hook) return 0;
+    blink_slot_give_locked(pool);
+    pool->pending++;
+    pool->queue_waiters++;
+    int grown = blink_threadpool_grow_locked(pool);
+    int n = pool->workers;
+    if (pool->slot_waiters > 0) pthread_cond_signal(&pool->slot_cond);
+    pthread_cond_signal(&pool->cond);
+    while (grown && pool->queued >= BLINK_SPAWN_QUEUE_MAX / 2 && !blink_stop_now()) {
+        pthread_cond_wait(&pool->queue_cond, &pool->mutex);
+    }
+    pool->queue_waiters--;
+    pool->pending--;
+    blink_slot_take_locked(pool);
+    if (!grown) {
+        pthread_mutex_unlock(&pool->mutex);
+        blink_threadpool_grow_failed(n);
+    }
+    return 1;
+}
+
 BLINK_RT_FN void blink_threadpool_submit_task_sited(blink_threadpool* pool, void (*fn)(void*), void* arg, blink_handle* handle,
                                                     const char* file, int64_t line, int64_t col) {
     if (blink_stop_now()) blink_stop_unwind();
@@ -643,6 +696,10 @@ BLINK_RT_FN void blink_threadpool_submit_task_sited(blink_threadpool* pool, void
     task->framed = __blink_scope_cur ? __blink_scope_cur->framed
                                      : (__blink_panic_armed > 0 || __blink_panic_test_hook != NULL || __blink_task_framed);
     pthread_mutex_lock(&pool->mutex);
+    if (pool->queued >= blink_spawn_queue_limit(pool) && blink_spawn_make_room_locked(pool) && blink_stop_now()) {
+        pthread_mutex_unlock(&pool->mutex);
+        blink_stop_unwind();
+    }
     task->id = ++pool->spawned;
     if (pool->queue_tail) {
         pool->queue_tail->next = task;
@@ -654,7 +711,8 @@ BLINK_RT_FN void blink_threadpool_submit_task_sited(blink_threadpool* pool, void
     pool->queued++;
     int grown = blink_threadpool_grow_locked(pool);
     int n = pool->workers;
-    pthread_cond_signal(&pool->cond);
+    /* Each site that frees a slot wakes a worker for a queued task, so none is woken here to find no slot. */
+    if (pool->slots_free > pool->slot_waiters) pthread_cond_signal(&pool->cond);
     pthread_mutex_unlock(&pool->mutex);
     if (!grown) blink_threadpool_grow_failed(n);
 }
@@ -706,6 +764,7 @@ BLINK_RT_FN void blink_threadpool_shutdown(blink_threadpool* pool) {
     pthread_cond_destroy(&pool->cond);
     pthread_cond_destroy(&pool->slot_cond);
     pthread_cond_destroy(&pool->foreign_cond);
+    pthread_cond_destroy(&pool->queue_cond);
     pthread_cond_destroy(&pool->exited_cond);
     GC_FREE(pool);
 }
@@ -1302,6 +1361,7 @@ static void blink_scope_stop_outcome_at(blink_scope* s, const char* msg, void* o
     blink_threadpool* pool = __blink_pool;
     if (!pool) return;
     pthread_mutex_lock(&pool->mutex);
+    if (pool->queue_waiters > 0) pthread_cond_broadcast(&pool->queue_cond);
     int64_t n = 0;
     for (blink_wait_rec* r = pool->waits; r; r = r->next) {
         if (r->mutex && r->cond && blink_scope_chain_has(r->scope, s)) n++;
@@ -1670,6 +1730,7 @@ BLINK_RT_FN void* blink_handle_join_op(blink_handle* h, const char* op, const ch
             if (pool->queue_tail == task) pool->queue_tail = prev;
             h->task = NULL;
             pool->queued--;
+            blink_queue_shrunk_locked(pool);
         }
         pthread_mutex_unlock(&pool->mutex);
         if (task) {
