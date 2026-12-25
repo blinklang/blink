@@ -71859,6 +71859,29 @@ fn tc_er_closure_call_args(c: Int, idx: Int, owner: ErOwner) -> Option[List[Int]
 // The row the callbacks in value `v` run: a fn value's, the slot row of a slotted value, the
 // row of a `_` field it is read from, and the union over the items of a list or tuple literal.
 fn tc_er_held_row(program: Int, v: Int, owner: ErOwner, mut memo: Map[Str, List[Str]]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
+    let mut out = tc_er_held_row_of_parts(program, v, owner, memo)
+    // A stored middleware adds the effects its result names to the slot that holds it (§4.4.2).
+    if v >= 0 && tc_er_is_middleware_type(tc_lookup_node_tid(v)) { tc_er_push_all(out, tc_er_middleware_row(program, v, owner, memo)) }
+    out
+}
+
+// Whether `t` is a fn type that takes a callback with `! _` and returns a fn: a middleware.
+fn tc_er_is_middleware_type(t0: Int) -> Bool ! TypeCheck.Resolve {
+    let t = resolve_alias_tid(tc_resolve(t0))
+    if t < 0 || tc_tid_is_no_info(t) != 0 || tc_tid_kind(t) != TyKind.Fn { return false }
+    let r = resolve_alias_tid(tc_resolve(tc_fn_tid_ret(t)))
+    if r < 0 || tc_tid_is_no_info(r) != 0 || tc_tid_kind(r) != TyKind.Fn { return false }
+    let n = tc_tid_child_count(t)
+    let mut i = 1
+    while i < n {
+        let p = resolve_alias_tid(tc_resolve(tc_tid_child(t, i)))
+        if p >= 0 && tc_tid_is_no_info(p) == 0 && tc_tid_kind(p) == TyKind.Fn && tc_row_key_has_wild(ty_pool.get(p).unwrap().row) { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn tc_er_held_row_of_parts(program: Int, v: Int, owner: ErOwner, mut memo: Map[Str, List[Str]]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
     if v < 0 { return [] }
     // A handler's type carries its clause row; a projected one keeps it (§4.15.2 rule 4).
     let vt = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(v)))
@@ -73789,11 +73812,16 @@ fn tc_er_check_annotated_alias(program: Int, node: Int, owner: ErOwner) ! TypeCh
 // Checks each write that node `node` makes into a row slot: an assignment, a built-in method that
 // adds to a place, and a `mut` argument that a callback or a slotted value of the same row is put in.
 fn tc_er_check_slot_writes(program: Int, node: Int, k: NodeKind, owner: ErOwner) ! TypeCheck.Resolve, Diag.Report {
+    if k == NodeKind.StructLit {
+        tc_er_check_stored_middleware_lit(node, owner)
+        return
+    }
     if k == NodeKind.Assignment {
         let target = node_target(node)
         if target < 0 { return }
         let tk = node_kind(target)
         if tk == NodeKind.FieldAccess || tk == NodeKind.IndexExpr {
+            tc_er_check_stored_middleware(node_value(node), tc_lookup_node_tid(target), "the place it is written into", owner)
             tc_er_write_into(program, target, node_value(node), owner, false, false)
         } else if tk == NodeKind.Ident && tc_slot_decl(tc_lookup_node_tid(target)) >= 0 {
             // A whole value written to a local keeps the slot its first value gave it.
@@ -73815,6 +73843,14 @@ fn tc_er_check_slot_writes(program: Int, node: Int, k: NodeKind, owner: ErOwner)
         let args = node_args(node)
         let mut i = 0
         while args != -1 && i < sublist_length(args) {
+            let ot = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(node_obj(node))))
+            if ot >= 0 && tc_tid_is_no_info(ot) == 0 && tc_tid_child_count(ot) > 0 {
+                // `push(x)` and `insert(i, x)` hold an element; `insert(k, v)` of a map pairs with its children.
+                let ci = if tc_tid_kind(ot) == TyKind.Map { i } else { 0 }
+                if ci < tc_tid_child_count(ot) && (i > 0 || node_method(node) == "push" || tc_tid_kind(ot) == TyKind.Map) {
+                    tc_er_check_stored_middleware(sublist_get(args, i), tc_tid_child(ot, ci), "the place it is written into", owner)
+                }
+            }
             tc_er_write_into(program, node_obj(node), sublist_get(args, i), owner, false, false)
             i = i + 1
         }
@@ -73879,6 +73915,110 @@ fn tc_er_check_middleware_args(node: Int, ps: Int, lead: Int) ! TypeCheck.Resolv
             tc_fr_error(v, "this value takes a callback with a fixed row, but `{node_name(p)}` must take any row", "give the callback parameter of this value the type `fn(..) ! _`", notes)
             return
         }
+    }
+}
+
+// Whether type `t` is a middleware, or holds one in a list, option, map or tuple.
+fn tc_er_type_holds_middleware(t0: Int) -> Bool ! TypeCheck.Resolve {
+    let t = resolve_alias_tid(tc_resolve(t0))
+    if t < 0 || tc_tid_is_no_info(t) != 0 { return false }
+    if tc_er_is_middleware_type(t) { return true }
+    let k = tc_tid_kind(t)
+    if k != TyKind.List && k != TyKind.Option && k != TyKind.Map && k != TyKind.Tuple && k != TyKind.Set { return false }
+    let n = tc_tid_child_count(t)
+    let mut i = 0
+    while i < n {
+        if tc_er_type_holds_middleware(tc_tid_child(t, i)) { return true }
+        i = i + 1
+    }
+    false
+}
+
+// A middleware that a place holds takes a `next` of any row (§4.4.2, §4.15.2): a value that takes
+// a fn with a fixed row, and returns a fn, is refused where it is stored, as it is when it is
+// given to `.use`.
+fn tc_er_check_stored_leaf(leaf: Int, place: Str) ! TypeCheck.Resolve, Diag.Report {
+    let t = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(leaf)))
+    if t < 0 || tc_tid_is_no_info(t) != 0 || tc_tid_kind(t) != TyKind.Fn || tc_er_is_middleware_type(t) { return }
+    let r = resolve_alias_tid(tc_resolve(tc_fn_tid_ret(t)))
+    if r < 0 || tc_tid_is_no_info(r) != 0 || tc_tid_kind(r) != TyKind.Fn { return }
+    let n = tc_tid_child_count(t)
+    let mut i = 1
+    while i < n {
+        let p = resolve_alias_tid(tc_resolve(tc_tid_child(t, i)))
+        if p >= 0 && tc_tid_is_no_info(p) == 0 && tc_tid_kind(p) == TyKind.Fn && !tc_row_key_has_wild(ty_pool.get(p).unwrap().row) {
+            let mut notes: List[Str] = []
+            notes.push("the `_` on the callback of a middleware means every row: the caller may pass any callback to it")
+            tc_fr_error(leaf, "this value takes a callback with a fixed row, but {place} must take any row", "give the callback parameter of this value the type `fn(..) ! _`", notes)
+            return
+        }
+        i = i + 1
+    }
+}
+
+// Walks value `v` and the type of its place together: a list item with the element type, tuple
+// item `i` with child `i`, the argument of `Some` with the payload type, and a local with each
+// value it holds. `seen` keeps a local that names itself from looping.
+fn tc_er_walk_stored(v: Int, place_t: Int, place: Str, owner: ErOwner, mut seen: List[Int]) ! TypeCheck.Resolve, Diag.Report {
+    if v < 0 { return }
+    let t = resolve_alias_tid(tc_resolve(place_t))
+    if t < 0 || tc_tid_is_no_info(t) != 0 || !tc_er_type_holds_middleware(t) { return }
+    let k = node_kind(v)
+    if k == NodeKind.NamedArg {
+        tc_er_walk_stored(node_value(v), t, place, owner, seen)
+        return
+    }
+    if k == NodeKind.Ident {
+        let held = tc_tm_let_of(v)
+        if held >= 0 {
+            if seen.contains(held) { return }
+            seen.push(held)
+            for x in tc_tm_let_values(held, owner.assigns) { tc_er_walk_stored(x, t, place, owner, seen) }
+            return
+        }
+    }
+    if tc_er_is_middleware_type(t) {
+        tc_er_check_stored_leaf(v, place)
+        return
+    }
+    let tk = tc_tid_kind(t)
+    if (k == NodeKind.ListLit && (tk == TyKind.List || tk == TyKind.Set)) || (k == NodeKind.TupleLit && tk == TyKind.Tuple) {
+        let items = node_elements(v)
+        let mut i = 0
+        while items != -1 && i < sublist_length(items) {
+            let ci = if tk == TyKind.Tuple { i } else { 0 }
+            if ci < tc_tid_child_count(t) { tc_er_walk_stored(sublist_get(items, i), tc_tid_child(t, ci), place, owner, seen) }
+            i = i + 1
+        }
+        return
+    }
+    if k == NodeKind.Call && tk == TyKind.Option {
+        let callee = node_left(v)
+        let args = node_args(v)
+        if callee >= 0 && node_kind(callee) == NodeKind.Ident && node_name(callee) == "Some" && args != -1 && sublist_length(args) == 1 {
+            tc_er_walk_stored(sublist_get(args, 0), tc_tid_child(t, 0), place, owner, seen)
+        }
+    }
+}
+
+fn tc_er_check_stored_middleware(v: Int, place_t: Int, place: Str, owner: ErOwner) ! TypeCheck.Resolve, Diag.Report {
+    let mut seen: List[Int] = []
+    tc_er_walk_stored(v, place_t, place, owner, seen)
+}
+
+fn tc_er_check_stored_middleware_lit(lit: Int, owner: ErOwner) ! TypeCheck.Resolve, Diag.Report {
+    let t = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(lit)))
+    let flds = node_fields(lit)
+    if t < 0 || tc_tid_is_no_info(t) != 0 || tc_tid_kind(t) != TyKind.Struct || flds == -1 { return }
+    let base = tc_struct_base_tid(t)
+    let mut i = 0
+    while i < sublist_length(flds) {
+        let f = sublist_get(flds, i)
+        i = i + 1
+        if node_kind(f) == NodeKind.SpreadExpr { continue }
+        let ft = get_struct_field_tid(base, node_name(f))
+        if ft < 0 { continue }
+        tc_er_check_stored_middleware(node_value(f), ft, "field `{node_name(f)}` of `{tc_type_name_shown(tc_tid_struct(base))}`", owner)
     }
 }
 

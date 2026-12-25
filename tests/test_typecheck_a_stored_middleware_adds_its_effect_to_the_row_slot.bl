@@ -1,0 +1,207 @@
+// A struct field whose type is a middleware, a fn that takes a `! _` callback and returns a
+// `! _` fn, or a collection of them, holds the effects the middleware adds. The slot of a
+// struct literal and of a struct update includes them, so a bare slot refuses a middleware that
+// adds an effect, and a middleware with a fixed `next` is refused at the value
+// (sections/04_effects.md 4.4.2 Middleware, 4.15.2 Whose `_` it is, 4.15.5).
+
+import compile_test_helpers
+
+fn base_src() -> Str {
+    #"type Mw[! _] {
+    n: Int
+    h: fn(Int) -> Int ! _
+    list: List[fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _)]
+}
+type One[! _] {
+    n: Int
+    m: fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _)
+}
+type Opt[! _] {
+    n: Int
+    m: Option[fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _)]
+}
+fn q(x: Int) -> Int { x }
+fn lmw(next: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! (IO.Print, _)) {
+    fn(x: Int) -> Int {
+        io.println("added")
+        next(x)
+    }
+}
+fn fixed(next: fn(Int) -> Int) -> fn(Int) -> Int {
+    fn(x: Int) -> Int { next(x) }
+}
+fn idm(next: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _) { next }
+fn base() -> Mw { Mw { n: 1, h: q, list: [] } }
+fn one_base() -> One { One { n: 1, m: idm } }
+"#
+}
+
+fn count(body: Str, tag: Str, needle: Str) -> Int ! FS.Write, Process.Spawn, FS.Delete, Env.Read, FS.Read {
+    let out = compile_test_helpers.compile_and_capture(base_src().concat(body), tag)
+    out.split(needle).len() - 1
+}
+
+fn e0574(body: Str, tag: Str) -> Int ! FS.Write, Process.Spawn, FS.Delete, Env.Read, FS.Read {
+    count(body, tag, "\"code\":\"E0574\"")
+}
+
+fn errors(body: Str, tag: Str) -> Int ! FS.Write, Process.Spawn, FS.Delete, Env.Read, FS.Read {
+    count(body, tag, "\"severity\":\"error\"")
+}
+
+test "a literal under a bare slot refuses a stored middleware that adds an effect" {
+    assert_eq(e0574(#"fn mk() -> One { One { n: 1, m: lmw } }
+fn main() { let _ = mk() }
+"#, "mw_one_literal"), 1)
+}
+
+test "a struct update refuses the middleware it sets and the one it copies" {
+    assert_eq(e0574(#"fn mk() -> One { One { m: lmw, ..one_base() } }
+fn main() { let _ = mk() }
+"#, "mw_one_update"), 1)
+    assert_eq(e0574(#"fn mk() -> Mw { Mw { list: [lmw], ..base() } }
+fn main() { let _ = mk() }
+"#, "mw_list_update"), 1)
+    assert_eq(e0574(#"fn mid() -> One[! IO.Print] { One { n: 1, m: lmw } }
+fn mk() -> One { One { n: 2, ..mid() } }
+fn main() { let _ = mk() }
+"#, "mw_update_copy"), 1)
+}
+
+test "a list of middleware under a bare slot refuses one that adds an effect" {
+    assert_eq(e0574(#"fn mk() -> Mw { Mw { n: 1, h: q, list: [idm, lmw] } }
+fn main() { let _ = mk() }
+"#, "mw_list_literal"), 1)
+}
+
+test "an Option of middleware under a bare slot refuses one that adds an effect" {
+    assert_eq(e0574(#"fn mk() -> Opt { Opt { n: 1, m: Some(lmw) } }
+fn main() { let _ = mk() }
+"#, "mw_option_literal"), 1)
+}
+
+test "a middleware reached through a local, a list local, a maker or a literal is not hidden" {
+    assert_eq(e0574(#"fn mk() -> One {
+    let f = lmw
+    One { n: 1, m: f }
+}
+fn main() { let _ = mk() }
+"#, "mw_through_local"), 1)
+    assert_eq(e0574(#"fn mk() -> Mw {
+    let l = [lmw]
+    Mw { n: 1, h: q, list: l }
+}
+fn main() { let _ = mk() }
+"#, "mw_through_list_local"), 1)
+    assert_eq(e0574(#"fn make() -> fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! (IO.Print, _)) { lmw }
+fn mk() -> One { One { n: 1, m: make() } }
+fn main() { let _ = mk() }
+"#, "mw_through_maker"), 1)
+    assert_eq(e0574(#"fn mk() -> One {
+    One { n: 1, m: fn(next: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! (IO.Print, _)) {
+        fn(x: Int) -> Int {
+            io.println("added")
+            next(x)
+        }
+    } }
+}
+fn main() { let _ = mk() }
+"#, "mw_through_literal"), 1)
+}
+
+test "a write to the field of a bare slot refuses a middleware that adds an effect" {
+    assert_eq(e0574(#"fn mk() -> Mw {
+    let mut c = base()
+    c.list.push(lmw)
+    c
+}
+fn main() { let _ = mk() }
+"#, "mw_pushed"), 1)
+    assert_eq(e0574(#"fn mk() -> One {
+    let mut c = one_base()
+    c.m = lmw
+    c
+}
+fn main() { let _ = mk() }
+"#, "mw_assigned"), 1)
+}
+
+test "a middleware with a fixed next is refused at the value, also under a named slot" {
+    assert_eq(e0574(#"fn mk() -> One { One { n: 1, m: fixed } }
+fn main() { let _ = mk() }
+"#, "mw_fixed_one"), 1)
+    assert_eq(e0574(#"fn mk() -> Mw { Mw { n: 1, h: q, list: [fixed] } }
+fn main() { let _ = mk() }
+"#, "mw_fixed_list"), 1)
+    assert_eq(e0574(#"fn mk() -> One[! IO.Print] { One { n: 1, m: fixed } }
+fn main() { let _ = mk() }
+"#, "mw_fixed_named_slot"), 1)
+    assert_eq(e0574(#"fn mk() -> Mw { Mw { list: [fixed], ..base() } }
+fn main() { let _ = mk() }
+"#, "mw_fixed_update"), 1)
+}
+
+test "a slot that names the added effect accepts the middleware and charges its reader" {
+    assert_eq(errors(#"fn mk() -> Mw[! IO.Print] { Mw { n: 1, h: q, list: [lmw] } }
+fn main() { io.println("{mk().n}") }
+"#, "mw_named_slot_ok"), 0)
+    assert_eq(errors(#"fn mk() -> One[! IO.Print] { One { n: 1, m: lmw } }
+fn run(o: One[! IO.Print]) -> Int ! IO.Print { ((o.m)(q))(1) }
+fn main() { let _ = run(mk()) }
+"#, "mw_reader_named_ok"), 0)
+    assert_eq(e0574(#"fn mk() -> One[! IO.Print] { One { n: 1, m: lmw } }
+fn run(o: One[! IO.Print]) -> Int { ((o.m)(q))(1) }
+fn main() { let _ = run(mk()) }
+"#, "mw_reader_unnamed"), 0)
+    assert_eq(errors(#"fn mk() -> One[! IO.Print] { One { n: 1, m: lmw } }
+fn run(o: One[! IO.Print]) -> Int { ((o.m)(q))(1) }
+fn main() { let _ = run(mk()) }
+"#, "mw_reader_unnamed_errors"), 1)
+}
+
+test "a bare slot charges nothing for a middleware that adds nothing" {
+    assert_eq(errors(#"fn mk() -> One { One { n: 1, m: idm } }
+fn mkl() -> Mw { Mw { n: 1, h: q, list: [idm, idm] } }
+fn main() {
+    let _ = mk()
+    let _ = mkl()
+}
+"#, "mw_pure_ok"), 0)
+}
+
+test "a tuple field pairs each item with the type of its own place" {
+    assert_eq(errors(#"type Pair[! _] {
+    m: (fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _), fn(fn(Int) -> Int) -> (fn(Int) -> Int))
+}
+fn mk() -> Pair { Pair { m: (idm, fixed) } }
+fn main() { let _ = mk() }
+"#, "mw_tuple_each_item_own_place"), 0)
+    assert_eq(e0574(#"type Pair[! _] {
+    m: (fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _), fn(fn(Int) -> Int) -> (fn(Int) -> Int))
+}
+fn mk() -> Pair { Pair { m: (fixed, fixed) } }
+fn main() { let _ = mk() }
+"#, "mw_tuple_first_item_fixed"), 1)
+}
+
+test "a middleware nested in lists is checked at any depth" {
+    assert_eq(e0574(#"type Deep[! _] {
+    m: List[List[List[List[List[List[List[List[fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _)]]]]]]]]
+}
+fn mk() -> Deep { Deep { m: [[[[[[[[fixed]]]]]]]] } }
+fn main() { let _ = mk() }
+"#, "mw_nested_lists_deep"), 1)
+}
+
+test "a tuple pushed into a list pairs its items with the element type" {
+    assert_eq(errors(#"type Pairs[! _] {
+    m: List[(fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _), fn(fn(Int) -> Int) -> (fn(Int) -> Int))]
+}
+fn mk() -> Pairs {
+    let mut l: List[(fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _), fn(fn(Int) -> Int) -> (fn(Int) -> Int))] = []
+    l.push((idm, fixed))
+    Pairs { m: l }
+}
+fn main() { let _ = mk() }
+"#, "mw_tuple_push_pairs_items"), 0)
+}
