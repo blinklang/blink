@@ -1,0 +1,208 @@
+// A value whose type is still open when an error rejects its place (`1.into()`, or a call whose
+// type parameter only its use can fix) gives that error alone: nothing is left that could settle
+// the value. An error shows an open slot as a type parameter, since `?` is not a type a program
+// can write. A condition is a place that settles: it is a Bool (section 2.19).
+
+import std.process.{ProcessResult}
+
+let DECLS = #"fn zero[T]() -> T { panic("no value") }
+fn g(n: Int) -> Int { n }
+fn opt(o: Option[U8]) { let _ = o }
+type A { n: Int }
+"#
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn refusal_of(body: Str) -> Str ! FS.Write, Process.Spawn {
+    let dir = sh("mktemp -d /tmp/blink_one_mistake.XXXXXX").out.trim()
+    fs.write("{dir}/main.bl", "{DECLS}{body}").unwrap()
+    let r = sh("B=$(pwd)/build/blink; cd {dir} && timeout 120 $B check main.bl < /dev/null 2>&1")
+    let _ = sh("rm -rf {dir}")
+    r.out
+}
+
+fn one_error(body: Str, want: Str) -> Bool ! FS.Write, IO, Process.Spawn {
+    let out = refusal_of(body)
+    let one = out.starts_with("1 error(s) found") || out.contains("\n1 error(s) found")
+    if one && out.contains(want) && !out.contains("got ?") && !out.contains("[?") { return true }
+    io.eprintln("{body}\nwant one error: {want}\n{out}")
+    false
+}
+
+// `V` in `body` stands for the open value: once a conversion, once a call that nothing settles.
+fn one_error_for_each(body: Str, want: Str) ! FS.Write, IO, Process.Spawn {
+    let conversion = one_error(body.replace("V", "1.into()"), want)
+    let call = one_error(body.replace("V", "zero()"), want)
+    assert(conversion && call)
+}
+
+fn expect_runs(body: Str, want: Str) ! FS.Write, IO, Process.Spawn {
+    let dir = sh("mktemp -d /tmp/blink_one_mistake.XXXXXX").out.trim()
+    fs.write("{dir}/main.bl", "{DECLS}{body}").unwrap()
+    let r = sh("B=$(pwd)/build/blink; cd {dir} && timeout 120 $B run main.bl < /dev/null 2>&1")
+    let _ = sh("rm -rf {dir}")
+    if r.out.trim() != want { io.eprintln("{r.end}\n{r.out}") }
+    assert_eq(r.out.trim(), want)
+}
+
+test "a fallible conversion that misses its annotation gives the mismatch alone" {
+    assert(one_error("fn main() \{ let a = 1\nlet _v: Int = a.try_into() \}", "Result[T, ConversionError]"))
+    assert(one_error("fn main() \{ let _v: Option[U8] = 1.try_into() \}", "Result[T, ConversionError]"))
+}
+
+test "a fallible conversion that misses a return or a parameter gives the mismatch alone" {
+    assert(one_error("fn f(a: Int) -> U8 \{ a.try_into() \}\nfn main() \{ let _ = f(1) \}", "Result[T, ConversionError]"))
+    assert(one_error("fn main() \{ opt(1.try_into()) \}", "Result[T, ConversionError]"))
+}
+
+test "a fallible conversion before ?? gives the operator's error alone" {
+    assert(one_error("fn main() \{ let a = 1\nlet _x = a.try_into() ?? 1 \}", "requires Option value, got Result[T, ConversionError]"))
+}
+
+test "an argument that is no handle gives the mismatch alone" {
+    assert(one_error("fn main() \{ let f = fn(h) \{ h.await \}\nlet _x = f(3) \}", "expects Handle[T], got Int"))
+}
+
+test "an argument of an undefined function or method is no second error" {
+    one_error_for_each("fn main() \{ nope(V) \}", "undefined function")
+    one_error_for_each("fn main() \{ 1.nope(V) \}", "nope")
+    one_error_for_each("fn main() \{ Nope.A(V) \}", "Nope")
+}
+
+test "the value of an assignment to an undefined name is no second error" {
+    one_error_for_each("fn main() \{ q = V \}", "undefined variable")
+}
+
+test "an argument past the parameters is no second error" {
+    one_error_for_each("fn main() \{ g(1, V) \}", "expects 1 argument(s), got 2")
+}
+
+test "the value of an unknown field is no second error" {
+    one_error_for_each("fn main() \{ let _b = A \{ n: 1, q: V \} \}", "has no field")
+}
+
+test "an argument of a method that a map does not have is no second error" {
+    one_error_for_each("fn main() \{ let mut m: Map[Str, Int] = Map()\nm.set(\"a\", V) \}", "set")
+}
+
+test "guard: an open call in the callback of a removed method is no second error" {
+    assert(one_error("fn main() \{ [1].for_each(fn(x) \{ zero() \}) \}", "for_each"))
+    assert(one_error("fn main() \{ [1].for_each(fn(x) \{ return zero() \}) \}", "for_each"))
+}
+
+test "the callback of a removed method is no second error" {
+    assert(one_error("fn main() \{ [1].for_each(fn(x) \{ 1.into() \}) \}", "for_each"))
+    assert(one_error("fn main() \{ [1].for_each(fn(x) \{ return 1.into() \}) \}", "for_each"))
+    one_error_for_each("fn main() \{ [1].for_each(fn(x, y) \{ V \}) \}", "for_each")
+}
+
+test "a binding that keeps an open value has its own report" {
+    let out = refusal_of("fn main() \{ let x = zero()\nnope(x) \}")
+    assert(out.contains("undefined function"))
+    assert(out.contains("CannotInferType"))
+}
+
+test "a condition settles a conversion as Bool" {
+    assert(one_error("fn main() \{ if 1.into() \{ \} \}", "Int does not convert to Bool"))
+}
+
+test "a value that a condition settles and a later use refuses gives the mismatch alone" {
+    assert(one_error("fn main() \{ let v = 1.into()\nif v \{ g(1) \}\nlet _k: Int = v \}", "got Bool"))
+    assert(one_error("fn main() \{ let v = 1.into()\nif v \{ g(1) \}\nlet _k = g(v) \}", "Blink has no truthiness"))
+    assert(one_error("fn main() \{ let mut v = 1.into()\nv = \"abc\"\nlet _k: Int = v \}", "got Str"))
+}
+
+test "a value that converts to the type of neither use is a mistake of its own" {
+    let out = refusal_of("fn main() \{ let v = A \{ n: 1 }.into()\nlet _s: Str = v\nlet _k: Int = v \}")
+    assert(out.contains("got Str"))
+    assert(out.contains("A does not convert to Str"))
+}
+
+test "a condition that holds an open slot and is no Bool gives one error" {
+    assert(one_error("fn main() \{ let v = []\nif v \{ g(1) \} \}", "got List[T]"))
+    assert(one_error("fn main() \{ let v = []\nif !v \{ g(1) \} \}", "got List[T]"))
+    assert(one_error("fn main() \{ if (1, zero()) \{ g(1) \} \}", "got (Int, T)"))
+    assert(one_error("fn main() \{ if fn(x) \{ x \} \{ g(1) \} \}", "got Fn(T) -> T"))
+}
+
+test "an open slot has a name that no type parameter in scope has" {
+    assert(one_error("fn f[T](x: T) -> Int \{ let n: Int = Err(x)\nn \}\nfn main() \{ let _ = f(1) \}", "got Result[T1, T]"))
+    assert(one_error("fn f[T, T1](x: T, y: T1) -> Int \{ let _ = (x, y)\nlet n: Int = []\nn \}\nfn main() \{ let _ = f(1, 2) \}", "got List[T2]"))
+}
+
+test "each open slot of an error has a name of its own" {
+    assert(one_error("fn main() \{ let _t: Int = ([], None) \}", "got (List[T], Option[T1])"))
+    assert(one_error("fn main() \{ let _t: Int = Map() \}", "got Map[T, T1]"))
+}
+
+test "an unknown method call in a field default is refused" {
+    let out = refusal_of("type D \{ a: Int = [1].nope(1.into()) \}\nfn main() \{ let _ = D \{ \} \}")
+    assert(out.contains("error["))
+    assert(!out.contains("CannotInferType"))
+}
+
+test "a condition settles an open call as Bool" {
+    expect_runs(#"fn pick[T](xs: List[T]) -> T { xs.get(0).unwrap() }
+fn main() {
+    let mut a = []
+    if a.len() > 0 && pick(a) { io.println("full") } else { io.println("empty") }
+    a.push(true)
+}
+"#, "empty")
+}
+
+test "a condition settles an open closure parameter as Bool" {
+    expect_runs(#"fn main() {
+    let f = fn(b) { if b { 1 } else { 2 } }
+    let h = fn(b) { if !b { 3 } else { 4 } }
+    let k = fn(a, b) { if a && b { 5 } else { 6 } }
+    io.println("{f(true)} {h(true)} {k(true, false)}")
+}
+"#, "1 4 6")
+}
+
+test "a closure passed to an undefined function or method is no second error" {
+    one_error_for_each("fn main() \{ nope(fn(x) \{ V \}) \}", "undefined function")
+    one_error_for_each("fn main() \{ [1].nope(fn(x) \{ V \}) \}", "nope")
+    assert(one_error("fn main() \{ nope(fn(x) \{ x.into() \}) \}", "undefined function"))
+    one_error_for_each("fn main() \{ Map().for_each(fn(x) \{ V \}) \}", "on type Map[T, T1]")
+}
+
+test "an unknown method on a receiver whose type is still open is the one error" {
+    one_error_for_each("fn main() \{ [].nope(V) \}", "on type List[T]")
+    one_error_for_each("fn main() \{ [].for_each(fn(x) \{ V \}) \}", "on type List[T]")
+}
+
+test "a value at a written type that does not exist is no second error" {
+    one_error_for_each("fn main() \{ let _v: Nope = V \}", "unknown type `Nope`")
+    one_error_for_each("fn main() \{ let _v: Option[Nope] = Some(V) \}", "unknown type `Nope`")
+    one_error_for_each("fn f() -> Nope \{ V \}\nfn main() \{ f() \}", "unknown type `Nope`")
+    one_error_for_each("fn f() -> Nope \{ return V \}\nfn main() \{ f() \}", "unknown type `Nope`")
+    one_error_for_each("fn f(x: Nope) \{ let _ = x \}\nfn main() \{ f(V) \}", "unknown type `Nope`")
+    one_error_for_each("type P \{ a: Nope \}\nfn main() \{ let _p = P \{ a: V \} \}", "unknown type `Nope`")
+    one_error_for_each("fn main() \{ let f = fn() -> Nope \{ V \}\n    let _ = f() \}", "unknown type `Nope`")
+}
+
+test "the name of an open slot is not the name of a declared type" {
+    let list = refusal_of("type T \{ a: Int }\nfn take(t: T) -> Int \{ t.a }\nfn main() \{ let _ = take([]) }")
+    if !list.contains("expects T, got List[T1]") { io.eprintln(list) }
+    assert(list.contains("expects T, got List[T1]"))
+    let ret = refusal_of("type T \{ a: Int }\nfn main() \{ let _q: T = fn(x) \{ T \{ a: 1 } } }")
+    if !ret.contains("got Fn(T1) -> T") { io.eprintln(ret) }
+    assert(ret.contains("got Fn(T1) -> T"))
+    let alias = refusal_of("type T = Int\nfn take(t: Str) \{ let _ = t }\nfn main() \{ take([]) }")
+    if !alias.contains("got List[T1]") { io.eprintln(alias) }
+    assert(alias.contains("got List[T1]"))
+    let tr = refusal_of("trait T \{ fn go(self) }\nfn take(t: Str) \{ let _ = t }\nfn main() \{ take([]) }")
+    if !tr.contains("got List[T1]") { io.eprintln(tr) }
+    assert(tr.contains("got List[T1]"))
+}
+
+test "the label of an error shows an open slot as its message does" {
+    let out = refusal_of("fn h() \{ return [] }\nfn main() \{ h() }")
+    if !out.contains("returns a value of type List[T]") || out.contains("List[?]") { io.eprintln(out) }
+    assert(out.contains("returns a value of type List[T]"))
+    assert(!out.contains("List[?]"))
+}

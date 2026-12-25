@@ -416,6 +416,10 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **An `.into()` or `.try_into()` takes its target from a later use (section 3.4).** `let v = a.into()` with no annotation, and `xs.map(fn(x) { x.into() })`, stopped the compiler with an internal error or named the wrong target. A later use, a later assignment, the declared return or the element type now gives the target. If nothing gives it, the one `From` impl that the source type matches does, and more than one match is E0301. Each type has `impl From[T] for T`, so a type with one more impl matches two.
 
+- **One mistake at a value whose type is still open gives one error (section 3).** `nope(1.into())`, `let v: Int = a.try_into()` and `[1].for_each(fn(x) { x.into() })` gave a second error, E0301 or E0312, for the type that the first error left open; so did a value at an unknown type, `let v: Nope = 1.into()`. These errors also print each open slot as a type parameter with a name that is not in scope, `Result[T, ConversionError]` or `Map[T, T1]`, not as `?`.
+
+- **A condition fixes an open type as `Bool`.** `if zero() { }` and `!zero()` with `fn zero[T]() -> T` were E0301.
+
 - **A later assignment fixes the type of a binding that is still open.** `let mut xs = []`, then `xs = [1.5]`, then `let ys: List[Int] = xs` compiled and read the `Float` as an `Int`. It is now E0300.
 
 - **`.await` reads a handle that a closure made (section 4.13).** An `.await` of a handle from `xs.map(fn(x) { async.spawn(..) })` stopped the compiler with an internal error or gave `()`.
