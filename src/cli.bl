@@ -47,7 +47,7 @@ import typecheck.{TypeCheck, check_types, tc_audit_verdicts, strip_module_qualif
 import sha256.{sha256_hex}
 import compiler.{
     compile_to_program, reset_compiler_state, resolve_module_path, add_entry_module_row,
-    find_src_root, manifest_above, root_manifest_path, check_unused_imports, add_sibling_decl_help, check_file_exists, exit_if_input_unread, report_input_unread, read_entry_or_exit,
+    find_src_root, manifest_above, root_manifest_path, package_lock, check_unused_imports, add_sibling_decl_help, check_file_exists, exit_if_input_unread, report_input_unread, read_entry_or_exit,
     loaded_inputs, embedded_get_source, std_homes_report,
     collect_imports, inject_prelude, merge_programs,
     set_strict_struct_layout, tune_compiler_gc, apply_manifest_lints, quiet_manifest_lib,
@@ -61,7 +61,7 @@ import ir.{ir_track_sources, ir_sources_read}
 import build_compiler_archive.{build_compiler_archive, compiler_archive_env, compiler_archive_link_args, compiler_archive_of_unit, compiler_archive_skip_keys}
 import build_stdlib.{build_stdlib_archive, build_stdlib_archive_in, list_stdlib_module_keys, resolve_runtime_h, stdlib_rebuild_forced, std_kept_of}
 import build_fs
-import dep_fetch.{package_of_source, lock_above, fetch_locked_deps}
+import dep_fetch.{package_of_source, fetch_locked_deps}
 import native_link.{linked_entries, native_flag_tokens, link_line, is_elf_target}
 import native_dep_toml.{NativeToml, native_toml_of, native_key_site, native_field_site}
 import build_objcache
@@ -75,6 +75,7 @@ import ffi_region.{fn_opens_ffi_region, with_item_is_ffi_scope}
 import check_pipeline.{check_source, check_ffi_libs, run_build_analyses, check_exit_code, check_status_line, build_passed_check}
 import fix_edits.{FixEdit, FixGather, fix_gather, fix_plan, fix_write_all}
 import std.fs_error.{FsError, FsOp}
+import std.toml.{toml_parse_doc, TomlEntry}
 import foreign_decl_probe
 import foreign_proto_probe.{ForeignPrototypes, foreign_prototypes_in, report_prototype_mismatch}
 import foreign_proto_probe
@@ -95,7 +96,7 @@ import diagnostics.{
     diag_source_file, diag_file_for_node, diag_error_no_loc, diag_ice, diag_ice_at, diag_format, diag_explain, diag_set_abort_status_line,
     embedded_inner_key, diag_entry_text, diag_normalize_path, diag_usage_error_text, diag_register_source, json_escape,
     MISSING_NATIVE_DEP, NATIVE_DEP_UNAVAILABLE_CROSS, PKG_CONFIG_LOOKUP_FAILED, diag_error_in_file_label_notes, diag_error_no_loc_notes, is_runtime_lib, is_plain_lib_name, INCOMPATIBLE_STDLIB_ARCHIVE,
-    TEST_RESULT_LOST, TEST_BINARY_DID_NOT_RUN, TEST_BUILD_ENDED_WITHOUT_DIAGNOSTIC, GENERATED_C_DID_NOT_COMPILE,
+    TEST_RESULT_LOST, MODULE_NOT_FOUND, TEST_BINARY_DID_NOT_RUN, TEST_BUILD_ENDED_WITHOUT_DIAGNOSTIC, GENERATED_C_DID_NOT_COMPILE,
     LINK_FAILED, NATIVE_DEPENDENCY_BUILD_FAILED, diag_panic_exit, diag_passed_check, PASSES_CHECK_NOTE,
 }
 import daemon.{Daemon, DaemonBuild, daemon_start, daemon_socket_path, daemon_send, daemon_line_of, daemon_proc_identity, daemon_hashed_identity}
@@ -499,40 +500,50 @@ fn resolve_lockfile_path() -> Str ! FS.Read {
 
 // Whether the blink.toml in root is newer than its lock, or has none, so a build resolves its
 // dependencies first.
-fn deps_unresolved(root: Str) -> Bool ! FS.Read {
+fn deps_unresolved(root: Str) -> Bool ! State, FS.Read {
     let toml_mt = build_fs.mtime_ms(path_join(root, "blink.toml"))
     if toml_mt == -1 {
         return false
     }
-    let lock_mt = build_fs.mtime_ms(path_join(root, "blink.lock"))
+    // A pact.lock does not stand for a resolve, so blink.lock is written beside it.
+    let lock = package_lock(root)
+    let lock_mt = if lock.ends_with("blink.lock") { build_fs.mtime_ms(lock) } else { -1 }
     lock_mt == -1 || toml_mt > lock_mt
 }
 
-// The package dirs that hold sources. The package in the cwd is ".", which keeps its messages
-// short; the lock written is the same either way.
+// The package dir that holds source, or "". The package in the cwd is ".", which keeps its
+// messages short; the lock written is the same either way.
+fn package_root(source: Str) -> Str ! State, FS.Read {
+    let package = package_of_source(source)
+    if package != "" && package == (build_fs.real_path(".") ?? "") { "." } else { package }
+}
+
 fn packages_of(sources: List[Str]) -> List[Str] ! State, FS.Read {
-    let cwd = build_fs.real_path(".") ?? ""
     let mut roots: List[Str] = []
     for source in sources {
-        let package = package_of_source(source)
-        if package == "" { continue }
-        let root = if package == cwd { "." } else { package }
-        if !roots.contains(root) { roots.push(root) }
+        let root = package_root(source)
+        if root != "" && !roots.contains(root) { roots.push(root) }
     }
     roots
 }
 
-// A package other than the cwd's gets a lock only when it declares a dependency, so a command
-// on one of its files does not add a lock that nothing reads.
-fn needs_resolve(root: Str) -> Bool ! FS.Read {
-    deps_unresolved(root) && (root == "." || declares_dependencies(path_join(root, "blink.toml")))
+// A package other than the cwd's gets a first lock only when it declares a dependency, so a
+// command on one of its files does not add a lock that nothing reads. A lock that is there is
+// kept current, or it goes on resolving a removed dependency.
+fn needs_resolve(root: Str) -> Bool ! State, FS.Read {
+    deps_unresolved(root) && (root == "." || build_fs.path_exists(path_join(root, "blink.lock")) || declares_dependencies(path_join(root, "blink.toml")))
 }
 
+// An empty table has nothing to resolve.
 fn declares_dependencies(toml_path: Str) -> Bool ! FS.Read {
-    match fs.read(toml_path) {
-        Ok(text) => text.split("\n").any(fn(line: Str) -> Bool { line.trim().starts_with("[dependencies") })
-        Err(_) => false
+    let text = match fs.read(toml_path) {
+        Ok(t) => t
+        Err(_) => ""
     }
+    toml_parse_doc(text).entries.any(fn(e: TomlEntry) -> Bool {
+        let table = e.path.get(0).unwrap().key
+        e.path.len() > 1 && (table == "dependencies" || table == "dev-dependencies")
+    })
 }
 
 fn any_deps_unresolved(sources: List[Str]) -> Bool ! State, FS.Read {
@@ -545,37 +556,53 @@ fn ensure_deps_resolved(sources: List[Str]) ! State, Diag.Report, Env.Exit, FS.R
     }
 }
 
-// Resolves the dependencies of each package that holds one of sources, when its blink.toml is
-// newer than its lock. False when a resolve failed, with the errors printed on stderr.
-fn deps_resolved(sources: List[Str]) -> Bool ! State, Diag.Report, IO, FS.Read, FS.Write, Process.Spawn, Time, Env.Read {
-    for root in packages_of(sources) {
-        if !needs_resolve(root) { continue }
-        io.eprintln("resolving dependencies...")
-        // The compile that follows loads blink.toml again and reports its issues once. Those
-        // of a dependency's manifest go unreported, as in a check with a lock, which never
-        // loads those manifests.
-        if resolve_reporting(root, "") != 0 {
-            io.eprintln("error: dependency resolution failed")
-            return false
-        }
+// Resolves the dependencies of the package in root when its blink.toml is newer than its lock.
+// False when the resolve failed, with the errors printed on stderr.
+fn package_resolved(root: Str) -> Bool ! State, Diag.Report, IO, FS.Read, FS.Write, Process.Spawn, Time, Env.Read {
+    if !needs_resolve(root) { return true }
+    io.eprintln("resolving dependencies...")
+    // The compile that follows loads blink.toml again and reports its issues once. Those of a
+    // dependency's manifest go unreported, as in a check with a lock, which never loads those
+    // manifests.
+    if resolve_reporting(root, "") != 0 {
+        io.eprintln("error: dependency resolution failed")
+        return false
     }
     true
 }
 
-// Fetches what the locks of sources name and the cache lacks. Each caller resolves first, so
-// no lock read here is about to be replaced. False when a fetch failed.
+fn deps_resolved(sources: List[Str]) -> Bool ! State, Diag.Report, IO, FS.Read, FS.Write, Process.Spawn, Time, Env.Read {
+    for root in packages_of(sources) {
+        if !package_resolved(root) { return false }
+    }
+    true
+}
+
+// Fetches what the lock of the package in root names and the cache lacks. The caller resolves
+// first, so no lock read here is about to be replaced. False when a fetch failed.
+fn package_deps_fetched(root: Str) -> Bool ! State, IO, FS.Read, FS.Write, FS.Delete, Process.Spawn, Env.Read, Rand {
+    let lock = package_lock(root)
+    lock == "" || fetch_locked_deps(lock)
+}
+
 fn locked_deps_fetched(sources: List[Str]) -> Bool ! State, IO, FS.Read, FS.Write, FS.Delete, Process.Spawn, Env.Read, Rand {
-    let mut seen: List[Str] = []
     let mut ok = true
-    for source in sources {
-        let package = package_of_source(source)
-        if package == "" { continue }
-        let lock = lock_above(package)
-        if lock == "" || seen.contains(lock) { continue }
-        seen.push(lock)
-        if !fetch_locked_deps(lock) { ok = false }
+    for root in packages_of(sources) {
+        if !package_deps_fetched(root) { ok = false }
     }
     ok
+}
+
+// The packages of a test run whose dependencies cannot be had. Their files do not build and
+// the others still run. A failure of the cwd's package stops the command.
+fn packages_without_deps(test_files: List[Str]) -> List[Str] ! State, Diag.Report, Env.Exit, IO, FS.Read, FS.Write, FS.Delete, Process.Spawn, Time, Env.Read, Rand {
+    let mut failed: List[Str] = []
+    for root in packages_of(test_files) {
+        if package_resolved(root) && package_deps_fetched(root) { continue }
+        if root == "." { env.exit(1) }
+        failed.push(root)
+    }
+    failed
 }
 
 // resolve_and_lock, with each name fault of a dependency reported through diag at its key.
@@ -6420,10 +6447,7 @@ fn cmd_test(_p: ArgParser, a: Args) ! Lex.Tokenize, Parse, Parse.Build, Diag.Rep
         env.exit(2)
     }
 
-    ensure_deps_resolved(test_files)
-    if !locked_deps_fetched(test_files) {
-        env.exit(1)
-    }
+    let without_deps = packages_without_deps(test_files)
     // A forced rebuild compiles the stdlib in process ahead of the program. It lands in
     // the cwd build/ so it never replaces the archive that concurrent builds link.
     if stdlib_rebuild_forced() && !resolve_archive_dir().ends_with("share/blink") {
@@ -6455,6 +6479,13 @@ fn cmd_test(_p: ArgParser, a: Args) ! Lex.Tokenize, Parse, Parse.Build, Diag.Rep
     let mut prepass: List[List[Str]] = []
     let mut any_ffi_fn = false
     for tcf in test_files {
+        let package = package_root(tcf)
+        if without_deps.contains(package) {
+            diag_reset()
+            diag_error_no_loc("ModuleNotFound", MODULE_NOT_FOUND, "cannot load {path_join(package, "blink.toml")}", "dependency resolution failed")
+            prepass.push([if json { diag_entry_text(0, diag_text_format).trim() } else { diag_entry_text(0, diag_text_format) }])
+            continue
+        }
         let prog = compile_to_program(tcf, 1)
         exit_if_input_unread()
         check_types(prog)

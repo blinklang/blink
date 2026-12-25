@@ -52,6 +52,24 @@ pub fn sanitize_url(url: Str) -> Str {
     result
 }
 
+// A git URL with no scheme and no `host:` part names a repository on disk.
+pub fn is_relative_url(url: Str) -> Bool {
+    !url.starts_with("/") && !(url.split("/").get(0) ?? url).contains(":")
+}
+
+// The cache name of the bare clone. One relative URL names a different repository under each
+// base, and the cache is shared by all projects, so the name is that of the resolved path.
+// A checkout is named by its commit too, so it needs no such care.
+fn repo_key(base: Str, url: Str) -> Str ! Process.Spawn {
+    if !is_relative_url(url) { return sanitize_url(url) }
+    let joined = path_join(base, url)
+    let resolved = match process.run("realpath", [joined]) {
+        Ok(r) => if r.success() { r.out.trim_right() } else { joined }
+        Err(_) => joined
+    }
+    sanitize_url(resolved)
+}
+
 // ── Git operations ──────────────────────────────────────────────
 
 // Whether path is a directory. A stat that fails for any reason answers false, and the clone
@@ -76,7 +94,7 @@ fn git_run(args: List[Str]) -> Result[ProcessResult, ProcessError] ! Process.Spa
     process.run("env", argv)
 }
 
-fn ensure_bare_clone(url: Str, cache_dir: Str) -> Int ! Process.Spawn, FS.Read {
+fn ensure_bare_clone(base: Str, url: Str, cache_dir: Str) -> Int ! Process.Spawn, FS.Read {
     let repo_dir = path_join(cache_dir, "repo.git")
     if is_dir_there(repo_dir) {
         // A fetch that fails (offline, say) leaves the clone as it was, and resolve_commit
@@ -84,7 +102,7 @@ fn ensure_bare_clone(url: Str, cache_dir: Str) -> Int ! Process.Spawn, FS.Read {
         let _ = git_run(["-C", repo_dir, "fetch", "--tags", "--quiet"])
         return 0
     }
-    if git_ok(["clone", "--bare", "--quiet", url, repo_dir]) { 0 } else { 1 }
+    if git_ok(["-C", base, "clone", "--bare", "--quiet", url, repo_dir]) { 0 } else { 1 }
 }
 
 // Whether git ran with args and exited 0. git's own messages are captured and dropped,
@@ -96,8 +114,8 @@ fn git_ok(args: List[Str]) -> Bool ! Process.Spawn {
     }
 }
 
-fn resolve_commit(cache_dir: Str, ref: Str) -> Int ! Process.Spawn {
-    let repo_dir = path_join(cache_dir, "repo.git")
+fn resolve_commit(repo_cache: Str, ref: Str) -> Int ! Process.Spawn {
+    let repo_dir = path_join(repo_cache, "repo.git")
     last_commit = match git_run(["-C", repo_dir, "rev-list", "-1", ref]) {
         Ok(r) => if r.success() && r.out.trim().byte_len() >= 40 { r.out.trim().byte_slice(0, 40) } else { "" }
         Err(_) => ""
@@ -120,10 +138,10 @@ fn is_whole_checkout(dir: Str, commit: Str) -> Bool ! FS.Read {
     }
 }
 
-// Makes the checkout $2 in the cache dir $1, unless a whole one is there. The clone is made
+// Makes the checkout $2 in the cache dir $1 from the bare clone in $3, unless a whole one is there. The clone is made
 // beside its place and moved in whole, so no reader sees half of it. It all runs under the
 // lock of $1, so a resolve.* dir found here is one that a dead run left.
-const CHECKOUT_SCRIPT: Str = "unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_COMMON_DIR\nrm -rf \"$1\"/resolve.*\nto=$1/$2\nif [ -f \"$to/.git/HEAD\" ]; then case $(cat \"$to/.git/HEAD\") in \"$2\"*) exit 0;; esac\nelif [ ! -e \"$to/.git\" ] && [ -n \"$(ls -A \"$to\" 2>/dev/null)\" ]; then exit 0\nfi\nstage=$(mktemp -d \"$1/resolve.XXXXXX\") || exit 1\ngit clone --shared --quiet \"$1/repo.git\" \"$stage/tree\" && git -C \"$stage/tree\" checkout --quiet --detach \"$2\" && ( [ ! -e \"$to\" ] || mv \"$to\" \"$stage/old\" ) && mv \"$stage/tree\" \"$to\"\nrc=$?\nrm -rf \"$stage\"\nexit $rc"
+const CHECKOUT_SCRIPT: Str = "unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_COMMON_DIR\nrm -rf \"$1\"/resolve.*\nto=$1/$2\nif [ -f \"$to/.git/HEAD\" ]; then case $(cat \"$to/.git/HEAD\") in \"$2\"*) exit 0;; esac\nelif [ ! -e \"$to/.git\" ] && [ -n \"$(ls -A \"$to\" 2>/dev/null)\" ]; then exit 0\nfi\nstage=$(mktemp -d \"$1/resolve.XXXXXX\") || exit 1\ngit clone --shared --quiet \"$3/repo.git\" \"$stage/tree\" && git -C \"$stage/tree\" checkout --quiet --detach \"$2\" && ( [ ! -e \"$to\" ] || mv \"$to\" \"$stage/old\" ) && mv \"$stage/tree\" \"$to\"\nrc=$?\nrm -rf \"$stage\"\nexit $rc"
 
 // Runs the command after $1 under the flock of the dir $1, which the fetch of a locked
 // dependency takes too. The kernel drops the lock when its owner dies, so none is stale.
@@ -131,10 +149,10 @@ const CHECKOUT_SCRIPT: Str = "unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJ
 // the lock lasts as long as the command does.
 const LOCK_SCRIPT: Str = "if command -v flock >/dev/null 2>&1; then exec flock \"$@\"; fi\nexec perl -e 'use Fcntl q(:flock); $^F = 255; open(my $d, q(<), shift) or die; flock($d, LOCK_EX) or die; exec(@ARGV) or die' \"$@\""
 
-fn ensure_checkout(cache_dir: Str, commit: Str) -> Int ! Process.Spawn, IO, FS.Read {
+fn ensure_checkout(cache_dir: Str, repo_cache: Str, commit: Str) -> Int ! Process.Spawn, IO, FS.Read {
     let checkout_dir = path_join(cache_dir, commit)
     if !is_whole_checkout(checkout_dir, commit) {
-        match process.run("sh", ["-c", LOCK_SCRIPT, "sh", cache_dir, "sh", "-c", CHECKOUT_SCRIPT, "sh", cache_dir, commit]) {
+        match process.run("sh", ["-c", LOCK_SCRIPT, "sh", cache_dir, "sh", "-c", CHECKOUT_SCRIPT, "sh", cache_dir, commit, repo_cache]) {
             Ok(r) => {
                 if !r.success() {
                     io.eprint(r.err_out)
@@ -169,14 +187,20 @@ fn compute_content_hash(dir: Str) -> Int ! State, Process.Spawn {
 // ── Main fetch function ─────────────────────────────────────────
 
 pub fn git_fetch(url: Str, tag: Str) -> Int ! State, Process.Spawn, IO, FS.Read, Env.Read {
+    git_fetch_from(".", url, tag)
+}
+
+// A relative path in url starts at base.
+pub fn git_fetch_from(base: Str, url: Str, tag: Str) -> Int ! State, Process.Spawn, IO, FS.Read, Env.Read {
     git_clear()
 
     let home = get_home_dir()
     let sanitized = sanitize_url(url)
     let cache_dir = path_join(path_join(path_join(home, ".blink"), "cache"), "git")
     let dep_dir = path_join(cache_dir, sanitized)
+    let repo_cache = path_join(cache_dir, repo_key(base, url))
 
-    match process.run("mkdir", ["-p", dep_dir]) {
+    match process.run("mkdir", ["-p", dep_dir, repo_cache]) {
         Ok(r) => {
             if !r.success() {
                 io.eprint(r.err_out)
@@ -189,17 +213,17 @@ pub fn git_fetch(url: Str, tag: Str) -> Int ! State, Process.Spawn, IO, FS.Read,
         }
     }
 
-    let clone_rc = ensure_bare_clone(url, dep_dir)
+    let clone_rc = ensure_bare_clone(base, url, repo_cache)
     if clone_rc != 0 {
         return 1
     }
 
-    let resolve_rc = resolve_commit(dep_dir, tag)
+    let resolve_rc = resolve_commit(repo_cache, tag)
     if resolve_rc != 0 {
         return 1
     }
 
-    let checkout_rc = ensure_checkout(dep_dir, last_commit)
+    let checkout_rc = ensure_checkout(dep_dir, repo_cache, last_commit)
     if checkout_rc != 0 {
         return 1
     }

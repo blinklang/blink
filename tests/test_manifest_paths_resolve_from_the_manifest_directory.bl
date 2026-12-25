@@ -160,11 +160,204 @@ test "a manifest entry is checked from each directory" {
 test "a check from outside a package with no dependencies writes no lock into it" {
     let root = fixture()
     let plain = "{root}/plain"
-    pkg(plain, "acme/plain", "")
+    pkg(plain, "acme/plain", "\n[dependencies]\n")
     fs.write("{plain}/src/main.bl", "fn main() \{\}\n").unwrap()
     let r = blink(root, "{root}/elsewhere", "check {plain}/src/main.bl")
     let wrote = sh("test -e {plain}/blink.lock").success()
     let _ = sh("rm -rf {root}")
     assert(r.success(), "got: {r.out}")
     assert(!wrote)
+}
+
+// Runs `body` with the lib/pkg of this tree, in `dir`, with the cache under {root}/home.
+fn resolver_run(root: Str, dir: Str, body: Str) -> ProcessResult ! FS.Write, Process.Spawn {
+    fs.write("{root}/probe.bl", "import pkg.resolver.\{resolve_and_lock}\nimport pkg.manifest.\{dep_name_faults}\n\nfn main() \{\n{body}}\n").unwrap()
+    blink(root, dir, "run {root}/probe.bl")
+}
+
+fn git_repo(dir: Str, name: Str) ! FS.Write, Process.Spawn {
+    pkg(dir, name, "")
+    fs.write("{dir}/src/{name.split("/").get(1).unwrap()}.bl", "pub fn one() -> Int \{ 1 }\n").unwrap()
+    let _ = sh("cd {dir} && git init -q && git add -A && git -c user.name=t -c user.email=t@t commit -qm init && git tag v1")
+}
+
+test "a relative git URL starts at the dir of the manifest that declares it" {
+    let root = fixture()
+    git_repo("{root}/direct", "acme/direct")
+    git_repo("{root}/nested", "acme/nested")
+    pkg("{root}/app", "acme/app", "\n[dependencies]\n\"acme/mid\" = \{ path = \"../libs/mid\" \}\n\"acme/direct\" = \{ git = \"../direct\", tag = \"v1\" \}\n")
+    pkg("{root}/libs/mid", "acme/mid", "\n[dependencies]\n\"acme/nested\" = \{ git = \"../../nested\", tag = \"v1\" \}\n")
+    let r = resolver_run(root, "{root}/elsewhere", "    io.println(\"rc=\{resolve_and_lock(\"{root}/app\", \"0.0.0\")}\")\n")
+    let lock = lock_text(root)
+    // The fetch of a locked dep starts at the dir of the lock.
+    let fetched = sh("grep '^source = \"git:' {root}/app/blink.lock | sed 's/^source = \"git://; s/#.*//' | while read url; do test -e \"{root}/app/$url/blink.toml\" || echo \"missing $url\"; done").out
+    let _ = sh("rm -rf {root}")
+    assert(r.out.contains("rc=0"), "got: {r.out}")
+    assert(lock.contains("\"git:../direct#"), "got: {lock}")
+    assert_eq(fetched, "")
+}
+
+test "one lock comes out of a resolve from two directories" {
+    let root = fixture()
+    let near = resolver_run(root, "{root}/app", "    io.println(\"rc=\{resolve_and_lock(\".\", \"0.0.0\")}\")\n")
+    let first = lock_text(root)
+    let _ = sh("rm {root}/app/blink.lock")
+    let far = resolver_run(root, "{root}/elsewhere", "    io.println(\"rc=\{resolve_and_lock(\"{root}/app\", \"0.0.0\")}\")\n")
+    let second = lock_text(root)
+    let _ = sh("rm -rf {root}")
+    assert(near.out.contains("rc=0"), "got: {near.out}")
+    assert(far.out.contains("rc=0"), "got: {far.out}")
+    assert_eq(second, first)
+}
+
+test "a name fault names the consumer's manifest with no dot segment" {
+    let root = fixture()
+    pkg("{root}/app", "acme/app", "\n[dependencies]\n\"acme/sub\" = \{ path = \"./sub\" \}\n")
+    pkg("{root}/app/sub", "acme/sub", "\n[dependencies]\n\"acme/wrong\" = \{ path = \"../../deps/leaf\" \}\n")
+    let r = resolver_run(root, "{root}/elsewhere", "    io.println(\"rc=\{resolve_and_lock(\"{root}/app\", \"0.0.0\")}\")\n    for f in dep_name_faults \{\n        io.println(\"consumer=\{f.consumer}\")\n    }\n")
+    let _ = sh("rm -rf {root}")
+    assert(r.out.contains("consumer={root}/app/sub/blink.toml"), "got: {r.out}")
+}
+
+test "one relative git URL in two projects gives each project its own repository" {
+    let root = fixture()
+    let mut wanted: List[Str] = []
+    let mut locks: List[Str] = []
+    let mut outs: List[Str] = []
+    for (side, body) in [("a", "1"), ("b", "2")] {
+        let lib = "{root}/{side}/lib"
+        pkg(lib, "acme/lib", "")
+        fs.write("{lib}/src/lib.bl", "pub fn one() -> Int \{ {body} }\n").unwrap()
+        wanted.push(sh("cd {lib} && git init -q && git add -A && git -c user.name=t -c user.email=t@t commit -qm init && git tag v1 && git rev-parse HEAD").out.trim())
+        pkg("{root}/{side}/app", "acme/app", "\n[dependencies]\n\"acme/lib\" = \{ git = \"../lib\", tag = \"v1\" }\n")
+        let r = resolver_run(root, "{root}/elsewhere", "    io.println(\"rc=\{resolve_and_lock(\"{root}/{side}/app\", \"0.0.0\")}\")\n")
+        outs.push(r.out)
+        locks.push(fs.read("{root}/{side}/app/blink.lock").unwrap())
+        fs.write("{root}/{side}/app/src/main.bl", "import acme.lib\n\nfn main() \{\n    io.println(\"got=\{lib.one()}\")\n}\n").unwrap()
+    }
+    // With no checkout in the cache, each project fetches what its lock names.
+    let _ = sh("rm -rf {root}/home/.blink/cache/git")
+    let first = blink(root, "{root}/elsewhere", "run {root}/a/app/src/main.bl")
+    let second = blink(root, "{root}/elsewhere", "run {root}/b/app/src/main.bl")
+    let _ = sh("rm -rf {root}")
+    for i in 0..2 {
+        assert(locks.get(i).unwrap().contains("\"git:../lib#{wanted.get(i).unwrap()}\""), "got: {outs.get(i).unwrap()} {locks.get(i).unwrap()}")
+    }
+    assert(first.out.contains("got=1"), "got: {first.out}")
+    assert(second.out.contains("got=2"), "got: {second.out}")
+}
+
+fn main_using_dep(dir: Str) ! FS.Write {
+    fs.write("{dir}/src/main.bl", "import acme.dep\n\nfn main() \{\n    io.println(\"\{dep.one()}\")\n}\n").unwrap()
+}
+
+// {root}/outer has its own lock, which names acme/dep. {root}/outer/inner is another package.
+fn under_a_lock(root: Str) ! FS.Write, Process.Spawn {
+    let outer = "{root}/outer"
+    pkg("{root}/dep", "acme/dep", "")
+    fs.write("{root}/dep/src/dep.bl", "pub fn one() -> Int \{ 1 }\n").unwrap()
+    pkg(outer, "acme/outer", "\n[dependencies]\n\"acme/dep\" = \{ path = \"../dep\" }\n")
+    main_using_dep(outer)
+    let _ = blink(root, outer, "check src/main.bl")
+}
+
+test "a package under another package's lock uses its own" {
+    let root = fixture()
+    under_a_lock(root)
+    let inner = "{root}/outer/inner"
+    pkg(inner, "acme/inner", "\n[dependencies]\n\"acme/dep\" = \{ path = \"../../mine\" }\n")
+    main_using_dep(inner)
+    pkg("{root}/mine", "acme/dep", "")
+    fs.write("{root}/mine/src/dep.bl", "pub fn one() -> Int \{ 2 }\n").unwrap()
+    let outer_lock = fs.read("{root}/outer/blink.lock").unwrap()
+    let r = blink(root, "{root}/elsewhere", "run {inner}/src/main.bl")
+    let after = fs.read("{root}/outer/blink.lock").unwrap()
+    let _ = sh("rm -rf {root}")
+    assert(r.out.contains("2"), "got: {r.out}")
+    assert_eq(after, outer_lock)
+}
+
+test "a package with no dependencies reads no lock from a directory above it" {
+    let root = fixture()
+    under_a_lock(root)
+    let inner = "{root}/outer/inner"
+    pkg(inner, "acme/inner", "")
+    main_using_dep(inner)
+    let r = blink(root, "{root}/elsewhere", "check {inner}/src/main.bl")
+    let wrote = sh("test -e {inner}/blink.lock").success()
+    let _ = sh("rm -rf {root}")
+    assert(!r.success(), "got: {r.out}")
+    assert(r.out.contains("acme"), "got: {r.out}")
+    assert(!wrote)
+}
+
+test "a dependency in any spelling of its table is resolved from outside the package" {
+    let root = fixture()
+    pkg("{root}/dep", "acme/dep", "")
+    fs.write("{root}/dep/src/dep.bl", "pub fn one() -> Int \{ 1 }\n").unwrap()
+    let head = "[package]\nname = \"acme/inner\"\nversion = \"0.1.0\"\n"
+    let manifests = [
+        "{head}\n[dev-dependencies]\n\"acme/dep\" = \{ path = \"../dep\" }\n",
+        "{head}\n[ dependencies ]\n\"acme/dep\" = \{ path = \"../dep\" }\n",
+        "dependencies.\"acme/dep\".path = \"../dep\"\n\n{head}"
+    ]
+    let inner = "{root}/inner"
+    let mut outs: List[Str] = []
+    for manifest in manifests {
+        pkg(inner, "acme/inner", "")
+        fs.write("{inner}/blink.toml", manifest).unwrap()
+        let _ = sh("rm -f {inner}/blink.lock")
+        main_using_dep(inner)
+        let r = blink(root, "{root}/elsewhere", "check {inner}/src/main.bl")
+        outs.push("{r.success()} {r.out}")
+    }
+    let _ = sh("rm -rf {root}")
+    for out in outs {
+        assert(out.starts_with("true "), "got: {out}")
+    }
+}
+
+test "a test run goes on past a package whose dependency is missing" {
+    let root = fixture()
+    pkg("{root}/t/good", "acme/good", "")
+    pkg("{root}/t/gone", "acme/gone", "\n[dependencies]\n\"acme/none\" = \{ path = \"../../none\" }\n")
+    fs.write("{root}/t/good/src/test_good.bl", "test \"adds\" \{ assert_eq(1 + 1, 2) }\n").unwrap()
+    fs.write("{root}/t/gone/src/test_gone.bl", "test \"never built\" \{ assert_eq(1, 1) }\n").unwrap()
+    let text = blink(root, root, "test t")
+    let json = blink(root, root, "test t --json")
+    let _ = sh("rm -rf {root}")
+    assert(!text.success())
+    assert(text.out.contains("1 passed"), "got: {text.out}")
+    assert(text.out.contains("1 file did not build"), "got: {text.out}")
+    assert(text.out.contains("acme/none"), "got: {text.out}")
+    assert(!json.success())
+    assert(json.out.contains("\"outcome\":\"build_failed\""), "got: {json.out}")
+    assert(json.out.contains("\"build_failed\":1"), "got: {json.out}")
+    assert(json.out.contains("\"passed\":1"), "got: {json.out}")
+}
+
+test "a removed dependency leaves the lock of a package outside the cwd" {
+    let root = fixture()
+    pkg("{root}/dep", "acme/dep", "")
+    fs.write("{root}/dep/src/dep.bl", "pub fn one() -> Int \{ 1 }\n").unwrap()
+    let inner = "{root}/inner"
+    let mut befores: List[Str] = []
+    let mut afters: List[Str] = []
+    // The table is left empty, then it is gone.
+    for left in ["\n[dependencies]\n", ""] {
+        pkg(inner, "acme/inner", "\n[dependencies]\n\"acme/dep\" = \{ path = \"../dep\" }\n")
+        main_using_dep(inner)
+        let before = blink(root, "{root}/elsewhere", "check {inner}/src/main.bl")
+        befores.push("{before.success()} {before.out}")
+        pkg(inner, "acme/inner", left)
+        let after = blink(root, "{root}/elsewhere", "check {inner}/src/main.bl")
+        afters.push("{after.success()} {after.out}")
+    }
+    let _ = sh("rm -rf {root}")
+    for out in befores {
+        assert(out.starts_with("true "), "got: {out}")
+    }
+    for out in afters {
+        assert(out.starts_with("false "), "got: {out}")
+    }
 }
