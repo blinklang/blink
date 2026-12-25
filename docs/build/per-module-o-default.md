@@ -3147,12 +3147,12 @@ release, so below 1 is faster on main. Each row is a median of 5 with [min-max].
 | blink for rows 1-6, 8 | 39aba6257ee72c13a59f5cd624add78b5bbecdc0c78b282fcff87254c5b4bcd9 | 8b5fe04313bb95376596bea4dc370eaa7b3cf5d822160532300b5e5d74b3ebb4 |
 
 The gen1 binaries are not what a user runs: the v0.54.0 gen1 link has no -O, main's has -O1.
-A release is -O2 (v0.54.0 `build-binaries` uses zig cc -O2; main's install uses `LINK_OPT`,
--O2). So rows 1-6 and 8 use each tree's gen1 `cli.c` linked again with `cc -O2` against the
-same archive that gen1 linked. As a check, `blink check src/cli.bl` in the release tree took
-4.19 s and 4.17 s with this binary and 4.51 s and 4.53 s with an installed v0.54.0 (zig cc -O2,
-sha256 becaab54a914e7b8...). A first pass with the gen1 binaries was slower per row by 2-29%
-for the release and by -1-17% for main; its data is not committed. Row 7 builds programs, whose speed does not depend on
+A release is -O2 (`build-binaries` uses zig cc -O2 in v0.54.0 and on main). So rows 1-6 and
+8 use each tree's gen1 `cli.c` linked again with `cc -O2` against the same archive that gen1
+linked. As a check, `blink check src/cli.bl` in the release tree took 4.19 s and 4.17 s with
+this binary and 4.51 s and 4.53 s with an installed v0.54.0 (zig cc -O2, sha256
+becaab54a914e7b8...). A first pass with the gen1 binaries was slower per row by 2-29% for
+the release and by -1-17% for main; its data is not committed. Row 7 builds programs, whose speed does not depend on
 the -O of the compiler, so it uses the gen1 binaries.
 
 ### Workloads

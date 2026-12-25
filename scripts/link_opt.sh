@@ -1,6 +1,6 @@
-# Sourced by scripts that link the compiler binaries, and read by the Taskfile
-# (`LINK_OPT`). The C the compiler emits does not depend on these flags. The opt
-# levels set how fast the linked compiler runs.
+# Sourced by each script and Taskfile command that links a compiler binary. The C the
+# compiler emits does not depend on these flags. The opt levels set how fast the linked
+# compiler runs. scripts/test_link_opt.sh checks that each link line uses them.
 # Installed and bootstrap binaries: -O2, since users run them.
 BLINK_LINK_OPT="${BLINK_LINK_OPT--O2}"
 # gen1 is rebuilt on every gate run, and its blink emits the C for every corpus
