@@ -2797,7 +2797,7 @@ let mut tc_self_now: SelfNow = SelfNow { trait_name: "", trait_node: -1, tid: -1
 let mut tc_impl_recv_tids: Map[Int, Int] = Map()
 
 // A projection `S.Item`: an associated type of the type parameter `S`, which a call through
-// `S`'s bound gives when the trait declares `-> Self.Item`. It is a typevar spelled `S.Item`
+// `S`'s bound gives when the trait declares `-> Self.Item`. It is a typevar shown as `S.Item`
 // with a binder of its own, so it is distinct from S and from any other parameter's
 // projection. Nothing bounds it, so a reader of the frames by name answers for it as for a
 // frame with no bounds, and the body may only pass it on (6.3.3, 6.7.5). A written `S.Item`
@@ -2844,6 +2844,8 @@ type TraitArgMemos {
     bound_insts: Map[Int, List[BoundInst]]
     impl_assoc: Map[Int, Map[Str, Int]]
     projections: List[TcProjection]
+    // Whether a trait or a supertrait of it declares an associated type, by trait key.
+    reaches_assoc: Map[Str, Bool]
     where_keys: Map[Int, Str]
     where_raw: Map[Int, Int]
     where_refused: Set[Int]
@@ -2863,7 +2865,7 @@ type TraitArgMemos {
 let mut tc_trait_args: TraitArgMemos = new_trait_arg_memos()
 
 fn new_trait_arg_memos() -> TraitArgMemos {
-    TraitArgMemos { impl_args: Map(), bound_insts: Map(), impl_assoc: Map(), projections: [], where_keys: Map(), where_raw: Map(), where_refused: Set(), user_defaults: Map(), left_out: Map(), super_clauses: Map(), impls_by_trait: Map(), impls_ready: false }
+    TraitArgMemos { impl_args: Map(), bound_insts: Map(), impl_assoc: Map(), projections: [], reaches_assoc: Map(), where_keys: Map(), where_raw: Map(), where_refused: Set(), user_defaults: Map(), left_out: Map(), super_clauses: Map(), impls_by_trait: Map(), impls_ready: false }
 }
 // Which generic impls are checked and emitted per instance, keyed by impl node.
 // user_decl: an impl over a user generic type, to the receiver type's declaration. Written
@@ -6790,7 +6792,7 @@ fn tc_check_held_meets_bound_args(tid: Int, binder: Int, carrier: Int, decl: Int
         let want = tc_bound_args_at_call(decl, args_sl, binds)
         if got > 0 && want.len() == got {
             let lists = tc_held_arg_lists_here(binder, want_trait)
-            if lists.len() > 0 && !tc_arg_lists_hold(lists, want) && !tc_mirror_where_proves(tid, want_trait, want) {
+            if lists.len() > 0 && !tc_arg_lists_hold(lists, want) && !tc_conversion_bound_proved(tid, want_trait, want) {
                 let fix = if tc_bound_args_shadowed(args_sl, decl) { "" } else { tc_bound_fix_text(binder, want_trait, want, node) }
                 return tc_walk_hit(tc_report_held_misses_bound(tid, carrier, bnode, tc_trait_at_text(tc_trait_shown(want_trait), want), decl, node, true, fix))
             }
@@ -6810,16 +6812,18 @@ fn tc_first_unheld_bound(tid: Int, carrier: Int, held: Str, writer: Int, binds: 
         i = i + 1
         let tr = tc_bound_trait(bnode)
         if tc_pipe_has(held, tr) != 0 { continue }
-        if tc_mirror_impl_trait(tr) != "" && tc_mirror_where_proves(tid, tr, tc_bound_args_at_call(writer, node_elements(bnode), binds)) { continue }
+        if (tr == "From" || tc_mirror_impl_trait(tr) != "") && tc_conversion_bound_proved(tid, tr, tc_bound_args_at_call(writer, node_elements(bnode), binds)) { continue }
         return bnode
     }
     -1
 }
 
-// A `where` item in the mirror form (`where Str: From[U]`) proves `U: Into[Str]` too, as it
-// proves the conversion in the body (tc_conversion_proved_by_bound).
-fn tc_mirror_where_proves(tid: Int, tr: Str, want: List[Int]) -> Bool ! TypeCheck.Resolve, Diag.Report {
+// The reflexive `impl From[T] for T` proves `T: From[T]` and `T: Into[T]` for every `T`
+// (sections/03c_protocols.md §3c.2). A `where` item in the mirror form (`where Str: From[U]`)
+// proves `U: Into[Str]` too, as it proves the conversion in the body (tc_conversion_proved_by_bound).
+fn tc_conversion_bound_proved(tid: Int, tr: Str, want: List[Int]) -> Bool ! TypeCheck.Resolve, Diag.Report {
     let from = tc_mirror_impl_trait(tr)
+    if (tr == "From" || from == "From") && want.len() == 1 && tc_tid_same_type(want.get(0).unwrap(), tid) { return true }
     from != "" && want.len() == 1 && tc_where_states_impl(want.get(0).unwrap(), from, [tid])
 }
 
@@ -9645,7 +9649,7 @@ fn tc_report_held_plain(s: HeldSite, m: DeclaredMiss) ! TypeCheck.Resolve, Diag.
 
 // The trait that tells a `Self` binder's recoveries apart, as every trait's `Self` shares one binder.
 fn tc_self_key_for(binder: Int) -> Str {
-    if binder == SELF_BINDER_NODE { tc_self_trait_key() } else { "" }
+    if tc_rooted_at_self(binder) { tc_self_trait_key() } else { "" }
 }
 
 // After the E0306 on `binder` for the trait `tr`, the rest of the item is checked as if the
@@ -13259,6 +13263,7 @@ fn tc_template_value_repair(part: Int, t0: Int) -> Str ! TypeCheck.Resolve, Diag
     let k = type_kind(t)
     let leaf = tc_hole_param_leaf(t)
     if leaf >= 0 {
+        if tc_is_projection(leaf) { return tc_projection_use_help(type_to_str(leaf), "send it") }
         if type_kind(t) == TyKind.Typevar {
             let concrete = if pk == NodeKind.Ident { "name a concrete type: `{v}: Int`" } else { "name a concrete type where `{type_to_str(leaf)}` is declared" }
             return "{pre}with `{type_to_str(leaf)}: Display`, send its text: `\{{v}.display()\}`\nor {concrete}"
@@ -13291,7 +13296,11 @@ fn tc_template_value_repair(part: Int, t0: Int) -> Str ! TypeCheck.Resolve, Diag
 fn tc_report_hole_type(part: Int, t: Int) ! TypeCheck.Resolve, Diag.Report {
     let ts = type_to_str(t)
     let leaf = tc_hole_param_leaf(t)
-    let label = if leaf >= 0 { "`{type_to_str(leaf)}` is a type parameter; a caller may set it to any type" } else { "`{ts}` is not a Template value type" }
+    let label = if leaf >= 0 && tc_is_projection(leaf) {
+        "`{type_to_str(leaf)}` is an associated type of type parameter `{tc_projection_owner(leaf)}`; an impl may set it to any type"
+    } else if leaf >= 0 {
+        "`{type_to_str(leaf)}` is a type parameter; a caller may set it to any type"
+    } else { "`{ts}` is not a Template value type" }
     diag_error_label_at_notes("TemplateHoleType", TEMPLATE_HOLE_TYPE, "`{ts}` cannot be a Template value", part, label,
         tc_template_value_repair(part, t),
         ["Template values are Int, Float, Bool, Str, Bytes, the narrower integers, F32, and Option of these"])
@@ -19920,13 +19929,15 @@ fn tc_aliased_compiler_known_type(written: Str, core: Str, ann_node: Int) -> Int
 
 // In an impl, `Self.X` is the type that the impl binds to its associated type X
 // (sections/03_types.md *The `Self` Type*: `Self` names the target type in every position).
-// -1 outside an impl, and for an X that the impl does not bind. While the impl's bindings are
+// In a trait default body it is the projection a call through `Self` gives.
+// -1 elsewhere, and for an X that the impl does not bind. While the impl's bindings are
 // read (tc_record_impl_assoc_types), one not yet read is read here, so a binding can read a
 // later one.
 fn tc_self_assoc_tid(name: Str) -> Int ! TypeCheck.Resolve, Diag.Report {
-    let im = tc_self_now.impl_node
-    if im == -1 || !name.starts_with("Self.") { return -1 }
+    if !name.starts_with("Self.") { return -1 }
     let x = name.byte_slice(5, name.byte_len())
+    let im = tc_self_now.impl_node
+    if im == -1 { return tc_default_body_assoc_tid(x) }
     match tc_trait_args.impl_assoc.get(im) {
         Some(done) => if !done.contains(x) {
             let at_node = tc_impl_assoc_node(im, x)
@@ -19935,6 +19946,15 @@ fn tc_self_assoc_tid(name: Str) -> Int ! TypeCheck.Resolve, Diag.Report {
         None => {}
     }
     tc_impl_assoc_tid(im, x)
+}
+
+// `Self.X` in the trait default body being checked. -1 when tc_bind_projections binds no X.
+fn tc_default_body_assoc_tid(x: Str) -> Int {
+    let tr = tc_self_now.trait_node
+    if !tc_in_default_body() || tr < 0 { return -1 }
+    let mut binds: Map[Str, Int] = Map()
+    tc_bind_projections(tc_self_now.tid, tc_trait_key_of(tr), tc_trait_own_tparam_tids(tr), binds)
+    binds.get("Self.{x}") ?? -1
 }
 
 fn resolve_type_parts(name: Str, elems_sl: Int, ann_node: Int) -> Int ! TypeCheck.Resolve, Diag.Report {
@@ -21878,7 +21898,7 @@ fn tc_refuse_unbounded_key(key_tid: Int, role: HashRole, node: Int) ! Diag.Repor
     if tp < 0 { tp = tc_unbounded_key_tparam(key_tid, role, [], true) }
     if tp < 0 { return }
     let binder = ty_pool.get(tp).unwrap().inner1
-    let seen_key = if binder == SELF_BINDER_NODE { "Self@{tc_self_now.trait_name}" } else { "{binder}" }
+    let seen_key = tc_scoped_binder_key(binder)
     if tc_calls.key_binders_reported.contains(seen_key) { return }
     let name = type_to_str(tp)
     let projection = tc_is_projection(tp)
@@ -27442,18 +27462,74 @@ fn tc_bound_call_binds(recv_tid: Int, tmsig_idx: Int, arg_tids: List[Int]) -> Ma
 
 // Bind each `Self.A` of `trait_key` to the projection `S.A` of the receiver type parameter `S`,
 // so a call through S's bound types as S's own associated type. `args` are the bound's trait
-// arguments. A receiver that is not a declared type parameter (`Self` in a trait default
-// body) binds nothing.
-fn tc_bind_projections(recv_tid: Int, trait_key: Str, args: List[Int], mut binds: Map[Str, Int]) {
+// arguments. `Self` in a trait default body is a type parameter of the trait. A receiver that is
+// not a type parameter binds nothing. An `A` that only supertraits declare is bound when one
+// supertrait at one argument list gives it; else `Self.A` names no single projection.
+fn tc_bind_projections(recv_tid: Int, trait_key: Str, args0: List[Int], mut binds: Map[Str, Int]) {
     let recv = tc_resolve(recv_tid)
     if recv < 0 || recv >= ty_pool.len() { return }
     let e = ty_pool.get(recv).unwrap()
-    if e.kind != TyKind.Typevar || e.inner1 < 0 { return }
-    for assoc in tc_trait_assoc_of(trait_key) {
-        let name = tc_projection_name(recv, trait_key, assoc)
-        let proj = make_typevar_bound(name, tc_projection_binder(name, e.name, e.inner1, trait_key, args, assoc))
-        binds.insert("Self.{assoc}", proj)
-        binds.insert(tc_binder_key(NO_BINDER_NODE, "Self.{assoc}"), proj)
+    let at_self = e.inner1 == SELF_BINDER_NODE
+    if e.kind != TyKind.Typevar || (e.inner1 < 0 && !at_self) { return }
+    let args = if at_self { tc_args_with_written_assocs(args0) } else { args0 }
+    let own = tc_trait_assoc_of(trait_key)
+    for assoc in own { tc_bind_projection(recv, trait_key, args, assoc, binds) }
+    let mut supers: List[BoundInst] = []
+    tc_collect_super_insts(trait_key, args, "|", supers)
+    for s in supers {
+        for assoc in tc_trait_assoc_of(s.tr) {
+            if own.contains(assoc) { continue }
+            let givers = supers.filter(fn(o: BoundInst) -> Bool { tc_trait_assoc_of(o.tr).contains(assoc) })
+            if givers.len() == 1 { tc_bind_projection(recv, s.tr, s.args, assoc, binds) }
+        }
+    }
+}
+
+fn tc_bind_projection(recv: Int, trait_key: Str, args: List[Int], assoc: Str, mut binds: Map[Str, Int]) {
+    let e = ty_pool.get(recv).unwrap()
+    // The default bodies of all traits share the binder of `Self`, so the name holds nothing that
+    // depends on the trait in check.
+    let name = "{e.name}.{trait_key}.{assoc}"
+    let proj = make_typevar_bound(name, tc_projection_binder(name, e.name, e.inner1, trait_key, args, assoc))
+    binds.insert("Self.{assoc}", proj)
+    binds.insert(tc_binder_key(NO_BINDER_NODE, "Self.{assoc}"), proj)
+}
+
+// `args` with each projection of `Self` as the clause writes it. `trait Su: GetK[Self.Val]` with
+// GetK's own `Val` has no finite projection otherwise, and one spelling keeps one binder.
+fn tc_args_with_written_assocs(args: List[Int]) -> List[Int] {
+    if args.len() == 0 { return args }
+    let mut written: Map[Str, Int] = Map()
+    let projs = tc_trait_args.projections
+    for i in 0..projs.len() {
+        let p = projs.get(i).unwrap()
+        if p.owner_binder != SELF_BINDER_NODE { continue }
+        written.insert(tc_binder_key(PROJECTION_BINDER_BASE - i, p.name), make_typevar_bound("Self.{p.assoc}", NO_BINDER_NODE))
+    }
+    let mut out: List[Int] = []
+    for a in args { out.push(substitute_typevar_tid(a, written)) }
+    out
+}
+
+// Each supertrait of `trait_key` that gives an associated type, through any chain, at each
+// argument list its clauses name with `trait_key`'s own parameters bound to `args`. `seen` ends a cycle of clauses.
+fn tc_collect_super_insts(trait_key: Str, args: List[Int], seen: Str, mut out: List[BoundInst]) {
+    if tc_pipe_has(seen, trait_key) != 0 { return }
+    let tr = tc_trait_node_idx.get(trait_key) ?? -1
+    let sup = if tr >= 0 { node_supertraits(tr) } else { -1 }
+    if sup == -1 { return }
+    let binds = tc_trait_tparam_binds(node_type_params(tr), args)
+    let seen_here = tc_pipe_add(seen, trait_key)
+    for i in 0..sublist_length(sup) {
+        let clause = sublist_get(sup, i)
+        let key = tc_bound_trait(clause)
+        // The instances of a ladder of supertraits double at each step.
+        if !tc_reaches_assoc(key) { continue }
+        let mut at: List[Int] = []
+        for a in tc_trait_args.super_clauses.get(clause) ?? [] { at.push(substitute_typevar_tid(a, binds)) }
+        if out.any(fn(o: BoundInst) -> Bool { o.tr == key && tc_tid_lists_same(o.args, at) }) { continue }
+        out.push(BoundInst { tr: key, args: at })
+        tc_collect_super_insts(key, at, seen_here, out)
     }
 }
 
@@ -27467,12 +27543,27 @@ fn tc_trait_assoc_of(trait_key: Str) -> List[Str] {
     out
 }
 
+// Whether `trait_key` or a supertrait of it declares an associated type.
+fn tc_reaches_assoc(trait_key: Str) -> Bool {
+    match tc_trait_args.reaches_assoc.get(trait_key) {
+        Some(known) => known
+        None => {
+            let reaches = tc_assoc_names_with_supers(trait_key).len() > 0
+            tc_trait_args.reaches_assoc.insert(trait_key, reaches)
+            reaches
+        }
+    }
+}
+
 // `S.Item`, or `S.Item (of Shape)` when another trait that bounds S, or a supertrait of one,
-// declares an `Item` too, so a message can tell the two apart.
-fn tc_projection_name(owner: Int, trait_key: Str, assoc: Str) -> Str {
-    let base = "{ty_pool.get(owner).unwrap().name}.{assoc}"
+// declares an `Item` too, so a message can tell the two apart. The answer depends on the body
+// in check, so it is for display only and never part of a key.
+fn tc_projection_shown(p: TcProjection) -> Str {
+    let base = "{p.owner}.{p.assoc}"
+    let trait_key = p.trait_key
+    let assoc = p.assoc
     let mut todo: List[Str] = []
-    for tr in tc_typevar_held_traits(owner).split("|") {
+    for tr in tc_typevar_held_traits(make_typevar_bound(p.owner, p.owner_binder)).split("|") {
         if tr != "" { todo.push(tr) }
     }
     let mut seen = "|"
@@ -27515,13 +27606,14 @@ fn tc_is_projection(tid: Int) -> Bool {
     tc_projection_of(tid).is_some()
 }
 
-// Whether `name` spells a projection of a type parameter whose binder is active. A projection
+// Whether `name`, as a message shows it, is a projection of a type parameter whose binder is active. A projection
 // is minted mid-body, at a call, so it has no frame on the stack; the readers of the frames by
 // name answer for it as for a frame with no bounds. A match by name is safe, as each projection
 // gives the same answer.
 fn tc_active_projection_named(name: Str) -> Bool {
     for p in tc_trait_args.projections {
-        if p.name == name && tc_binder_is_active(p.owner_binder) != 0 { return true }
+        if !name.starts_with("{p.owner}.") || tc_binder_is_active(p.owner_binder) == 0 { continue }
+        if name == p.name || name == tc_projection_shown(p) { return true }
     }
     false
 }
@@ -56819,9 +56911,22 @@ fn tc_self_trait_key() -> Str {
 // The key of the one E0306 for the binder `binder` and the trait `shown` in a body. Every
 // report on a binder's missing bound reads and writes it, whether at a call, an impl or a use.
 fn tc_obligation_key(binder: Int, shown: Str) -> Str {
-    // Every trait's `Self` shares one binder, so the trait tells them apart.
-    if binder == SELF_BINDER_NODE { return "Self@{tc_self_trait_key()}|{shown}" }
-    "{binder}|{shown}"
+    "{tc_scoped_binder_key(binder)}|{shown}"
+}
+
+// Every trait's `Self` shares one binder, and so do the projections of it, so the trait tells
+// them apart.
+fn tc_scoped_binder_key(binder: Int) -> Str {
+    if tc_rooted_at_self(binder) { return "{binder}@{tc_self_trait_key()}" }
+    "{binder}"
+}
+
+fn tc_rooted_at_self(binder: Int) -> Bool {
+    if binder == SELF_BINDER_NODE { return true }
+    match tc_projection_at(binder) {
+        Some(p) => tc_rooted_at_self(p.owner_binder)
+        None => false
+    }
 }
 
 // Whether the report for `key` is already made at or before `node` in source order. A report
@@ -65752,7 +65857,12 @@ fn type_to_str(tid0: Int) -> Str {
         TyKind.Bytes => return "Bytes"
         TyKind.StringBuilder => return "StringBuilder"
         TyKind.Unknown => return "?"
-        TyKind.Typevar => return name
+        TyKind.Typevar => {
+            match tc_projection_at(t.inner1) {
+                Some(p) => return tc_projection_shown(p)
+                None => return name
+            }
+        }
         // Channel/Handle/Iterator are constructed, so they render their inner rather than the
         // bare name. The bare name is what made NotIterable read "cannot iterate over
         // type 'Channel' -- only ... Channel ... implement iteration": one line contradicting

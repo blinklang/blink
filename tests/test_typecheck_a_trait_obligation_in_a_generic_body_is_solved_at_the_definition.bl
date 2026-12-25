@@ -698,3 +698,390 @@ test "a bound at a call and a need in the body report apart for two binders or t
         expect_errors("two_traits", two_traits, "TraitBoundNotSatisfied", 2, ["`[T: Debug]`", "`[T: Debug + Eq]`"]),
     ])
 }
+
+// `Self` in a trait default body is a type parameter of the trait, so an associated type read
+// through it (`Self.Out`) is as abstract as `S.Out` in `fn f[S: Has]`.
+fn default_body(method: Str) -> Str {
+    "trait Has \{\n    type Out\n    fn get(self) -> Self.Out\n    {method}\n}\nfn main() \{ io.println(\"x\") }\n"
+}
+
+test "an associated type of Self in a default body has no operation that nothing bounds it to have" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let why = "`Self.Out` is an associated type of type parameter `Self`, and nothing bounds it"
+    report([
+        expect_one_error("self_out_from", default_body("fn a(self) -> Str \{ Str.from(self.get()) }"), "TraitBoundNotSatisfied", "4:25", "`Self.Out"),
+        expect_one_error("self_out_set", default_body("fn a(self, m: Set[Self.Out]) -> Bool \{ m.contains(self.get()) }"), "MapKeyNotHashable", "4:55", why),
+        expect_one_error("self_out_map", default_body("fn a(self, m: Map[Self.Out, Int]) -> Bool \{ m.contains(self.get()) }"), "MapKeyNotHashable", "4:60", why),
+        expect_one_error("self_out_new_set", default_body("fn a(self) -> Int \{ \n        let mut m: Set[Self.Out] = Set.new()\n        m.insert(self.get())\n        m.len()\n    }"), "MapKeyNotHashable", "5:32", why),
+        expect_one_error("self_out_eq", default_body("fn a(self) -> Bool \{ self.get() == self.get() }"), "TypeError", "4:37", why),
+        expect_one_error("self_out_plus", default_body("fn a(self) -> Self.Out \{ self.get() + self.get() }"), "TypeError", "4:41", why),
+        expect_one_error("self_out_text", default_body("fn a(self) -> Str \{ \"\{self.get()}\" }"), "MissingDisplayImpl", "4:27", "type `Self.Out` does not implement `Display`"),
+        expect_one_error("self_out_method", default_body("fn a(self) -> Int \{ self.get().foo() }"), "UnresolvedMethod", "4:25", why),
+        expect_one_error("self_out_field", default_body("fn a(self) -> Int \{ self.get().foo }"), "NoSuchField", "4:25", why),
+        expect_one_error("self_out_param", default_body("fn a(self, x: Self.Out) -> Int \{ x.foo() }"), "UnresolvedMethod", "4:38", why),
+    ])
+}
+
+test "an associated type of Self in a default body is not a concrete type" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        expect_one_error("self_out_let", default_body("fn a(self) -> Int \{ \n        let v: Int = self.get()\n        v\n    }"), "TypeError", "5:9", "Self.Out"),
+        expect_one_error("self_out_ret", default_body("fn a(self) -> Int \{ self.get() }"), "TypeError", "4:25", "Self.Out"),
+        expect_one_error("self_out_gives", default_body("fn a(self) -> Self.Out \{ 1 }"), "TypeError", "4:30", "Self.Out"),
+        expect_one_error("self_out_pattern", default_body("fn a(self) -> Int \{\n        match self.get() \{\n            1 => 1\n            _ => 0\n        }\n    }"), "TypeError", "6:", "Self.Out"),
+        expect_one_error("super_out", "trait Has \{\n    type Out\n    fn get(self) -> Self.Out\n}\ntrait Sub: Has \{\n    fn a(self) -> Int \{ self.get() }\n}\nfn main() \{ io.println(\"x\") }\n", "TypeError", "6:", "Self.Out"),
+        expect_one_error("super_written", "trait Has \{\n    type Out\n    fn get(self) -> Self.Out\n}\ntrait Sub: Has \{\n    fn a(self, x: Self.Out) -> Int \{ x }\n}\nfn main() \{ io.println(\"x\") }\n", "TypeError", "6:", "Self.Out"),
+    ])
+}
+
+test "a bound at an associated type of Self is judged at a call in a default body" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = #"trait Conv[X] { fn cv(self) -> X }
+type A { a: Int }
+type B { b: Int }
+impl Conv[A] for B { fn cv(self) -> A { A { a: self.b } } }
+trait Tr {
+    type Out
+    fn m[T: Conv[Self.Out]](self, _x: T) -> Int
+    fn d(self) -> Int { self.m(B { b: 2 }) }
+}
+fn main() { io.println("x") }
+"#
+    report([expect_one_error("self_out_bound", src, "TraitBoundNotSatisfied", "8:", "`B` does not satisfy the Conv[Self.Out] bound")])
+}
+
+test "a default body passes an associated type of Self on and runs at each impl's type" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = #"trait Src {
+    type Out
+    fn get(self) -> Self.Out
+    fn one(self) -> Self.Out { self.get() }
+    fn keep(self, x: Self.Out) -> List[Self.Out] {
+        let mut m: List[Self.Out] = []
+        m.push(x)
+        m.push(self.one())
+        m
+    }
+    fn count(self) -> Int { self.keep(self.get()).len() }
+    fn pick(self, xs: List[Self.Out]) -> Option[Self.Out] {
+        for x in xs { return Some(x) }
+        None
+    }
+    fn lazy(self) -> fn() -> Self.Out { fn() -> Self.Out { self.get() } }
+    fn mapped(self) -> List[Self.Out] { [1, 2].map(fn(_n) { self.get() }) }
+    fn by(self, f: fn(Self.Out) -> Int) -> Int { f(self.get()) }
+    fn first(self) -> Self.Out {
+        match Some(self.get()) {
+            Some(v) => v
+            None => self.get()
+        }
+    }
+}
+type A { n: Int }
+impl Src for A {
+    type Out = Int
+    fn get(self) -> Int { self.n }
+}
+type W[T] { t: T }
+impl[T] Src for W[T] {
+    type Out = T
+    fn get(self) -> T { self.t }
+    fn one(self) -> T { self.t }
+}
+fn main() {
+    let a = A { n: 4 }
+    let w = W { t: "s" }
+    io.println("{a.keep(9).debug()} {a.count()} {a.pick([5, 6]).debug()} {a.lazy()()} {a.mapped().debug()} {a.by(fn(n) { n + 1 })} {a.first() + 1}")
+    io.println("{w.keep("z").debug()} {w.count()} {w.pick([]).debug()} {w.lazy()()} {w.mapped().debug()} {w.by(fn(s) { s.len() })} {w.first()}")
+}
+"#
+    report([expect_runs("self_out_passes", src, "[9, 4] 2 Some(5) 4 [4, 4] 5 5\n[\"z\", \"s\"] 2 None s [\"s\", \"s\"] 1 s")])
+}
+
+test "a default body reads an associated type through a bound, a supertrait and an impl with no method" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = #"trait Conv[X] { fn cv(self) -> X }
+type B { b: Int }
+impl Conv[Int] for B { fn cv(self) -> Int { self.b } }
+trait Tr {
+    type Out
+    fn base(self) -> Self.Out
+    fn m[T: Conv[Self.Out]](self, x: T) -> Self.Out { x.cv() }
+    fn two[T: Conv[Self.Out]](self, x: T) -> (Self.Out, Self.Out) { (self.m(x), self.base()) }
+}
+type A { a: Int }
+impl Tr for A {
+    type Out = Int
+    fn base(self) -> Int { self.a }
+}
+trait Get[K] {
+    type Val
+    fn at(self, k: K) -> Self.Val
+    fn all(self, ks: List[K]) -> List[Self.Val] { ks.map(fn(k) { self.at(k) }) }
+}
+trait IntGet: Get[Int] {
+    fn zero(self) -> Self.Val { self.at(0) }
+    fn both(self) -> List[Self.Val] {
+        let v: Self.Val = self.zero()
+        [v, self.at(1)]
+    }
+}
+type L { xs: List[Str] }
+impl Get[Int] for L {
+    type Val = Str
+    fn at(self, k: Int) -> Str { self.xs.get(k) ?? "none" }
+}
+impl IntGet for L {}
+trait Only {
+    type Out
+    fn none(self) -> List[Self.Out] {
+        let r: List[Self.Out] = []
+        r
+    }
+}
+impl Only for A { type Out = Str }
+fn main() {
+    io.println("{A { a: 1 }.two(B { b: 2 }).debug()}")
+    let l = L { xs: ["p", "q"] }
+    io.println("{l.zero()} {l.both().debug()} {l.all([1, 2]).debug()}")
+    let e = A { a: 1 }.none()
+    io.println("{e.len()} {e.debug()}")
+}
+"#
+    report([expect_runs("self_out_supers", src, "(2, 1)\np [\"p\", \"q\"] [\"q\", \"none\"]\n0 []")])
+}
+
+test "an associated type of a supertrait is a projection in the signature of a subtrait's method" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let has = "trait Has \{\n    type Out\n    fn get(self) -> Self.Out\n}\n"
+    let end = "}\nfn main() \{ io.println(\"x\") }\n"
+    report([
+        expect_one_error("sub_sig", "{has}trait Sub: Has \{\n    fn m(self) -> Self.Out \{ self.get() }\n    fn a(self) -> Int \{ self.m() }\n{end}", "TypeError", "7:25", "Self.Out"),
+        expect_one_error("sub_sig_leaf", "{has}trait Sub: Has \{\n    fn m(self) -> Self.Out \{ self.get() }\n}\ntrait Leaf: Sub \{\n    fn a(self) -> Bool \{ self.m() == self.m() }\n{end}", "TypeError", "9:35", "nothing bounds it"),
+        expect_one_error("sub_sig_bound", "{has}trait Sub: Has \{\n    fn m(self) -> Self.Out \{ self.get() }\n}\nfn a[S: Sub](s: S) -> Int \{ s.m() }\nfn main() \{ io.println(\"x\") }\n", "TypeError", "8:29", "S.Out"),
+    ])
+}
+
+test "a supertrait clause may name an associated type, and a cycle of clauses ends" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let named = #"trait Has { type Out  fn get(self) -> Self.Out }
+trait Conv[X] { fn cv(self) -> X }
+trait Su: Has + Conv[Self.Out] {
+    fn a(self) -> List[Self.Out] { [self.get(), self.cv()] }
+}
+type A { n: Int }
+impl Has for A { type Out = Int  fn get(self) -> Int { self.n } }
+impl Conv[Int] for A { fn cv(self) -> Int { 9 } }
+impl Su for A {}
+fn main() { io.println("{A { n: 2 }.a().debug()}") }
+"#
+    let cycle = #"trait Aa[T]: Bb[List[T]] {
+    type Out
+    fn a(self) -> Self.Out
+    fn a2(self) -> Self.Out { self.a() }
+}
+trait Bb[T]: Aa[List[T]] { fn b(self) -> Int { 1 } }
+fn main() { io.println("x") }
+"#
+    report([expect_runs("clause_names_out", named, "[2, 9]"), expect_runs("clause_cycle", cycle, "x")])
+}
+
+test "Self.Out that two supertraits declare is refused as one trait's Out where the other's is wanted" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = #"trait X1 { type Out  fn x(self) -> Self.Out }
+trait Y1 { type Out  fn y(self) -> Self.Out }
+trait Both: X1 + Y1 {
+    fn b(self) -> Int {
+        let mut l = [self.x()]
+        l.push(self.y())
+        l.len()
+    }
+}
+fn main() { io.println("x") }
+"#
+    report([expect_one_error("two_outs", src, "TypeError", "6:", "expects Self.Out (of X1), got Self.Out (of Y1)")])
+}
+
+// Two impls of `Has` with different `Out`, and a program that prints each one's `go()`.
+fn two_impls(trait_body: Str, extra: Str, shown: Str) -> Str {
+    let head = #"trait Has {
+    type Out
+    fn get(self) -> Self.Out
+    fn put(self, x: Self.Out) -> Self.Out
+"#
+    let tail = #"
+}
+type A { n: Int }
+type B { s: Str }
+impl Has for A {
+    type Out = Int
+    fn get(self) -> Int { self.n }
+    fn put(self, x: Int) -> Int { x + self.n }
+}
+impl Has for B {
+    type Out = Str
+    fn get(self) -> Str { self.s }
+    fn put(self, x: Str) -> Str { x.concat(self.s) }
+}
+"#
+    "{head}{trait_body}{tail}{extra}fn main() \{ io.println(\"{shown}\") }\n"
+}
+
+fn runs(name: Str, body: Str, want: Str) -> Str ! FS.Write, Process.Spawn {
+    expect_runs(name, two_impls(body, "", "\{A \{ n: 2 }.go()} \{B \{ s: \"q\" }.go()}"), want)
+}
+
+test "a default body passes Self.Out on through its signature, a let, a call and a closure" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        runs("on_return", "    fn go(self) -> Self.Out \{ self.get() }", "2 q"),
+        runs("on_let", "    fn go(self) -> Self.Out \{\n        let x: Self.Out = self.get()\n        x\n    }", "2 q"),
+        runs("on_call", "    fn go(self) -> Self.Out \{ self.put(self.get()) }", "4 qq"),
+        runs("on_closure", "    fn go(self) -> Self.Out \{\n        let f = fn(x: Self.Out) -> Self.Out \{ x }\n        f(self.get())\n    }", "2 q"),
+        runs("on_param", "    fn id(self, x: Self.Out) -> Self.Out \{ x }\n    fn go(self) -> Self.Out \{ self.id(self.get()) }", "2 q"),
+        runs("on_empty", "    fn go(self) -> Int \{\n        let xs: List[Self.Out] = []\n        let s: Option[Self.Out] = None\n        xs.len() + (if s.is_none() \{ 1 } else \{ 0 })\n    }", "1 1"),
+        expect_runs("on_super", two_impls("", "trait Mid: Has \{ fn mid(self) -> Self.Out \{ self.put(self.get()) } }\ntrait Leaf: Mid \{ fn leaf(self) -> List[Self.Out] \{ [self.mid(), self.get()] } }\nimpl Mid for A \{}\nimpl Mid for B \{}\nimpl Leaf for A \{}\nimpl Leaf for B \{}\nfn both[S: Leaf](s: S) -> Int \{ [s.mid()].len() + s.leaf().len() }\n", "\{A \{ n: 2 }.leaf().debug()} \{B \{ s: \"q\" }.leaf().debug()} \{both(A \{ n: 1 })}"), "[4, 2] [\"qq\", \"q\"] 3"),
+    ])
+}
+
+test "an empty list and None in a default body take the supertrait's Self.Out from the parameter" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let extra = "trait Mid: Has \{\n    fn t(self, xs: List[Self.Out], o: Option[Self.Out]) -> Int \{ xs.len() + (if o.is_none() \{ 10 } else \{ 0 }) }\n    fn u(self) -> Int \{ self.t([], None) + self.t([self.get()], Some(self.get())) }\n}\nimpl Mid for A \{}\nimpl Mid for B \{}\n"
+    report([expect_runs("empty_args", two_impls("", extra, "\{A \{ n: 2 }.u()} \{B \{ s: \"q\" }.u()}"), "11 11")])
+}
+
+test "a default body gives neither its Self.Out parameter as another type nor another type as Self.Out" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let end = "}\nfn main() \{ io.println(\"x\") }\n"
+    report([
+        expect_one_error("param_out", "trait Has \{\n    type Out\n    fn d(self, x: Self.Out) -> Str \{ x }\n{end}", "TypeError", "3:", "Self.Out"),
+        expect_one_error("ret_in", "trait Has \{\n    type Out\n    fn d(self) -> Self.Out \{ 1 }\n{end}", "TypeError", "3:", "Self.Out"),
+    ])
+}
+
+test "the reflexive From proves an Into or From bound at the type parameter itself" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let by_self = two_impls("    fn m[T: Into[Self.Out]](self, x: T) -> Self.Out \{ x.into() }\n    fn go(self) -> Self.Out \{ self.m(self.get()) }", "", "\{A \{ n: 2 }.go()} \{B \{ s: \"q\" }.go()}")
+    let by_param = #"fn cv[U, T: Into[U]](x: T, _like: U) -> U { x.into() }
+fn fr[X, U: From[X]](x: X, _like: U) -> U { U.from(x) }
+trait Has {
+    type Out
+    fn get(self) -> Self.Out
+}
+type A { n: Int }
+impl Has for A {
+    type Out = Int
+    fn get(self) -> Int { self.n }
+}
+fn p[T](a: T, b: T) -> T { cv(a, b) }
+fn r[T](a: T, b: T) -> T { fr(a, b) }
+fn q[S: Has](s: S) -> List[Int] {
+    let xs = [cv(s.get(), s.get()), fr(s.get(), s.get())]
+    [xs.len()]
+}
+fn main() { io.println("{p(1, 2)} {p("a", "b")} {r(3, 4)} {q(A { n: 1 }).debug()}") }
+"#
+    let other = "fn cv[U, T: Into[U]](x: T, _like: U) -> U \{ x.into() }\nfn p[T, V](a: T, b: V) -> V \{ cv(a, b) }\nfn main() \{ io.println(\"x\") }\n"
+    report([
+        expect_runs("into_self_out", by_self, "2 q"),
+        expect_runs("into_param", by_param, "1 a 3 [2]"),
+        expect_one_error("into_other", other, "TraitBoundNotSatisfied", "2:", "Into[V]"),
+    ])
+}
+
+test "each trait that keys a Set by a supertrait's Self.Out is reported" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let has = "trait Has \{\n    type Out\n    fn get(self) -> Self.Out\n}\n"
+    let one = fn(t: Str) -> Str { "trait {t}: Has \{\n    fn k{t}(self, m: Set[Self.Out]) -> Bool \{ m.contains(self.get()) }\n}\n" }
+    let src = "{has}{one("Aa")}{one("Bb")}fn main() \{ io.println(\"x\") }\n"
+    report([expect_errors("two_keys", src, "MapKeyNotHashable", 2, ["Self.Out"])])
+}
+
+// Two traits that both declare `Out`, in the order given, and a type that has both.
+fn both_out(oth_first: Bool, more: Str, more_impls: Str, shown: Str) -> Str {
+    let has = #"trait Has {
+    type Out
+    fn get(self) -> Self.Out
+    fn all(self) -> List[Self.Out] { [self.get()] }
+}
+"#
+    let oth = "trait Oth \{\n    type Out\n    fn oth(self) -> Self.Out\n    fn oths(self) -> List[Self.Out] \{ [self.oth()] }\n}\n"
+    let impls = #"type A { n: Int }
+impl Has for A {
+    type Out = Int
+    fn get(self) -> Int { self.n }
+}
+impl Oth for A {
+    type Out = Str
+    fn oth(self) -> Str { "s" }
+}
+"#
+    let traits = if oth_first { "{more}{oth}{has}" } else { "{has}{oth}{more}" }
+    "{traits}{impls}{more_impls}fn main() \{\n    let a = A \{ n: 1 }\n    io.println(\"{shown}\")\n}\n"
+}
+
+test "a default body below two traits that both declare Out runs, and so do the bodies of the two" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let both = "trait Both: Has + Oth \{\n    fn n(self) -> Int \{ [self.get()].len() + [self.oth(), self.oth()].len() }\n}\n"
+    let sub = "trait Sub: Has \{\n    fn one(self) -> List[Self.Out] \{ [self.get()] }\n}\n"
+    let mut out: List[Str] = []
+    for oth_first in [false, true] {
+        out.push(expect_runs("both_used_{oth_first}", both_out(oth_first, both, "impl Both for A \{}\n", "\{a.all().debug()} \{a.oths().debug()} \{a.n()}"), "[1] [\"s\"] 3"))
+        out.push(expect_runs("both_unused_{oth_first}", both_out(oth_first, "{both}{sub}", "impl Sub for A \{}\n", "\{a.one().debug()} \{a.all().debug()}"), "[1] [1]"))
+        out.push(expect_runs("both_unused_last_{oth_first}", both_out(oth_first, "{sub}{both}", "impl Sub for A \{}\n", "\{a.one().debug()} \{a.all().debug()}"), "[1] [1]"))
+    }
+    report(out)
+}
+
+test "a default body of a trait that declares its supertrait's Out again runs with both" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let has = "trait Has \{\n    type Out\n    fn get(self) -> Self.Out\n    fn all(self) -> List[Self.Out] \{ [self.get()] }\n}\n"
+    let sub = #"trait Sub: Has {
+    type Out
+    fn m(self) -> Self.Out
+    fn ms(self) -> List[Self.Out] { [self.m()] }
+    fn k(self) -> Int {
+        let a = self.get()
+        let b = self.m()
+        [a].len() + [b].len()
+    }
+}
+"#
+    let rest = #"type A { n: Int }
+impl Has for A {
+    type Out = Int
+    fn get(self) -> Int { self.n }
+}
+impl Sub for A {
+    type Out = Str
+    fn m(self) -> Str { "m" }
+}
+fn main() {
+    let a = A { n: 1 }
+    io.println("{a.all().debug()} {a.ms().debug()} {a.k()}")
+}
+"#
+    report([
+        expect_runs("again", "{has}{sub}{rest}", "[1] [\"m\"] 2"),
+        expect_runs("again_sub_first", "{sub}{has}{rest}", "[1] [\"m\"] 2"),
+    ])
+}
+
+test "a conversion of Self.Out to itself runs below two traits that both declare Out" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let cv = "fn cv[U, T: Into[U]](x: T, _like: U) -> U \{ x.into() }\n"
+    let both = "trait Both: Has + Oth \{\n    fn n(self) -> Int \{ [cv(self.get(), self.get())].len() + [cv(self.oth(), self.oth())].len() }\n}\n"
+    let mut out: List[Str] = []
+    for oth_first in [false, true] {
+        out.push(expect_runs("both_into_{oth_first}", both_out(oth_first, "{cv}{both}", "impl Both for A \{}\n", "\{a.all().debug()} \{a.oths().debug()} \{a.n()}"), "[1] [\"s\"] 2"))
+    }
+    report(out)
+}
+
+test "a ladder of supertraits that declare no associated type does not slow the check of a default body" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let mut ladder = "trait K0[T] \{ fn z(self, t: T) -> Int }\n"
+    for i in 1..25 { ladder = "{ladder}trait K{i}[T]: K{i - 1}[List[T]] + K{i - 1}[Option[T]] \{}\n" }
+    let top = "trait Top: K24[Int] \{\n    type Out\n    fn get(self) -> Self.Out\n    fn a(self) -> Self.Out \{ self.get() }\n}\nfn main() \{ io.println(\"x\") }\n"
+    report([expect_runs("ladder", "{ladder}{top}", "x")])
+}
