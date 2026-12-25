@@ -77,6 +77,10 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **The error handler of a server takes a `ServerError`, and a route may have its own (section 4.4.2).** `server_on_error` takes `fn(Request, ServerError) -> Response`, not `fn(Request, Str) -> Response`, and `Server.error_handler` is that function and no longer an `ErrorHandler` record, so `srv.error_handler.on_error(..)` is now `srv.error_handler(..)`. `ServerError` has `HandlerPanic`, `Timeout`, `Internal` and `Bind`. The default handler answers a plain-text 500 (503 for `Timeout`) and its body no longer holds the error text. `server_route_on_error` sets the handler of the route added last.
 
+## Fixes (unreleased)
+
+- **A read or write that `set_timeout` ends gives `NetError.Timeout` on `TcpStream` and `TcpConn`.** `read_bytes` and `write_bytes` gave `NetError.IoError`, so a program could not tell a timeout from a broken connection. `std.http` client calls get the same result.
+
 ## Breaking Changes (v0.66.0)
 
 - **`trace.log(channel, msg)` keeps its built-in meaning in a file that imports a module named `trace` (sections 4.4, 8.15.7, 10.5).** Before, the call went to the `log` of that module. Any other `trace.x` still uses the module. To call the `log` of the module, import it with an alias, such as `import trace as t`, and write `t.log(..)`.

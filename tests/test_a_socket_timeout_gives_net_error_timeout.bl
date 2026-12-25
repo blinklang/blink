@@ -1,0 +1,107 @@
+// A read or write that the set_timeout limit ends gives NetError.Timeout, so a caller can
+// tell it from a broken connection, which stays IoError (sections/04_effects.md §4.4.1).
+import std.http.{NetError, Request}
+import std.net.{TcpStream, TcpConn, TcpListener, tcp_listen, tcp_connect}
+
+// The ports sit below the 32768-60999 ephemeral range, so no outbound socket holds them.
+fn loopback(port: Int) -> (TcpListener, TcpStream, TcpConn) ! Net.Listen, Net.Connect {
+    let listener = tcp_listen("127.0.0.1", port).unwrap()
+    // A connect completes into the backlog, so this accept does not block.
+    let stream = tcp_connect("127.0.0.1", port).unwrap()
+    let conn = listener.accept().unwrap()
+    (listener, stream, conn)
+}
+
+fn outcome[T](r: Result[T, NetError]) -> Str {
+    match r {
+        Ok(_) => "ok"
+        Err(NetError.Timeout(msg)) => "Timeout: {msg}"
+        Err(NetError.IoError(msg)) => "IoError: {msg}"
+        Err(_) => "another error"
+    }
+}
+
+// A write blocks only once both socket buffers are full, and their size is up to the kernel.
+// So the tests write one chunk again and again until a write fails.
+const MAX_CHUNKS: Int = 256
+
+fn one_mib() -> Bytes {
+    let mut data = Bytes.from_str("0123456789abcdef")
+    while data.len() < 1048576 {
+        data = data.concat(data)
+    }
+    data
+}
+
+test "a read that the stream timeout ends is Timeout" {
+    let (listener, stream, peer) = loopback(29911)
+    stream.set_timeout(30)
+    assert_eq(outcome(stream.read_bytes(1)), "Timeout: read timed out")
+    stream.close()
+    peer.close()
+    listener.close()
+}
+
+test "a read that the accepted connection timeout ends is Timeout" {
+    let (listener, stream, peer) = loopback(29912)
+    peer.set_timeout(30)
+    assert_eq(outcome(peer.read_bytes(1)), "Timeout: read timed out")
+    stream.close()
+    peer.close()
+    listener.close()
+}
+
+test "a write that the stream timeout ends is Timeout" {
+    let (listener, stream, peer) = loopback(29913)
+    stream.set_timeout(30)
+    let chunk = one_mib()
+    let mut end = "no write failed in {MAX_CHUNKS} MiB"
+    for _ in 0..MAX_CHUNKS {
+        let result = stream.write_bytes(chunk)
+        if result.is_err() {
+            end = outcome(result)
+            break
+        }
+    }
+    assert_eq(end, "Timeout: write timed out")
+    stream.close()
+    peer.close()
+    listener.close()
+}
+
+test "a write that the accepted connection timeout ends is Timeout" {
+    let (listener, stream, peer) = loopback(29914)
+    peer.set_timeout(30)
+    let chunk = one_mib()
+    let mut end = "no write failed in {MAX_CHUNKS} MiB"
+    for _ in 0..MAX_CHUNKS {
+        let result = peer.write_bytes(chunk)
+        if result.is_err() {
+            end = outcome(result)
+            break
+        }
+    }
+    assert_eq(end, "Timeout: write timed out")
+    stream.close()
+    peer.close()
+    listener.close()
+}
+
+// A close with unread data resets the connection.
+test "a reset connection with a timeout set is IoError and not Timeout" {
+    let (listener, stream, peer) = loopback(29915)
+    stream.set_timeout(5000)
+    assert(stream.write_bytes(Bytes.from_str("unread")).is_ok())
+    peer.close()
+    assert_eq(outcome(stream.read_bytes(1)), "IoError: read failed")
+    stream.close()
+    listener.close()
+}
+
+test "an http request to a server that sends nothing is Timeout" {
+    // The connect completes into the backlog and nothing ever answers.
+    let listener = tcp_listen("127.0.0.1", 29916).unwrap()
+    let req = Request.new("GET", "http://127.0.0.1:29916/").with_timeout(100)
+    assert_eq(outcome(net.request(req)), "Timeout: read timed out")
+    listener.close()
+}

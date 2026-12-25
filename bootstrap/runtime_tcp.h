@@ -109,7 +109,8 @@ BLINK_RT_FN void blink_socket_nosigpipe(int fd) {
 #endif
 
 /* A write to a socket whose peer is gone returns -1 with EPIPE. A plain write(2) would
-   raise SIGPIPE and end the process. Returns 0 when all len bytes went out. */
+   raise SIGPIPE and end the process. Returns 0 when all len bytes went out, -2 when the send
+   timeout ended the call, else -1. */
 BLINK_RT_FN int blink_tcp_send_all(int64_t fd, const char* data, int64_t len);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 
@@ -160,6 +161,14 @@ BLINK_UNUSED static ssize_t blink_sock_recv(int fd, void* buf, size_t n, int fla
         }
     }
 }
+/* EAGAIN ends a call on a blocking socket because of its timeout only when one is set. */
+BLINK_UNUSED static int blink_sock_timed_out(int fd, int err, int optname) {
+    if (err != EAGAIN && err != EWOULDBLOCK) return 0;
+    struct timeval tv;
+    socklen_t tl = sizeof(tv);
+    return getsockopt(fd, SOL_SOCKET, optname, &tv, &tl) == 0 && (tv.tv_sec || tv.tv_usec);
+}
+
 BLINK_UNUSED static int blink_tcp_send_all_blocking(int64_t fd, const char* data, int64_t len) {
 #ifdef MSG_NOSIGNAL
     int flags = MSG_NOSIGNAL;
@@ -170,6 +179,7 @@ BLINK_UNUSED static int blink_tcp_send_all_blocking(int64_t fd, const char* data
     while (total < len) {
         ssize_t n = send((int)fd, data + total, (size_t)(len - total), flags);
         if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && blink_sock_timed_out((int)fd, errno, SO_SNDTIMEO)) return -2;
         if (n <= 0) return -1;
         total += (int64_t)n;
     }
@@ -312,8 +322,9 @@ BLINK_RT_FN void blink_tcp_write(int64_t fd, const char* data) {
 
 /* Binary-safe read: returns a blink_bytes with up to max_bytes read from fd.
    No null-termination, no strlen — b->len is the authoritative size. Uses a
-   single read() call matching tcp_read semantics. On error, sets b->len to -1
-   so the Blink wrapper can distinguish error from EOF (len == 0). */
+   single read() call matching tcp_read semantics. On error, sets b->len to -1,
+   or to -2 when the receive timeout ended the call, so the Blink wrapper can tell
+   both from EOF (len == 0). */
 BLINK_RT_FN blink_bytes* blink_tcp_read_bytes(int64_t fd, int64_t max_bytes);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_UNUSED static blink_bytes* blink_tcp_read_bytes_blocking(int64_t fd, int64_t max_bytes, int* stopped) {
@@ -323,7 +334,7 @@ BLINK_UNUSED static blink_bytes* blink_tcp_read_bytes_blocking(int64_t fd, int64
     ssize_t n = blink_sock_recv((int)fd, b->data, (size_t)max_bytes, 0, stopped);
     if (*stopped) return b;
     if (n < 0) {
-        b->len = -1;
+        b->len = blink_sock_timed_out((int)fd, errno, SO_RCVTIMEO) ? -2 : -1;
     } else {
         b->len = (int64_t)n;
     }
@@ -341,11 +352,12 @@ BLINK_RT_FN blink_bytes* blink_tcp_read_bytes(int64_t fd, int64_t max_bytes) {
 #endif
 
 /* Binary-safe write: writes exactly b->len bytes from the buffer, looping on
-   partial writes. Returns 0 on full success, -1 on any write error. */
+   partial writes. Returns 0 on full success, -2 on a send timeout, -1 on any other
+   write error. */
 BLINK_RT_FN int64_t blink_tcp_write_bytes(int64_t fd, blink_bytes* b);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN int64_t blink_tcp_write_bytes(int64_t fd, blink_bytes* b) {
-    return blink_tcp_send_all(fd, (const char*)b->data, b->len) == 0 ? 0 : -1;
+    return blink_tcp_send_all(fd, (const char*)b->data, b->len);
 }
 #endif
 
