@@ -81,6 +81,18 @@ An empty cache makes the per-unit form a third dearer, so a run with `CI` set ta
 unit: a runner starts with an empty cache. The per-unit gen1 is as fast as the whole-unit one: `blink
 check src/cli.bl` takes 24.4 G instructions in place of 24.3 G.
 
+When no input changed since the last per-unit build, gen1.sh keeps build/gen1 and builds nothing
+(scripts/gen1_stamp.sh). The run takes 1.5 G instructions and 0.46 s of CPU in place of 228 G and
+29 s. The stamp holds the content of each file in the tree but the ones no build reads (tests/,
+docs/, sections/ and the like), of gen0, of cc and the programs, libraries and system headers it uses, and
+each variable that can change the result. It holds the outputs too, so a replaced binary or archive
+builds again. A build that fails or stops, or a file written during the build, leaves no stamp. Two
+gen1 runs in one tree wait for each other.
+`BLINK_GEN1_STAMP=0` turns the stamp off. A whole-unit build never reads one and removes the one
+that is there, so `task ci` and `task ci-release` always build.
+A `task gen1` beside `task ci` in one tree still replaces the compiler that ci tests, so ci
+compares gen1 before and after the corpus sweep and fails when it changed.
+
 ## Median of 3, alternating runs
 
 | Commit | Runs | Median |

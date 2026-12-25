@@ -34,7 +34,49 @@ if [ ! -x "$gen0/blinkc" ]; then
     echo "gen1: no gen0 compiler at $gen0 (run 'task gen0')" >&2
     exit 2
 fi
-[ -f build/gc_unity.c ] || ./scripts/gen_gc_unity.sh build/gc_unity.c || exit 2
+
+# Two ways to build the pair, from the same sources with the same gen0 and at the same -O1:
+#
+#   whole unit (default)    gen0's blinkc emits each binary as one C file, the form a release
+#                           ships. The land and release gates build this one, so no land
+#                           depends on a cached object.
+#   BLINK_GEN1_PER_UNIT=1   gen0's `blink build` emits one C file per module and takes each
+#                           unchanged object from the object cache, so an edit to one module
+#                           compiles that module and not 50 MB of C. The Taskfile sets it for
+#                           the edit loop. BLINK_CACHE_DIR= turns the cache off.
+#
+# With an empty object cache the per-unit form costs a third more, and a CI runner always
+# starts with an empty one, so a run with CI set takes the whole unit.
+form=whole_unit
+[ "${BLINK_GEN1_PER_UNIT:-}" = 1 ] && [ -z "${CI:-}" ] && form=per_unit
+
+# A per-unit run keeps the last per-unit gen1 when scripts/gen1_stamp.sh finds that no input
+# changed. BLINK_GEN1_STAMP=0 turns that off, and so does BLINK_CACHE_DIR=, which asks for a
+# build from nothing. A whole-unit run always builds.
+stamp=0
+[ "$form" = per_unit ] && [ "${BLINK_GEN1_STAMP:-}" != 0 ] && [ -n "${BLINK_CACHE_DIR-on}" ] && stamp=1
+
+# One run at a time: two would mix their files in $out, and one could stamp the other's. The
+# processes a run starts hold the lock as well, so what a killed run left behind ends first.
+mkdir -p build
+if command -v flock > /dev/null 2>&1; then
+    exec 9> build/gen1.lock
+    flock -n 9 || { echo "gen1: waiting for another gen1 build in this tree"; flock 9; } || exit 2
+else
+    stamp=0
+fi
+if [ "$stamp" = 1 ]; then
+    if ./scripts/gen1_stamp.sh check; then
+        echo "gen1: kept $out/bin/blinkc and $out/bin/blink, no input changed"
+        exit 0
+    fi
+    ./scripts/gen1_stamp.sh begin || exit 2
+else
+    ./scripts/gen1_stamp.sh drop || exit 2
+fi
+
+# Made again each time: src/cli.bl embeds it, so an old copy hides an edit of the GC sources.
+./scripts/gen_gc_unity.sh build/gc_unity.c || exit 2
 
 rm -rf "$out"
 mkdir -p "$out/bin" "$out/share/blink"
@@ -55,23 +97,7 @@ if [ ! -f "$archive_h" ] || [ ! -f "$archive_a" ]; then
     exit 2
 fi
 
-# Two ways to build the pair, from the same sources with the same gen0 and at the same -O1:
-#
-#   whole unit (default)    gen0's blinkc emits each binary as one C file, the form a release
-#                           ships. The land and release gates build this one, so no land
-#                           depends on a cached object.
-#   BLINK_GEN1_PER_UNIT=1   gen0's `blink build` emits one C file per module and takes each
-#                           unchanged object from the object cache, so an edit to one module
-#                           compiles that module and not 50 MB of C. The Taskfile sets it for
-#                           the edit loop. BLINK_CACHE_DIR= turns the cache off.
-#
-# With an empty object cache the per-unit form costs a third more, and a CI runner always
-# starts with an empty one, so a run with CI set takes the whole unit.
-if [ "${BLINK_GEN1_PER_UNIT:-}" = 1 ] && [ -z "${CI:-}" ]; then
-    . scripts/gen1_per_unit.sh
-else
-    . scripts/gen1_whole_unit.sh
-fi
+. "scripts/gen1_$form.sh"
 
 # Compat links for callers that still look for the tools beside the compiler rather
 # than under share/blink. Guarded so a sidecar gen0 does not ship never becomes a
@@ -92,12 +118,12 @@ echo "gen1: built $out/bin/blinkc and $out/bin/blink"
 # Cut gen0's symlink there first and drop in a fresh flat header built from
 # this tree's bootstrap/runtime_*.h, or the archive build below would
 # silently pick up gen0's frozen copy through that same lookup (it predates
-# the 3-arg blink_map_remove, among other drift).
+# the 3-arg blink_map_remove, among other drift). BLINK_ROOT would name another header first.
 rm -f "$out/share/blink/runtime.h"
 ./scripts/flatten_runtime.sh "$out/share/blink/runtime.h" || exit 1
 
 archive_log="$out/archive-build.log"
-if ! BLINK_FORCE_STDLIB_REBUILD=1 "$out/bin/blink" __build-stdlib-archive > "$archive_log" 2>&1; then
+if ! env -u BLINK_ROOT BLINK_FORCE_STDLIB_REBUILD=1 "$out/bin/blink" __build-stdlib-archive > "$archive_log" 2>&1; then
     echo "gen1: FAIL gen1's own compiler could not build the stdlib archive; see $archive_log" >&2
     tail -20 "$archive_log" >&2
     exit 1
@@ -128,3 +154,4 @@ for f in libblink_std.a libblink_std.h skip_modules.txt .archive-id monolith.c; 
 done
 ./scripts/stage_tls_engine.sh "$root/build" || { echo "gen1: FAIL cannot stage the TLS engine in build/" >&2; exit 1; }
 echo "gen1: built its own stdlib archive at $cache_dir"
+[ "$stamp" = 0 ] || ./scripts/gen1_stamp.sh commit

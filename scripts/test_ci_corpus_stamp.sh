@@ -49,6 +49,9 @@ echo a > gone.txt
 git add -A
 git commit -q -m init
 
+mkdir -p build/gen1/bin build/gen1/share/blink
+for f in bin/blinkc bin/blink share/blink/libblink_std.a; do echo whole > "build/gen1/$f"; done
+
 S=./scripts/ci_corpus_stamp.sh
 
 PASSED='{"total":2,"passed":2,"files":[]}'
@@ -57,6 +60,7 @@ PASSED='{"total":2,"passed":2,"files":[]}'
 sweep() {
     rm -f build/ci_corpus.stamp build/ci_corpus.pending
     $S begin >/dev/null 2>&1
+    $S gen1 >/dev/null 2>&1
     # The sweep writes its outputs between begin and commit.
     sleep 0.02
     printf '%s\n' "$1" > build/corpus.json
@@ -133,6 +137,7 @@ expect fail "missing output -> fails"
 fresh
 rm -f build/ci_corpus.stamp
 $S begin >/dev/null 2>&1
+$S gen1 >/dev/null 2>&1
 echo mid >> src/a.bl
 $S commit >/dev/null 2>&1
 rc=$?
@@ -220,6 +225,23 @@ sweep "$FAILED" "$PASSED"
 expect fail "real corpus check, a failing file -> no stamp"
 cp "$WORK/corpus_check.stand_in" scripts/corpus_check.sh
 rm -r tests scripts/corpus_compiler_archive_floor.txt
+
+# 13: another gen1 build in this tree while the sweep runs, so some rows ran under it.
+for f in bin/blinkc bin/blink share/blink/libblink_std.a; do
+    fresh
+    $S begin >/dev/null 2>&1
+    $S gen1 >/dev/null 2>&1
+    sleep 0.02
+    touch build/corpus.json build/corpus_per_module_slice.json
+    echo per-unit > "build/gen1/$f"
+    if $S commit >/dev/null 2>&1; then
+        echo "FAIL: commit passes after $f of gen1 changed during the sweep"; fail=1
+    else
+        echo "PASS: $f of gen1 changed during the sweep -> commit fails"
+    fi
+    expect fail "$f of gen1 changed during the sweep -> no stamp"
+    echo whole > "build/gen1/$f"
+done
 
 # override outputs
 fresh

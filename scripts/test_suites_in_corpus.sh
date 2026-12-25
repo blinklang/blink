@@ -55,6 +55,7 @@ write_json() {
 sweep() {
     rm -f build/ci_corpus.stamp build/ci_corpus.pending
     $S begin >/dev/null 2>&1
+    $S gen1 >/dev/null 2>&1
     sleep 0.02
     write_json build/corpus.json "$(git rev-parse --short HEAD)"
     echo '{}' > build/corpus_per_module_slice.json

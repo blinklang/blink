@@ -7,9 +7,12 @@
 #
 #   key     print the sha256 of every input
 #   begin   drop the stamp, record the key before the sweep
-#   commit  keep that key as the stamp only if the tree is unchanged since
-#           begin, so an edit made mid-run never earns a stamp, and the checks
-#           ci runs on the outputs pass. A sweep with failing rows still exits
+#   gen1    record the compiler that the sweep is about to run under
+#   commit  fail if gen1 is another one now: a `task gen1` beside the sweep
+#           replaced it, so part of the rows ran under a compiler that ci did
+#           not build. Else keep that key as the stamp only if the tree is
+#           unchanged since begin, so an edit made mid-run never earns a stamp,
+#           and the checks ci runs on the outputs pass. A sweep with failing rows still exits
 #           0 (corpus-check fails on them later), and a failure can come from
 #           the machine, not the tree, so it must run again next time
 #   check   exit 0 only if the stamp matches the key now and no output file
@@ -23,6 +26,7 @@ set -u
 
 STAMP=build/ci_corpus.stamp
 PENDING=build/ci_corpus.pending
+GEN1=build/ci_corpus.gen1
 OUTPUTS=${CI_STAMP_OUTPUTS:-"build/corpus.json build/corpus_per_module_slice.json"}
 
 key() {
@@ -47,6 +51,10 @@ key() {
     } | sha256sum | cut -d' ' -f1
 }
 
+gen1_key() {
+    sha256sum -- build/gen1/bin/blinkc build/gen1/bin/blink build/gen1/share/blink/libblink_std.a
+}
+
 # The same checks __ci runs after the sweep, so a stamp means ci passed them.
 outputs_pass() {
     ./scripts/corpus_check.sh >/dev/null 2>&1 &&
@@ -59,10 +67,18 @@ case "${1:-}" in
         ;;
     begin)
         mkdir -p build
-        rm -f "$STAMP"
+        rm -f "$STAMP" "$GEN1"
         key > "$PENDING"
         ;;
+    gen1)
+        gen1_key > "$GEN1"
+        ;;
     commit)
+        if ! [ -f "$GEN1" ] || [ "$(cat "$GEN1")" != "$(gen1_key)" ]; then
+            rm -f "$PENDING" "$STAMP" "$GEN1"
+            echo "ci_corpus_stamp: FAIL build/gen1 was replaced during the sweep; run no other gen1 build in this tree beside ci" >&2
+            exit 1
+        fi
         if ! [ -f "$PENDING" ] || [ "$(cat "$PENDING")" != "$(key)" ]; then
             rm -f "$PENDING" "$STAMP"
             echo "ci_corpus_stamp: tree changed during the run, no stamp written"
@@ -86,7 +102,7 @@ case "${1:-}" in
         exit 0
         ;;
     *)
-        echo "usage: ci_corpus_stamp.sh key|begin|commit|check" >&2
+        echo "usage: ci_corpus_stamp.sh key|begin|gen1|commit|check" >&2
         exit 2
         ;;
 esac
