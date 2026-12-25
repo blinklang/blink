@@ -39,6 +39,34 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **An orphan impl is now `E0577 OrphanImpl` (section 3.6).** The package of `impl Trait for Type` must define the trait or the type. Before, the compiler took `impl Closeable for Str`, `impl Hash for Duration`, `impl[T] Closeable for List[T]`, and an impl of a dependency's trait for a dependency's type. Compiler-known traits and built-in types belong to no user package. Wrap the type in a type of your own, or declare a trait of your own.
 
+- **The row of a value is read through a pattern, a loop, a closure, a method and a generic call (section 4.15.5).** The two checks below (for a place and for an argument) now also give `E0574 EffectMismatchInFnType` for a name that a pattern or a tuple `let` binds, for the name of a `for` over a map or over the result of a method, for a parameter with no written type of a closure that is itself the argument or that is called through its own `let`, for the result of a closure, of an `await`, of a generic function, or of a method such as `append`, `filter`, `map` or `fold`, for a `??`, `if` or `match` whose sides hold different rows, for a literal with a spread, for a list in a field of a generic struct, and for the default of a struct field, as `type D { h: Hold = Hold { f: loud } }`. An `if` whose sides are two new lists has no one row either: `let mut y = if b { [hold(loud)] } else { [hold(quiet)] }` and then `fill(y)` is E0574, and `let mut y: List[Hold[! IO.Print]]` is the fix. Before, such a value passed `blink check` and its effect ran undeclared.
+
+  Before:
+
+  ```blink fragment
+  fn run_one(o: Option[Hold[! IO.Print]]) {
+      match o {
+          Some(h) => look(h)
+          None => {}
+      }
+  }
+  fn look(h: Hold) { (h.f)() }
+  ```
+
+  After, each type on the way names the row:
+
+  ```blink fragment
+  fn run_one(o: Option[Hold[! IO.Print]]) ! IO.Print {
+      match o {
+          Some(h) => look(h)
+          None => {}
+      }
+  }
+  fn look(h: Hold[! IO.Print]) ! IO.Print { (h.f)() }
+  ```
+
+  A call of a module `let` through the name of its module, as `conf.h(x)`, is held to the same rule.
+
 - **A value must have the row that the type of its place names (section 4.15.5).** A value with an effect that the type does not name is now `E0574 EffectMismatchInFnType` in a field of a struct literal, in a payload of an enum, in the result of a function or of a closure with a written result type, and in an assignment. Before, `Pure { h: hold(loud) }` with `type Pure { h: Hold }` passed, and code that got the `Pure` could run `IO.Print` undeclared. A value that a trait method gives through a bound, as `t.mk()` with `t: T`, has the row of the signature in the trait, at an argument also. A list, map or set that another name also holds must have the same row as the place, no wider and no narrower, because a write through the place can put in a value of the wider row. A new value, such as `[]` or `[hold(quiet)]`, takes the row of the place. A list or map that starts empty takes its row from its items, or from the first such place that it goes to, so `let mut out = []`, `out.push(hold(loud))` and then `out` as a `List[Hold]` result is an error too. For items of different rows, in any order, write the row in the type of the list: `let mut out: List[Hold[! IO.Print]] = []`. With no such type, the `push` of an item with an effect that another item does not have is an error, as before. An item for `push`, `insert` and `set` follows the same rule when the type of the container is written.
 
   Before:
@@ -59,17 +87,18 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   }
   ```
 
-  For a value with more effects than its place names, write the row in the type of the place: `h: Hold[! IO.Print]`. Some correct programs that were E0574 now pass: with `let ys = [hold(loud)]`, a `push`, an `insert`, a `set` or a field assignment of `ys` to a place whose type names `IO.Print`.
+  For a value with more effects than its place names, write the row in the type of the place: `h: Hold[! IO.Print]`. The row belongs to the type of the name, not to the items at run time: after `let mut a = [hold(loud)]`, `a = b` and `b = a`, the call `look_all(a)` is E0574 also when `a` is then empty, and the parameter type `List[Hold[! IO.Print]]` is the fix. Some correct programs that were E0574 now pass: with `let ys = [hold(loud)]`, a `push`, an `insert`, a `set` or a field assignment of `ys` to a place whose type names `IO.Print`.
 
   Not checked yet. These programs pass `blink check`, and an effect in such a value can run undeclared:
 
-  - The result of a closure with no written result type, as `takes(fn() { hold(loud) })` with a parameter `fn() -> Hold`.
-  - A field or payload that holds the type parameter inside another type, as `Opt { o: Some(hold(loud)) }` with `type Opt[T] { o: Option[T] }`.
+  - A closure whose parameter names fewer effects than the type of its place, as `fn(h: Hold) { … }` for a parameter `k: fn(Hold[! IO.Print]) -> ()`.
+  - A closure whose parameter has no written type, when the closure gets to its place through a `let`, a field, a list or a result, as `let k = fn(h) { look(h) }` and then `apply(k)`.
+  - A closure that returns a list which another name also holds, for a parameter `fn() -> List[Hold[! IO.Print]]`.
+  - A struct literal inside the default of a keyword parameter, as `fn go(*, i: Inner = Inner { h: Hold { f: loud } })`.
+  - A list that starts empty and gets its row only from a `push`, when names are assigned to each other in a cycle, as `a = b` and `b = a`.
   - An empty list that goes to a place whose type has a type parameter, as `Box { v: xs }`, or that gets a new value later, and then gets a `push` through its first name.
   - An empty list that goes inside another value or is a side of a `??`, as `PO { o: Some(xs) }`, `PT { t: (xs, 1) }`, `[xs]`, `m.insert("a", xs)` with a map `m` that has no type, or `P { xs: n ?? xs }`, and then gets a `push` through its first name.
-  - The default of a struct field, as `type D { h: Hold = Hold { f: loud } }`.
   - A place whose type is not written, as `let mut xs = [hold(quiet)]` and then `xs = ys`.
-  - The result of a generic function that wraps its argument.
   - A value whose row the compiler cannot tell; the entry for arguments below lists them.
 
 - **An argument must have the row that the type of its parameter names (section 4.15.5).** An argument with an effect that the parameter does not name is now `E0574 EffectMismatchInFnType` at the argument. This is so also when the parameter names no row, as in `h: Hold`. Before, `fn look(h: Hold) { (h.f)() }` took a `Hold` whose callback performs `IO.Print`, and the effect ran undeclared. The callee can write into a list, map or set that it gets through a `mut` parameter, so there the slot of the argument must have the same row, no wider and no narrower. The check reads the signature of the callee, not its body, and also covers a call of a closure. An argument with fewer effects still goes to a parameter without `mut`. A new value, such as `[]` or `[hold(quiet)]`, takes the row of the parameter.
@@ -97,10 +126,17 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   - A call in the value of a module `let`.
   - An empty list with a second name that has no type, as `let mut xs = []`, `let ys = xs` and then `xs.push(hold(loud))`: `ys` still goes to a parameter `List[Hold]`.
   - The receiver of a method: `h.go()` and `Rn.go(h)`, also when the method has `mut self`.
-  - The result of a fn that returns its parameter, generic or not. With `fn pick(xs: List[Hold]) -> List[Hold] { xs }`, the call `fill(pick(xs))` writes into `xs`.
-  - A `??` whose sides hold different rows, a field of an `if` or `match` with such arms, and a `let` with such a value. Also a `let mut` that gets a value with another row, as in `let mut y = made_loud()` and then `y = xs`.
-  - A list in a generic struct whose field adds the list, as `LB[Hold[! IO.Print]]` with `type LB[T] { v: List[T] }`.
-  - An argument whose row the compiler cannot tell: a struct that takes the default of a field, when that default is not a named fn, `Some` of one, `None` or `[]`; a name that a pattern or a tuple `let` binds, a clone, the result of a closure, of an `await` or of a method such as `append`, `filter` or `values`, a struct literal with a spread, a struct with a field that was assigned, and a list that a generic function got.
+  - The result of a fn or method that returns its parameter or its receiver, generic or not. With `fn pick(xs: List[Hold]) -> List[Hold] { xs }`, the call `fill(pick(xs))` writes into `xs`. The same holds for a method that returns a list of its receiver, as `fill(b.get())`, for a fn or closure that returns a list which another name holds, and for a `fold` that returns its first argument, as `fill([1].fold(xs, fn(c, _n) { c }))`. A part of a call result, as in `fill(mk().v)`, is checked: it is E0574 when the rows differ, because another name can hold it. The compiler does not read the body of `mk`, so the error is the same when `mk` makes a new list. For a closure in a `let` that is not `mut` and has no written result type, the values that it returns decide: `fill(made().v)` passes when each of them has a list literal, and not a name of a list. A `let` with a type does not remove the error. Name the row in the type that `mk` returns, or fill a list literal from a `let` whose type names the row.
+  - A `let mut` that gets a value with another row, as in `let mut y = made_loud()` and then `y = xs`.
+  - An argument whose row the compiler cannot tell: a struct that takes the default of a field, when that default is not a named fn, `Some` of one, `None` or `[]`; a clone; a list that a generic function filled, as `addg(xs, hold(loud))` with `fn addg[T](mut xs: List[T], x: T)`; a field of a struct in a `let`, when any field of that struct was assigned; and an `if` or `match` of which one side is a variant with no payload, as `EE.Cc`, of a generic enum.
+  - A callback that is named through its module, as `conf.look(conf.hold(conf.loud))`. With `import conf.{loud}` and `hold(loud)` it is checked.
+  - The value of a `with` block, as `let v = with h { x }` and then `look(v)`, and a field of its `as` name when the resource is a generic struct.
+  - The result of a default method of a trait, and of a method called through a generic trait, as `s.get()` with `S: Tr[Hold]`, on a struct that holds the value.
+  - A container that a method puts into a container in a field of a slotted struct, as `r.lists.push(b.v)` or `r.map.insert("k", b.v)`, when `b.v` is a field whose type names the row. The assignment `r.list = b.v` is checked when the row of the slot of `r` is known; not for a struct made with only empty fields, or one inside a tuple or a generic struct.
+  - A part of a call result that goes through a generic fn. With `let k = fn() { (held, held) }`, `fill(k().0)` is E0574, but `fill(same(k()).0)` with `fn same[T](x: T) -> T { x }` passes.
+  - An argument of a module-level closure whose parameter has no written type, as `let m = fn(h) { look(h) }` at the top level and then `m(hold(loud))`.
+
+  One correct program is still E0574, as before: a `fold` that fills its accumulator and goes straight into a field of a slotted struct, as `a.hs = xs.fold([], fn(mut m, _x) { m.push(q)  m })`, also when `q` has the row of the slot. The same holds for a `Map` field and `insert`. Bind the result first: `let z = xs.fold(..)` and then `a.hs = z`.
 
 - **An associated type of `Self` in a trait default body has no bound (section 3.6 *Operations on `Self` in a Default Body*).** With `trait Has { type Out  fn get(self) -> Self.Out }`, a default body could give `self.get()` any type: `fn a(self) -> Int { self.get() }`, `self.get() == self.get()`, `"{self.get()}"` and `match self.get() { 1 => .. }` passed `blink check`, and an impl with another `Out` then broke the build. `Self.Out` is now as abstract there as `S.Out` in `fn f[S: Has]`: each of these is an error in the default body, whether or not an impl exists. A `Set` element or `Map` key that holds it is E1400, and `self.m(b)` with `fn m[T: Conv[Self.Out]]` is E0306 when the type of `b` has no impl of `Conv[Self.Out]`. A default body may bind the value, put it in a `List`, pass it on or return it. Move code that needs the type to the impl. `Str.from(self.get())` was an internal error and is now E0306. In a default body, an empty list or `None` with an expected type that holds `Self.Out` was a false E0301 and now checks and builds. As the default value of a method parameter (`d: Option[Self.Out] = None`) it is still E0301. `Set.new()` there is now E1400 in place of E0301. The error for a value of `Self.Out` in a `Template` hole no longer suggests a bound that no syntax writes. The rule covers a supertrait's `Out` that a subtrait's method names, and there a call through `[S: Sub]` was an internal error and now has the type `S.Out`. The exception is an `Out` that the trait does not declare and that two supertraits, or one supertrait at two argument lists, give: a written `Self.Out` there still takes any type. `T: Into[U]` and `U: From[T]` now hold when `U` is `T` itself, by the conversion of a type to itself: with `fn cv[U, T: Into[U]](x: T, _l: U) -> U`, the body of `fn p[T](a: T, b: T) -> T { cv(a, b) }` was E0306 and now runs.
 

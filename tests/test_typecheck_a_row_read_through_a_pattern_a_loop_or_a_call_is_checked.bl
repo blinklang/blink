@@ -1,0 +1,296 @@
+// The compiler reads the row of a value through a pattern, a loop, a closure result, a built-in
+// method and a generic call. A place that names another row does not take that value: E0574
+// (sections/04_effects.md 4.15.5). Each line marked `// bad` must give E0574, and no other line may.
+import compile_test_helpers { check_via_cli, only_e0574_sites_via_cli }
+
+let PRE = "type Hold[! _] \{\n    f: fn() -> () ! _\n\}\n\ntype Box[T] \{\n    v: T\n\}\n\ntype ListBox[T] \{\n    v: List[T]\n\}\n\ntype Tree \{\n    One(h: Hold[! IO.Print])\n    Pure(h: Hold)\n    Empty\n\}\n\ntype Named \{\n    h: Hold[! IO.Print]\n    n: Int\n\}\n\nfn quiet() \{\}\n\nfn loud() ! IO.Print \{\n    io.println(\"loud\")\n\}\n\nfn hold(f: fn() -> () ! _) -> Hold[! _] \{\n    Hold \{ f: f \}\n\}\n\nfn look(_h: Hold) \{\}\n\nfn look_all(_hs: List[Hold]) \{\}\n\nfn fill(mut hs: List[Hold[! IO.Print]]) \{\n    hs.push(hold(loud))\n\}\n\nfn same[T](x: T) -> T \{\n    x\n\}\n\nfn wrap[T](x: T) -> Box[T] \{\n    Box \{ v: x \}\n\}\n\nfn call[T](k: fn() -> T ! _) -> T ! _ \{\n    k()\n\}\n\nfn second[A, B](_a: A, b: B) -> B \{\n    b\n\}\n\n"
+
+fn bad_lines(src: Str) -> List[Int] {
+    let mut at: List[Int] = []
+    let mut n = 1
+    for line in src.split("\n") {
+        if line.contains("// bad") {
+            at.push(n)
+        }
+        n = n + 1
+    }
+    at
+}
+
+fn expect_sites(body: Str, tag: Str) ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    let src = PRE.concat(body)
+    let mut at: List[Int] = []
+    for site in only_e0574_sites_via_cli(src, "{tag}_{env.pid()}") {
+        at.push((site.split(":").get(0) ?? "").trim().parse_int().unwrap())
+    }
+    // The compiler prints errors by pass, and by line only within one pass.
+    assert_eq(at.sort().debug(), bad_lines(src).debug())
+}
+
+fn expect_clean(body: Str, tag: Str) ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    let out = check_via_cli(PRE.concat(body), "{tag}_{env.pid()}")
+    assert(!out.contains("\"severity\":\"error\""))
+}
+
+// Six functions, each with a cycle of three names in which only `a` starts with an effect: the names
+// are declared in two orders and read in three.
+fn cycles(wide: Str, other: Str, assigns: Str, look: Str, mark: Str) -> Str {
+    let mut body = ""
+    let mut n = 0
+    for lets in [["a", "b", "c"], ["c", "b", "a"]] {
+        for first in [["a", "b", "c"], ["b", "c", "a"], ["c", "a", "b"]] {
+            body = body.concat("fn cycle_{n}() \{\n")
+            for x in lets {
+                let v = if x == "a" { wide } else { other }
+                body = body.concat("    let mut {x} = {v}\n")
+            }
+            body = body.concat(assigns)
+            for x in first {
+                body = body.concat("    {look}({x}){mark}\n")
+            }
+            body = body.concat("\}\n\n")
+            n = n + 1
+        }
+    }
+    body
+}
+
+test "the result of a closure with no written type has the row of its body" {
+    expect_sites(
+        "fn a_callback() \{\n    let k = fn() \{\n        hold(loud)\n    \}\n    look(k()) // bad\n\}\n\nfn takes(k: fn() -> Hold) \{\n    look(k())\n\}\n\nfn an_argument() \{\n    takes(fn() \{ hold(loud) \}) // bad\n\}\n\nfn a_parameter_with_no_type() \{\n    let k = fn(h) \{\n        look(h) // bad\n    \}\n    k(hold(loud))\n\}\n",
+        "read_closure"
+    )
+}
+
+test "a name in a pattern has the row of the part that it names" {
+    expect_sites(
+        "fn a_tuple() \{\n    let (a, _b) = (hold(loud), hold(quiet))\n    look(a) // bad\n\}\n\nfn a_payload(t: Tree) \{\n    match t \{\n        Tree.One(h) => look(h) // bad\n        Tree.Pure(h) => look(h)\n        Tree.Empty => \{\}\n    \}\n\}\n\nfn an_option() \{\n    match Some(hold(loud)) \{\n        Some(h) => look(h) // bad\n        None => \{\}\n    \}\n\}\n\nfn a_field(n: Named) \{\n    match n \{\n        Named \{ h, n: _ \} => look(h) // bad\n    \}\n\}\n\nfn two_patterns_of_one_arm(t: Tree) \{\n    match t \{\n        Tree.One(h) | Tree.Pure(h) => look(h) // bad\n        Tree.Empty => \{\}\n    \}\n\}\n",
+        "read_pattern"
+    )
+}
+
+test "the name of a for loop has the row of the items" {
+    expect_sites(
+        "fn a_list() \{\n    for h in [hold(loud)] \{\n        look(h) // bad\n    \}\n\}\n\nfn a_map() \{\n    let mut m: Map[Str, Hold[! IO.Print]] = Map()\n    m.insert(\"a\", hold(loud))\n    for (_k, h) in m \{\n        look(h) // bad\n    \}\n\}\n\nfn an_enumerate() \{\n    for (_i, h) in [hold(loud)].enumerate() \{\n        look(h) // bad\n    \}\n\}\n",
+        "read_loop"
+    )
+}
+
+test "the result of a built-in method has the row of what it takes and gives" {
+    expect_sites(
+        "fn a_filter() \{\n    look_all([hold(loud)].filter(fn(_h) \{ true \})) // bad\n\}\n\nfn a_map() \{\n    look_all([1].map(fn(_n) \{ hold(loud) \})) // bad\n\}\n\nfn a_fold() \{\n    look_all([hold(loud)].fold([], fn(acc, h) \{ acc.append([h]) \})) // bad\n\}\n\nfn a_callback_parameter() \{\n    let _ = [hold(loud)].map(fn(h) \{\n        look(h) // bad\n        1\n    \})\n\}\n\nfn a_default(o: Option[Hold]) \{\n    look(o ?? hold(loud)) // bad\n\}\n",
+        "read_builtin"
+    )
+}
+
+test "the result of a generic function has the row of the argument that gives its type" {
+    expect_sites(
+        "fn the_argument() \{\n    look(same(hold(loud))) // bad\n\}\n\nfn a_field_of_the_result() \{\n    look(wrap(hold(loud)).v) // bad\n\}\n\nfn a_list_in_a_generic_struct(b: ListBox[Hold[! IO.Print]]) \{\n    look_all(b.v) // bad\n\}\n\nfn the_result_of_a_callback() ! IO.Print \{\n    look(call(fn() \{ hold(loud) \})) // bad\n\}\n\nfn one_of_two() \{\n    look(second(hold(quiet), hold(loud))) // bad\n    look(second(hold(loud), hold(quiet)))\n\}\n",
+        "read_generic"
+    )
+}
+
+test "a mut parameter takes no list that a pattern, a loop or a struct shares with a list of a narrower row" {
+    expect_sites(
+        "fn a_loop() \{\n    let q = [hold(quiet)]\n    for ys in [q] \{\n        fill(ys) // bad\n    \}\n    look_all(q)\n\}\n\nfn an_option() \{\n    let q = [hold(quiet)]\n    match Some(q) \{\n        Some(ys) => fill(ys) // bad\n        None => \{\}\n    \}\n    look_all(q)\n\}\n\nfn fill_box(mut b: ListBox[Hold[! IO.Print]]) \{\n    b.v.push(hold(loud))\n\}\n\nfn a_generic_struct() \{\n    let b = ListBox \{ v: [hold(quiet)] \}\n    fill_box(b) // bad\n    look_all(b.v)\n\}\n\nfn a_tuple() \{\n    let q = [hold(quiet)]\n    let (a, _b) = (q, 1)\n    fill(a) // bad\n    look_all(q)\n\}\n",
+        "read_shared"
+    )
+}
+
+test "a value of two rows is E0574 where one of them does not fit" {
+    expect_sites(
+        "fn an_if(b: Bool) \{\n    let h = if b \{\n        hold(loud)\n    \} else \{\n        hold(quiet)\n    \}\n    look(h) // bad\n\}\n\nfn a_shared_list(b: Bool) \{\n    let q = [hold(quiet)]\n    let y = if b \{\n        [hold(loud)]\n    \} else \{\n        q\n    \}\n    fill(y) // bad\n    look_all(q)\n\}\n",
+        "read_mixed"
+    )
+}
+
+test "a pure value read from a pattern, a loop or a call goes to a place that names no row" {
+    expect_clean(
+        "fn a_closure() \{\n    let k = fn() \{\n        hold(quiet)\n    \}\n    look(k())\n\}\n\nfn a_tuple() \{\n    let (_a, b) = (hold(loud), hold(quiet))\n    look(b)\n\}\n\nfn an_option() \{\n    match Some(hold(quiet)) \{\n        Some(h) => look(h)\n        None => \{\}\n    \}\n\}\n\nfn a_loop() \{\n    for (_i, h) in [hold(quiet)].enumerate() \{\n        look(h)\n    \}\n\}\n\nfn a_fold() \{\n    look_all([hold(quiet)].fold([], fn(acc, h) \{ acc.append([h]) \}))\n\}\n\nfn a_generic_result() \{\n    look(same(hold(quiet)))\n    look(wrap(hold(quiet)).v)\n\}\n",
+        "read_pure"
+    )
+}
+
+test "a mut parameter takes a new value that a call or a pattern gives" {
+    expect_clean(
+        "fn a_generic_result() \{\n    fill(same([hold(quiet)]))\n\}\n\nfn a_field_of_a_new_value() \{\n    fill(wrap([hold(quiet)]).v)\n    fill(Box \{ v: [hold(quiet)] \}.v)\n\}\n\nfn an_item_of_a_new_list() \{\n    fill([[hold(quiet)]].get(0).unwrap())\n\}\n\nfn an_empty_list() \{\n    for ys in [[], []] \{\n        fill(ys)\n    \}\n    match Some([]) \{\n        Some(ys) => fill(ys)\n        None => \{\}\n    \}\n\}\n\nfn an_if_with_the_same_row(b: Bool) \{\n    let q = [hold(loud)]\n    let y = if b \{\n        [hold(loud)]\n    \} else \{\n        q\n    \}\n    fill(y)\n\}\n\nfn a_list_of_the_same_row() \{\n    let q = [hold(loud)]\n    for ys in [q] \{\n        fill(ys)\n    \}\n\}\n",
+        "read_new"
+    )
+}
+
+test "a mut parameter takes no part of a new value or a call result that another name can hold" {
+    expect_sites(
+        "type Bx \{\n    v: List[Hold]\n\}\n\nfn give(b: Bx) -> Bx \{\n    b\n\}\n\nfn give_any[T](b: ListBox[T]) -> ListBox[T] \{\n    b\n\}\n\nfn give_list(xs: List[Hold]) -> List[Hold] \{\n    xs\n\}\n\nfn give_lists(xs: List[List[Hold]]) -> List[List[Hold]] \{\n    xs\n\}\n\nfn give_pair(b: Bx) -> (Bx, Int) \{\n    (b, 1)\n\}\n\nlet shared: Bx = Bx \{ v: [Hold \{ f: quiet \}] \}\n\nfn give_shared() -> Bx \{\n    shared\n\}\n\nfn go(b: Bx, g: ListBox[Hold], xs: List[Hold], xss: List[List[Hold]], k2: fn() -> Bx) \{\n    fill(give(b).v) // bad\n    fill(give_any(g).v) // bad\n    fill(give_shared().v) // bad\n    fill(give_lists(xss).get(0).unwrap()) // bad\n    fill(give_pair(b).0.v) // bad\n    fill(Bx \{ v: give_list(xs) \}.v) // bad\n    fill(Bx \{ ..b \}.v) // bad\n    fill([b].get(0).unwrap().v) // bad\n    fill((if xs.is_empty() \{ b \} else \{ Bx \{ v: [] \} \}).v) // bad\n    fill((if xs.is_empty() \{ Bx \{ v: [] \} \} else \{ Bx \{ v: xs \} \}).v) // bad\n    let k = fn() \{ b \}\n    fill(k().v) // bad\n    let held = [hold(quiet)]\n    let lent = fn() \{ Bx \{ v: held \} \}\n    fill(lent().v) // bad\n    let early = fn() \{\n        if xs.is_empty() \{\n            return Bx \{ v: held \}\n        \}\n        Bx \{ v: [hold(quiet)] \}\n    \}\n    fill(early().v) // bad\n    let mut again = fn() \{ Bx \{ v: [hold(quiet)] \} \}\n    again = lent\n    fill(again().v) // bad\n    fill(k2().v) // bad\n    fill((xs, 1).0) // bad\n    fill([1].map(fn(_n) \{ xs \}).get(0).unwrap()) // bad\n    fill(wrap(xs).v) // bad\n    fill([1].map(fn(_n) \{ [hold(quiet)] \}).get(0).unwrap())\n    let made = fn() \{ Bx \{ v: [hold(quiet)] \} \}\n    fill(made().v)\n    let _p: List[Hold[! IO.Print]] = give(b).v // bad\n    let _i: List[Hold[! IO.Print]] = give_lists(xss).get(0).unwrap() // bad\n    let w = give(b).v\n    fill(w) // bad\n    fill(Bx \{ v: [hold(quiet)] \}.v)\n    fill([[hold(quiet)]].get(0).unwrap())\n    fill((if xs.is_empty() \{ Bx \{ v: [] \} \} else \{ Bx \{ v: [hold(quiet)] \} \}).v)\n\}\n",
+        "read_part_of_call"
+    )
+}
+
+test "the help for a part of a call result names two changes that the compiler accepts" {
+    let before = PRE.concat(
+        "type Bx \{\n    v: List[Hold]\n\}\n\nfn give(b: Bx) -> Bx \{\n    b\n\}\n\nfn go(b: Bx) \{\n    let xs = give(b).v\n    fill(xs)\n\}\n"
+    )
+    let out = check_via_cli(before, "read_part_help_{env.pid()}")
+    let named = "List[Hold[! IO.Print]]"
+    assert(
+        out.contains("name the row in the type that the call returns, or use a `let` of type `{named}` whose value is a literal")
+    )
+    assert(!out.contains("name the row where the value is made"))
+    for after in [
+        before.replace("v: List[Hold]\n", "v: {named}\n"),
+        before.replace("let xs = give(b).v", "let xs: {named} = [hold(quiet)]")
+    ] {
+        assert(after != before)
+        assert(
+            !check_via_cli(after, "read_part_fixed_{env.pid()}").contains("\"severity\":\"error\"")
+        )
+    }
+}
+
+test "the default of a field has the row that the type of the field states" {
+    expect_sites(
+        "type OneDefault \{\n    h: Hold = Hold \{ f: loud \} // bad\n    n: Int\n\}\n\ntype SomeDefault \{\n    o: Option[Hold] = Some(Hold \{ f: loud \}) // bad\n\}\n\ntype Inner \{\n    h: Hold\n\}\n\ntype NestedDefault \{\n    i: Inner = Inner \{ h: Hold \{ f: loud \} \} // bad\n\}\n\ntype FnDefault \{\n    f: fn() -> () = loud // bad\n\}\n\ntype TypedDefaults \{\n    h: Hold[! IO.Print] = Hold \{ f: loud \}\n    q: Hold = Hold \{ f: quiet \}\n    o: Option[Hold] = None\n    hs: List[Hold[! IO.Print]] = []\n\}\n",
+        "read_default"
+    )
+}
+
+test "the read of names that are assigned to each other stays short" {
+    let n = 14
+    let mut body = "fn go() \{\n"
+    for i in 0..n {
+        body = body.concat("    let mut a{i} = hold(loud)\n")
+    }
+    for i in 0..n {
+        for j in 0..n {
+            if i != j {
+                body = body.concat("    a{i} = a{j}\n")
+            }
+        }
+    }
+    expect_sites(body.concat("    look(a0) // bad\n    look(a{n - 1}) // bad\n\}\n"), "read_cycle")
+}
+
+test "each name of a cycle has the same row, whichever name is read first" {
+    let body = cycles(
+        "[hold(loud)]",
+        "[]",
+        "    a = b\n    b = c\n    c = a\n",
+        "look_all",
+        " // bad"
+    )
+    expect_sites(body, "read_cycle_order")
+    let out = check_via_cli(PRE.concat(body), "read_cycle_order_text_{env.pid()}")
+    assert_eq(
+        out.split("this value has `IO.Print`, but the type of parameter `_hs` holds no effects").len() - 1,
+        18
+    )
+}
+
+test "a name assigned from itself, or from a second name that takes it, keeps the row that it starts with" {
+    expect_sites(
+        "fn itself() \{\n    let mut a = [hold(loud)]\n    a = a\n    look_all(a) // bad\n\}\n\nfn a_pair() \{\n    let mut a = [hold(loud)]\n    let mut b = []\n    a = b\n    b = a\n    a.push(hold(loud))\n    look_all(a) // bad\n    look_all(b) // bad\n\}\n",
+        "read_cycle_small"
+    )
+}
+
+test "a parameter that names the row takes a list from a pair of names assigned to each other" {
+    expect_clean(
+        "fn look_loud(_hs: List[Hold[! IO.Print]]) \{\}\n\nfn go() \{\n    let mut a = [hold(loud)]\n    let mut b = []\n    a.push(hold(loud))\n    a = b\n    b = a\n    look_loud(a)\n    look_loud(b)\n\}\n",
+        "read_cycle_fixed"
+    )
+}
+
+test "a cycle of names gives the same errors at its assignments, whichever name is read first" {
+    expect_sites(
+        cycles("hold(loud)", "hold(quiet)", "    a = b\n    b = c // bad\n    c = a // bad\n", "look", ""),
+        "write_cycle_order"
+    )
+}
+
+test "a push into one name of a cycle does not hide the row that another name starts with" {
+    for name in ["a", "b", "c"] {
+        let assigns = "    a = b\n    b = c\n    c = a\n    {name}.push(hold(loud))\n"
+        expect_sites(
+            cycles("[hold(loud)]", "[]", assigns, "look_all", " // bad"),
+            "read_cycle_push_{name}"
+        )
+    }
+}
+
+test "a name of a let pattern has the row that the written type of the let states" {
+    expect_sites(
+        "fn a_new_list() \{\n    let (mut a, _n): (List[Hold[! IO.Print]], Int) = ([hold(quiet)], 1)\n    fill(a)\n    look_all(a) // bad\n\}\n\nfn one_error() \{\n    let (a, _n): (Hold, Int) = (hold(loud), 1) // bad\n    look(a)\n\}\n\nfn a_field() \{\n    let (b, _n): (Box[List[Hold[! IO.Print]]], Int) = (Box \{ v: [hold(quiet)] \}, 1)\n    fill(b.v)\n    look_all(b.v) // bad\n\}\n",
+        "read_typed_pattern"
+    )
+}
+
+test "two new lists of different rows are one value of two rows, unless a type names the row" {
+    expect_sites(
+        "fn go(b: Bool) \{\n    let mut y = if b \{\n        [hold(loud)]\n    \} else \{\n        [hold(quiet)]\n    \}\n    fill(y) // bad\n    let mut z: List[Hold[! IO.Print]] = if b \{\n        [hold(loud)]\n    \} else \{\n        [hold(quiet)]\n    \}\n    fill(z)\n    fill(if b \{\n        [hold(loud)]\n    \} else \{\n        [hold(quiet)]\n    \})\n    let mut w = [hold(loud), hold(quiet)]\n    fill(w)\n\}\n",
+        "read_two_new"
+    )
+}
+
+test "the check of closures that call each other stays short" {
+    let mut body = "type Bx \{\n    v: List[Hold]\n\}\n\nfn go(b: Bool) \{\n    let held = [hold(quiet)]\n    let k0 = fn() \{ Bx \{ v: [hold(quiet)] \} \}\n    let h0 = fn() \{ Bx \{ v: held \} \}\n"
+    for i in 1..31 {
+        for k in ["k", "h"] {
+            body = body.concat(
+                "    let {k}{i} = fn() \{ if b \{ {k}{i - 1}() \} else \{ {k}{i - 1}() \} \}\n"
+            )
+        }
+    }
+    expect_sites(
+        body.concat("    fill(k30().v)\n    fill(h30().v) // bad\n    fill(k30().v)\n\}\n"),
+        "read_closure_chain"
+    )
+}
+
+test "the help for a closure parameter with no written type names a type that the compiler accepts" {
+    let before = PRE.concat(
+        "fn go() \{\n    let f = fn(mut l) \{ fill(l) \}\n    f([hold(quiet)])\n\}\n"
+    )
+    let named = "mut l: List[Hold[! IO.Print]]"
+    let out = check_via_cli(before, "read_param_help_{env.pid()}")
+    assert(out.contains("name the row in the type of the closure parameter: `{named}`"))
+    let after = before.replace("mut l)", "{named})")
+    assert(after != before)
+    assert(!check_via_cli(after, "read_param_fixed_{env.pid()}").contains("\"severity\":\"error\""))
+}
+
+test "the help for a closure parameter names no type that another use of it refuses" {
+    for body in [
+        "fn go() \{\n    let f = fn(mut l) \{ fill(l) \}\n    let q = [hold(quiet)]\n    f(q)\n    look_all(q)\n\}\n",
+        "fn take(mut hs: List[Hold]) \{\n    hs.push(hold(quiet))\n\}\n\nfn go() \{\n    let f = fn(mut l) \{\n        fill(l)\n        take(l)\n    \}\n    f([hold(quiet)])\n\}\n"
+    ] {
+        let out = check_via_cli(PRE.concat(body), "read_param_other_{env.pid()}")
+        assert(out.contains("EffectMismatchInFnType"))
+        assert(!out.contains("closure parameter"))
+    }
+}
+
+test "each use of a closure result with another row is an error that names the row of its place" {
+    expect_sites(
+        "fn go() \{\n    let held = [hold(quiet)]\n    let k = fn() -> (List[Hold], Int) \{ (held, 1) \}\n    fill(k().0) // bad\n    fill(k().0) // bad\n    fill([hold(quiet)])\n    fill(k().0) // bad\n    look_all(held)\n\}\n",
+        "read_closure_again"
+    )
+    let out = check_via_cli(
+        PRE.concat("fn go() \{\n    let held = [hold(quiet)]\n    let k = fn() -> (List[Hold], Int) \{ (held, 1) \}\n    fill(k().0)\n    look_all(held)\n\}\n"),
+        "read_closure_text_{env.pid()}"
+    )
+    assert(
+        out.contains("\"the slot of this value holds no effects, but the type of the `mut` parameter `hs` holds `IO.Print`\""),
+        out
+    )
+}
+
+test "the error for a closure literal with a wider result names the row of its place" {
+    let out = check_via_cli(
+        PRE.concat("fn takes(f: fn() -> Hold[! IO.Print]) ! IO.Print \{\n    (f().f)()\n\}\n\nfn go() ! IO.Print \{\n    takes(fn() -> Hold[! FS.Read] \{ hold(quiet) \})\n\}\n"),
+        "read_closure_wider_{env.pid()}"
+    )
+    assert(
+        out.contains("\"this value has `FS.Read`, but the type of parameter `f` holds `IO.Print`\""),
+        out
+    )
+    assert(out.contains("such as `[! (IO.Print, FS.Read)]`"), out)
+}
