@@ -1,0 +1,163 @@
+// The caches and the archive stamp name the compiler by compiler_identity. A build-id is taken
+// only when the linker computes it from the content: 20 bytes, as --build-id=sha1 writes. Every
+// other file, and every file that is not a whole ELF, is named by the hash of all its bytes. An
+// identity that stays the same across two compilers gives a stale cache hit.
+
+import compile_test_helpers
+import std_cache_key.{compiler_identity, compute_cache_key}
+
+fn sh(cmd: Str) -> Str ! Process.Spawn {
+    let r = process.run("sh", ["-c", cmd]).unwrap()
+    assert(r.success(), "{cmd}\n{r.out}{r.err_out}")
+    r.out.trim()
+}
+
+// ld64 on macOS takes no --build-id, and a Mach-O file is always named by its hash.
+fn on_linux() -> Bool ! Process.Spawn { sh("uname -s") == "Linux" }
+
+fn probe_dir(name: Str) -> Str ! Process.Spawn, Env.Read {
+    let dir = "{compile_test_helpers.scratch_root()}/_compiler_identity_{name}_{env.pid()}"
+    sh("rm -rf {dir} && mkdir -p {dir}")
+    dir
+}
+
+// A program that prints text, linked with one build-id style.
+fn link(dir: Str, name: Str, text: Str, style: Str) -> Str ! Process.Spawn, FS.Write {
+    fs.write("{dir}/prog.c", "#include <stdio.h>\nint main(void) \{ puts(\"{text}\"); return 0; }\n").unwrap()
+    sh("cc -o {dir}/{name} {dir}/prog.c -Wl,--build-id={style}")
+    "{dir}/{name}"
+}
+
+fn full_hash(path: Str) -> Str ! Process.Spawn {
+    "sha256:{sh("sha256sum < {path} | cut -c1-64")}"
+}
+
+test "two compilers that differ in one emitted string have different identities" {
+    if !on_linux() { return }
+    let dir = probe_dir("differ")
+    let a = compiler_identity(link(dir, "a", "emit one", "sha1"))
+    let b = compiler_identity(link(dir, "b", "emit two", "sha1"))
+    sh("rm -rf {dir}")
+    assert(a.starts_with("buildid:"), a)
+    assert(b.starts_with("buildid:"), b)
+    assert_eq(a.byte_len(), 48)
+    assert(a != b, a)
+}
+
+test "the identity is the build-id that readelf prints, and a copy has the same one" {
+    if !on_linux() { return }
+    let dir = probe_dir("same")
+    let a = link(dir, "a", "emit", "sha1")
+    sh("cp {a} {dir}/copy")
+    let first = compiler_identity(a)
+    let again = compiler_identity(a)
+    let copy = compiler_identity("{dir}/copy")
+    let shown = sh("readelf -n {a} 2>/dev/null | sed -n 's/^ *Build ID: //p'")
+    sh("rm -rf {dir}")
+    assert_eq(first, "buildid:{shown}")
+    assert_eq(again, first)
+    assert_eq(copy, first)
+}
+
+test "a binary with no build-id or one of another length is named by its full hash" {
+    if !on_linux() { return }
+    let dir = probe_dir("foreign")
+    let mut wrong: List[Str] = []
+    for style in ["none", "uuid", "md5", "0x01020304"] {
+        let exe = link(dir, "a", "emit", style)
+        let got = compiler_identity(exe)
+        if got != full_hash(exe) { wrong.push("{style}: {got}") }
+    }
+    sh("rm -rf {dir}")
+    assert_eq(wrong.join(", "), "")
+}
+
+// Each edit leaves the build-id note whole, so only the check of the file's shape sees it.
+test "an ELF file cut short or with bytes after its end is named by its full hash" {
+    if !on_linux() { return }
+    let dir = probe_dir("shape")
+    let exe = link(dir, "a", "emit", "sha1")
+    let size = sh("wc -c < {exe}").parse_int().unwrap()
+    let mut wrong: List[Str] = []
+    for keep in [0, 3, 40, 64, 200, 4096, size - 1] {
+        sh("head -c {keep} {exe} > {dir}/cut")
+        let got = compiler_identity("{dir}/cut")
+        if got != full_hash("{dir}/cut") { wrong.push("cut to {keep}: {got}") }
+    }
+    sh("cp {exe} {dir}/longer && printf x >> {dir}/longer")
+    let longer = compiler_identity("{dir}/longer")
+    if longer != full_hash("{dir}/longer") { wrong.push("longer: {longer}") }
+    sh("rm -rf {dir}")
+    assert_eq(wrong.join(", "), "")
+}
+
+// Byte 4 is the class, 5 the byte order, 32 the program header offset, 54 the size of a
+// program header, 56 their count and 60 the section header count.
+test "an ELF file with an odd header is named by its full hash" {
+    if !on_linux() { return }
+    let dir = probe_dir("odd")
+    let exe = link(dir, "a", "emit", "sha1")
+    let mut wrong: List[Str] = []
+    for edit in ["4 001", "5 002", "39 377", "33 377", "54 001", "57 377", "47 377", "61 377"] {
+        let at = edit.split(" ").get(0).unwrap()
+        let octal = edit.split(" ").get(1).unwrap()
+        sh("cp {exe} {dir}/odd && printf '\\{octal}' | dd of={dir}/odd bs=1 seek={at} conv=notrunc 2>/dev/null")
+        let got = compiler_identity("{dir}/odd")
+        if got != full_hash("{dir}/odd") { wrong.push("byte {at}: {got}") }
+    }
+    sh("rm -rf {dir}")
+    assert_eq(wrong.join(", "), "")
+}
+
+// The note's description size sits 4 bytes into it. 255 runs past the segment, and 16 is the size
+// of a uuid.
+test "a build-id note with a wrong size is named by its full hash" {
+    if !on_linux() { return }
+    let dir = probe_dir("note")
+    let exe = link(dir, "a", "emit", "sha1")
+    let note = sh("LC_ALL=C grep -abo -P '\\x04\\x00\\x00\\x00\\x14\\x00\\x00\\x00\\x03\\x00\\x00\\x00GNU\\x00' {exe} | head -1 | cut -d: -f1").parse_int().unwrap()
+    let mut wrong: List[Str] = []
+    for octal in ["377", "020"] {
+        sh("cp {exe} {dir}/odd && printf '\\{octal}' | dd of={dir}/odd bs=1 seek={note + 4} conv=notrunc 2>/dev/null")
+        let got = compiler_identity("{dir}/odd")
+        if got != full_hash("{dir}/odd") { wrong.push("size {octal}: {got}") }
+    }
+    sh("rm -rf {dir}")
+    assert_eq(wrong.join(", "), "")
+}
+
+// strip changes no code, so the C the compiler emits is the same.
+test "strip keeps the identity" {
+    if !on_linux() { return }
+    let dir = probe_dir("strip")
+    let exe = link(dir, "a", "emit", "sha1")
+    let before = compiler_identity(exe)
+    sh("strip {exe}")
+    let after = compiler_identity(exe)
+    sh("rm -rf {dir}")
+    assert(before.starts_with("buildid:"), before)
+    assert_eq(after, before)
+}
+
+test "a file that is no ELF is named by its full hash, and a missing one has no identity" {
+    let dir = probe_dir("text")
+    fs.write("{dir}/compiler", "compiler\n").unwrap()
+    let text = compiler_identity("{dir}/compiler")
+    let want = full_hash("{dir}/compiler")
+    let missing = compiler_identity("{dir}/none")
+    sh("rm -rf {dir}")
+    assert_eq(text, want)
+    assert_eq(missing, "")
+    assert_eq(compiler_identity(""), "")
+}
+
+test "the archive cache key changes with the build-id" {
+    if !on_linux() { return }
+    let dir = probe_dir("key")
+    let a = compute_cache_key(link(dir, "blink", "emit one", "sha1"), dir, "", "manifest\n")
+    let b = compute_cache_key(link(dir, "blink", "emit two", "sha1"), dir, "", "manifest\n")
+    let b_again = compute_cache_key("{dir}/blink", dir, "", "manifest\n")
+    sh("rm -rf {dir}")
+    assert(a != "" && a != b, "{a} {b}")
+    assert_eq(b_again, b)
+}

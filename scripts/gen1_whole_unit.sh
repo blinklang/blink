@@ -41,7 +41,7 @@ rm -rf "$lto_probe"
 # link_bin <binary> <c file>
 link_bin() {
     if ! scripts/cc_unit.sh "$gen0/blinkc" cc $BLINK_GEN1_LINK_OPT $lto -I"$out/share/blink" -- "$out/$2" -- \
-            -o "$out/bin/$1" "$archive_a" -lm -lgc -pthread -Wl,--gc-sections > "$out/link-$1.log" 2>&1; then
+            -o "$out/bin/$1" "$archive_a" -lm -lgc -pthread -Wl,--gc-sections $BLINK_BUILD_ID_OPT > "$out/link-$1.log" 2>&1; then
         echo "gen1: FAIL cc could not link $out/bin/$1; see $out/link-$1.log"
         head -20 "$out/link-$1.log"
         exit 1

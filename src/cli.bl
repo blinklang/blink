@@ -66,7 +66,7 @@ import native_link.{linked_entries, native_flag_tokens, link_line, is_elf_target
 import native_dep_toml.{NativeToml, native_toml_of, native_key_site, native_field_site}
 import build_objcache
 import emit_record
-import std_cache_key.{archive_compiler_path, sha256_of_file_first, sorted_strs}
+import std_cache_key.{archive_compiler_path, compiler_identity, sha256_of_file_first, sorted_strs}
 import ast_dump.{ast_to_json}
 import formatter.{Format, format}
 import trace_filter.{trace_filter_error, trace_filter_has_items, trace_filter_names_code, trace_names_error}
@@ -1457,20 +1457,20 @@ fn apply_cache_flag(a: Args) {
     cg_obj_cache_enabled = if args_has(a, "no-cache") { 0 } else { 1 }
 }
 
-// compiler_sha and cc_id are constant for the life of this process —
-// memoize so multi-link runs (e.g. `blink test`) don't re-hash a
-// multi-MB compiler + spawn `cc --version` on every link.
-// "" until a hash answers, so a compiler that cannot be read is tried again.
-let mut cached_compiler_sha: Str = ""
+// The compiler's identity and cc_id are constant for the life of this process —
+// memoize so multi-link runs (e.g. `blink test`) don't read the
+// compiler again + spawn `cc --version` on every link.
+// "" until the file answers, so a compiler that cannot be read is tried again.
+let mut cached_compiler_id: Str = ""
 let mut cached_cc_id: Str = ""
 // "<target>\n" once cached_cc_id holds that target's identity; "" before the first call.
 let mut cached_cc_id_for: Str = ""
 
-pub fn process_compiler_sha() -> Str ! State, IO, FS.Read, Net.Connect, Net.Listen {
-    if cached_compiler_sha == "" {
-        cached_compiler_sha = sha256_of_file_first(archive_compiler_path())
+pub fn process_compiler_id() -> Str ! State, IO, FS.Read, Net.Connect, Net.Listen {
+    if cached_compiler_id == "" {
+        cached_compiler_id = compiler_identity(archive_compiler_path())
     }
-    cached_compiler_sha
+    cached_compiler_id
 }
 
 // The compiler run_cc runs for target: a cross build runs zig, whose clang line does not
@@ -1518,7 +1518,7 @@ fn cache_compile_snapshot(out: Str, snap: Str, c_path: Str, snap_dir: Str, debug
         Some(l) => l
         None => return ""
     }
-    let key = build_objcache.user_unit_key_with_headers(snap, c_path, arc_dir, lines, process_compiler_sha(), process_cc_id(target), flags, target, paths)
+    let key = build_objcache.user_unit_key_with_headers(snap, c_path, arc_dir, lines, process_compiler_id(), process_cc_id(target), flags, target, paths)
     if key == "" {
         return ""
     }
@@ -1546,15 +1546,22 @@ fn cache_compile_snapshot(out: Str, snap: Str, c_path: Str, snap_dir: Str, debug
     staging
 }
 
+// A compiler identity with its digest cut to 8 digits, for a message. A stamp from before the
+// identity had a kind in front holds a bare digest.
+fn short_compiler_id(id: Str) -> Str {
+    let parts = id.split(":")
+    if parts.len() == 2 { "{parts.get(0).unwrap()}:{sha8(parts.get(1).unwrap())}" } else { sha8(id) }
+}
+
 fn sha8(sha: Str) -> Str {
     if sha.byte_len() >= 8 { sha.byte_slice(0, 8) } else { sha }
 }
 
 // A dev archive's links can point at an archive another compiler built (build-cli
 // links a new blink against the old blink's archive), or one built against another
-// runtime.h, so before a link a dev compiler checks the stamp's compiler SHA and the
+// runtime.h, so before a link a dev compiler checks the stamp's compiler identity and the
 // runtime.h the archive was built against, and rebuilds on a mismatch. The full std-cache key
-// is not recomputed on each run: it costs tens of ms, and the compiler SHA is already
+// is not recomputed on each run: it costs tens of ms, and the compiler identity is already
 // memoized for the obj cache. An installed archive is never rebuilt;
 // verify_installed_archive checks it instead.
 fn ensure_dev_archive() -> Int ! Lex.Tokenize, Parse, Parse.Build, Diag.Report, TypeCheck, Codegen, IO, FS.Read, FS.Write, Process.Spawn, FS.Delete, Env.Exit, Env.Read, Rand, Net.Connect, Net.Listen {
@@ -1576,12 +1583,12 @@ fn dev_archive_current() -> Bool ! IO, FS.Read, Env.Read, Net.Connect, Net.Liste
         return true
     }
     let stamp_path = path_join(arc_dir, ".archive-id")
-    let cur_bc_sha = process_compiler_sha()
-    if cur_bc_sha != "" && build_fs.path_exists(stamp_path) && build_fs.path_exists(path_join(arc_dir, "libblink_std.a")) {
+    let cur_bc_id = process_compiler_id()
+    if cur_bc_id != "" && build_fs.path_exists(stamp_path) && build_fs.path_exists(path_join(arc_dir, "libblink_std.a")) {
         let parts = build_fs.read_or_empty(stamp_path).trim().split("|")
         // A runtime header edit reflattens build/runtime.h under the same compiler, and the
         // units compile against the new header, so the archive must be built against it too.
-        if parts.len() > 2 && parts.get(2).unwrap() == cur_bc_sha {
+        if parts.len() > 2 && parts.get(2).unwrap() == cur_bc_id {
             return dev_archive_runtime_h_current(arc_dir, parts.get(0).unwrap())
         }
     }
@@ -1612,7 +1619,7 @@ fn dev_archive_runtime_h_current(arc_dir: Str, stamp_rt_sha: Str) -> Bool ! IO, 
 // needs no check here. An *installed* archive (copied out of the cache into
 // <prefix>/share/blink/, losing the hash-named directory) carries a
 // `.archive-id` stamp instead:
-// runtime.h SHA | archive-header SHA | compiler SHA | version | monolith.c SHA.
+// runtime.h SHA | archive-header SHA | compiler identity | version | monolith.c SHA.
 //
 // The runtime.h and archive-header (libblink_std.h) SHAs catch a torn install:
 // BOTH headers are #included by the freshly emitted user TU and define the
@@ -1625,7 +1632,7 @@ fn dev_archive_runtime_h_current(arc_dir: Str, stamp_rt_sha: Str) -> Bool ! IO, 
 //
 // The headers do not cover the archive's function bodies, which another
 // compiler's codegen may have emitted under the same headers, so the stamp's
-// compiler SHA must name the running compiler. Every installer stamps the
+// compiler identity must name the running compiler. Every installer stamps the
 // binary it ships. The version is shown in the diagnostic only. A cross build
 // compiles the shipped monolith.c in place of the archive, so a monolith.c that
 // is there must match the fifth field; a stamp from before that field has four.
@@ -1649,10 +1656,10 @@ fn verify_installed_archive(arc_dir: Str) -> Int ! Diag.Report, IO, FS.Read, Env
     let parts = stamp.split("|")
     let arc_rt_sha = if parts.len() > 0 { parts.get(0).unwrap() } else { "" }
     let arc_hdr_sha = if parts.len() > 1 { parts.get(1).unwrap() } else { "" }
-    let arc_bc_sha = if parts.len() > 2 { parts.get(2).unwrap() } else { "" }
+    let arc_bc_id = if parts.len() > 2 { parts.get(2).unwrap() } else { "" }
     let arc_ver = if parts.len() > 3 { parts.get(3).unwrap() } else { "?" }
-    let cur_bc_sha = process_compiler_sha()
-    if arc_rt_sha == cur_rt_sha && arc_hdr_sha == cur_hdr_sha && cur_bc_sha != "" && arc_bc_sha == cur_bc_sha {
+    let cur_bc_id = process_compiler_id()
+    if arc_rt_sha == cur_rt_sha && arc_hdr_sha == cur_hdr_sha && cur_bc_id != "" && arc_bc_id == cur_bc_id {
         // A stamp from before the fifth field names no monolith.c to check. A missing
         // monolith.c leaves the host link whole; ensure_target_archive refuses a cross one.
         let mono_path = path_join(arc_dir, "monolith.c")
@@ -1668,7 +1675,7 @@ fn verify_installed_archive(arc_dir: Str) -> Int ! Diag.Report, IO, FS.Read, Env
         diag_flush()
         return 1
     }
-    diag_error_no_loc("IncompatibleStdlibArchive", INCOMPATIBLE_STDLIB_ARCHIVE, "installed stdlib archive is incompatible with this compiler\n  archive built by blink {arc_ver} (compiler {sha8(arc_bc_sha)}, runtime {sha8(arc_rt_sha)}, header {sha8(arc_hdr_sha)}), current blink is {blink_cli_version} (compiler {sha8(cur_bc_sha)}, runtime {sha8(cur_rt_sha)}, header {sha8(cur_hdr_sha)})", "reinstall: task install   (or rebuild against the current toolchain)")
+    diag_error_no_loc("IncompatibleStdlibArchive", INCOMPATIBLE_STDLIB_ARCHIVE, "installed stdlib archive is incompatible with this compiler\n  archive built by blink {arc_ver} (compiler {short_compiler_id(arc_bc_id)}, runtime {sha8(arc_rt_sha)}, header {sha8(arc_hdr_sha)}), current blink is {blink_cli_version} (compiler {short_compiler_id(cur_bc_id)}, runtime {sha8(cur_rt_sha)}, header {sha8(cur_hdr_sha)})", "reinstall: task install   (or rebuild against the current toolchain)")
     diag_flush()
     1
 }
@@ -3072,7 +3079,7 @@ fn do_compile_units(source_path: Str, dir: Str, last_dir: Str, debug_mode: Int, 
     if erc != 0 { return Err(erc) }
     let mut inputs = ""
     if emit_reuse_allowed() {
-        let sha = process_compiler_sha()
+        let sha = process_compiler_id()
         if sha != "" {
             inputs = emit_record.inputs_text(source_path, cfg, strict_mode, sha, argv.get(0).unwrap(), chunk_decls)
         }
@@ -3944,7 +3951,7 @@ fn link_units(out: Str, work: Str, units_dir: Str, units: List[emit_record.Emitt
             (Some(lines), Some(paths)) => {
                 let mut key_flags = unit_key_flags(debug_mode, release_mode)
                 for f in defines_in(include_flags) { key_flags.push(f) }
-                keys = build_objcache.unit_keys_with_headers(shas.unwrap(), modules, unit_headers, arc_dir, lines, process_compiler_sha(), process_cc_id(target), key_flags, target, paths)
+                keys = build_objcache.unit_keys_with_headers(shas.unwrap(), modules, unit_headers, arc_dir, lines, process_compiler_id(), process_cc_id(target), key_flags, target, paths)
             }
             _ => {}
         }
@@ -7146,7 +7153,7 @@ fn daemon_identity() -> Str ! IO, FS.Read, FS.Write, Process.Spawn, FS.Delete, N
         records = env_records(unset, 10)
     }
     let env_hash = sha256_hex(sorted_strs(records ?? []).join("\n"))
-    "{argv.get(0).unwrap()}\n{compiler}\n{sha256_of_file_first(compiler)}\n{env_hash}"
+    "{argv.get(0).unwrap()}\n{compiler}\n{compiler_identity(compiler)}\n{env_hash}"
 }
 
 // The hex of each sep-ended record that `env args` prints, or None when env fails.
@@ -8322,7 +8329,7 @@ fn cmd_daemon_start(_p: ArgParser, a: Args) ! Daemon.Serve, IO, Lex.Tokenize, Pa
     io.println("Daemon starting on {daemon_socket_path()}")
     // Each build child is a fork of the daemon and keys its objects by this hash. The daemon
     // builds only for a client that runs this compiler, so no child needs to hash it again.
-    let _ = process_compiler_sha()
+    let _ = process_compiler_id()
     // The daemon checks with the settings a build with no flags applies.
     match daemon_start(daemon_source, daemon_identity(), front_settings(false), emit_reuse_allowed(), max_entries) {
         Some(b) => build_in_daemon_child(b)
@@ -8633,6 +8640,18 @@ fn main() {
                 hi = hi + 1
             }
             cmd_emit_archive_header(hidden_args)
+            return
+        }
+
+        // The release task stamps each binary it ships with this, so the stamp and the check of
+        // it in verify_installed_archive name the binary the same way.
+        if argv.len() == 3 && argv.get(1).unwrap() == "__compiler-id" {
+            let id = compiler_identity(argv.get(2).unwrap())
+            if id == "" {
+                io.eprintln("error: cannot read {argv.get(2).unwrap()}")
+                env.exit(1)
+            }
+            io.println(id)
             return
         }
 

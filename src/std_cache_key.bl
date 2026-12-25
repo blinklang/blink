@@ -31,6 +31,98 @@ pub fn sha256_of_file_first(path: Str) -> Str ! State, IO, FS.Read, Net.Connect,
     return sha256_file_hex(path) ?? ""
 }
 
+// What a cache key and the archive stamp call the compiler binary at path: "buildid:<40 hex>",
+// or "sha256:<64 hex>" of the whole file; "" when it cannot be read. The mark in front keeps the
+// two kinds apart. Every writer and reader of the stamp's compiler field asks here.
+//
+// A stale identity links an archive that another compiler emitted, so a build-id counts only
+// when the linker made it from the content. The note does not name its style, but its length
+// does for the styles a linker picks: sha1 has 20 bytes, uuid and md5 16, lld's fast 8. Only a
+// hand-written --build-id=0x<40 hex> passes for sha1, and no build of blink passes one.
+pub fn compiler_identity(path: Str) -> Str ! State, IO, FS.Read, Net.Connect, Net.Listen {
+    match elf_sha1_build_id(path) {
+        Some(id) => "buildid:{id}"
+        None => {
+            let sha = sha256_of_file_first(path)
+            if sha == "" { "" } else { "sha256:{sha}" }
+        }
+    }
+}
+
+// The build-id of a whole 64-bit little-endian ELF file, read from its headers and notes alone;
+// None for any other file, or when it has no build-id of 20 bytes, or more than one build-id.
+fn elf_sha1_build_id(path: Str) -> Option[Str] ! State, IO, FS.Read, Net.Connect, Net.Listen {
+    if path == "" { return None }
+    let head = build_fs.read_span(path, 0, 64)?
+    // 0x7f "ELF", then class 2 (64-bit) and data 1 (little-endian).
+    if head.slice(0, 6).to_hex() != "7f454c460201" { return None }
+    let ph_off = le_int(head, 32, 8)
+    let ph_count = le_int(head, 56, 2)
+    let sh_off = le_int(head, 40, 8)
+    let sh_count = le_int(head, 60, 2)
+    if le_int(head, 54, 2) != 56 || le_int(head, 58, 2) != 64 { return None }
+    // A linker and strip put the section headers last, so a file that was cut, or that has bytes
+    // after its end, does not end with them.
+    let size = build_fs.file_size(path)
+    if sh_off <= 0 || sh_off > size || sh_count == 0 || sh_off + sh_count * 64 != size { return None }
+    if ph_off <= 0 || ph_off > size || ph_count == 0 || ph_count > 256 { return None }
+    let ph = build_fs.read_span(path, ph_off, ph_count * 56)?
+    let mut ids: List[Str] = []
+    let mut i = 0
+    while i < ph_count {
+        let at = i * 56
+        i = i + 1
+        // 4 is PT_NOTE.
+        if le_int(ph, at, 4) != 4 { continue }
+        let off = le_int(ph, at + 8, 8)
+        let len = le_int(ph, at + 32, 8)
+        if len == 0 { continue }
+        if off < 0 || len < 0 || len > 65536 { return None }
+        let notes = build_fs.read_span(path, off, len)?
+        if !add_build_ids(notes, le_int(ph, at + 48, 8), ids) { return None }
+    }
+    if ids.len() != 1 { return None }
+    let id = ids.get(0).unwrap()
+    if id.byte_len() == 40 { Some(id) } else { None }
+}
+
+// Adds the hex of each GNU build-id in one note segment to ids. False when a note runs past the
+// end of the segment.
+fn add_build_ids(notes: Bytes, seg_align: Int, mut ids: List[Str]) -> Bool {
+    let align = if seg_align == 8 { 8 } else { 4 }
+    let mut at = 0
+    while at < notes.len() {
+        if at + 12 > notes.len() { return false }
+        let name_len = le_int(notes, at, 4)
+        let desc_len = le_int(notes, at + 4, 4)
+        let kind = le_int(notes, at + 8, 4)
+        let name_at = at + 12
+        let desc_at = round_up(name_at + name_len, align)
+        if desc_at + desc_len > notes.len() { return false }
+        // "GNU\0", and 3 is NT_GNU_BUILD_ID.
+        if kind == 3 && name_len == 4 && notes.slice(name_at, name_at + 4).to_hex() == "474e5500" {
+            ids.push(notes.slice(desc_at, desc_at + desc_len).to_hex())
+        }
+        at = round_up(desc_at + desc_len, align)
+    }
+    true
+}
+
+fn round_up(n: Int, align: Int) -> Int { (n + align - 1) / align * align }
+
+// The unsigned little-endian integer of n bytes at offset at, or -1 when it does not fit an Int.
+// The caller has checked that b holds them.
+fn le_int(b: Bytes, at: Int, n: Int) -> Int {
+    if n == 8 && b.get(at + 7).unwrap() > 127 { return -1 }
+    let mut v = 0
+    let mut i = n - 1
+    while i >= 0 {
+        v = v * 256 + b.get(at + i).unwrap()
+        i = i - 1
+    }
+    v
+}
+
 // The 16-hex digest of a manifest text, ended by a newline when it has none. The keys on disk
 // were made by feeding the text to sha256sum through a heredoc, which adds that newline.
 pub fn sha256_of_manifest(text: Str) -> Str {
@@ -85,13 +177,14 @@ pub fn cc_identity() -> Str ! IO, Process.Spawn {
 // "" when the compiler binary is missing: a key without it would match an archive that any
 // compiler emitted.
 pub fn compute_cache_key(compiler: Str, std_dir: Str, rt_path: Str, manifest: Str) -> Str ! State, IO, FS.Read, Process.Spawn, Net.Connect, Net.Listen {
-    if compiler == "" || !build_fs.path_exists(compiler) { return "" }
+    let compiler_id = compiler_identity(compiler)
+    if compiler_id == "" { return "" }
     // The source tree's runtime.h only includes its runtime_*.h siblings, so those are
     // hashed too. Names sort by byte, so the key does not depend on the locale.
     let mut text = StringBuilder.new()
-    text.write("format=2\n")
+    text.write("format=3\n")
     text.write(if manifest.ends_with("\n") { manifest } else { "{manifest}\n" })
-    add_hash_line(compiler, text)
+    text.write("{compiler_id}  {compiler}\n")
     hash_lines(std_dir, "", ".bl", text)
     if rt_path != "" {
         add_hash_line(rt_path, text)

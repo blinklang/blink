@@ -8,3 +8,8 @@ BLINK_LINK_OPT="${BLINK_LINK_OPT--O2}"
 # emit is about a quarter of corpus work; -O1 nearly halves the emit for a few
 # seconds more link. -O2 adds about 8s more link for little more emit speed.
 BLINK_GEN1_LINK_OPT="${BLINK_GEN1_LINK_OPT--O1}"
+# compiler_identity (src/std_cache_key.bl) takes this build-id in place of a hash of the whole
+# binary. The style is named here, as a cc may ask for none or a linker default to a shorter
+# one. The macOS linker has no such flag.
+BLINK_BUILD_ID_OPT=""
+if [ "$(uname -s)" = Linux ]; then BLINK_BUILD_ID_OPT="-Wl,--build-id=sha1"; fi

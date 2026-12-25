@@ -87,7 +87,7 @@ modules. Its line numbers are older than this note's.
 the held module keys after the whole front end has run (`src/cli.bl:947`-`:955`).
 `compiler_archive_skip_keys` (`src/build_compiler_archive.bl:169`) checks that each held
 module's bytes equal the copy in the archive, and that the archive was built against the
-same stdlib archive. The stdlib `.archive-id` holds the compiler SHA
+same stdlib archive. The stdlib `.archive-id` holds the compiler identity
 (`src/diagnostics.bl:2472`), so this also pins the compiler. Codegen then leaves the held
 modules out of the user unit (`kept_for_user`, `src/cg.bl:525`). Today the archive saves
 cc time only. The front end still checks every held body **[code]**.
@@ -153,10 +153,10 @@ A key must cover each input that can change the result. The table is a design. E
 | module bytes | SHA-256 of the source | byte compare with the archive copy (exists) | SHA-256 |
 | import closure | not needed: a parse reads only its own bytes and the annotations handed to it (`parse_source`, `src/compiler.bl:1890`) | the archive's closure covers it | interface text of every module in the program, since impls cross (point 3) |
 | the entry and other modules | not needed | a guard, below | interface text of every module |
-| compiler identity | SHA of the running blink binary, hashed once per process | the stdlib `.archive-id` already holds the compiler SHA | SHA of the binary |
+| compiler identity | `compiler_identity` of the running blink binary (its linker build-id, else its SHA), read once per process | the stdlib `.archive-id` already holds the compiler identity | the same identity |
 | flags | the parser flags that change nodes: interface text wanted or deferred, `parse_desugar_enabled` | strict, test build, debug: only diagnostics differ, so record the archive's flags and compare | every flag that the front end reads |
 | target | the parser reads no env and no target (`rg 'env\.var'` in parser.bl, lexer.bl, comment_attach.bl finds none) **[code]** | codegen only | every probe answer (`CheckedInputs`, `src/check_pipeline.bl:48`) |
-| prelude | each prelude source is a module with its own key; embedded sources come with the compiler SHA | same | same |
+| prelude | each prelude source is a module with its own key; embedded sources come with the compiler identity | same | same |
 | handed-on annotations | `anns_in` of `parse_source` (`:1891`) | n/a | n/a |
 | path | not in nodes. The loader registers file ranges after the parse. Each corpus sandbox links `src/` at the same relative path (`scripts/corpus_one.sh:134`) | n/a | in diagnostics text |
 | schema | a version number, so a format change misses | a version in the archive meta | a version number |
@@ -213,7 +213,7 @@ The handling below is a design. It copies the object cache's write protocol
 | disk full, no write permission | no cache | a failed write is ignored; the build goes on cold |
 | cache grows | disk use | a size cap and an mtime sweep, as the object cache has (`docs/build/per-module-o-cache.md`) |
 | reader on an older schema | wrong decode | the schema is in the key and the header |
-| entry from another compiler | wrong build | compiler SHA in the key |
+| entry from another compiler | wrong build | compiler identity in the key |
 
 **For the corpus, avoid concurrent writes.** `__build-compiler-archive` already loads
 every held module once before the sweep (`scripts/corpus.sh:301`-`:318`) **[code]**. It
@@ -228,7 +228,7 @@ it and is read-only **[code]**.
 **Step 1: cache lex, parse and comment attach on disk.**
 - `parse_source` already keeps parses in process for the daemon, keyed by path, bytes and
   `anns_in` (`kept_source_index`, `src/compiler.bl:1892`) **[code]**. Step 1 adds a disk
-  store behind the same key, plus the compiler SHA.
+  store behind the same key, plus the compiler identity.
 - A hit copies the node range into the arena at the current end and adds the base offset
   to each node and sublist id. That needs a table that marks each column of
   `NodeColumns` (`src/parser.bl:60`, about 70 fields) as a node id, a sublist id or a
