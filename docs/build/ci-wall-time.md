@@ -97,6 +97,12 @@ builds again. A build that fails or stops, or a file written during the build, l
 gen1 runs in one tree wait for each other.
 `BLINK_GEN1_STAMP=0` turns the stamp off. A whole-unit build never reads one and removes the one
 that is there, so `task ci` and `task ci-release` always build.
+
+Each gen1 build, `task ci`'s too, records the hash of the source it built and of its blink
+(scripts/gen1_source.sh). tests/test_mono_per_module_emit_runs.bl takes that blink as its driver
+when both match the tree, and builds src/cli.bl itself when they do not. `BLINK_GEN1_SOURCE=0` makes
+it always build.
+
 A `task gen1` beside `task ci` in one tree still replaces the compiler that ci tests, so ci
 compares gen1 before and after the corpus sweep and fails when it changed.
 

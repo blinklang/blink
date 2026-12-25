@@ -2,7 +2,8 @@
 # Proves scripts/gen1.sh goes red when gen0 cannot build a compiler binary, in both forms: a
 # nonzero exit, an `error[` line with exit 0, and an exit 0 with no output. Proves too which form
 # each switch and each gate task picks, and that the per-unit form installs the binary of this run and not one that
-# an earlier run left. Proves last that the input stamp skips a per-unit build only when each input and
+# an earlier run left. Proves that the source record names a gen1 only while it holds the source as
+# it is now. Proves last that the input stamp skips a per-unit build only when each input and
 # each output is as that build left it. gen0, cc and cc_unit.sh are fakes, so nothing is compiled.
 set -u
 cd "$(dirname "$0")/.."
@@ -14,7 +15,7 @@ bad() { echo "test_gen1: FAIL $1"; sed 's/^/    /' "$WORK/log"; fail=1; }
 
 T="$WORK/tree"
 mkdir -p "$T/scripts" "$T/build/gen0/bin" "$T/build/gen0/share/blink" "$T/lib/std" "$T/lib/pkg" "$T/src" "$T/bootstrap" "$T/tests"
-cp scripts/gen1_stamp.sh scripts/gen1.sh scripts/gen1_per_unit.sh scripts/gen1_whole_unit.sh scripts/link_opt.sh scripts/lto_opt.sh "$T/scripts/"
+cp scripts/gen1_stamp.sh scripts/gen1_source.sh scripts/gen1.sh scripts/gen1_per_unit.sh scripts/gen1_whole_unit.sh scripts/link_opt.sh scripts/lto_opt.sh "$T/scripts/"
 touch "$T/build/gen0/share/blink/libblink_std.a" "$T/build/gen0/share/blink/libblink_std.h"
 for s in stage_tls_engine flatten_runtime; do printf '#!/bin/bash\nexit 0\n' > "$T/scripts/$s.sh"; done
 printf '#!/bin/bash\necho 2\n' > "$T/scripts/default_jobs.sh"
@@ -134,6 +135,47 @@ done
 gen1 FAKE_BAD_LINK=1 && bad "passed when the whole-unit link fails"
 grep -q "gen1: FAIL cc could not link" "$WORK/log" || bad "a failed link is not named"
 
+# The source record. A test takes gen1 for a compiler of this source on its word.
+# proves [VAR=value ...]: whether the record proves the installed blink, through a link to it.
+ln -s gen1/bin/blink "$T/build/blink"
+proves() { (cd "$T" && env -u BLINK_GEN1_SOURCE "$@" ./scripts/gen1_source.sh proves build/blink) > "$WORK/log" 2>&1; }
+# recorded <what> <per unit>: a build that the record proves.
+recorded() { gen1 BLINK_GEN1_PER_UNIT="$2" BLINK_GEN1_STAMP=0 && proves || bad "a build before '$1' is not proved (per unit: '${2:-0}')"; }
+# unproved <what> <change> <undo>: the change ends the proof, and the same bytes again bring it back.
+unproved() {
+    (cd "$T" && eval "$2") || bad "$1: the change itself failed"
+    proves && bad "$1 leaves gen1 proved"
+    (cd "$T" && eval "$3") || bad "$1: the undo itself failed"
+    proves || bad "$1, undone, leaves gen1 without its proof"
+}
+echo '    const c: Str = #embed("../CHANGELOG.md")' > "$T/src/embeds.bl"
+for form in "" 1; do
+    recorded "a failed build" "$form"
+    gen1 BLINK_GEN1_PER_UNIT="$form" BLINK_GEN1_STAMP=0 FAKE_BAD_SRC=src/cli.bl FAKE_BAD=exit && bad "a failed build passed"
+    proves && bad "a failed build is proved (per unit: '${form:-0}')"
+    recorded "each change" "$form"
+done
+for f in src/cli.bl lib/std/str.bl lib/pkg/toml.bl bootstrap/runtime_core.h CHANGELOG.md; do
+    unproved "an edited $f" "cp $f x; echo zz >> $f" "mv x $f"
+done
+unproved "a new source" 'echo a > src/new.bl' 'rm src/new.bl'
+unproved "a removed source" 'mv lib/std/str.bl x' 'mv x lib/std/str.bl'
+unproved "another binary" 'cp -p build/gen1/bin/blink x; echo "# z" >> build/gen1/bin/blink' 'mv x build/gen1/bin/blink'
+unproved "build/blink from another build" 'ln -sfn gen0/bin/blink build/blink' 'ln -sfn gen1/bin/blink build/blink'
+# A corpus sandbox links the dirs of the tree, and gen1's own blink.
+mkdir -p "$WORK/sandbox/build"
+for d in src lib bootstrap scripts; do ln -s "$T/$d" "$WORK/sandbox/$d"; done
+ln -s "$T/build/gen1/bin/blink" "$WORK/sandbox/build/blink"
+(cd "$WORK/sandbox" && ./scripts/gen1_source.sh proves build/blink) || bad "gen1 is not proved from a corpus sandbox"
+proves BLINK_GEN1_SOURCE=0 && bad "BLINK_GEN1_SOURCE=0 leaves gen1 proved"
+during() {
+    gen1 BLINK_GEN1_PER_UNIT=1 BLINK_GEN1_STAMP=0 FAKE_DURING="$2" || bad "a build with $1 did not pass"
+    proves && bad "a build with $1 is proved"
+}
+during "an edit during it" 'echo z >> lib/std/str.bl'
+during "an undone edit during it" 'cp lib/std/str.bl k; echo i > lib/std/str.bl; cat k > lib/std/str.bl; rm k'
+rm "$T/build/blink" "$T/src/embeds.bl"
+
 # The input stamp.
 # unit [VAR=value ...]: one per-unit run.
 unit() { gen1 BLINK_GEN1_PER_UNIT=1 "$@"; }
@@ -163,6 +205,7 @@ builds() {
 
 stamped "no change"
 skips "no change"
+(cd "$T" && ./scripts/gen1_source.sh proves build/gen1/bin/blink) || bad "a skipped build loses its source record"
 grep -q "gen1: .*no input changed" "$WORK/log" || bad "a skipped build does not say so"
 echo b > "$T/tests/test_a.bl"
 skips "an edited test"
@@ -187,7 +230,7 @@ changes "an edited runtime header" 'echo c > bootstrap/runtime_core.h'
 changes "an edited runtime file" 'echo c > bootstrap/gc.c'
 grep -q c "$T/build/gc_unity.c" || bad "an edited GC source does not reach build/gc_unity.c"
 changes "an edited embedded text" 'echo c > CHANGELOG.md'
-for f in gen1.sh gen1_stamp.sh gen1_per_unit.sh link_opt.sh lto_opt.sh flatten_runtime.sh gen0_pin.sh; do
+for f in gen1.sh gen1_source.sh gen1_stamp.sh gen1_per_unit.sh link_opt.sh lto_opt.sh flatten_runtime.sh gen0_pin.sh; do
     changes "an edited scripts/$f" "echo '# c' >> scripts/$f"
 done
 changes "a new lock file" 'echo c > blink.lock'

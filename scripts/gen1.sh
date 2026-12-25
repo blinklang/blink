@@ -75,6 +75,8 @@ else
     ./scripts/gen1_stamp.sh drop || exit 2
 fi
 
+./scripts/gen1_source.sh begin
+
 # Made again each time: src/cli.bl embeds it, so an old copy hides an edit of the GC sources.
 ./scripts/gen_gc_unity.sh build/gc_unity.c || exit 2
 
@@ -154,4 +156,5 @@ for f in libblink_std.a libblink_std.h skip_modules.txt .archive-id monolith.c; 
 done
 ./scripts/stage_tls_engine.sh "$root/build" || { echo "gen1: FAIL cannot stage the TLS engine in build/" >&2; exit 1; }
 echo "gen1: built its own stdlib archive at $cache_dir"
+./scripts/gen1_source.sh record
 [ "$stamp" = 0 ] || ./scripts/gen1_stamp.sh commit
