@@ -51,7 +51,7 @@ write_json() {
         "$sha" "$2" > "$1"
 }
 
-# A ci sweep: begin, write the outputs at the current HEAD, commit.
+# A ci sweep: begin, record gen1, write the outputs at the current HEAD, commit.
 sweep() {
     rm -f build/ci_corpus.stamp build/ci_corpus.pending
     $S begin >/dev/null 2>&1
