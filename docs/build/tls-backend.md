@@ -113,7 +113,9 @@ The connect resolves the host with `AF_UNSPEC` and tries each address under one 
 client identity goes to the engine as PEM and is checked before the connect.
 
 `scripts/build_tls_engine.sh` builds in a private directory beside the output and moves the
-archive and its stamp in, so two builds into one cache directory do not break each other.
+archive and its stamp in, so two builds into one cache directory do not break each other. The
+stamp holds the contents of each vendored file, the runtime headers and the script, the compiler
+line and `cc --version`; a change of any one gives a build. It does not hold the system headers.
 
 ## Tests
 

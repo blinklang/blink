@@ -8,9 +8,9 @@
 # Host:   scripts/build_tls_engine.sh build/tls ar cc
 # Target: scripts/build_tls_engine.sh build/tls-x "zig ar" zig cc -target x86_64-macos
 #
-# Writes <out-dir>/libblink_tls.a. Does nothing when the sources, the config and the compiler
-# line are the same as in the last build into <out-dir>. docs/build/tls-backend.md describes it.
-set -eu
+# Writes <out-dir>/libblink_tls.a. Does nothing when each vendored file, this script, the compiler
+# line and the compiler version are the same as in the last build into <out-dir>. docs/build/tls-backend.md describes it.
+set -eu -o pipefail
 cd "$(dirname "$0")/.."
 
 if [ "$#" -lt 3 ]; then
@@ -28,16 +28,19 @@ argon2=bootstrap/vendor/argon2
 argon2_sources="$argon2/sources.txt"
 argon2_glue="$argon2/blink_argon2_glue.c"
 
-sha() {
-    if command -v sha256sum > /dev/null 2>&1; then sha256sum; else shasum -a 256; fi
-}
+if command -v sha256sum > /dev/null 2>&1; then sha="sha256sum"; else sha="shasum -a 256"; fi
+
+cc_version=$("$@" --version) || { echo "build_tls_engine: cannot run '$* --version'" >&2; exit 1; }
+# Every vendored file counts, so a new header is in the key before anyone lists it.
+hashes=$(find "$vendor" "$argon2" bootstrap/runtime_tls.h bootstrap/runtime_argon2.h scripts/build_tls_engine.sh \
+    -type f -exec $sha {} + | LC_ALL=C sort) || exit 1
 
 key=$({
     echo "cc: $*"
     echo "ar: $ar_cmd"
-    cat "$sources" "$glue" "$vendor/blink_mbedtls_config.h" "$vendor/VENDORED.md" bootstrap/runtime_tls.h
-    cat "$argon2_sources" "$argon2_glue" "$argon2/blink_argon2_rename.h" "$argon2/VENDORED.md" bootstrap/runtime_argon2.h
-} | sha | cut -d' ' -f1)
+    echo "$cc_version"
+    echo "$hashes"
+} | $sha | cut -d' ' -f1)
 
 if [ -f "$out/.stamp" ] && [ -f "$out/libblink_tls.a" ] && [ "$(cat "$out/.stamp")" = "$key" ]; then
     exit 0
