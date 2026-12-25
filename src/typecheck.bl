@@ -39877,6 +39877,7 @@ fn tc_report_unresolved_method(node: Int, recv: Int, tname: Str, method: Str, fi
     if tc_report_removed_method(node, recv, tname, method, k, first_arg_t) { return }
     let field_call = tc_fn_field_call_help(node, recv, method)
     let mut help = if field_call != "" { field_call } else { tc_unresolved_method_help(k, tname, tc_method_lookup_name(recv, tname), method, node) }
+    if help == "" { help = tc_taker_method_help(recv, tname, method, node) }
     if k == TyKind.Bytes && method == "ct_eq" && node_kind(node) == NodeKind.MethodCall {
         help = "compare secrets with `mac.equal(a, b)` from `std.mac`"
     }
@@ -39889,6 +39890,75 @@ fn tc_report_unresolved_method(node: Int, recv: Int, tname: Str, method: Str, fi
         if cast != "" { help = cast }
     }
     tc_error_naming_types("UnresolvedMethod", UNRESOLVED_METHOD, "unresolved method `.{method}` on type {tname}", node, help, [recv])
+}
+
+// The method of the receiver type that takes a `taker` value as a parameter, or "".
+fn tc_taking_method(rk: Int, taker: Str) -> Str {
+    for row in fnsig_decls.methods.get(rk) ?? [] {
+        let ms = node_methods(row.im)
+        let mut j = 0
+        while ms != -1 && j < sublist_length(ms) {
+            let m = sublist_get(ms, j)
+            j = j + 1
+            let ps = node_params(m)
+            let mut k = 0
+            while ps != -1 && k < sublist_length(ps) {
+                let p = sublist_get(ps, k)
+                k = k + 1
+                if node_name(p) == "self" { continue }
+                let head = match node_type_name(p).byte_index_of("[", 0) {
+                    Some(br) => node_type_name(p).byte_slice(0, br)
+                    None => node_type_name(p)
+                }
+                if head == taker && tc_impl_method_visible(row.recv, node_name(m)) { return node_name(m) }
+            }
+        }
+    }
+    ""
+}
+
+// The call text of an expression, or `..` when it has none.
+fn tc_call_args_text(call: Int) -> Str ! Diag.Report {
+    let args = node_args(call)
+    let mut parts: List[Str] = []
+    let mut i = 0
+    while args != -1 && i < sublist_length(args) {
+        let a = sublist_get(args, i)
+        if !unparse_covers(a) { return ".." }
+        parts.push(unparse_expr(a))
+        i = i + 1
+    }
+    parts.join(", ")
+}
+
+// A method that the receiver lacks, but that another type has and that a method of the receiver
+// takes as a parameter: `server.on_error(h)` where `Route` has `.on_error` and `Server.add` takes
+// a `Route` (sections/04_effects.md 4.4.2). The second line names the method that sets the same
+// thing for the whole receiver.
+fn tc_taker_method_help(recv: Int, tname: Str, method: Str, node: Int) -> Str ! Diag.Report {
+    if node_kind(node) != NodeKind.MethodCall { return "" }
+    let own = tc_method_lookup_name(recv, tname)
+    let rk = tc_impl_recv_key(own)
+    if rk < 0 { return "" }
+    let mut i = 0
+    while i < nr_impl_type_names.len() {
+        let owner = nr_impl_type_names.get(i).unwrap()
+        i = i + 1
+        if owner == own || nr_impl_method_names.get(i - 1).unwrap() != method || !tc_impl_method_visible(owner, method) { continue }
+        let via = tc_taking_method(rk, owner)
+        if via == "" { continue }
+        let own_args = tc_call_args_text(node)
+        let line = "`.{method}` is a method of `{owner}`: write `.{via}(<a {owner}>.{method}({own_args}))`"
+        return tc_taker_all_line(own, method, own_args, line)
+    }
+    ""
+}
+
+// The method of `own` that sets, for all of its parts, what `.{method}` sets for one of them.
+fn tc_taker_all_line(own: Str, method: Str, args: Str, line: Str) -> Str {
+    let all = if method == "on_error" { "with_error_handler" } else { "" }
+    if all != "" && nr_has_impl_method(own, all) != 0 { return "{line}\nfor all routes, write `.{all}({args})`" }
+    line
 }
 
 // `to_u16` names U16, and `to_int` names Int.
@@ -67836,6 +67906,17 @@ fn tc_er_warn_discarded_copy(program: Int, node: Int, f: ReachedCall, owner: ErO
         let name = node_name(obj)
         label = "`{name}` does not change"
         help = if call == "" { "chain the call, or bind the result with `let`" } else { "chain the call, or bind it: `let changed = {call}`" }
+        let bound = tc_tm_let_of(obj)
+        let plain = bound >= 0 && node_kind(bound) == NodeKind.LetBinding && node_elements(bound) == -1 && node_name(bound) == name && node_target(bound) == -1 && node_type_name(bound) == ""
+        let init = if plain { node_value(bound) } else { -1 }
+        let ik = if init >= 0 { node_kind(init) } else { NodeKind.Ident }
+        if call != "" && (ik == NodeKind.Call || ik == NodeKind.MethodCall) {
+            let head = if ik == NodeKind.Call { node_left(init) } else { node_obj(init) }
+            if unparse_covers(head) {
+                let made = if ik == NodeKind.Call { "{unparse_expr(head)}(..)" } else { "{unparse_expr(head)}.{node_method(init)}(..)" }
+                help = "chain the call: `let {if node_is_mut(bound) != 0 { "mut " } else { "" }}{name} = {made}.{node_method(node)}({tc_call_args_text(node)})`"
+            }
+        }
         diag_warn_label_at_notes("DiscardedCollectionCopy", DISCARDED_COLLECTION_COPY,
             "`.{node_method(node)}` gives a new `{shown}`, and this statement drops it", node, label, help, [])
         if call == "" {
@@ -67851,6 +67932,79 @@ fn tc_er_warn_discarded_copy(program: Int, node: Int, f: ReachedCall, owner: ErO
 
 fn tc_er_check_call(program: Int, node: Int, held: List[Str], mut owner: ErOwner) ! TypeCheck.Resolve, Diag.Report {
     tc_er_charge_call(program, node, held, owner, tc_call_facts(node))
+}
+
+// `line:col` of the name in `.name(` of method call `c`, read back from the line of its first
+// argument. A call node holds the position of the start of its chain, so with no argument, or an
+// argument on another line than the name, the spelling is not found and the chain start stands.
+fn tc_method_name_at(c: Int) -> Str {
+    let args = node_args(c)
+    let m = node_method(c)
+    if args != -1 && sublist_length(args) > 0 {
+        let a = sublist_get(args, 0)
+        let a0 = if node_kind(a) == NodeKind.NamedArg { node_value(a) } else { a }
+        let src = diag_source_line(diag_file_for_node(a0), node_line(a0))
+        let start = node_col(a0) - 1 - (m.byte_len() + 2)
+        let want = ".{m}("
+        if start >= 0 && start + want.byte_len() <= src.byte_len() && src.byte_slice(start, start + want.byte_len()) == want {
+            return "{node_line(a0)}:{start + 2}"
+        }
+    }
+    "{node_line(c)}:{node_col(c)}"
+}
+
+// The calls that built the slotted value `v`: each method call on the way to it, last first.
+fn tc_er_registration_calls(v: Int, owner: ErOwner, mut out: List[Int], depth: Int) {
+    if v < 0 || depth > 8 { return }
+    let mut leaves: List[Int] = []
+    tc_tm_value_walk([v], owner.assigns, leaves)
+    for leaf in leaves {
+        if node_kind(leaf) != NodeKind.MethodCall || out.contains(leaf) || tc_slot_decl(tc_lookup_node_tid(node_obj(leaf))) < 0 { continue }
+        out.push(leaf)
+        tc_er_registration_calls(node_obj(leaf), owner, out, depth + 1)
+    }
+}
+
+// An error that a call of `node` reports for an effect its slotted values hold names each
+// registration that added that effect to the slot. A value with no registration in view, such as
+// a parameter or a value another fn returns, gets no note.
+fn tc_er_note_registrations(program: Int, node: Int, owner: ErOwner, before: Int) ! TypeCheck.Resolve, Diag.Report {
+    if diag_entries.len() <= before || owner.decl < 0 { return }
+    let mut vals: List[Int] = []
+    if node_kind(node) == NodeKind.MethodCall && node_obj(node) >= 0 { vals.push(node_obj(node)) }
+    let args = node_args(node)
+    let mut i = 0
+    while args != -1 && i < sublist_length(args) {
+        let a = sublist_get(args, i)
+        vals.push(if node_kind(a) == NodeKind.NamedArg { node_value(a) } else { a })
+        i = i + 1
+    }
+    let mut calls: List[Int] = []
+    for v in vals {
+        if tc_slot_decl(tc_lookup_node_tid(v)) < 0 { continue }
+        tc_er_registration_calls(v, owner, calls, 0)
+    }
+    if calls.len() == 0 { return }
+    let mut idx = before
+    while idx < diag_entries.len() {
+        let d = diag_entries.get(idx).unwrap()
+        let at = idx
+        idx = idx + 1
+        if d.code != UNDECLARED_EFFECT || d.line != node_line(node) || d.col != node_col(node) { continue }
+        let mut notes: List[Str] = []
+        for c in calls {
+            let now = tc_er_slot_field_row(program, c, "", owner, Map())
+            let was = tc_er_slot_field_row(program, node_obj(c), "", owner, Map())
+            for e in now {
+                if e == "_" || was.contains(e) { continue }
+                let shown = tc_effect_spelling_at(e, owner.decl)
+                if !d.message.contains("`{shown}`") { continue }
+                let note = "`.{node_method(c)}({tc_call_args_text(c)})` at {diag_file_for_node(c)}:{tc_method_name_at(c)} adds `{shown}`"
+                if !notes.contains(note) { notes.push(note) }
+            }
+        }
+        diag_add_notes_at(at, notes)
+    }
 }
 
 fn tc_er_charge_call(program: Int, node: Int, held: List[Str], mut owner: ErOwner, f: ReachedCall) ! TypeCheck.Resolve, Diag.Report {
@@ -67907,7 +68061,11 @@ fn tc_er_charge_call(program: Int, node: Int, held: List[Str], mut owner: ErOwne
         }
         // A method call on a `Stmt` reaches the impl method of std.db.
         CallReach.Fn => {
-            if f.decl >= 0 && !tc_er_charge_stmt_op(program, node, held, owner, f) { tc_er_require_sig_row(program, node, held, owner, f.decl, -1) }
+            if f.decl >= 0 && !tc_er_charge_stmt_op(program, node, held, owner, f) {
+                let before = diag_entries.len()
+                tc_er_require_sig_row(program, node, held, owner, f.decl, -1)
+                tc_er_note_registrations(program, node, owner, before)
+            }
         }
         CallReach.Variant => {
             if f.decl >= 0 { tc_er_require_sig_row(program, node, held, owner, f.decl, -1) }
@@ -69326,7 +69484,7 @@ fn tc_er_value_fits_slotted(program: Int, v: Int, t: Int, owner: ErOwner) ! Type
     if v < 0 || tc_slot_decl(t) < 0 || !tc_er_type_holds_callback(tc_lookup_node_tid(v), 0) { return }
     let have = tc_er_held_row(program, v, owner, Map())
     if have.len() == 0 { return }
-    let _ = tc_er_report_slot_miss(program, v, tc_slot_row_of_tid(t), have, false)
+    let _ = tc_er_report_slot_miss(program, v, tc_slot_row_of_tid(t), have, false, -1)
 }
 
 // Two tasks that touch one module `let mut` race, so a spawned fn value may not have State in
@@ -73675,7 +73833,7 @@ fn tc_er_write_into(program: Int, place: Int, v: Int, owner: ErOwner, via_mut_ar
     match tc_er_place_slots(program, place, owner, 0, whole, Set()) {
         Some(slots) => {
             for slot in slots {
-                if tc_er_report_slot_miss(program, v, slot, have, via_mut_arg) { break }
+                if tc_er_report_slot_miss(program, v, slot, have, via_mut_arg, place) { break }
             }
         }
         None => {
@@ -73684,7 +73842,7 @@ fn tc_er_write_into(program: Int, place: Int, v: Int, owner: ErOwner, via_mut_ar
             match tc_er_declared_place_row(program, place) {
                 Some(r) => {
                     if !r.contains("_") && tc_slot_decl(tc_lookup_node_tid(place)) < 0 {
-                        let _ = tc_er_report_slot_miss(program, v, r, have, via_mut_arg)
+                        let _ = tc_er_report_slot_miss(program, v, r, have, via_mut_arg, place)
                         return
                     }
                 }
@@ -73751,7 +73909,59 @@ fn tc_er_node_within(outer: Int, inner: Int) -> Bool {
     false
 }
 
-fn tc_er_report_slot_miss(program: Int, v: Int, admits: List[Str], have: List[Str], via_mut_arg: Bool) -> Bool ! TypeCheck.Resolve, Diag.Report {
+// The type that holds the written field, and the method of it that gives a new value with the
+// field set: a `self` method that returns the type and takes one argument, named for the field or
+// as `with_<field>`. `help` is the line that names the method, or "".
+type SlotMissPlace {
+    owner: Str
+    via: Str
+}
+
+// Whether `ann` is written as the type of field `name` of the type declared at `decl`.
+fn tc_slot_field_ann_is(decl: Int, name: Str, ann: Int) -> Bool {
+    if ann == -1 { return false }
+    let flds = node_fields(decl)
+    let mut i = 0
+    while flds != -1 && i < sublist_length(flds) {
+        let f = sublist_get(flds, i)
+        if node_kind(f) == NodeKind.TypeField && node_name(f) == name { return node_value(f) != -1 && type_ann_text(node_value(f)) == type_ann_text(ann) }
+        i = i + 1
+    }
+    false
+}
+
+fn tc_slot_miss_place(place: Int) -> SlotMissPlace ! Diag.Report {
+    let none = SlotMissPlace { owner: "", via: "" }
+    if place < 0 || node_kind(place) != NodeKind.FieldAccess { return none }
+    let od = tc_slot_decl(tc_lookup_node_tid(node_obj(place)))
+    if od < 0 { return none }
+    let owner = node_name(od)
+    let rk = tc_impl_recv_key(owner)
+    if rk < 0 { return SlotMissPlace { owner: owner, via: "" } }
+    for row in fnsig_decls.methods.get(rk) ?? [] {
+        let ms = node_methods(row.im)
+        let mut j = 0
+        while ms != -1 && j < sublist_length(ms) {
+            let m = sublist_get(ms, j)
+            j = j + 1
+            let ps = node_params(m)
+            if ps == -1 || sublist_length(ps) != 2 || node_name(sublist_get(ps, 0)) != "self" { continue }
+            let ret = node_return_type(m)
+            let head = match ret.byte_index_of("[", 0) {
+                Some(br) => ret.byte_slice(0, br)
+                None => ret
+            }
+            if head != owner || !tc_impl_method_visible(row.recv, node_name(m)) { continue }
+            let arg = sublist_get(ps, 1)
+            if (node_name(m) == "with_{node_name(place)}" || node_name(arg) == node_name(place)) && tc_slot_field_ann_is(od, node_name(place), node_type_ann(arg)) {
+                return SlotMissPlace { owner: owner, via: node_name(m) }
+            }
+        }
+    }
+    SlotMissPlace { owner: owner, via: "" }
+}
+
+fn tc_er_report_slot_miss(program: Int, v: Int, admits: List[Str], have: List[Str], via_mut_arg: Bool, place: Int) -> Bool ! TypeCheck.Resolve, Diag.Report {
     let mut missing: List[Str] = []
     for e in have {
         if e == "_" {
@@ -73765,7 +73975,12 @@ fn tc_er_report_slot_miss(program: Int, v: Int, admits: List[Str], have: List[St
     let mut notes: List[Str] = []
     notes.push("a write does not widen the slot of the place it writes into (§4.15.5)")
     let named = "! {missing.join(", ")}"
-    let mut help = "name the effects in the type of the place, such as `Hooks[{named}]`, or write a value with fewer effects"
+    let at = tc_slot_miss_place(place)
+    let mut help = "name the effects in the type of the place, or write a value with fewer effects"
+    if at.owner != "" { help = "name the effects in the type of the place, such as `{at.owner}[{named}]`, or write a value with fewer effects" }
+    if at.via != "" && node_kind(v) != NodeKind.NamedArg && unparse_covers(v) {
+        help = "{help}\nor make a new value: `.{at.via}({unparse_expr(v)})`"
+    }
     if via_mut_arg {
         notes.push("the parameter is `mut`, and its `_` is the same row as the `_` of the value, so the place must hold that row")
         help = "declare the place with the row of the value, such as `List[fn() -> () {named}]`"
@@ -73885,6 +74100,69 @@ fn tc_er_check_slot_writes(program: Int, node: Int, k: NodeKind, owner: ErOwner)
     }
 }
 
+// Whether named fn `d` can be written again with the `next` at param `idx` made `! _`: a plain
+// fn with no type params, no row of its own and no `self`, whose params and result are typed
+// and whose `next` is a fn type.
+fn tc_er_fn_is_plain_middleware(d: Int, idx: Int) -> Bool {
+    let ps = node_params(d)
+    if ps == -1 || idx < 0 || idx >= sublist_length(ps) { return false }
+    if sublist_length_or_zero(node_type_params(d)) > 0 || node_effects(d) != -1 || tc_fn_decl_takes_self(d) { return false }
+    let mut i = 0
+    while i < sublist_length(ps) {
+        let q = sublist_get(ps, i)
+        if node_type_ann(q) == -1 || node_is_mut(q) != 0 || node_value(q) != -1 { return false }
+        i = i + 1
+    }
+    let ann = node_type_ann(sublist_get(ps, idx))
+    if !is_fn_type_ann(ann) || node_type_ann(d) == -1 || !is_fn_type_ann(node_type_ann(d)) { return false }
+    tc_er_text_with_wild(type_ann_text(ann)) != "" && tc_er_text_with_wild(type_ann_text(node_type_ann(d))) != ""
+}
+
+// The row `_` added to the row of a fn type text at its top level: `fn(A) -> B` gives
+// `fn(A) -> B ! _`, and a row it has already gives `! (R, _)`. "" when the text holds more than
+// one top-level row, as the row then belongs to a result fn that the text does not mark.
+fn tc_er_text_with_wild(text: Str) -> Str {
+    let mut depth = 0
+    let mut at = -1
+    let mut i = 0
+    while i < text.byte_len() {
+        let ch = text.byte_slice(i, i + 1)
+        if ch == "(" || ch == "[" { depth = depth + 1 }
+        if ch == ")" || ch == "]" { depth = depth - 1 }
+        if depth == 0 && i + 3 <= text.byte_len() && text.byte_slice(i, i + 3) == " ! " {
+            if at >= 0 { return "" }
+            at = i
+        }
+        i = i + 1
+    }
+    if at < 0 { return "{text} ! _" }
+    let row = text.byte_slice(at + 3, text.byte_len())
+    let inner = if row.starts_with("(") { row.byte_slice(1, row.byte_len() - 1) } else { row }
+    "{text.byte_slice(0, at)} ! ({inner}, _)"
+}
+
+// The refusal of a middleware whose `next` has a fixed row (§4.4.2): the label names the fn, the
+// note shows where `next` is declared, and the help writes the signature again.
+fn tc_er_report_fixed_next(call: Int, v: Int, d: Int, idx: Int, row: List[Str]) ! TypeCheck.Resolve, Diag.Report {
+    let ps = node_params(d)
+    let np = sublist_get(ps, idx)
+    let what = if row.len() == 0 { "a pure `next`" } else { "a `next` with the row `! {row.join(", ")}`" }
+    let mut parts: List[Str] = []
+    let mut i = 0
+    while i < sublist_length(ps) {
+        let q = sublist_get(ps, i)
+        let t = type_ann_text(node_type_ann(q))
+        parts.push("{node_name(q)}: {if i == idx { tc_er_text_with_wild(t) } else { t }}")
+        i = i + 1
+    }
+    let ret = tc_er_text_with_wild(type_ann_text(node_type_ann(d)))
+    let name = node_name(d)
+    diag_error_span_label_at_notes("EffectMismatchInFnType", EFFECT_MISMATCH_IN_FN_TYPE,
+        "middleware for `{if node_kind(call) == NodeKind.MethodCall { ".{node_method(call)}" } else { node_name(node_left(call)) }}` must accept a `next` with any row", v, node_line(v), node_col(v), tc_fr_span_end(v),
+        "`{name}` takes {what}", "write `fn {name}({parts.join(", ")}) -> ({ret})`",
+        ["`{node_name(np)}` is declared at {diag_file_for_node(np)}:{node_line(np)}:{node_col(np)}"])
+}
+
 // A parameter whose type takes a callback with `! _` takes a value whose own callback takes any
 // row: a `next` with a fixed row does not fit, as it could not be given the row the caller picks
 // (§4.15.2, *Whose `_` it is*).
@@ -73912,6 +74190,11 @@ fn tc_er_check_middleware_args(node: Int, ps: Int, lead: Int) ! TypeCheck.Resolv
             if tc_row_key_has_wild(ty_pool.get(pt).unwrap().row) { continue }
             let mut notes: List[Str] = []
             notes.push("the `_` on the parameter of `{node_name(p)}` means every row: the callee may pass any callback to it")
+            let named = if node_kind(v) == NodeKind.Ident || node_kind(v) == NodeKind.FieldAccess { tc_fn_value_decl_node(v) } else { -1 }
+            if named >= 0 && node_kind(named) == NodeKind.FnDef && tc_er_fn_is_plain_middleware(named, j - 1) {
+                tc_er_report_fixed_next(node, v, named, j - 1, tc_row_key_effects(pt))
+                return
+            }
             tc_fr_error(v, "this value takes a callback with a fixed row, but `{node_name(p)}` must take any row", "give the callback parameter of this value the type `fn(..) ! _`", notes)
             return
         }

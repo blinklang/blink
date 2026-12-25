@@ -1,0 +1,231 @@
+// A registration mistake on a slotted type prints the messages that sections/04_effects.md 4.4.2
+// shows: a method of another type that a method of the receiver takes, the registration that
+// added an effect a caller does not declare, the method that makes a new value for a refused
+// write, a dropped registration, and a middleware whose `next` has a fixed row.
+
+import compile_test_helpers
+
+fn base_src() -> Str {
+    #"type Route { path: Str, eh: Int }
+type Server { name: Str }
+trait RouteOps {
+    fn on_error(self, h: Int) -> Route
+}
+impl RouteOps for Route {
+    fn on_error(self, h: Int) -> Route { Route { path: self.path, eh: h } }
+}
+trait ServerOps {
+    fn add(self, r: Route) -> Server
+    fn with_error_handler(self, h: Int) -> Server
+}
+impl ServerOps for Server {
+    fn add(self, _r: Route) -> Server { self }
+    fn with_error_handler(self, _h: Int) -> Server { self }
+}
+type Hub[! _] {
+    name: Str
+    hs: List[fn(Int) -> Int ! _]
+    error_handler: fn(Int) -> Int ! _
+    mw: List[fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _)]
+}
+trait HubOps {
+    fn get(self, h: fn(Int) -> Int ! _) -> Hub[! _]
+    fn use_mw(self, m: fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _)) -> Hub[! _]
+    fn with_error_handler(self, h: fn(Int) -> Int ! _) -> Hub[! _]
+}
+impl HubOps for Hub[! _] {
+    fn get(self, h: fn(Int) -> Int ! _) -> Hub[! _] { Hub { hs: [h], ..self } }
+    fn use_mw(self, m: fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _)) -> Hub[! _] { Hub { mw: [m], ..self } }
+    fn with_error_handler(self, h: fn(Int) -> Int ! _) -> Hub[! _] { Hub { error_handler: h, ..self } }
+}
+trait RouteNew { fn new(p: Str) -> Route }
+impl RouteNew for Route {
+    fn new(p: Str) -> Route { Route { path: p, eh: 0 } }
+}
+trait ServerNew { fn new(n: Str) -> Server }
+impl ServerNew for Server {
+    fn new(n: Str) -> Server { Server { name: n } }
+}
+trait HubNew { fn loud_new() -> Hub[! IO.Log] }
+impl HubNew for Hub[! _] {
+    fn loud_new() -> Hub[! IO.Log] { mk().get(loud) }
+}
+type Cell[! _] {
+    label: Str
+    cb: fn(Int) -> Int ! _
+}
+trait CellOps { fn relabel(self, cb: Str) -> Cell[! _] }
+impl CellOps for Cell[! _] {
+    fn relabel(self, cb: Str) -> Cell[! _] { Cell { label: cb, ..self } }
+}
+fn quiet(x: Int) -> Int { x }
+fn other(x: Int) -> Int ! IO.Print {
+    io.print("{x}")
+    x
+}
+fn gen_auth[T](next: fn(T) -> T) -> fn(T) -> T { next }
+fn loud(x: Int) -> Int ! IO.Log {
+    io.log("{x}")
+    x
+}
+fn old_auth(next: fn(Int) -> Int) -> fn(Int) -> Int {
+    next
+}
+fn mk() -> Hub[! _] { Hub { name: "a", hs: [], error_handler: quiet, mw: [] } }
+fn run(h: Hub[! _]) ! _ {
+    for f in h.hs { let _ = f(1) }
+}
+"#
+}
+
+fn out_of(body: Str, tag: Str) -> Str ! FS.Write, Process.Spawn, FS.Delete, Env.Read, FS.Read {
+    compile_test_helpers.compile_and_capture(base_src().concat(body), tag)
+}
+
+// The line of the first line of `body` in the whole source.
+fn first_line() -> Int {
+    base_src().split("\n").len()
+}
+
+test "a method of another type that a method of the receiver takes is named, with the method for all routes" {
+    let out = out_of(#"fn main() {
+    let s = Server { name: "a" }
+    let _t = s.on_error(1)
+}
+"#, "reg_on_error")
+    assert(out.contains("\"code\":\"E0505\""))
+    assert(out.contains("`.on_error` is a method of `Route`: write `.add(<a Route>.on_error(1))`"))
+    assert(out.contains("for all routes, write `.with_error_handler(1)`"))
+    assert(out.contains("\"line\":{first_line() + 2},\"col\":14"))
+}
+
+test "an effect the caller does not declare names the registration that added it" {
+    let out = out_of(#"fn start() {
+    let h = mk()
+        .get(quiet)
+        .get(loud)
+    run(h)
+}
+fn main() { start() }
+"#, "reg_note")
+    assert(out.contains("\"code\":\"E0500\""))
+    assert(out.contains("`.get(loud)` at "))
+    assert(out.contains(":{first_line() + 3}:10 adds `IO.Log`"))
+    assert(!out.contains("`.get(quiet)` at "))
+}
+
+test "a value from a parameter gets no registration note" {
+    let out = out_of(#"fn start(h: Hub[! _]) {
+    run(h)
+}
+fn main() { start(mk()) }
+"#, "reg_param")
+    assert(out.contains("\"code\":\"E0500\""))
+    assert(!out.contains(" adds `"))
+}
+
+test "a refused write names the real type of the place and the method that makes a new value" {
+    let out = out_of(#"fn main() {
+    let mut s = mk()
+    s.error_handler = loud
+}
+"#, "reg_write")
+    assert(out.contains("\"code\":\"E0574\""))
+    assert(out.contains("such as `Hub[! IO.Log]`"))
+    assert(!out.contains("Hooks"))
+    assert(out.contains("or make a new value: `.with_error_handler(loud)`"))
+}
+
+test "a dropped registration names the call that chains it" {
+    let out = out_of(#"fn main() {
+    let server = mk()
+    server.get(quiet)
+}
+"#, "reg_dropped")
+    assert(out.contains("\"code\":\"W0606\""))
+    assert(out.contains("chain the call: `let server = mk(..).get(quiet)`"))
+    assert(out.contains("or assign it: `server = server.get(quiet)`, with `let mut server`"))
+}
+
+test "a middleware with a fixed next is refused with the declaration of next and the signature to write" {
+    let out = out_of(#"fn main() {
+    let _h = mk().use_mw(old_auth)
+}
+"#, "reg_fixed_next")
+    assert(out.contains("\"code\":\"E0574\""))
+    assert(out.contains("middleware for `.use_mw` must accept a `next` with any row"))
+    assert(out.contains("`old_auth` takes a pure `next`"))
+    assert(out.contains("`next` is declared at "))
+    assert(out.contains(":{first_line() - 7}:13"))
+    assert(out.contains("write `fn old_auth(next: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _)`"))
+}
+
+test "the receiver chain is not guessed when the receiver is built by a call of its own" {
+    let out = out_of(#"fn main() {
+    let _t = Server.new("x").on_error(1)
+}
+"#, "reg_on_error_ctor")
+    assert(out.contains("write `.add(<a Route>.on_error(1))`"))
+    assert(!out.contains("Route.new"))
+}
+
+test "a constructor that returns a slot with an effect is not named as a registration" {
+    let out = out_of(#"fn start() {
+    let h = Hub.loud_new().get(quiet)
+    run(h)
+}
+fn main() { start() }
+"#, "reg_ctor_root")
+    assert(out.contains("\"code\":\"E0500\""))
+    assert(!out.contains(" adds `"))
+}
+
+test "each undeclared effect gets the note of its own registration" {
+    let out = out_of(#"fn start() {
+    let h = mk().get(loud).get(other)
+    run(h)
+}
+fn main() { start() }
+"#, "reg_two_effects")
+    assert(out.contains("`.get(loud)` at "))
+    assert(out.contains(" adds `IO.Log`"))
+    assert(out.contains("`.get(other)` at "))
+    assert(out.contains(" adds `IO.Print`"))
+}
+
+test "a method that takes a value of another type than the field is not offered for a refused write" {
+    let out = out_of(#"fn main() {
+    let mut c = Cell { label: "a", cb: quiet }
+    c.cb = loud
+}
+"#, "reg_write_other_type")
+    assert(out.contains("such as `Cell[! IO.Log]`"))
+    assert(!out.contains("make a new value"))
+}
+
+test "a dropped registration on a parameter or a mut local gets the chain help only where it is exact" {
+    let out = out_of(#"fn f(server: Hub[! _]) {
+    server.get(quiet)
+}
+fn g() {
+    let mut server = mk()
+    server.get(quiet)
+}
+fn main() {
+    f(mk())
+    g()
+}
+"#, "reg_dropped_kinds")
+    assert(out.contains("chain the call: `let mut server = mk(..).get(quiet)`"))
+    assert(!out.contains("chain the call: `let server"))
+    assert(out.split("chain the call: `let ").len() == 2)
+}
+
+test "a generic middleware gets no rewritten signature" {
+    let out = out_of(#"fn main() {
+    let _h = mk().use_mw(gen_auth)
+}
+"#, "reg_generic_mw")
+    assert(out.contains("\"code\":\"E0574\""))
+    assert(!out.contains("write `fn gen_auth"))
+}
