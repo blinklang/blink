@@ -1,8 +1,8 @@
 // Reading a request and answering it on one connection. The std.http facade does not re-export
 // this module, so what is public here and not named in http_server is not std API.
 import std.http_types.{Request, Response, ServerError, Headers, HeadersOps}
-import std.http_wire.{percent_decode, url_path, find_head_end}
-import std.http_send.{format_response_for, settle_response, request_rejection}
+import std.http_wire.{percent_decode, url_path, find_head_end, header_lines_problem}
+import std.http_send.{format_response_for, settle_response, request_rejection, default_error_handler}
 import std.net_tcp.{TcpConn, TcpListener}
 
 @derive(Clone, Debug)
@@ -225,6 +225,79 @@ pub fn read_http_request(conn: TcpConn) -> Bytes ! Net.Listen {
     raw
 }
 
+// Runs `body` in the catch frame of one request. An empty list: it returned. Else four strings
+// for each panic, the cause first: its kind (a CAUGHT_ value), its message, its place as
+// `file:line` or "", and the place of the `async.spawn` of its task or "". A stop of a scope around
+// the request can end the body too: call stop_point after the report.
+@runtime("blink_request_frame_run")
+@trusted(audit: "STD-HTTP-REQUEST-FRAME")
+fn request_frame(body: fn() -> () ! _) -> List[Str] ! _
+
+// Goes on with a stop of a scope around this code, and returns when there is none.
+@runtime("blink_stop_point")
+@trusted(audit: "STD-HTTP-STOP-POINT")
+fn stop_point()
+
+// Writes one `blink: ` line to stderr, past the IO handler of the program.
+@runtime("blink_server_note")
+@trusted(audit: "STD-HTTP-SERVER-NOTE")
+fn server_note(line: Str)
+
+let CAUGHT_CLEANUP = "2"
+
+// One stderr line for each caught panic. A line break in a message must not start a new line. A stop
+// from outside the request goes on from here, so no error handler answers for it.
+fn report_panics(route: Route[! _], caught: List[Str]) {
+    let mut i = 0
+    while i + 3 < caught.len() {
+        let place = caught.get(i + 2).unwrap()
+        let at = if place == "" { "" } else { " at {place}" }
+        let what = if caught.get(i).unwrap() == CAUGHT_CLEANUP { "panic in a cleanup of" } else { "panic in" }
+        let site = caught.get(i + 3).unwrap()
+        let spawned = if site == "" { "" } else { " (task spawned at {site})" }
+        let line = "{what} {route.method} {route.pattern}: {caught.get(i + 1).unwrap()}{at}{spawned}"
+        server_note(line.replace("\r", "\\r").replace("\n", "\\n"))
+        i = i + 4
+    }
+    if caught.len() > 0 { stop_point() }
+}
+
+/// A status line holds a code of three digits, and the first digit is the class, 1 to 5.
+fn is_status(code: Int) -> Bool { code >= 100 && code <= 599 }
+
+/// The response of `route` to `req`. A panic of the handler becomes `ServerError.HandlerPanic` for
+/// `err_fn`; a panic of `err_fn` becomes the plain 500 of the default error handler.
+fn answer_route(route: Route[! _], err_fn: fn(Request, ServerError) -> Response ! _, req: Request) -> Response ! _ {
+    let mut resp = Response.new(0, "")
+    let caught = request_frame(fn() { resp = (route.handler)(req) })
+    report_panics(route, caught)
+    let fault = if caught.len() > 0 {
+        Some(ServerError.HandlerPanic(caught.get(1).unwrap()))
+    } else if !is_status(resp.status) {
+        Some(ServerError.Internal("handler returned invalid response"))
+    } else {
+        None
+    }
+    if fault.is_none() && header_lines_problem(resp.headers.entries()).is_none() {
+        return resp
+    }
+    let mut settled = Response.new(0, "")
+    let second = request_frame(fn() {
+        settled = match fault {
+            Some(e) => settle_response(err_fn(req, e), req, err_fn)
+            None => settle_response(resp, req, err_fn)
+        }
+    })
+    report_panics(route, second)
+    if second.len() > 0 {
+        return default_error_handler(req, ServerError.Internal("error handler panicked"))
+    }
+    if !is_status(settled.status) {
+        return default_error_handler(req, ServerError.Internal("error handler returned invalid response"))
+    }
+    settled
+}
+
 pub fn dispatch_connection(routes: List[Route[! _]], err_fn: fn(Request, ServerError) -> Response ! _, conn: TcpConn) -> Int ! Net.Listen, _ {
     let raw = read_http_request(conn)
     if raw.len() > 0 {
@@ -240,24 +313,13 @@ pub fn dispatch_connection(routes: List[Route[! _]], err_fn: fn(Request, ServerE
         }
 
         let result = match_route_with(routes, req.method, url_path(req.url))
-        let mut resp = Response.not_found("Not Found")
-        let mut handler_err = err_fn
-        if result.index >= 0 {
-            let matched_req = Request { params: result.params, ..req }
-            let matched_route = routes.get(result.index).unwrap()
-            match matched_route.error_handler {
-                Some(h) => { handler_err = h }
-                None => {}
-            }
-            resp = (matched_route.handler)(matched_req)
+        let answer = if result.index < 0 {
+            Response.not_found("Not Found")
+        } else {
+            let route = routes.get(result.index).unwrap()
+            answer_route(route, route.error_handler ?? err_fn, Request { params: result.params, ..req })
         }
-
-        if resp.status <= 0 {
-            resp = handler_err(req, ServerError.Internal("handler returned invalid response"))
-        }
-
-        let settled = settle_response(resp, req, handler_err)
-        let _ = conn.write_bytes(format_response_for(settled, req.method))
+        let _ = conn.write_bytes(format_response_for(answer, req.method))
     }
     conn.close()
     0

@@ -189,7 +189,13 @@ BLINK_UNUSED static void __blink_assert_fail_uncaught(const char* site_file) {
     }
     const char* hook_file = __blink_test_fail_file[0] || site_file == NULL ? __blink_test_fail_file : site_file;
     __blink_panic_hook_run(buf, hook_file, __blink_test_fail_line);
-    if (__blink_test_fail_assertion[0]) {
+    if (__blink_in_request()) {
+        /* The server writes one line for a caught panic, so the text has the form of panic(). */
+        const char* place = blink_str_format("%s:%d", hook_file, __blink_test_fail_line);
+        const char* text = blink_str_format("panic: %s at %s", buf, place);
+        blink_request_note_panic(text, buf, place);
+        snprintf(buf, cap, "%s", text);
+    } else if (__blink_test_fail_assertion[0]) {
         n += snprintf(buf + n, cap - n, "assertion failed: %s", __blink_test_fail_assertion);
         if (__blink_test_fail_user_msg && n < cap) {
             n += snprintf(buf + n, cap - n, "\n    message: %s", __blink_test_fail_user_msg);
@@ -546,6 +552,10 @@ BLINK_UNUSED static void __blink_test_fail_record_restore(blink_test_fail_record
  * the scope takes the outcome, not a panic). */
 typedef struct {
     int kind;
+    /* Set when a scope raises the outcome of one of its tasks, so it is not a new failure. */
+    int raised;
+    /* When it happened: the cleanups run after it and can take long. */
+    int64_t ns;
     char text[BLINK_PANIC_MSG_SIZE];
     char reason[sizeof(__blink_test_skip_reason)];
     blink_test_fail_record rec;
@@ -561,6 +571,7 @@ BLINK_UNUSED static blink_task_outcome* __blink_test_task_outcome_new(int kind, 
     blink_task_outcome* o = (blink_task_outcome*)calloc(1, sizeof(blink_task_outcome));
     if (o == NULL) { fprintf(stderr, "blink: out of memory\n"); exit(1); }
     o->kind = kind;
+    o->ns = __blink_now_ns();
     BLINK_COPY_OR_EMPTY(o->text, text);
     return o;
 }
@@ -658,6 +669,8 @@ BLINK_RT_FN void* __blink_test_task_skip_outcome(void) {
 }
 
 BLINK_RT_FN int __blink_test_task_outcome_kind(void* o) { return ((blink_task_outcome*)o)->kind; }
+BLINK_RT_FN int __blink_test_task_outcome_raised(void* o) { return ((blink_task_outcome*)o)->raised; }
+BLINK_RT_FN int64_t __blink_test_task_outcome_ns(void* o) { return ((blink_task_outcome*)o)->ns; }
 BLINK_RT_FN const char* __blink_test_task_outcome_text(void* o) { return ((blink_task_outcome*)o)->text; }
 BLINK_RT_FN void __blink_test_task_outcome_free(void* o) { __blink_test_task_outcome_release((blink_task_outcome*)o); }
 
@@ -670,6 +683,7 @@ BLINK_RT_FN void __blink_test_task_outcome_raise(void* p, const char* cause) {
     if (__blink_panic_test_hook == NULL) {
         if (__blink_task_stop == NULL || __blink_in_cleanup_drain) { __blink_test_task_outcome_release(o); return; }
         __blink_test_task_outcome_release((blink_task_outcome*)__blink_test_task_pending);
+        o->raised = 1;
         __blink_test_task_pending = o;
         __blink_cleanup_run_to(__blink_task_stop_mark);
         longjmp(*__blink_task_stop, 2);

@@ -2031,6 +2031,13 @@ net.listen(host, port)
 
 No middleware runs on a 404. The row slot of the result is the slot of the receiver plus the row of the new handler or middleware. A pure `next` (`fn(Request) -> Response`) in a middleware is E0574; a fn that adds routes with an effect names it: `-> Server[! (IO.Log, _)]`. `net.serve(srv)` is charged `Net.Listen` and the slot of `srv`, and nothing else; a `handler Net.Listen` can answer `net.listen` and `net.serve`.
 
+A panic in middleware, in a route handler or in a task of the handler ends that request only. The `with` cleanups run with `ok=false`, the error handler gets `ServerError.HandlerPanic(msg)`, and the server goes on. With no error handler the client gets a plain 500 that does not hold the panic text. A panic in the error handler gives the same plain 500. `on_panic` does not run. Each panic writes one line to stderr with the method, the route pattern (not the path), the message and the place:
+
+```text
+blink: panic in GET /lease/:id: lease table is broken at src/main.bl:10
+blink: panic in GET /report: no rows at src/main.bl:7 (task spawned at src/main.bl:6)
+```
+
 ## DB Sessions (db, session, savepoint, driver)
 
 A driver handler makes a `Session` in `open_session` and ends it in `close_session` (§4.4.4). `Session.new(slot: n)` makes one and `s.slot()` reads the `Int` back; two sessions are equal when their slots are equal. Code that is not a driver uses `db.transaction()`.

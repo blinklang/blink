@@ -236,6 +236,8 @@ typedef struct blink_scope {
     blink_list* warnings;
     pthread_mutex_t mu;
     size_t mark;
+    /* The HTTP request the scope runs for, or NULL. */
+    struct blink_request* request;
     blink_list* tasks;
     /* The length of `tasks` at which the next adopt drops the handles of tasks that ended. */
     int64_t next_sweep;
@@ -257,6 +259,7 @@ typedef struct blink_scope {
     __thread size_t __blink_task_stop_mark = 0;
     __thread void** __blink_task_ev_slot = NULL;
     __thread void* __blink_task_ev_saved = NULL;
+    __thread struct blink_request* __blink_request_cur = NULL;
   #else
     extern __thread struct blink_scope* __blink_scope_cur;
     extern __thread struct blink_scope* __blink_scope_own;
@@ -264,6 +267,7 @@ typedef struct blink_scope {
     extern __thread size_t __blink_task_stop_mark;
     extern __thread void** __blink_task_ev_slot;
     extern __thread void* __blink_task_ev_saved;
+    extern __thread struct blink_request* __blink_request_cur;
   #endif
 #else
 /* The innermost scope this thread runs in, and the innermost one this thread opened. */
@@ -277,7 +281,36 @@ static __thread size_t __blink_task_stop_mark = 0;
    wrapper's own restore, so the runtime puts the value back. */
 static __thread void** __blink_task_ev_slot = NULL;
 static __thread void* __blink_task_ev_saved = NULL;
+/* The request whose frame this thread is in (runtime_request.h). A task of the request finds it
+   through its scope. */
+static __thread struct blink_request* __blink_request_cur = NULL;
 #endif
+
+/* The panics of the tasks of one request, in the order they ended. `blink_scope` keeps the text
+   of a panic and not the async.spawn site of its task, which the report of the request names. */
+typedef struct blink_task_panic {
+    const char* text;
+    const char* site_file;
+    int64_t site_line;
+    int64_t ns;
+} blink_task_panic;
+/* A panic travels as one text, cut to the buffer that holds it. A message and a path can each
+   hold " at ", so the text does not say where the message ends. */
+typedef struct blink_panic_parts {
+    const char* text;
+    const char* message;
+    const char* place;
+} blink_panic_parts;
+typedef struct blink_request {
+    pthread_mutex_t mu;
+    blink_list* task_panics;
+    blink_list* panic_parts;
+} blink_request;
+
+/* The code runs under the catch frame of a request, on its thread or in one of its tasks. */
+static inline int __blink_in_request(void) {
+    return __blink_request_cur != NULL || (__blink_scope_cur != NULL && __blink_scope_cur->request != NULL);
+}
 
 static inline int blink_scope_chain_stopped(struct blink_scope* s) {
     for (; s; s = s->parent) {
@@ -1245,6 +1278,38 @@ static void blink_task_cleanup_failure(blink_scope* scope, int how, int warnings
     }
 }
 
+static const char* blink_request_copy(const char* text) {
+    size_t n = strlen(text) + 1;
+    char* copy = (char*)blink_alloc_shared((int64_t)n);
+    memcpy(copy, text, n);
+    return copy;
+}
+
+/* Keeps the message and the place of a panic that starts in a request, for its frame to find by
+   the text. */
+BLINK_RT_FN void blink_request_note_panic(const char* text, const char* message, const char* place) {
+    if (!__blink_in_request()) return;
+    blink_request* r = __blink_request_cur ? __blink_request_cur : __blink_scope_cur->request;
+    blink_panic_parts* p = (blink_panic_parts*)blink_alloc_shared(sizeof(blink_panic_parts));
+    p->text = blink_request_copy(text);
+    p->message = blink_request_copy(message ? message : "");
+    p->place = blink_request_copy(place);
+    pthread_mutex_lock(&r->mu);
+    blink_list_push(r->panic_parts, p);
+    pthread_mutex_unlock(&r->mu);
+}
+
+static void blink_request_add_task_panic(blink_request* r, const blink_task* task, const char* text, int64_t ns) {
+    blink_task_panic* p = (blink_task_panic*)blink_alloc_shared(sizeof(blink_task_panic));
+    p->text = blink_request_copy(text);
+    p->site_file = task->site_file;
+    p->site_line = task->site_line;
+    p->ns = ns;
+    pthread_mutex_lock(&r->mu);
+    blink_list_push(r->task_panics, p);
+    pthread_mutex_unlock(&r->mu);
+}
+
 /* Runs a queued task under a catch frame when it has one, as a pool thread does. The frame
    is this thread's own: the task's cleanups run at ok=false before the panic lands here. A
    task of a scope has a stop frame too, and never starts once its scope has stopped. */
@@ -1281,6 +1346,7 @@ static void blink_task_body_run(blink_task* task) {
     volatile int how = 0;
     void* volatile outcome = NULL;
     volatile int returned = 0;
+    volatile int reraised = 0;
     __blink_task_stop = &stop;
     __blink_task_stop_mark = __blink_panic_cleanup_top;
     char panic_text[BLINK_PANIC_MSG_SIZE];
@@ -1310,6 +1376,7 @@ static void blink_task_body_run(blink_task* task) {
             outcome = __blink_test_task_take_outcome();
             snprintf(panic_text, sizeof(panic_text), "%s", __blink_test_task_outcome_text(outcome));
             how = __blink_test_task_outcome_kind(outcome) == BLINK_TASK_OUTCOME_SKIP ? 3 : 1;
+            reraised = __blink_test_task_outcome_raised(outcome);
             break;
         default:
             how = 2;
@@ -1317,6 +1384,7 @@ static void blink_task_body_run(blink_task* task) {
         }
     } else {
         how = 1;
+        reraised = __blink_panic_reraised;
         memcpy(panic_text, __blink_panic_msg, BLINK_PANIC_MSG_SIZE);
         /* After skip() only cleanups run, so a panic now is a cleanup fault: the skip stays the
            result and the panic is a warning. */
@@ -1367,6 +1435,7 @@ static void blink_task_body_run(blink_task* task) {
         }
     } else if (how == 1) {
         blink_task_cleanup_failure(scope, how, warnings_before);
+        if (scope && scope->request && !reraised) blink_request_add_task_panic(scope->request, task, panic_text, outcome ? __blink_test_task_outcome_ns(outcome) : __blink_panic_ns);
         if (scope) blink_scope_stop_outcome(scope, panic_text, outcome);
         else if (outcome) __blink_test_task_outcome_free(outcome);
         if (task->handle) blink_handle_set_panic(task->handle, panic_text);
@@ -1390,6 +1459,8 @@ BLINK_RT_FN void blink_task_body(blink_task* task) {
        with its own stop state, and the joiner's comes back on every way out. */
     int outer_inert = __blink_cleanup_inert;
     __blink_cleanup_inert = 0;
+    struct blink_request* outer_request = __blink_request_cur;
+    __blink_request_cur = NULL;
     blink_skip_state outer_skip;
     __blink_test_skip_save(&outer_skip);
     __blink_test_task_state_reset();
@@ -1402,6 +1473,7 @@ BLINK_RT_FN void blink_task_body(blink_task* task) {
     __blink_task_ev_saved = outer_ev_saved;
     __blink_test_task_state_reset();
     __blink_test_skip_restore(&outer_skip);
+    __blink_request_cur = outer_request;
     __blink_cleanup_inert = outer_inert;
     __blink_task_site_file = outer_file;
     __blink_task_site_line = outer_line;
@@ -1511,6 +1583,7 @@ BLINK_RT_FN void* blink_handle_await_op(blink_handle* h, const char* op, const c
     if (blink_stop_now()) blink_stop_unwind();
     if (h->status == BLINK_HANDLE_PANICKED) {
         h->observed = 1;
+        __blink_panic_reraise_next = 1;
         __blink_panic_dispatch(h->panic);
     }
     if (h->status == BLINK_HANDLE_STOPPED) {
@@ -1616,6 +1689,7 @@ BLINK_RT_FN blink_list* blink_async_scope_open_framed(const char* file, int64_t 
     blink_scope* s = (blink_scope*)blink_alloc_shared(sizeof(blink_scope));
     memset(s, 0, sizeof(blink_scope));
     s->parent = __blink_scope_cur;
+    s->request = __blink_request_cur ? __blink_request_cur : s->parent ? s->parent->request : NULL;
     s->own_prev = __blink_scope_own;
     s->file = file;
     s->line = line;
@@ -1680,13 +1754,15 @@ static blink_scope* blink_scope_stopped_above(blink_scope* s) {
 
 /* A scope that cannot raise its failure gives it, with the time it began and its record, to the
    stopped scope above, which keeps the one that began first. Another failure of `s` goes to the
-   other panics of this thread. */
+   other panics of this thread. A panic of a request is not a failure of a scope outside it: the
+   frame of the request reports it. */
 static void blink_scope_forward_cause(blink_scope* s, blink_scope* to) {
+    int stays = s->request && to->request != s->request && s->outcome_kind != BLINK_TASK_OUTCOME_SKIP;
     const char* cause = s->cause;
     void* outcome = s->outcome;
     s->outcome = NULL;
     s->cause = NULL;
-    if (cause) blink_scope_stop_outcome_at(to, cause, outcome, s->cause_ns);
+    if (cause && !stays) blink_scope_stop_outcome_at(to, cause, outcome, s->cause_ns);
     else if (outcome) __blink_test_task_outcome_free(outcome);
     blink_scope_hand_over_others(s);
 }
@@ -1761,6 +1837,7 @@ static void blink_scope_raise(blink_scope* s, const char* cause) {
     if (cause == s->cause) __blink_test_hint_fail_time(s->cause_ns);
     if (o != NULL && cause == s->cause) __blink_test_task_outcome_raise(o, cause);
     else if (o != NULL) __blink_test_task_outcome_free(o);
+    __blink_panic_reraise_next = 1;
     __blink_panic_dispatch(cause);
 }
 
@@ -1917,7 +1994,8 @@ BLINK_RT_FN void blink_async_scope_exit_framed(blink_list* l) {
         int64_t fail_ns = __blink_test_fail_time_ns();
         int swapped = 0;
         if (cause && s->outcome_kind != BLINK_TASK_OUTCOME_SKIP) {
-            if (fail_ns != 0 && s->cause_ns < fail_ns) swapped = __blink_test_swap_inflight(cause, eo, s->cause_ns);
+            /* The frame of a request puts its panics in order itself. */
+            if (!s->request && fail_ns != 0 && s->cause_ns < fail_ns) swapped = __blink_test_swap_inflight(cause, eo, s->cause_ns);
             if (swapped) eo = NULL;
             else __blink_other_panic_push_at(cause, s->cause_ns);
         }

@@ -199,6 +199,9 @@ typedef struct {
     __thread int __blink_in_cleanup_drain = 0;
     __thread int __blink_cleanup_inert = 0;
     __thread int __blink_unwinding = 0;
+    __thread int __blink_panic_reraise_next = 0;
+    __thread int __blink_panic_reraised = 0;
+    __thread int64_t __blink_panic_ns = 0;
     __thread jmp_buf __blink_cleanup_thunk_jmp;
     __thread size_t __blink_cleanup_thunk_mark = 0;
     __thread char __blink_cleanup_warnings[BLINK_CLEANUP_WARN_MAX][BLINK_CLEANUP_WARN_MSG_SIZE];
@@ -222,6 +225,9 @@ typedef struct {
     extern __thread int __blink_in_cleanup_drain;
     extern __thread int __blink_cleanup_inert;
     extern __thread int __blink_unwinding;
+    extern __thread int __blink_panic_reraise_next;
+    extern __thread int __blink_panic_reraised;
+    extern __thread int64_t __blink_panic_ns;
     extern __thread jmp_buf __blink_cleanup_thunk_jmp;
     extern __thread size_t __blink_cleanup_thunk_mark;
     extern __thread char __blink_cleanup_warnings[BLINK_CLEANUP_WARN_MAX][BLINK_CLEANUP_WARN_MSG_SIZE];
@@ -249,6 +255,13 @@ static __thread int __blink_cleanup_inert = 0;
 /* The number of cleanup drains that run on this thread now, so a scope tells an exit by an
    unwind from a normal one. */
 static __thread int __blink_unwinding = 0;
+/* A panic of a task is raised again by the task that joins it. `next` is set just before that
+   raise, and `reraised` tells the frame that catches a panic whether it was one, so the request
+   frame reports each task panic once. */
+static __thread int __blink_panic_reraise_next = 0;
+static __thread int __blink_panic_reraised = 0;
+/* The time at which the last caught panic began, before its cleanups ran. */
+static __thread int64_t __blink_panic_ns = 0;
 static __thread jmp_buf __blink_cleanup_thunk_jmp;
 static __thread size_t __blink_cleanup_thunk_mark = 0;
 static __thread char __blink_cleanup_warnings[BLINK_CLEANUP_WARN_MAX][BLINK_CLEANUP_WARN_MSG_SIZE];
@@ -481,6 +494,8 @@ BLINK_RT_FN void* __blink_test_task_take_outcome(void);
 BLINK_RT_FN void* __blink_test_task_take_drain_failure(void);
 BLINK_RT_FN void* __blink_test_task_skip_outcome(void);
 BLINK_RT_FN int __blink_test_task_outcome_kind(void* o);
+BLINK_RT_FN int __blink_test_task_outcome_raised(void* o);
+BLINK_RT_FN int64_t __blink_test_task_outcome_ns(void* o);
 BLINK_RT_FN const char* __blink_test_task_outcome_text(void* o);
 BLINK_RT_FN void __blink_test_task_outcome_free(void* o);
 BLINK_RT_FN void __blink_test_task_outcome_raise(void* o, const char* cause);
@@ -492,9 +507,32 @@ BLINK_RT_FN void blink_scopes_abandon(const char* msg);
 BLINK_RT_FN const char* blink_scopes_abandon_first(const char* msg, void** outcome, int64_t* first_ns, void* limit);
 BLINK_RT_FN void* blink_scopes_mark(void);
 BLINK_RT_FN void __blink_panic_dispatch(const char* msg);
+BLINK_RT_FN void blink_request_note_panic(const char* text, const char* message, const char* place);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN void blink_scopes_abandon(const char* msg);
+/* Copies a panic text into a buffer of BLINK_PANIC_MSG_SIZE. A text that does not fit loses its
+   middle and keeps its " at file:line" end, and no character is split. */
+static void blink_panic_text_copy(char* buf, const char* msg) {
+    size_t n = msg ? strlen(msg) : 0;
+    if (n < BLINK_PANIC_MSG_SIZE) {
+        memcpy(buf, msg ? msg : "", n);
+        buf[n] = '\0';
+        return;
+    }
+    const char* end = msg + n;
+    for (const char* p = end - 4; p > end - BLINK_PANIC_MSG_SIZE / 2; p--) {
+        if (memcmp(p, " at ", 4) == 0) { end = p; break; }
+    }
+    size_t tail = (size_t)(msg + n - end);
+    size_t head = BLINK_PANIC_MSG_SIZE - 1 - 3 - tail;
+    while (head > 0 && ((unsigned char)msg[head] & 0xC0) == 0x80) head--;
+    memcpy(buf, msg, head);
+    memcpy(buf + head, "...", 3);
+    memcpy(buf + head + 3, end, tail + 1);
+}
 BLINK_RT_FN void __blink_panic_dispatch(const char* msg) {
+    int reraised = __blink_panic_reraise_next;
+    __blink_panic_reraise_next = 0;
     if (__builtin_expect(__blink_in_cleanup_drain, 0)) {
         __blink_cleanup_warn_push(msg);
         /* What the thunk pushed leaves now, while its frames are alive: after the longjmp
@@ -504,8 +542,11 @@ BLINK_RT_FN void __blink_panic_dispatch(const char* msg) {
     }
     __blink_test_note_fail_time();
     if (__builtin_expect(__blink_panic_armed, 0)) {
-        snprintf(__blink_panic_msg, BLINK_PANIC_MSG_SIZE, "%s", msg ? msg : "");
+        int64_t began = __blink_now_ns();
+        blink_panic_text_copy(__blink_panic_msg, msg);
         __blink_cleanup_run_to(__blink_panic_cleanup_mark);
+        __blink_panic_reraised = reraised;
+        __blink_panic_ns = began;
         longjmp(__blink_panic_jmp, 1);
     }
     if (__builtin_expect(__blink_panic_test_hook != NULL, 0)) {
@@ -4058,10 +4099,11 @@ BLINK_RT_FN void __blink_panic_dispatch_at(const char* what, const char* file, i
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN void __blink_panic_dispatch_at(const char* what, const char* file, int64_t line) {
     __blink_panic_hook_run(what, file, line);
-    if (line <= 0) {
-        __blink_panic_dispatch(blink_str_format("panic: %s at %s:<synthesized>", what, file));
-    }
-    __blink_panic_dispatch(blink_str_format("panic: %s at %s:%lld", what, file, (long long)line));
+    const char* place = line <= 0 ? blink_str_format("%s:<synthesized>", file)
+                                  : blink_str_format("%s:%lld", file, (long long)line);
+    const char* text = blink_str_format("panic: %s at %s", what, place);
+    blink_request_note_panic(text, what, place);
+    __blink_panic_dispatch(text);
 }
 #endif
 

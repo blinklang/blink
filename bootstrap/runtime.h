@@ -18,5 +18,6 @@
 #include "runtime_argon2.h"
 #include "runtime_trace.h"
 #include "runtime_trace_log.h"
+#include "runtime_request.h"
 
 #endif /* BLINK_RUNTIME_H */

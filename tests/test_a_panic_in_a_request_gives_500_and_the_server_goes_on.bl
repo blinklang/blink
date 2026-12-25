@@ -1,0 +1,511 @@
+// The built-in Net.Listen handler catches a panic of a request: the client gets the error
+// handler's answer, stderr gets one line for each panic with the method, the route pattern, the
+// message and its location, and the server goes on (sections/04_effects.md 4.4.2 *A panic in a
+// request*). Each server process is stopped before an assert runs.
+import compile_test_helpers
+import std.http_client.{http_do_request}
+import std.http_server.{Server, ServerOps}
+import std.http_types.{Request, Response, ServerError}
+import std.net_tcp.{tcp_connect}
+
+// The routes start at line 9 of the program, and the asserts below name those lines.
+fn server_src(setup: Str) -> Str {
+    [#"import std.http_types.{Request, Response, ServerError}
+import std.http_server.{Route, server_max_connections}
+type Lease { id: Int }
+impl Closeable for Lease { fn close(self) ! IO.Print { io.println("released {self.id}") } }
+type Bad { id: Int }
+impl Closeable for Bad { fn close(self) { panic("close {self.id} broke") } }
+fn spin(ms: Int) ! Time.Read { let t = time.monotonic()
+    while ms > time.monotonic().since(t).to_ms() {} }
+fn lease(_r: Request) -> Response ! IO.Print { with Lease { id: 7 } as _l { panic("lease table is broken") } }
+fn quiet(_r: Request) -> Response ! IO.Print {
+    with handler IO.Print { fn print(_m: Str) {} } { panic("in a handler block") } }
+fn report(_r: Request) -> Response ! Async, Time.Sleep {
+    async.scope {
+        async.spawn(fn() { time.sleep(Duration.seconds(10)) })
+        async.spawn(fn() { panic("no rows") })
+    }
+    Response.ok("done")
+}
+fn two(_r: Request) -> Response ! Async, Time {
+    async.scope {
+        async.spawn(fn() { spin(600)
+            panic("second") })
+        async.spawn(fn() { time.sleep(Duration.ms(100))
+            panic("first") })
+    }
+    Response.ok("done")
+}
+fn own(_r: Request) -> Response ! Async, Time {
+    async.scope {
+        async.spawn(fn() { spin(600)
+            panic("of the task") })
+        time.sleep(Duration.ms(100))
+        panic("of the handler")
+    }
+    Response.ok("done")
+}
+fn check(_r: Request) -> Response { let n = 1
+    assert_eq(n, 2)
+    Response.ok("done") }
+fn cleanup(_r: Request) -> Response ! IO.Print {
+    with Lease { id: 1 } as _a, Bad { id: 2 } as _b, Lease { id: 3 } as _c { panic("the cause") } }
+fn boom(_r: Request) -> Response { panic("the route broke") }
+fn bad_line(_r: Request) -> Response { Response.new(200, "").with_header("X", "a\nb") }
+fn on_boom(_r: Request, _e: ServerError) -> Response { panic("the error handler broke") }
+fn slow(_r: Request) -> Response ! Time.Sleep { time.sleep(Duration.ms(1200))
+    Response.ok("slow") }
+fn late(_r: Request) -> Response ! Async, Time {
+    async.scope {
+        async.spawn(fn() { time.sleep(Duration.ms(100))
+            panic("early") })
+        spin(600)
+        panic("late")
+    }
+    Response.ok("done")
+}
+fn long(_r: Request) -> Response { let mut m = "start "
+    for _i in 0..600 { m = m.concat("é") }
+    panic(m) }
+fn say(_r: Request, e: ServerError) -> Response { match e {
+    ServerError.HandlerPanic(m) => Response.new(500, "panic<{m}>")
+    _ => Response.new(500, "other") } }
+fn gate(next: fn(Request) -> Response ! _) -> (fn(Request) -> Response ! _) {
+    fn(r: Request) -> Response { if r.url == "/gated" { panic("the middleware broke") }
+        next(r) } }
+type Door { id: Int }
+impl BlockHandler for Door {
+    type Context = ()
+    fn enter(self) ! IO.Print { io.println("enter {self.id}") }
+    fn exit(self, ok: Bool) ! IO.Print { io.println("exit {self.id} {ok}") } }
+fn door(_r: Request) -> Response ! IO.Print { with Door { id: 5 } { panic("in the door") } }
+fn fault(_r: Request) -> Response { let mut xs = [1]
+    xs.set(7, 2)
+    Response.ok("no fault") }
+type Slow { id: Int }
+impl Closeable for Slow { fn close(self) ! Time.Read { spin(self.id) } }
+fn held(_r: Request) -> Response ! Async, Time {
+    async.scope {
+        async.spawn(fn() { time.sleep(Duration.ms(100))
+            panic("of the task") })
+        with Slow { id: 400 } as _s { assert_eq(1 + 1, 3) }
+    }
+    Response.ok("done")
+}
+fn held_task(_r: Request) -> Response ! Async, Time {
+    async.scope {
+        async.spawn(fn() { with Slow { id: 400 } as _s { assert_eq(2 + 2, 5) } })
+        spin(150)
+        panic("of the handler")
+    }
+    Response.ok("done")
+}
+fn coded(r: Request) -> Response { Response.new(r.param("id").unwrap().parse_int().unwrap(), "coded") }
+fn main() {
+    let port = env.args().get(1).unwrap().parse_int().unwrap()
+    let server = net.listen("127.0.0.1", port)
+        .get("/lease/:id", lease).get("/quiet", quiet).get("/report", report).get("/two", two)
+        .get("/own", own).get("/check", check).get("/cleanup", cleanup).get("/slow", slow).get("/late", late).get("/long", long)
+        .get("/door", door).get("/fault", fault).get("/held", held).get("/held_task", held_task)
+        .add(Route.get("/boom", boom).on_error(on_boom))
+        .add(Route.get("/line", bad_line).on_error(on_boom))
+        .get("/status/:id", coded)
+        .add(Route.get("/fallback/:id", boom).on_error(fn(r: Request, _e: ServerError) -> Response { coded(r) }))
+        .add(Route.get("/zero", boom).on_error(fn(_r: Request, _e: ServerError) -> Response { Response.new(0, "") }))
+        .add(Route.get("/said/:id", lease).on_error(say))
+        .add(Route.get("/said_report", report).on_error(say))
+        .get("/fast", fn(_r: Request) -> Response { Response.ok("fast") }).get("/bye", fn(_r: Request) -> Response ! Env { env.exit(0) })
+"#, setup, "}\n", if setup.contains("PanicInfo") { "import std.panic.\{PanicInfo}\n" } else { "" }].join("")
+}
+
+fn plain_serve() -> Str {
+    "    let _ = net.serve(server)\n"
+}
+
+fn start(bin: Str, port: Int) -> Str ! Process.Spawn {
+    compile_test_helpers.sh("BLINK_TRACE=event:exit timeout 60 {bin} {port} > {bin}.out 2> {bin}.err & echo $!")
+}
+
+fn stop(pid: Str) ! Process.Spawn {
+    let _ = compile_test_helpers.sh("kill {pid} 2>/dev/null; echo stopped")
+}
+
+fn wait_listening(port: Int) -> Bool ! Net.Connect, Time.Sleep {
+    let mut tries = 0
+    while tries < 100 {
+        match tcp_connect("127.0.0.1", port) {
+            Ok(s) => {
+                s.close()
+                return true
+            }
+            Err(_) => {}
+        }
+        time.sleep(Duration.ms(100))
+        tries = tries + 1
+    }
+    false
+}
+
+fn get(port: Int, path: Str) -> Str ! Net.Connect {
+    match http_do_request(Request.new("GET", "http://127.0.0.1:{port}{path}")) {
+        Ok(r) => "{r.status} {r.body.to_str().unwrap()}"
+        Err(_) => "no answer"
+    }
+}
+
+type Seen {
+    answers: List[Str]
+    answers_ms: Int
+    after: Str
+    out: Str
+    errs: List[Str]
+}
+
+// One server, one GET for each of `paths` in order, then GET /fast.
+fn seen(stem: Str, port: Int, setup: Str, paths: List[Str]) -> Seen ! FS.Write, Process.Spawn, Env.Read, Net.Connect, Time {
+    seen_with([], stem, port, setup, paths)
+}
+
+fn seen_with(flags: List[Str], stem: Str, port: Int, setup: Str, paths: List[Str]) -> Seen ! FS.Write, Process.Spawn, Env.Read, Net.Connect, Time {
+    let bin = compile_test_helpers.build_bin(server_src(setup), stem, flags)
+    let pid = start(bin, port)
+    let up = wait_listening(port)
+    let mut answers: List[Str] = []
+    let asked = time.monotonic()
+    for p in paths { answers.push(get(port, p)) }
+    let answers_ms = time.monotonic().since(asked).to_ms()
+    let after = get(port, "/fast")
+    // A stop by signal loses what stdout still buffers.
+    let _ = get(port, "/bye")
+    stop(pid)
+    let out = compile_test_helpers.sh("cat {bin}.out")
+    let err = compile_test_helpers.sh("cat {bin}.err")
+    compile_test_helpers.clean_bin(stem)
+    assert(up, "the server never listened: {err}")
+    Seen { answers: answers, answers_ms: answers_ms, after: after, out: out, errs: if err == "" { [] } else { err.split("\n") } }
+}
+
+fn default_500() -> Str { "500 Internal Server Error" }
+
+// A line holds each of `parts`.
+fn assert_line(lines: List[Str], i: Int, parts: List[Str]) {
+    let line = lines.get(i) ?? "(no line {i})"
+    for p in parts { assert(line.contains(p), "`{p}` is not in: {line}") }
+}
+
+test "a panic gives the default 500, runs the cleanups, writes one line and the server goes on" {
+    let s = seen("request_panic_500", 29884, plain_serve(), ["/lease/4?token=x"])
+    assert_eq(s.answers, [default_500()])
+    assert_eq(s.after, "200 fast")
+    assert_eq(s.out, "released 7")
+    assert_eq(s.errs.len(), 1)
+    assert_line(s.errs, 0, ["GET /lease/:id", ": lease table is broken at ", "request_panic_500.bl:9"])
+    for absent in ["spawned", "/lease/4", "token"] { assert(!s.errs.get(0).unwrap().contains(absent), s.errs.get(0).unwrap()) }
+}
+
+test "a panic in middleware, in a with block and a fault with no panic() give the 500" {
+    let s = seen("request_panic_kinds", 29898, "    let _ = net.serve(server.use(gate).get(\"/gated\", fn(_r: Request) -> Response \{ Response.ok(\"in\") \}))\n", ["/gated", "/door", "/fault"])
+    assert_eq(s.answers, [default_500(), default_500(), default_500()])
+    assert_eq(s.after, "200 fast")
+    assert_eq(s.out, "enter 5\nexit 5 false")
+    assert_eq(s.errs.len(), 3)
+    assert_line(s.errs, 0, ["GET /gated", ": the middleware broke at ", "request_panic_kinds.bl:"])
+    assert_line(s.errs, 1, ["GET /door", ": in the door at "])
+    assert_line(s.errs, 2, ["GET /fault", "index", " at ", "request_panic_kinds.bl:"])
+}
+
+test "the error handler of the server gets the panic message" {
+    let set = "    let _ = net.serve(server.with_error_handler(say))\n"
+    let s = seen("request_panic_server_said", 29899, set, ["/lease/1", "/said/1"])
+    assert_eq(s.answers, ["500 panic<lease table is broken>", "500 panic<lease table is broken>"])
+}
+
+test "the error handler of the route gets the panic message" {
+    let s = seen("request_panic_said", 29885, plain_serve(), ["/said/1", "/said_report"])
+    assert_eq(s.answers, ["500 panic<lease table is broken>", "500 panic<no rows>"])
+    assert_eq(s.after, "200 fast")
+}
+
+test "a panic inside a handler block puts the outer handler back" {
+    let s = seen("request_panic_handler_block", 29886, plain_serve(), ["/quiet", "/lease/1"])
+    assert_eq(s.answers, [default_500(), default_500()])
+    assert_eq(s.out, "released 7")
+}
+
+test "a task panic reaches the frame and its line names the spawn site" {
+    let s = seen("request_panic_task", 29887, plain_serve(), ["/report"])
+    assert_eq(s.answers, [default_500()])
+    // The other task sleeps for 10 s.
+    assert(5000 > s.answers_ms, "the answer took {s.answers_ms} ms")
+    assert_eq(s.after, "200 fast")
+    assert_eq(s.errs.len(), 1)
+    assert_line(s.errs, 0, ["GET /report", ": no rows at ", "request_panic_task.bl:15", "spawned at ", "request_panic_task.bl:15)"])
+}
+
+test "each later task panic of the request has its own line with the route" {
+    let s = seen("request_panic_later", 29888, plain_serve(), ["/two", "/own"])
+    assert_eq(s.answers, [default_500(), default_500()])
+    assert_eq(s.after, "200 fast")
+    assert_eq(s.errs.len(), 4)
+    assert_line(s.errs, 0, ["GET /two", ": first at ", "bl:24", "spawned at ", "bl:23)"])
+    assert_line(s.errs, 1, ["GET /two", ": second at ", "bl:22", "spawned at ", "bl:21)"])
+    assert_line(s.errs, 2, ["GET /own", ": of the handler at ", "bl:33"])
+    assert(!s.errs.get(2).unwrap().contains("spawned"), s.errs.get(2).unwrap())
+    assert_line(s.errs, 3, ["GET /own", ": of the task at ", "bl:31", "spawned at ", "bl:30)"])
+}
+
+test "a task panic that comes before the panic of the handler is the cause" {
+    let s = seen("request_panic_task_first", 29895, plain_serve(), ["/late"])
+    assert_eq(s.answers, [default_500()])
+    assert_eq(s.errs.len(), 2)
+    assert_line(s.errs, 0, ["GET /late", ": early at ", "bl:50", "spawned at ", "bl:49)"])
+    assert_line(s.errs, 1, ["GET /late", ": late at ", "bl:52"])
+}
+
+test "a failed assertion that comes first is the cause, also when its cleanups take longer than a later panic" {
+    let s = seen("request_panic_assert_first", 29904, plain_serve(), ["/held", "/held_task"])
+    assert_eq(s.answers, [default_500(), default_500()])
+    assert_eq(s.errs.len(), 4, s.errs.join("\n"))
+    assert_line(s.errs, 0, ["GET /held: ", "2 != 3"])
+    assert_line(s.errs, 1, ["GET /held: ", "of the task at "])
+    assert_line(s.errs, 2, ["GET /held_task: ", "4 != 5"])
+    assert_line(s.errs, 3, ["GET /held_task: ", "of the handler at "])
+}
+
+test "the line of a panic with a long message has the whole message and the place" {
+    let s = seen("request_panic_long", 29896, plain_serve(), ["/long"])
+    assert_eq(s.answers, [default_500()])
+    assert_eq(s.errs.len(), 1)
+    assert_line(s.errs, 0, ["GET /long: start é", "é at ", "request_panic_long.bl:58"])
+    assert(s.errs.get(0).unwrap().byte_len() > 1200, s.errs.get(0).unwrap())
+}
+
+test "under --trace the line of a panic is a note event that no filter drops" {
+    let s = seen_with(["--trace"], "request_panic_trace", 29897, plain_serve(), ["/lease/1"])
+    assert_eq(s.answers, [default_500()])
+    let notes = s.errs.filter(fn(l) { l.contains("lease table is broken") })
+    assert_eq(notes.len(), 1)
+    assert_line(notes, 0, ["\{\"ts_us\":", "\"event\":\"note\"", "panic in GET /lease/:id: lease table is broken at "])
+}
+
+test "a failed assertion in a handler gives the 500" {
+    let s = seen("request_panic_assert", 29889, plain_serve(), ["/check"])
+    assert_eq(s.answers, [default_500()])
+    assert_eq(s.after, "200 fast")
+    assert_eq(s.errs.len(), 1)
+    assert_line(s.errs, 0, ["GET /check", "request_panic_assert.bl:38"])
+}
+
+test "a panic in a cleanup keeps the first panic as the cause and the other cleanups run" {
+    let s = seen("request_panic_cleanup", 29890, plain_serve(), ["/cleanup"])
+    assert_eq(s.answers, [default_500()])
+    assert_eq(s.after, "200 fast")
+    assert_eq(s.out, "released 3\nreleased 1")
+    assert_eq(s.errs.len(), 2)
+    assert_line(s.errs, 0, ["GET /cleanup", ": the cause at "])
+    assert_line(s.errs, 1, ["a cleanup of GET /cleanup", "close 2 broke"])
+}
+
+test "a panic in the error handler gives the plain 500 and the server goes on" {
+    let s = seen("request_panic_error_handler", 29891, plain_serve(), ["/boom", "/line"])
+    assert_eq(s.answers, [default_500(), default_500()])
+    assert_eq(s.after, "200 fast")
+    assert_eq(s.errs.len(), 3)
+    assert_line(s.errs, 0, ["GET /boom", ": the route broke at "])
+    assert_line(s.errs, 1, ["GET /boom", ": the error handler broke at "])
+    assert_line(s.errs, 2, ["GET /line", ": the error handler broke at "])
+}
+
+test "an error handler that gives an invalid status gives the plain 500" {
+    let s = seen("request_panic_zero_status", 29905, plain_serve(), ["/zero"])
+    assert_eq(s.answers, [default_500()])
+    assert_eq(s.after, "200 fast")
+}
+
+test "a status outside 100 to 599 gives the 500, from a handler and from its error handler" {
+    let mut paths: List[Str] = []
+    let mut want: List[Str] = []
+    for c in ["-5", "42", "99", "600", "1000"] {
+        for route in ["status", "fallback"] {
+            paths.push("/{route}/{c}")
+            want.push(default_500())
+        }
+    }
+    for route in ["status", "fallback"] {
+        paths.push("/{route}/599")
+        want.push("599 coded")
+    }
+    let s = seen("request_panic_status_range", 29945, plain_serve(), paths)
+    assert_eq(s.answers, want)
+    assert_eq(s.after, "200 fast")
+}
+
+test "the panic hook does not run for a panic that the request frame catches" {
+    let hook = "    with on_panic(fn(_p: PanicInfo) -> Never \{ io.println(\"hook\")\n        env.exit(3) }) \{ let _ = net.serve(server) }\n"
+    let s = seen("request_panic_hook", 29892, hook, ["/lease/1", "/report"])
+    assert_eq(s.answers, [default_500(), default_500()])
+    assert_eq(s.after, "200 fast")
+    assert_eq(s.out, "released 7")
+}
+
+test "a panic gives its place under max_connections back" {
+    let one = "    let _ = net.serve(server_max_connections(server, 1))\n"
+    let s = seen("request_panic_permit", 29893, one, ["/lease/1", "/boom", "/report"])
+    assert_eq(s.answers, [default_500(), default_500(), default_500()])
+    assert_eq(s.after, "200 fast")
+}
+
+test "a panic does not cancel a request that runs at the same time" {
+    let port = 29894
+    let bin = compile_test_helpers.build_bin(server_src(plain_serve()), "request_panic_other", [])
+    let pid = start(bin, port)
+    let up = wait_listening(port)
+    let mut slow_got = ""
+    let mut broke = ""
+    if up {
+        async.scope {
+            let slow = async.spawn(fn() -> Str { get(port, "/slow") })
+            time.sleep(Duration.ms(300))
+            broke = get(port, "/lease/1")
+            slow_got = slow.await
+        }
+    }
+    stop(pid)
+    compile_test_helpers.clean_bin("request_panic_other")
+    assert(up, "the server never listened")
+    assert_eq(broke, default_500())
+    assert_eq(slow_got, "200 slow")
+}
+
+test "the message for the error handler ends where the place starts, in any source path" {
+    let port = 29900
+    let dir = "{compile_test_helpers.scratch_root()}/request_panic_path"
+    let _ = compile_test_helpers.sh("mkdir -p '{dir}/look at me'")
+    let src = [#"import std.http_types.{Request, Response, ServerError}
+fn meet(_r: Request) -> Response { panic("meet at noon") }
+fn say(_r: Request, e: ServerError) -> Response { match e {
+    ServerError.HandlerPanic(m) => Response.new(500, "panic<{m}>")
+    _ => Response.new(500, "other") } }
+fn main() {
+    let port = env.args().get(1).unwrap().parse_int().unwrap()
+    let _ = net.serve(net.listen("127.0.0.1", port).get("/meet", meet).with_error_handler(say))
+}
+"#].join("")
+    fs.write("{dir}/look at me/meet.bl", src).unwrap()
+    let built = process.run("build/blink", ["build", "{dir}/look at me/meet.bl", "-o", "{dir}/meet_bin"]).unwrap()
+    assert(built.success(), built.err_out)
+    let pid = start("{dir}/meet_bin", port)
+    let up = wait_listening(port)
+    let got = get(port, "/meet")
+    stop(pid)
+    let err = compile_test_helpers.sh("cat {dir}/meet_bin.err")
+    let _ = compile_test_helpers.sh("rm -rf {dir}")
+    assert(up, "the server never listened: {err}")
+    assert_eq(got, "500 panic<meet at noon>")
+    compile_test_helpers.expect_contains(err, "blink: panic in GET /meet: meet at noon at ", "the message")
+    compile_test_helpers.expect_contains(err, "look at me/meet.bl:2", "the whole place")
+}
+
+fn fail_by_panic(_r: Request) -> Response { panic("no frame here") }
+
+test "a panic in a handler that a mock server calls is an ordinary panic" {
+    let mock = handler Net.Listen {
+        fn serve(server: Server[! _]) -> Result[(), ServerError] ! _ {
+            let _ = (server.routes.get(0).unwrap().handler)(Request.new("GET", "/"))
+            Ok(())
+        }
+    }
+    let server = net.listen("127.0.0.1", 0).get("/", fail_by_panic)
+    assert_panics(matching: "no frame here at ") { with mock { let _ = net.serve(server) } }
+}
+
+test "a stop from outside the request keeps the line of its panic and is not that panic" {
+    let src = [#"import std.http_types.{Request, Response}
+import std.http_client.{http_do_request}
+fn spin(ms: Int) ! Time.Read { let t = time.monotonic()
+    while ms > time.monotonic().since(t).to_ms() {} }
+fn mixed(_r: Request) -> Response ! Async, Time {
+    async.scope {
+        async.spawn(fn() { panic("of the request") })
+        spin(1500)
+    }
+    Response.ok("done")
+}
+test "the worker is the cause" {
+    let server = net.listen("127.0.0.1", 29901).get("/mixed", mixed)
+    async.scope {
+        async.spawn(fn() { let _ = net.serve(server) })
+        async.spawn(fn() { time.sleep(Duration.ms(300))
+            let _ = http_do_request(Request.new("GET", "http://127.0.0.1:29901/mixed")) })
+        time.sleep(Duration.ms(900))
+        panic("of the worker")
+    }
+}
+"#].join("")
+    let path = "{compile_test_helpers.scratch_root()}/request_panic_outer_stop.bl"
+    fs.write(path, src).unwrap()
+    let r = process.run("build/blink", ["test", path]).unwrap()
+    let _ = compile_test_helpers.sh("rm -f {path}")
+    let text = "{r.out}\n{r.err_out}"
+    assert(!r.success(), text)
+    assert_eq(compile_test_helpers.count_of(text, "blink: panic in GET /mixed: of the request at "), 1, text)
+    assert(!text.contains("also panicked"), text)
+}
+
+// A task from outside the request that no thread has started runs on the thread that awaits it.
+// More tasks than run slots spin first, so the last one is still queued when the request awaits.
+fn outside_task_src(body: Str) -> Str {
+    [#"import std.http_types.{Request, Response}
+import std.http_client.{http_do_request}
+fn spin(ms: Int) ! Time.Read { let t = time.monotonic()
+    while ms > time.monotonic().since(t).to_ms() {} }
+type Waits { h: Handle[()] }
+impl Closeable for Waits { fn close(self) ! Async { self.h.await } }
+fn main() {
+    let ch: Channel[Handle[()]] = channel.new[Handle[()]](buffer: 1)
+    let server = net.listen("127.0.0.1", env.args().get(1).unwrap().parse_int().unwrap())
+        .get("/x", fn(_r: Request) -> Response ! Async { with Waits { h: ch.recv().unwrap() } as _w { panic("of the request") } })
+        .get("/z", fn(_r: Request) -> Response ! Async { with Waits { h: ch.recv().unwrap() } as _w { Response.ok("z") } })
+        .get("/y", fn(_r: Request) -> Response ! Async { ch.recv().unwrap().await
+            Response.ok("y") })
+    async.scope {
+        async.spawn(fn() { let _ = net.serve(server) })
+        async.spawn(fn() { time.sleep(Duration.ms(300))
+            let _ = http_do_request(Request.new("GET", "http://127.0.0.1:{env.args().get(1).unwrap()}{env.args().get(2).unwrap()}")) })
+        time.sleep(Duration.ms(700))
+        async.scope {
+            for i in 0..64 { async.spawn(fn() { spin(300 + i * 10) }) }
+            spin(100)
+            let h = async.spawn(fn() -> () { "#, body, #" })
+            ch.send(h)
+            spin(4000)
+        }
+    }
+}
+"#].join("")
+}
+
+fn outside_task_run(stem: Str, port: Int, body: Str, path: Str) -> (Int, Str) ! FS.Write, Process.Spawn, Env.Read {
+    let bin = compile_test_helpers.build_bin(outside_task_src(body), stem, [])
+    let rc = compile_test_helpers.sh("timeout 60 {bin} {port} {path} > /dev/null 2> {bin}.err; echo $?")
+    let err = compile_test_helpers.sh("cat {bin}.err")
+    compile_test_helpers.clean_bin(stem)
+    (rc.parse_int().unwrap(), err)
+}
+
+test "a panic of a task from outside the request ends the process, also from an await in a cleanup" {
+    for path in ["/x", "/y", "/z"] {
+        let (rc, err) = outside_task_run("request_panic_outside", 29902, "panic(\"outside\")", path)
+        assert_eq(rc, 101, err)
+        assert(err.contains("panic: outside at "), err)
+        assert(!err.contains("blink: panic in"), err)
+    }
+}
+
+test "a failed assertion of a task from outside the request has the report of the program" {
+    let (rc, err) = outside_task_run("request_assert_outside", 29903, "assert_eq(1 + 1, 3)", "/y")
+    assert_eq(rc, 101, err)
+    assert(err.contains("ASSERT_EQ FAILED: 2 != 3 (line 22)"), err)
+    assert(!err.contains("panic: "), err)
+}
