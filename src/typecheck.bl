@@ -36057,6 +36057,9 @@ fn nr_alias_decl_here(name: Str) -> Int {
     let decl = nr_resolve_bare_decl(name, nr_current_module)
     if decl < 0 { return -1 }
     if node_name(decl) == name { return -1 }
+    // An alias of a type whose variant has the type's name aliases the type, which has no call.
+    let owner = nr_privacy.variant_enum.get(decl) ?? -1
+    if owner != -1 && node_name(owner) == node_name(decl) { return -1 }
     decl
 }
 
@@ -36781,12 +36784,19 @@ fn tc_removed_json_fn(name: Str) -> Option[RemovedJsonFn] {
 // entry names (§3.4): the entry that would name the enum and the qualified form. "" when no
 // enum is like that.
 fn tc_importable_variant_help(name: Str, node: Int) -> Str {
+    tc_importable_variant_of(name, node, false)
+}
+
+// With `namesake`, only an enum that has the variant's name counts: a program's own type can
+// share its name with a variant of an unrelated enum.
+fn tc_importable_variant_of(name: Str, node: Int, namesake: Bool) -> Str {
     let reader = nr_current_module
     let std_site = tc_site_in_std(node)
     let shown = if node_kind(node) == NodeKind.Call { tc_bare_call_written(node, name) } else { name }
     for i in evar_slots.by_name.get(name) ?? [] {
         let decl = evar_pool.get(i).unwrap().enum_decl
         if std_site && !tc_decl_in_std(decl) { continue }
+        if namesake && node_name(decl) != name { continue }
         if node_is_pub(decl) == 0 || tc_enum_is_candidate(decl, reader) { continue }
         match tc_enum_reach(decl, node_name(decl), reader) {
             EnumReach.Importable => return tc_import_help(node_name(decl), tc_module_import_path(node_module(decl), reader), shown)
@@ -38230,6 +38240,14 @@ type EnumReach {
     Unreachable
 }
 
+// A variant with the name of its enum takes that name in the module's table of declarations, so
+// the entry that names the type resolves to the variant.
+fn tc_import_names_enum(bound: Str, decl: Int, reader: Str) -> Bool {
+    let hit = nr_resolve_imported_decl(bound, reader)
+    if hit == -1 { return false }
+    hit == decl || ((nr_privacy.variant_enum.get(hit) ?? -1) == decl && node_name(hit) == node_name(decl))
+}
+
 // What the candidate `decl` is to module `reader`, by the spellings that resolve there to that
 // very declaration. -1 is the prelude carrier `bare`: it has no declaration and is in every
 // module's scope unless the module binds the name.
@@ -38243,9 +38261,9 @@ fn tc_enum_reach(decl: Int, bare: Str, reader: Str) -> EnumReach {
     }
     // Only a spelling the file's own imports bind counts, so a facade's re-export or an alias
     // is followed to the declaration. Sorted, so two aliases of one enum give one answer.
-    if nr_resolve_imported_decl(bare, reader) == decl { return EnumReach.Named(bare) }
+    if tc_import_names_enum(bare, decl, reader) { return EnumReach.Named(bare) }
     for bound in binds.keys().sort() {
-        if nr_resolve_imported_decl(bound, reader) == decl { return EnumReach.Named(bound) }
+        if tc_import_names_enum(bound, decl, reader) { return EnumReach.Named(bound) }
     }
     if taken { return EnumReach.Unreachable }
     if tc_prelude_modules.contains(src_mod) { return EnumReach.Named(bare) }
@@ -45049,7 +45067,9 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
         let names_type = tc_name_is_tparam_in_scope(name) == 0
         // `Map` and `Set` are in both lists: the call arm reads the call, so a read is of the type.
         if names_type && is_builtin_fn(name) != 0 && is_known_type(name) == 0 { return }
-        if names_type && is_known_type(name) != 0 {
+        // A type that a package not imported by name shares with its variant is read as the
+        // variant, so the report below names the import entry.
+        if names_type && is_known_type(name) != 0 && tc_importable_variant_of(name, node, true) == "" {
             if nr_check_selective_access(name, node, NR_USE_VALUE) != 0 { return }
             if is_private_access("type", name) != 0 {
                 let real = nr_private_use_name(name)
@@ -45189,7 +45209,7 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                         let shown = if fn_name == "Self" && nr_walk.self_target >= 0 && tc_type_name(nr_walk.self_target) != "" { tc_self_shown(nr_walk.self_target) } else { fn_name }
                         tc_errors.push("undefined function `{shown}`")
                         diag_error_at("UndefinedFunction", UNDEFINED_FUNCTION, "undefined function `{shown}`", node, tc_no_call_form_repair(shown))
-                    } else if !defined && is_builtin_fn(fn_name) == 0 && !nr_expr_names_variant(fn_name, node) && is_known_type(fn_name) == 0 && is_trait_name(fn_name) == 0 {
+                    } else if !defined && is_builtin_fn(fn_name) == 0 && !nr_expr_names_variant(fn_name, node) && (is_known_type(fn_name) == 0 || tc_importable_variant_of(fn_name, node, true) != "") && is_trait_name(fn_name) == 0 {
                         tc_errors.push("undefined function `{fn_name}`")
                         tc_report_undefined_fn(fn_name, node, callee)
                     } else {
