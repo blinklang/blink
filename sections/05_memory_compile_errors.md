@@ -891,7 +891,7 @@ fn first_len2[T: Sized](x: T) -> Int {
 }
 ```
 
-A receiver that is a poison value (§6.3.5) is not an unknown receiver. It gets no diagnostic.
+A receiver that is a poison value (§6.3.5) is not an unknown receiver. It gets no diagnostic. A missing method that a dropped impl could give gets no diagnostic either (§3.6 *After an Error in an Impl Header*).
 
 #### 6.3.4 Module Scope
 
@@ -914,7 +914,7 @@ Effect handles occupy a reserved namespace separate from variables (§3c.4). In 
 
 #### 6.3.5 Error Recovery
 
-The compiler reports all name errors of the program in one run. If the program has a name error, the compiler produces no output.
+The compiler reports all name errors of the program in one run. A missing impl or a missing method is the exception when an impl with an error in its header could give it (§3.6 *After an Error in an Impl Header*). If the program has a name error, the compiler produces no output.
 
 ```
 error[UndefinedFunction]: undefined function `fetch_users`

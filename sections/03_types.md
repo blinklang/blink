@@ -3012,6 +3012,8 @@ impl Sh for A { fn n(self) -> Int { 1 } }   // dropped, no error
 fn main() { io.println("x") }
 ```
 
+A use that misses the dropped impl gets no error either (§3.6 *After an Error in an Impl Header*).
+
 Blink has no tuple structs and no `newtype` keyword. A single-variant enum is an ordinary enum, not a newtype. To wrap a foreign type so that you can write an impl for it, see *Orphan Rule* (§3.6). For why `(T)` is not a 1-tuple, see *No 1-Tuples* (§3.8).
 
 A form from another language gets an error that names the Blink form. No help line offers an enum form:
@@ -6986,13 +6988,13 @@ impl[T: Tr[Self]] Tr for Box[T] { /* ... */ }          // E0569: a bound on a bi
 impl[T] Tr for Box[T] where Self: Eq { /* ... */ }     // E0569: write `where T: Eq` or `where Box[T]: Eq`
 ```
 
-Each refused `Self` is one E0569 error at the `Self` token. The refused `Self` gets no second error. So `impl Self for Point` is E0569 only, and not also E0740 (E0740 is for a name that is not a trait).
+Each refused `Self` is one E0569 error at the `Self` token. The refused `Self` gets no second error. So `impl Self for Point` is E0569 only, and not also E0740 (E0740 is for a name that is not a trait). A use that misses the impl gets no error either (*After an Error in an Impl Header*).
 
 The error at a header site has a header-specific label and help. The label says that the header names the type. The help says what to write:
 
 ```
 error[SelfOutsideTraitOrImpl]: `Self` in an impl header
- --> shapes.bl:5:15
+ --> shapes.bl:5:13
   |
 5 | impl Tr for Self {
   |             ^^^^ an impl header names its type, so `Self` is not bound here
@@ -10225,6 +10227,131 @@ impl[T] Has for Box[T] where T: Nope { fn get(self) -> Int { 1 } }   // error[Un
 
 Other places keep their errors: a type name in a trait position is E0740, an unknown name in a type position or at the head of a qualified call `(Nope for P).m()` is E0507, and an unknown name in `@derive(..)` is E1402.
 
+#### After an Error in an Impl Header
+
+An impl header can have an error that hides a part of its trait or its target from the compiler. Examples are a refused `Self` (*The `Self` Type*), a name that does not resolve, a name of the wrong kind and an alias that has the poison type (§3.4). The compiler then drops the impl, and a use can miss it. One rule covers each such header, whatever its error is:
+
+**A missing impl or a missing method gets no error when a dropped impl could be the one that is missing.** The compiler does not guess which name the author wanted. It looks only at the parts of the header that it knows. The code of the error at the use plays no role: a missing `Display` impl in `"{p}"` (E0523) and a missing supertrait impl (E0911) are missing impls, as E0306 is.
+
+| Header | Known | No error for |
+|---|---|---|
+| `impl Tr for Pont` | the trait | a missing impl of `Tr`, for each type; a missing method that `Tr` declares, on each type |
+| `impl Tr for List[Pont]` | the trait, and that the target is a list | the same, for lists only |
+| `impl From[Pont] for Point` | the trait, except its argument, and the target | a missing impl of `From`, with any argument, for `Point` |
+| `impl Trr for Point` | the target | a missing impl of any trait, for `Point`; a missing method on `Point` that the body of the impl or a trait of the program declares |
+| `impl Self for Self` | nothing | a missing impl of any trait, for each type; a missing method that the body of the impl or a trait of the program declares, on each type |
+| `impl gone.Tr for Point`, where the import of `gone` failed | the target | a missing impl of any trait, for `Point`; each missing method on `Point`, because the methods of `gone.Tr` are not known |
+
+A trait of the program is a trait in a file that the build loads, the prelude included. A trait declares its default methods too, so a missing default method gets no error either.
+
+An error in a bound or in the `where` clause of an impl hides neither the trait nor the target. The compiler keeps such an impl, so a use does not miss it.
+
+These examples use the trait `Tr`, the type `Point` and the function `f`. Here the trait is known, and the target is not:
+
+```blink pending
+trait Tr { fn m(self) -> Int }
+trait Named: Tr { fn name(self) -> Str }
+type Point { x: Int }
+fn f[U: Tr](u: U) -> Int { u.m() }
+
+impl Tr for Self { fn m(self) -> Int { 1 } }           // error[SelfOutsideTraitOrImpl] (E0569): write `impl Tr for Point`
+impl Named for Point { fn name(self) -> Str { "p" } }  // no E0911: the missing impl of `Tr` can be the dropped one
+
+fn main() {
+    let a = Point { x: 1 }.m()                         // no error
+    let b = f(Point { x: 1 })                          // no error
+    let c = Tr.m(Point { x: 1 })                       // no error
+    let d = f(3)                                       // no error in this run: the target can be `Int`
+    let e = Point { x: 1 }.name()                      // OK: the impl of `Named` stays
+    let g = Tr.m(Point { x: 1 }, 1)                    // error[TypeError] (E0300): `m` takes no argument after `self`
+}
+```
+
+The impl causes only the header error. The second error is a fault of the call, and it stays when the header is right. The author writes `impl Tr for Point`, and the next run reports `f(3)` as E0306, because `Int` has no impl of `Tr`.
+
+Here the target is known, and the trait is not. A miss on another type is an error now:
+
+```blink pending
+trait Tr {
+    fn m(self) -> Int
+    fn twice(self) -> Int { self.m() * 2 }
+}
+type Point { x: Int }
+fn f[U: Tr](u: U) -> Int { u.m() }
+
+impl Trr for Point { fn m(self) -> Int { 1 } }         // error[UnknownTrait]: write `Tr`
+
+fn main() {
+    let a = Point { x: 1 }.m()                         // no error: the body of the impl has `m`
+    let b = Point { x: 1 }.twice()                     // no error: `Tr` declares `twice`
+    let c = f(Point { x: 1 })                          // no error
+    let d = f(3)                                       // error[TraitBoundNotSatisfied] (E0306): the impl is for `Point`
+}
+```
+
+A header can hide a part of the target. The rest of the target still counts:
+
+```blink pending
+trait Tr { fn m(self) -> Int }
+type Point { x: Int }
+fn f[U: Tr](u: U) -> Int { u.m() }
+
+impl Tr for List[Pont] { fn m(self) -> Int { 1 } }     // error[UnknownType] (E0507): write `Point`
+
+fn main() {
+    let a = f([Point { x: 1 }])                        // no error
+    let b = f(3)                                       // error[TraitBoundNotSatisfied] (E0306): the impl is for a list
+}
+```
+
+**Other errors stay.** The rule covers only a missing impl and a missing method. An undefined name, a wrong argument count, a missing effect and a missing field are errors in the same run. So is a method that no trait of the program and no body of a dropped impl declares, because no repair of the header gives it. The one exception is a trait of a failed import, as in the table:
+
+```blink
+trait Tr { fn m(self) -> Int }
+type Point { x: Int }
+
+impl Tr for Self { fn m(self) -> Int { 1 } }           // error[SelfOutsideTraitOrImpl] (E0569)
+
+fn main() {
+    let a = Point { x: 1 }.m() + nope                  // error[UndefinedVariable] (E0506) at `nope` only
+    let b = Point { x: 1 }.zzz()                       // error[UnresolvedMethod] (E0505): no trait has `zzz`
+}
+```
+
+**The type of the use.** An expression whose error is held back has the poison type (§6.3.5), also when the trait or the called function declares the result:
+
+```blink pending
+trait Tr { fn m(self) -> Int }
+type Point { x: Int }
+fn f[U: Tr](u: U) -> Int { u.m() }
+
+impl Tr for Self { fn m(self) -> Int { 1 } }           // error[SelfOutsideTraitOrImpl] (E0569)
+
+fn main() {
+    let s: Str = Point { x: 1 }.m()                    // no error in this run; E0300 after the repair of the header
+    let t: Str = f(Point { x: 1 })                     // the same
+}
+```
+
+**The note.** The compiler holds an error back only when it prints the error that made it drop the impl. An error of the header then has a note, because the use can be in another file and does not name the impl:
+
+```
+error[SelfOutsideTraitOrImpl]: `Self` in an impl header
+ --> shapes.bl:5:13
+  |
+5 | impl Tr for Self {
+  |             ^^^^ an impl header names its type, so `Self` is not bound here
+  |
+  = help: write the type: `impl Tr for Point`
+  = note: uses that may need this impl were not checked; the first is main.bl:12
+```
+
+- The note says "may need", and it gives no count.
+- It names the first use whose error was held back, in the byte order of the package-relative path and then by the position in the file.
+- If a use can miss two dropped impls, the error of each header has the note.
+- If no error was held back, there is no note.
+- The note comes after the help, because the repair of the header comes first. In `--json` it is a note of the same diagnostic, not a second one.
+
 #### Why Traits Over Inheritance
 
 Inheritance creates vertical hierarchies. Understanding a method call requires traversing the class tree upward through potentially dozens of files. This is anti-locality at its worst -- a single method dispatch can depend on code scattered across an entire codebase.
@@ -10462,7 +10589,7 @@ impl[T] Show for Box[T] { ... }          // OK -- T binds the receiver's type ar
 
 This is the mirror image of the W0604 gate (§3.4 *Explicit Type Application*), and the two are consistent rather than contradictory. There, a bound *is* an occurrence, because a generic function's binder can be supplied by an explicit type argument and the bound decides which arguments are accepted. Here there is no supply site at all: impl selection admits no type-argument list, so no use site could ever repair the declaration. That distinction — between *constraining* a type parameter and *determining* it — is what makes a declaration-site **error** the right severity for an impl binder and a **warning** the right severity for a function binder. A declaration is rejected outright only when no use site could ever repair it; where a use site can, the diagnostic goes to the use site and the declaration gets a lint.
 
-**An impl proves each supertrait under its own bounds.** An impl of a trait with supertraits (`Ord: Eq`, `Hash: Eq`) must show that its receiver type implements each supertrait. The impl may use only the bounds it writes, in the binder or in a `where` clause, and the supertraits of those bounds: `T: Ord` gives `T: Eq`. An impl that cannot show a supertrait is `error[MissingSupertraitImpl]` (E0911) at the impl header. A concrete impl is the case with no binder. The check runs once, at the impl. No use site checks it again.
+**An impl proves each supertrait under its own bounds.** An impl of a trait with supertraits (`Ord: Eq`, `Hash: Eq`) must show that its receiver type implements each supertrait. The impl may use only the bounds it writes, in the binder or in a `where` clause, and the supertraits of those bounds: `T: Ord` gives `T: Eq`. An impl that cannot show a supertrait is `error[MissingSupertraitImpl]` (E0911) at the impl header. A concrete impl is the case with no binder. The check runs once, at the impl. No use site checks it again. If the missing supertrait impl can be one that the compiler dropped, there is no E0911 (*After an Error in an Impl Header*).
 
 ```blink
 type H[T] { v: T }
