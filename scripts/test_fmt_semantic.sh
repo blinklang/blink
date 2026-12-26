@@ -21,6 +21,9 @@ fail=0
 R="$WORK/root"
 mkdir -p "$R/scripts" "$R/tests" "$R/lib/std" "$R/fake"
 mkdir -p "$R/tests/fmt"
+# The runners get a TMPDIR of their own, which they must leave empty.
+RUN_TMP="$WORK/tmp"
+mkdir -p "$RUN_TMP"
 cp scripts/capped.sh scripts/run_fmt_semantic.sh scripts/run_fmt_idempotent.sh scripts/run_fmt_golden.sh "$R/scripts/"
 
 # The fake formatter turns SELFTEST_FMT_BREAKS_RUN into SELFTEST_FAILS and adds
@@ -34,7 +37,7 @@ cat > "$R/fake/blinkc" <<'EOF'
 [ $# -eq 0 ] && { echo "usage: blinkc [--build-probe-flags <c> <cc words>] <in> <out>"; exit 1; }
 [ "$1" = "--build-probe-flags" ] && exit 0
 if [ "$3" = "--emit" ]; then
-    grep -q SELFTEST_FMT_HANGS "$1" && exec sleep 30
+    grep -q SELFTEST_FMT_HANGS "$1" && { [ -n "${SELFTEST_MARK:-}" ] && : > "$SELFTEST_MARK"; exec sleep 30; }
     grep -q SELFTEST_FMT_ABORTS "$1" && exit 101
     if grep -q SELFTEST_FMT_OUTPUT_ABORTS "$1"; then
         sed 's/SELFTEST_FMT_OUTPUT_ABORTS/SELFTEST_FMT_ABORTS/' "$1" > "$2"
@@ -77,6 +80,7 @@ src="$1"; out="$2"
         echo '    extern int selftest_native_value(void); if (selftest_native_value() != 7) return 3;'
     fi
     if grep -q SELFTEST_RUN_HANGS "$src"; then
+        echo '    const char *m = getenv("SELFTEST_MARK"); if (m) { FILE *h = fopen(m, "w"); if (h) fclose(h); }'
         echo '    sleep(30);'
     fi
     if grep -q SELFTEST_FAILS "$src"; then
@@ -117,6 +121,9 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 "$here/blinkc" $flag "$src" "$tmp/out.c" || exit 1
 printf 'int selftest_native_value(void) { return 7; }\n' > "$tmp/native.c"
+# As the real build does, leave the C file and the units dir beside the binary.
+mkdir -p "$out.units" && : > "$out.units/entry.o"
+cp "$tmp/out.c" "$out.c"
 cc -o "$out" "$tmp/out.c" "$tmp/native.c" || exit 1
 EOF
 chmod +x "$R/fake/blink"
@@ -143,6 +150,8 @@ mv "$R/tests/expected_hangs.bl" "$R/tests/fmt/expected_hangs.bl"
 # A file with a main and test blocks runs its tests; the main would hide the
 # formatted copy's failing test.
 printf 'test "probe" {\n    // SELFTEST_MAIN_AND_TESTS SELFTEST_FMT_BREAKS_RUN\n}\n\nfn main() {\n}\n' > "$R/tests/test_main_and_tests.bl"
+
+export TMPDIR="$RUN_TMP"
 
 # expect <runner> <fixture> <verdict>
 expect_run() {
@@ -210,11 +219,52 @@ expect_limit run_fmt_semantic.sh tests/test_run_hangs.bl
 expect_limit run_fmt_idempotent.sh tests/test_fmt_hangs.bl
 expect_limit run_fmt_golden.sh tests/fmt/input_hangs.bl
 
-leftover=$(ls "$R/tests" | grep -c fmt-sem- || true)
-if [ "$leftover" -ne 0 ]; then
-    echo "test_fmt_semantic: $leftover formatted scratch file(s) left in tests/"
+# left_behind <what ran>: nothing is left in tests/ or in the runners' TMPDIR.
+left_behind() {
+    local left
+    left=$({ ls "$R/tests" | grep fmt-sem-; ls -A "$RUN_TMP"; } 2>/dev/null)
+    [ -z "$left" ] && return
+    echo "test_fmt_semantic: $1 left these behind:"
+    printf '%s\n' "$left" | sed 's/^/    /' | head -20
     fail=1
-fi
+    rm -rf "$R"/tests/fmt-sem-* "$RUN_TMP"
+    mkdir -p "$RUN_TMP"
+}
+left_behind "a run that ended"
+
+# kill_job <signal> <status> <runner> <fixture path>: a signal to the whole job,
+# as a cancelled gate sends, once the child says it runs.
+kill_job() {
+    local sig="$1" want="$2" runner="$3" path="$4" job rc
+    local mark="$WORK/mark"
+    rm -f "$mark"
+    # Job control gives the job a process group of its own and leaves INT on.
+    set -m
+    (cd "$R" && SELFTEST_MARK="$mark" BLINK_CHILD_CAP=0 BLINK_CHILD_TIMEOUT=0 exec "./scripts/$runner" "$path" "$R/fake/blinkc" /dev/null >/dev/null 2>&1) &
+    job=$!
+    set +m
+    for _ in $(seq 600); do
+        [ -e "$mark" ] && break
+        sleep 0.1
+    done
+    if [ ! -e "$mark" ]; then
+        echo "test_fmt_semantic: $runner $path: the child never ran"
+        fail=1
+    fi
+    kill -"$sig" -- "-$job" 2>/dev/null
+    wait "$job" 2>/dev/null
+    rc=$?
+    if [ "$rc" -ne "$want" ]; then
+        echo "test_fmt_semantic: $runner $path: want exit $want after SIG$sig, got $rc"
+        fail=1
+    fi
+    left_behind "$runner after SIG$sig"
+}
+for row in TERM:143 INT:130 HUP:129; do
+    kill_job "${row%:*}" "${row#*:}" run_fmt_semantic.sh tests/test_run_hangs.bl
+    kill_job "${row%:*}" "${row#*:}" run_fmt_idempotent.sh tests/test_fmt_hangs.bl
+    kill_job "${row%:*}" "${row#*:}" run_fmt_golden.sh tests/fmt/input_hangs.bl
+done
 
 if [ "$fail" -eq 0 ]; then
     echo "test-fmt-semantic: ok"

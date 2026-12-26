@@ -8,27 +8,31 @@ skip_file="$3"
 name=$(basename "$f" .bl)
 [ -f "$skip_file" ] && grep -qw "$name" "$skip_file" && { echo "SKIP sem_${name}"; exit 0; }
 src_dir=$(dirname "$f")
+# A build leaves a C file and a units dir beside its -o path, so every path the
+# run writes outside tests/ lies in one dir, which goes on each way out.
+work=$(mktemp -d "${TMPDIR:-/tmp}/fmt-sem-XXXXXX") || exit 2
+fmt_src=
+trap 'rm -rf "$work"; rm -f "$fmt_src"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 # The formatted copy ends in the original file name, so a test that matches its
 # own file name in a panic location or diagnostic still matches.
 fmt_src=$(mktemp --suffix="_$name.bl" "$src_dir/fmt-sem-XXXXXX")
-fmt_bin=$(mktemp "${TMPDIR:-/tmp}/fmt-sem-XXXXXX")
-orig_bin=$(mktemp "${TMPDIR:-/tmp}/fmt-sem-XXXXXX")
+fmt_bin="$work/fmt"
+orig_bin="$work/orig"
 # child <command...>: run the command as a capped child (scripts/capped.sh
 # --child). When a cap ends it, $limit_file holds the line that names the cap,
 # so a runaway file fails as itself and names the limit.
 capped="$(dirname "$0")/capped.sh"
-limit_file=$(mktemp "${TMPDIR:-/tmp}/fmt-limit-XXXXXX")
+limit_file="$work/limit"
 child() { "$capped" --child --report "$limit_file" "$@"; }
-cleanup() { rm -f "$fmt_src" "$fmt_bin" "$orig_bin" "$limit_file" "${fmt_log:-}" "${orig_log:-}"; }
 # check_limit: fail the file when a cap ended the last child. A step that a
 # cap killed says nothing about the formatter, so no later verdict may stand
 # in for it.
 check_limit() {
   limit=$(cat "$limit_file")
   [ -z "$limit" ] && return
-  [ -n "${scratch:-}" ] && rm -rf "$scratch"
-  [ -n "${raw_dir:-}" ] && rm -rf "$raw_dir"
-  cleanup
   echo "FAIL ($limit) ${name}"
   exit 1
 }
@@ -36,7 +40,6 @@ check_limit() {
 # may excuse it.
 if ! child "$blinkc" "$f" "$fmt_src" --emit blink 2>/dev/null; then
   check_limit
-  cleanup
   echo "FAIL (format) ${name}"
   exit 1
 fi
@@ -46,7 +49,6 @@ fi
 # (vendored argon2, TLS flags, ...); a bare cc link of blinkc's C cannot.
 blink="$(dirname "$blinkc")/blink"
 if [ ! -x "$blink" ]; then
-  cleanup
   echo "run_fmt_semantic: no blink beside $blinkc (want $blink)" >&2
   exit 2
 fi
@@ -68,8 +70,8 @@ build_ok() { child "$blink" "$build_mode" "$1" -o "$2" >"$3" 2>&1; }
 backend_failed() {
   grep -qE 'error\[(LinkFailed|NativeDependencyBuildFailed|ForeignHeaderNotFound|ForeignHeaderDidNotCompile)\]|GeneratedCDidNotCompile|I0017' "$1"
 }
-fmt_log=$(mktemp "${TMPDIR:-/tmp}/fmt-sem-XXXXXX.log")
-orig_log=$(mktemp "${TMPDIR:-/tmp}/fmt-sem-XXXXXX.log")
+fmt_log="$work/fmt.log"
+orig_log="$work/orig.log"
 
 # A formatted file that no longer builds is a formatter bug only when the
 # original builds; when neither builds, the compiler cannot build this program
@@ -86,11 +88,9 @@ if [ "$fmt_rc" != 0 ] || [ "$orig_rc" != 0 ]; then
   elif backend_failed "$fmt_log" || backend_failed "$orig_log"; then
     verdict="FAIL (cc) ${name}"
   else
-    cleanup
     echo "SKIP sem_${name}"
     exit 0
   fi
-  cleanup
   echo "$verdict"
   exit 1
 fi
@@ -106,8 +106,9 @@ fi
 # path under it must print the same text from the original and the formatted copy.
 # Each run's whole stdout and stderr are kept in raw_dir, so a difference can be
 # shown with the test's own messages, which the outcome leaves out.
-scratch=$(mktemp -d "${TMPDIR:-/tmp}/blink-test-XXXXXX")
-raw_dir=$(mktemp -d "${TMPDIR:-/tmp}/fmt-sem-raw-XXXXXX")
+scratch="$work/blink-test"
+raw_dir="$work/raw"
+mkdir "$raw_dir"
 # outcome <binary> <tag>
 outcome() {
   rm -rf "$scratch" && mkdir -m 700 "$scratch"
@@ -124,10 +125,7 @@ orig_outcome=$(outcome "$orig_bin" orig)
 check_limit
 fmt_outcome=$(outcome "$fmt_bin" fmt)
 check_limit
-rm -rf "$scratch"
-cleanup
 if [ "$orig_outcome" = "$fmt_outcome" ]; then
-  rm -rf "$raw_dir"
   echo "PASS sem_${name}"
 else
   # A runner keeps no file after the job, so the fmt stage prints this log when
@@ -143,7 +141,6 @@ else
       done
     done
   } > "$log_dir/$name.log"
-  rm -rf "$raw_dir"
   echo "FAIL (outcome differs) fmt_${name}"
   exit 1
 fi
