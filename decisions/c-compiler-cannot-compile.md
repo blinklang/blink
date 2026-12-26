@@ -92,7 +92,7 @@ Rejected by all: no change; only a softer note on I0017; a test of the C compile
 
 #### Phase D: Round 2
 
-**Q5b. Does I0017 also have a second note, "if the text above names a fault of the host, such as a full disk, repair that first"?** In the first vote 3 seats asked for it, 2 asked for the first note only, and DevOps asked for no change. After one more round: **3-3**, a tie. It is not decided.
+**Q5b. Does I0017 also have a second note, "if the text above names a fault of the host, such as a full disk, repair that first"?** In the first vote 3 seats asked for it, 2 asked for the first note only, and DevOps asked for no change. After one more round: **3-3**, a tie. **User tiebreak:** no second note. The user gave no reason.
 
 - **Systems:** Yes. "The second note names it and is a condition: when the text shows a C type error, it does not apply, and the line that asks for a report still stands."
 - **PLT:** Yes. ""Probable" says that there is another cause, and P1 does not say which one or what to do then."
@@ -100,7 +100,7 @@ Rejected by all: no change; only a softer note on I0017; a test of the C compile
 - **Web/Scripting:** No. "after the test file passes, this report is nearly always our bug, and my seat speaks for the usual case."
 - **DevOps:** No. "In each real compiler bug the second note asks the user to sort C errors in code that they did not write, and a wrong answer costs us the report."
 - **Minimalism:** No. "a user who can follow it has already read "No space left on device" in the text above and knows the action; a user who cannot tell a host fault from bad C gets no help from it."
-- **Open.** It has its own question. Until that is decided, I0017 has only the note that Q5 decided, that a bug of the compiler is the probable cause.
+- **No second note.** The user decided the tie on Q5b. I0017 keeps the one note that Q5 decided, that a bug of the compiler is the probable cause.
 
 ### Final Spec
 
