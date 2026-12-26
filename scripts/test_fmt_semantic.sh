@@ -232,15 +232,21 @@ left_behind() {
 }
 left_behind "a run that ended"
 
+# A runner that starts this test in the background without job control makes
+# it ignore SIGINT, and a shell cannot trap a signal ignored at its start, so
+# each job starts with both signals at their default where env can do that.
+defsig=()
+env --default-signal=HUP,INT true 2>/dev/null && defsig=(--default-signal=HUP,INT)
+
 # kill_job <signal> <status> <runner> <fixture path>: a signal to the whole job,
 # as a cancelled gate sends, once the child says it runs.
 kill_job() {
     local sig="$1" want="$2" runner="$3" path="$4" job rc
     local mark="$WORK/mark"
     rm -f "$mark"
-    # Job control gives the job a process group of its own and leaves INT on.
+    # Job control gives the job a process group of its own.
     set -m
-    (cd "$R" && SELFTEST_MARK="$mark" BLINK_CHILD_CAP=0 BLINK_CHILD_TIMEOUT=0 exec "./scripts/$runner" "$path" "$R/fake/blinkc" /dev/null >/dev/null 2>&1) &
+    (cd "$R" && SELFTEST_MARK="$mark" BLINK_CHILD_CAP=0 BLINK_CHILD_TIMEOUT=0 exec env ${defsig[@]+"${defsig[@]}"} "./scripts/$runner" "$path" "$R/fake/blinkc" /dev/null >/dev/null 2>&1) &
     job=$!
     set +m
     for _ in $(seq 600); do
@@ -260,7 +266,13 @@ kill_job() {
     fi
     left_behind "$runner after SIG$sig"
 }
-for row in TERM:143 INT:130 HUP:129; do
+rows=TERM:143
+if [ ${#defsig[@]} -gt 0 ]; then
+    rows="TERM:143 INT:130 HUP:129"
+else
+    echo "SKIP: env has no --default-signal; the SIGINT and SIGHUP cases did not run"
+fi
+for row in $rows; do
     kill_job "${row%:*}" "${row#*:}" run_fmt_semantic.sh tests/test_run_hangs.bl
     kill_job "${row%:*}" "${row#*:}" run_fmt_idempotent.sh tests/test_fmt_hangs.bl
     kill_job "${row%:*}" "${row#*:}" run_fmt_golden.sh tests/fmt/input_hangs.bl
