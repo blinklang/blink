@@ -9839,6 +9839,130 @@ fn own[S: Loop[S.Out]](s: S) -> Int { 1 }                        // error[Associ
 fn two[S: Loop[T.Out], T: Loop[S.Out]](s: S, t: T) -> Int { 1 }  // error[AssociatedTypeNotAllowed] at `T.Out`; note: `S.Out`
 ```
 
+**One name from two traits.** When two traits of a header or of a bound each declare `Out`, the header is legal, but the name has two sources. To write it is `error[AmbiguousAssociatedType]` at that place, with a note at each declaration. The order of the traits does not matter. A value needs no written type, so `let x = self.src()` stays legal:
+
+```blink pending
+trait Src {
+    type Out
+    fn src(self) -> Self.Out
+}
+trait Dst {
+    type Out
+    fn dst(self) -> Self.Out
+}
+
+trait B: Src + Dst {                           // OK
+    fn d(self) -> Self.Out { self.src() }      // error[AmbiguousAssociatedType] at `Self.Out`: of `Src` or of `Dst`
+    fn e(self) -> Int {
+        let x = self.src()                     // OK: the `Out` of `Src`
+        1
+    }
+}
+
+fn f[S: Src + Dst](s: S) -> S.Out { s.src() }  // error[AmbiguousAssociatedType] at `S.Out`
+
+type A { n: Int }
+impl Src for A {
+    type Out = Int
+    fn src(self) -> Self.Out { 7 }
+}
+impl Dst for A {
+    type Out = Str
+    fn dst(self) -> Self.Out { "q" }
+}
+impl B for A {
+    fn e(self) -> Self.Out { 2 }               // error[AmbiguousAssociatedType] at `Self.Out`: write `Int`
+}
+```
+
+The repair is a trait in the middle that has only one of the two as its supertrait. The help prints it with the names of the program:
+
+```blink
+trait Src {
+    type Out
+    fn src(self) -> Self.Out
+}
+trait Dst {
+    type Out
+    fn dst(self) -> Self.Out
+}
+
+trait SrcD: Src { fn d(self) -> Self.Out { self.src() } }  // one source: `Src`
+trait B: SrcD + Dst { }
+
+type A { n: Int }
+impl Src for A {
+    type Out = Int
+    fn src(self) -> Self.Out { 7 }
+}
+impl Dst for A {
+    type Out = Str
+    fn dst(self) -> Self.Out { "q" }
+}
+impl SrcD for A { }
+impl B for A { }
+
+fn main() {
+    io.println("{A { n: 1 }.d()}")                         // prints: 7
+}
+```
+
+There is no form that names one of two sources. `(Src for Self).Out` is not a type: a parenthesized head is legal only before a call (§3c.4 *Impl-Qualified Calls*). So one signature cannot name both types.
+
+One trait with two argument lists is two sources, because the impl of `C[Int]` and the impl of `C[Str]` each bind `Out`. One declaration that arrives by two paths is one source:
+
+```blink pending
+trait C[T] {
+    type Out
+    fn c(self, t: T) -> Self.Out
+}
+trait Both: C[Int] + C[Str] {
+    fn d(self) -> Self.Out { self.c(1) }   // error[AmbiguousAssociatedType] at `Self.Out`: of `C[Int]` or of `C[Str]`
+}
+
+trait Has {
+    type Out
+    fn get(self) -> Self.Out
+}
+trait L: Has { }
+trait R: Has { }
+trait Join: L + R {
+    fn d(self) -> Self.Out { self.get() }  // OK: `Has` declares `Out`, once
+}
+```
+
+A trait cannot declare again an associated type that a supertrait has. That is `error[DuplicateMember]`, with a note at the supertrait, as a second method is E0733. With the new line, `Self.Out` would have two sources, and no signature could name either one. The name `Self.Out` gives no second error:
+
+```blink pending
+trait Has {
+    type Out
+    fn get(self) -> Self.Out
+}
+trait Sub1: Has {
+    type Out                // error[DuplicateMember] at `Out`: delete this line; `Sub1` has the `Out` of `Has`
+    fn b(self) -> Self.Out  // no second error
+}
+```
+
+When a message prints one of two types with the same name, it also gives the source:
+
+```blink
+trait Src {
+    type Out
+    fn src(self) -> Self.Out
+}
+trait Dst {
+    type Out
+    fn dst(self) -> Self.Out
+}
+
+fn g[S: Src + Dst](s: S) -> Int {
+    let mut x = s.src()
+    x = s.dst()  // error[TypeError]: expected the `Out` of `Src`, found the `Out` of `Dst`
+    1
+}
+```
+
 **Where an associated type is not legal.** `error[AssociatedTypeNotAllowed]` says that the associated type exists and that the place does not take one. These limits make each expansion of a type end. The bound that reads itself (above) is one such place. The others are here, each with the form that the help gives:
 
 | Place | Error at | Write |

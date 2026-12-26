@@ -14,7 +14,7 @@ impl Has for P {
 
 ### Panel Deliberation
 
-Six panelists (systems, web/scripting, PLT, DevOps/tooling, AI/ML, minimalism) wrote independent proposals, debated the points that differed, and voted on four ballots. The first question was whether the language must do anything. The numbers below are those of the ballots, because the seats use them in their answers. Questions 8 to 10 are about a name that two supertraits give, and they have a record of their own.
+Six panelists (systems, web/scripting, PLT, DevOps/tooling, AI/ML, minimalism) wrote independent proposals, debated the points that differed, and voted on four ballots. The first question was whether the language must do anything. The numbers below are those of the ballots, because the seats use them in their answers. Questions 8 to 10 are about a name that two supertraits give, and they have [a record of their own](associated-type-from-two-supertraits.md).
 
 #### Phase A: Independent proposals
 
