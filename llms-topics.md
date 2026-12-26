@@ -772,11 +772,11 @@ let first_two = names
 
 `Iterator[T]` is a sealed, opaque built-in: it is not user-implementable, exactly as `Str` and `List` are closed. It is a restartable recipe, not a stateful cursor — collecting it twice recomputes from the source.
 
-## Map[K, V] Methods
+## Map[K: Hash, V] Methods
 
 `K` may be `Str`, `Int`, `Bool`, `Char`, any sized-int (`I8`..`U64`), a tuple of hashable types, or a user `struct`/`enum` that implements `Hash` and `Eq`, by `@derive(Hash, Eq)` or by written `impl`s. `Float`/`F32`/`F64` keys and user types with no `Hash` impl are rejected with `E1400 MapKeyNotHashable`. Tuples auto-derive `Hash`/`Eq` structurally.
 
-A type parameter used as a key needs a `Hash` bound: `fn count[K: Hash](xs: List[K]) -> Map[K, Int]`. A generic body is checked once, from its written bounds, so a key use of an unbounded `K` (`m.insert(k, v)`, `s.contains(k)`, a `Map[K, V]` or `Set[K]` annotation in the body) is `E1400` in the body, whether or not code calls it. The fix adds `K: Hash`; in an impl method, put the bound on the trait method and repeat it on the method.
+`Map` and `Set` act as if declared `Map[K: Hash, V]` and `Set[T: Hash]`, and the compiler adds no bound for you. A type parameter used as a key needs `: Hash` on its binder (fn, impl, trait method, type or alias): `fn size[K: Hash, V](m: Map[K, V]) -> Int`. An unbounded `K` is `E1400`, one per binder, at the first written `Map[K, V]` or `Set[K]` type (parameter, return, field, variant payload, alias target, `fn` type, local annotation, `impl` header, trait method signature, type argument) or key use in a body (`m.insert(k, v)`), whether or not code calls it. The fix adds `K: Hash`; in an impl method, put the bound on the trait method and repeat it on the method.
 
 | Method | Returns | Purpose |
 |--------|---------|---------|
@@ -795,7 +795,7 @@ A type parameter used as a key needs a `Hash` bound: `fn count[K: Hash](xs: List
 | `.fold(init, f)` | U | `f(acc, k, v)` for each entry in iteration order, from `init` |
 | `.merge(other)` | Map[K,V] | New map; `other`'s value wins for a key in both. Shallow: a `Map` value is replaced |
 
-## Set[T] Methods
+## Set[T: Hash] Methods
 
 | Method | Returns | Purpose |
 |--------|---------|---------|

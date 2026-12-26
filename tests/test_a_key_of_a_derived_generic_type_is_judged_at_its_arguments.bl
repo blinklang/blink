@@ -16,18 +16,25 @@ type Node[T] {
     Leaf(T)
     Pair(B[T], Int)
 }
-type SS[X] = Set[X]
-type D[X] = Set[B[X]]
-type H[T] {
+type SS[X: Hash] = Set[X]
+type D[X: Hash] = Set[B[X]]
+type H[T: Hash] {
     items: Set[B[T]]
 }
 
-fn empty_of[T]() -> Set[B[T]] {
+fn empty_of[T: Hash]() -> Set[B[T]] {
     Set()
 }
 
 fn error_count(out: Str) -> Int {
     out.split("\"severity\":\"error\"").len() - 1
+}
+
+fn over_bound(src: Str, tag: Str) ! Process.Spawn, FS.Write, FS.Read, FS.Delete, Env.Read {
+    let out = compile_and_capture(src, tag)
+    assert(out.contains("E0306"), "expected E0306, got: {out}")
+    assert(!out.contains("E1400"), "expected the bound alone, got: {out}")
+    assert(!out.contains("\"severity\":\"ice\""), "expected no ICE, got: {out}")
 }
 
 fn refused(src: Str, tag: Str) -> Str ! Process.Spawn, FS.Write, FS.Read, FS.Delete, Env.Read {
@@ -57,33 +64,58 @@ test "a parameter no field uses is no key" {
     assert_eq(b.len(), 0)
 }
 
-test "an argument with no Hash is E1400 through a Set alias" {
+test "an argument with no Hash is refused through a Set alias" {
     let _ = refused(#"
 @derive(Hash, Eq)
 type B[T] { v: T }
-type SS[X] = Set[X]
+fn main() {
+    let _s: Set[B[Float]] = Set()
+}
+"#, "_key_derived_set")
+    over_bound(#"
+@derive(Hash, Eq)
+type B[T] { v: T }
+type SS[X: Hash] = Set[X]
 fn main() {
     let _s: SS[B[Float]] = Set()
 }
 "#, "_key_derived_set_alias")
 }
 
-test "an alias whose target holds a Set of the type obliges its parameter" {
+test "an alias whose target holds a Set of the type judges its parameter" {
+    let _ = refused(#"
+@derive(Hash, Eq)
+type B[T] { v: T }
+type D = Set[B[Float]]
+fn main() {}
+"#, "_key_derived_target_concrete")
     let _ = refused(#"
 @derive(Hash, Eq)
 type B[T] { v: T }
 type D[X] = Set[B[X]]
+fn main() {}
+"#, "_key_derived_target_unbounded")
+    over_bound(#"
+@derive(Hash, Eq)
+type B[T] { v: T }
+type D[X: Hash] = Set[B[X]]
 fn main() {
     let _s: D[Float] = Set()
 }
 "#, "_key_derived_alias_target")
 }
 
-test "a fn signature and a struct field oblige a parameter through the type" {
+test "a fn signature and a struct field judge a parameter through the type" {
     let _ = refused(#"
 @derive(Hash, Eq)
 type B[T] { v: T }
 fn mk[T]() -> Set[B[T]] { Set() }
+fn main() {}
+"#, "_key_derived_sig_unbounded")
+    over_bound(#"
+@derive(Hash, Eq)
+type B[T] { v: T }
+fn mk[T: Hash]() -> Set[B[T]] { Set() }
 fn main() {
     let _s = mk[Float]()
 }
@@ -92,6 +124,12 @@ fn main() {
 @derive(Hash, Eq)
 type B[T] { v: T }
 type H[T] { items: Set[B[T]] }
+fn main() {}
+"#, "_key_derived_field_unbounded")
+    over_bound(#"
+@derive(Hash, Eq)
+type B[T] { v: T }
+type H[T: Hash] { items: Set[B[T]] }
 fn main() {
     let _h: H[Float] = H { items: Set() }
 }
@@ -107,7 +145,30 @@ type Node[T] {
     Leaf(Int)
     Pair(B[T], Int)
 }
+fn main() {
+    let _s: Set[Node[Float]] = Set()
+}
+"#, "_key_derived_variant_concrete")
+    let _ = refused(#"
+@derive(Hash, Eq)
+type B[T] { v: T }
+@derive(Hash, Eq)
+type Node[T] {
+    Leaf(Int)
+    Pair(B[T], Int)
+}
 fn mk[T]() -> Set[Node[T]] { Set() }
+fn main() {}
+"#, "_key_derived_variant_unbounded")
+    over_bound(#"
+@derive(Hash, Eq)
+type B[T] { v: T }
+@derive(Hash, Eq)
+type Node[T] {
+    Leaf(Int)
+    Pair(B[T], Int)
+}
+fn mk[T: Hash]() -> Set[Node[T]] { Set() }
 fn main() {
     let _s = mk[Float]()
 }
@@ -187,16 +248,13 @@ test "a parameter passed through a type that does not use it gets one answer in 
 type Ph[T] { x: Int }
 @derive(Hash, Eq)
 type Ph2[T] { f: Ph[T] }
-type SS[X] = Set[X]
-type S2[X] = Set[Ph2[X]]
-fn mk[T]() -> Set[Ph2[T]] { Set() }
 "#
     let direct = compile_and_capture("{decls}fn main() \{ let _s: Set[Ph2[Float]] = Set() }", "_key_derived_ph_direct")
     let verdict = direct.contains("E1400")
-    let through_alias = compile_and_capture("{decls}fn main() \{ let _s: SS[Ph2[Float]] = Set() }", "_key_derived_ph_alias")
-    let alias_target = compile_and_capture("{decls}fn main() \{ let _s: S2[Float] = Set() }", "_key_derived_ph_target")
-    let fn_sig = compile_and_capture("{decls}fn main() \{ let _s = mk[Float]() }", "_key_derived_ph_fn")
-    for out in [direct, through_alias, alias_target, fn_sig] {
+    let field = compile_and_capture("{decls}type H \{ s: Set[Ph2[Float]] }\nfn main() \{}", "_key_derived_ph_field")
+    let alias_target = compile_and_capture("{decls}type S = Set[Ph2[Float]]\nfn main() \{}", "_key_derived_ph_target")
+    let fn_sig = compile_and_capture("{decls}fn f(s: Set[Ph2[Float]]) -> Int \{ s.len() }\nfn main() \{}", "_key_derived_ph_fn")
+    for out in [direct, field, alias_target, fn_sig] {
         assert(!out.contains("\"severity\":\"ice\""), out)
         assert_eq(out.contains("E1400"), verdict)
     }

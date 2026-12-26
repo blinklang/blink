@@ -32,7 +32,7 @@ import diagnostics.{
     Diag, IMPL_ADDS_MUT, DiagRelated, diag_set_related_since, diag_clear_allows, diag_error_at, diag_error_at_notes, diag_error_in_file_label_notes, diag_error_span_at_notes, diag_error_no_loc,
     diag_set_last_fix, diag_set_last_fix_at, diag_set_last_fix_rank, diag_add_label_since, diag_add_label_at, diag_add_last_fix_edit_in, diag_set_last_fix_edits, diag_replace_last_help, diag_set_span_since, diag_set_span_at, diag_add_notes_since, diag_add_notes_at, diag_release_repeat_key_since, diag_add_last_fix_edit, diag_add_fix_edit_at, diag_has_fix_at, diag_set_fix_edits_at, diag_set_fix_all_edits_at, diag_set_fix_at, diag_add_help_line, DiagEntry, DiagFixEdit, diag_source_lines, diag_entries, UNDECLARED_EFFECT, UNHANDLED_EFFECT, UNSOURCED_EFFECT_WILDCARD, DERIVED_OP_FOREIGN_EFFECT,
     diag_push_allows, diag_enter_allows, diag_exit_allows, NON_CONST_EXPR,
-    diag_warn_at, diag_warn_at_notes, diag_warn_span_at_notes, diag_warn_span_from_at_notes, PARTIAL_HANDLER, diag_truncate, diag_drop_errors_at, diag_drop_errors_since, diag_entry_count, diag_has_message, diag_entry_site, diag_move_last_to, diag_any_errors_since, diag_ice_count, diag_ice_at, diag_ice, diag_ice_abort, PRELUDE_TYPE_NOT_LOADED, diag_count, diag_emit_in_file, diag_file_for_node, diag_file_node_range,
+    diag_warn_at, diag_warn_at_notes, diag_warn_span_at_notes, diag_warn_span_from_at_notes, PARTIAL_HANDLER, diag_truncate, diag_drop_errors_at, diag_drop_errors_since, diag_entry_count, diag_has_message, diag_entry_site, diag_entry_message, diag_move_last_to, diag_move_primary_at, diag_any_errors_since, diag_ice_count, diag_ice_at, diag_ice, diag_ice_abort, PRELUDE_TYPE_NOT_LOADED, diag_count, diag_emit_in_file, diag_file_for_node, diag_file_node_range,
     diag_is_audit_gated, diag_audit_gated_help, AUDIT_GATED_SUPPRESSION, diag_normalize_path,
     diag_non_warning_kind, diag_not_a_warning_message, diag_not_a_warning_help, diag_not_a_warning_notes, NOT_A_WARNING_NAME, diag_source_line, diag_errors_in_lines, diag_errors_in_lines_before,
     UNDECLARED_MODULE_STATE, SPAWN_TOUCHES_MODULE_STATE,
@@ -414,18 +414,11 @@ pub let NO_DECL_NODE: Int = -1
 // and E0303 does not fire on it (sections/03_types.md §3.4:1259).
 let mut tc_active_tparams: Map[Str, Int] = Map()
 type HashRole { Free, SetElement, MapKey }
-// Key Hash judgments that wait for something.
-//
-// `oblig`: which type parameters of a generic declaration reach a Map key or Set element
-// position, one role per parameter. Hash is a property of the substituted type
-// (sections/03_types.md:1940), so the check waits for the use that substitutes it. Keyed
-// by declaration node, types and fns alike.
-//
-// `pending`: signatures, fields and impl headers resolve before validate_trait_impls reads
-// the written impls, so a refusal there that a written Hash could lift waits for them. It
-// is Some until they are read.
-type TcKeyWaits { oblig: Map[Int, List[HashRole]], pending: Option[List[TcPendingKey]] }
-let mut tc_key_waits: TcKeyWaits = TcKeyWaits { oblig: Map(), pending: None }
+// Signatures, fields and impl headers resolve before validate_trait_impls reads the written
+// impls, so a key refusal there that a written Hash could lift waits for them. `pending` is
+// Some until they are read.
+type TcKeyWaits { pending: Option[List[TcPendingKey]] }
+let mut tc_key_waits: TcKeyWaits = TcKeyWaits { pending: None }
 // One active type-parameter binding. A frame per binder — not a per-name count — so an
 // inner binder that reuses an outer name shadows it: the innermost frame for a name wins.
 // A name absent from the stack is not a type parameter (e.g. Self, or an unmodeled builtin
@@ -4667,6 +4660,10 @@ type CallFacts {
     // through a bound its binder writes; a key or an element walk leaves it open for the
     // obligation it puts on the callers.
     hash_by_bounds: Bool
+    // Blink has no syntax for a bound on a trait's own type parameter, so a trait signature
+    // that keys by one has no binder to write `Hash` on; each impl writes it on its own binder.
+    // Holds the trait's parameter list while its signatures are walked, else -1.
+    unboundable_tparams: Int
     // The instance a static call through a type head reads its head as, and the impl binder
     // tids that call settled. Mono reads the binders, so they stay after the walk.
     static_head_insts: Map[Int, Int]
@@ -4839,14 +4836,10 @@ type CallFacts {
     // the flush judges it by once inference has fixed its binders.
     method_values: Map[Int, MethodValueRef]
     method_value_order: List[Int]
-    // The roles the written keys of each impl method, by method declaration, give its impl's
-    // binders, in header order.
-    impl_binder_key_roles: Map[Int, List[HashRole]]
-    // The body of the definition being checked, or -1: a type written inside it is a body use.
-    key_body: Int
     // The binders a body key use has refused for want of a Hash bound, by binder node, or by
     // trait for `Self`: one report each.
-    key_binders_reported: Map[Str, Bool]
+    key_binders_reported: Map[Str, Int]
+    key_label_sites: Set[Str]
     // The bounds that the fixes at one binder's insert point write, by file, line and column
     // of that point (tc_bound_chain).
     bound_chains: Map[Str, List[Str]]
@@ -5019,7 +5012,7 @@ type QuestionBody {
 }
 
 fn new_call_facts() -> CallFacts {
-    CallFacts { open_calls: [], open_group: Map(), open_tids: [], reported: Map(), self_views: Map(), view_sigs: Map(), hash_aliases_above: [], derive_facts_above: [], derive_facts_low: 0, derive_facts_open: [], derive_facts_open_low: Map(), debug_unbuilt_seen: Map(), hash_by_bounds: false, static_head_insts: Map(), static_head_binders: Map(), impl_bound_calls: [], impl_bound_binds: Map(), open_obligations: [], open_obligation_at: Map(), settled_static_calls: Set(), deferred_uses: [], deferred_use_at: Map(), late_keys: [], late_roots: Map(), late_roots_valid: false, late_refused: Map(), late_open: [], late_replay: -1, late_watch: Map(), late_fixed_at: Map(), infer_at: -1, static_owners: Map(), tparam_heads: Map(), where_heads: Map(), left_out_statics: Set(), self_heads: Map(), self_refused: Set(), builtin_heads: Set(), builtin_head_rows: Map(), carrier_calls: Map(), trait_heads: Map(), closure_expected_at: Map(), fn_row_flows: Map(), fn_row_slots: Map(), fn_row_unwrap: Set(), fn_row_via: Map(), fn_row_via_call: -1, fn_row_atoms: Map(), fn_row_atoms_open: Set(), body_touches: Map(), fn_row_atom_misses: Map(), fn_row_read_owner: [], closure_takers: Map(), closure_takers_nodes: -1, fn_row_read_program: -1, ret_ann: -1, missing_else: Map(), walk_returns: [], written_names: Map(), under_fn_type: Map(), arg_closures: Set(), arg_walks: [], never_rets: [], method_reads: Map(), method_read_order: [], method_values: Map(), method_value_order: [], impl_binder_key_roles: Map(), key_body: -1, key_binders_reported: Map(), bound_chains: Map(), body_obligations_reported: Map(), tpl_ctx: [], tpl_lit: [], tpl_lit_ctx: Map(), tpl_ctx_site: Map(), errored: Map(), answers_after_report: 0, lost_to_error: Map(), pipe_operands: [], effect_value_anns: Map(), row_unknown_at: -1, late_rereads: [], er_idx_nodes: -1, er_idx_grown: Map(), er_idx_field_writes: Map(), er_cloned: Map(), slot_places: Map(), slot_reads: Map(), pattern_awaits_walk: false, slot_walked: Set(), slot_idx_nodes: -1, slot_takes: Map(), slot_uses: Map(), slot_fields_set: Set(), slot_sources: Map(), slot_open: [], slot_depths: Map(), slot_low: SLOT_LOW_NONE, slot_early: Map(), slot_early_keys: [], binder_records: Map(), instance_sites: [], instance_hints: Map(), instance_owners: Map(), derived_sig_decl: Map(), closure_written_fn: Map(), hint_site: -1, hint_key: -1, ret_site: -1, ret_key: -1, link_parent: Map(), link_sites: Map(), link_binder_keys: Map(), link_node_keys: Map(), link_slots: Map(), link_slot_of: Map(), link_next: -2, bound_covers: Map(), bound_recoveries: Map(), rigid_judged: Map(), decl_fix_owner: -1, fn_row_checked: Set(), fn_row_or_binders: Map(), open_ret_roots: Set(), late_never_rets: [], late_never_roots: Set(), open_param_closures: Set(), late_void_rets: [], open_fn_tids: Set(), rejected_values: Map(), slot_own_uses: Map(), slot_own_lets: Set(), fn_row_call: Map(), fr_flow: -1 }
+    CallFacts { open_calls: [], open_group: Map(), open_tids: [], reported: Map(), self_views: Map(), view_sigs: Map(), hash_aliases_above: [], derive_facts_above: [], derive_facts_low: 0, derive_facts_open: [], derive_facts_open_low: Map(), debug_unbuilt_seen: Map(), hash_by_bounds: false, unboundable_tparams: -1, static_head_insts: Map(), static_head_binders: Map(), impl_bound_calls: [], impl_bound_binds: Map(), open_obligations: [], open_obligation_at: Map(), settled_static_calls: Set(), deferred_uses: [], deferred_use_at: Map(), late_keys: [], late_roots: Map(), late_roots_valid: false, late_refused: Map(), late_open: [], late_replay: -1, late_watch: Map(), late_fixed_at: Map(), infer_at: -1, static_owners: Map(), tparam_heads: Map(), where_heads: Map(), left_out_statics: Set(), self_heads: Map(), self_refused: Set(), builtin_heads: Set(), builtin_head_rows: Map(), carrier_calls: Map(), trait_heads: Map(), closure_expected_at: Map(), fn_row_flows: Map(), fn_row_slots: Map(), fn_row_unwrap: Set(), fn_row_via: Map(), fn_row_via_call: -1, fn_row_atoms: Map(), fn_row_atoms_open: Set(), body_touches: Map(), fn_row_atom_misses: Map(), fn_row_read_owner: [], closure_takers: Map(), closure_takers_nodes: -1, fn_row_read_program: -1, ret_ann: -1, missing_else: Map(), walk_returns: [], written_names: Map(), under_fn_type: Map(), arg_closures: Set(), arg_walks: [], never_rets: [], method_reads: Map(), method_read_order: [], method_values: Map(), method_value_order: [], key_binders_reported: Map(), key_label_sites: Set(), bound_chains: Map(), body_obligations_reported: Map(), tpl_ctx: [], tpl_lit: [], tpl_lit_ctx: Map(), tpl_ctx_site: Map(), errored: Map(), answers_after_report: 0, lost_to_error: Map(), pipe_operands: [], effect_value_anns: Map(), row_unknown_at: -1, late_rereads: [], er_idx_nodes: -1, er_idx_grown: Map(), er_idx_field_writes: Map(), er_cloned: Map(), slot_places: Map(), slot_reads: Map(), pattern_awaits_walk: false, slot_walked: Set(), slot_idx_nodes: -1, slot_takes: Map(), slot_uses: Map(), slot_fields_set: Set(), slot_sources: Map(), slot_open: [], slot_depths: Map(), slot_low: SLOT_LOW_NONE, slot_early: Map(), slot_early_keys: [], binder_records: Map(), instance_sites: [], instance_hints: Map(), instance_owners: Map(), derived_sig_decl: Map(), closure_written_fn: Map(), hint_site: -1, hint_key: -1, ret_site: -1, ret_key: -1, link_parent: Map(), link_sites: Map(), link_binder_keys: Map(), link_node_keys: Map(), link_slots: Map(), link_slot_of: Map(), link_next: -2, bound_covers: Map(), bound_recoveries: Map(), rigid_judged: Map(), decl_fix_owner: -1, fn_row_checked: Set(), fn_row_or_binders: Map(), open_ret_roots: Set(), late_never_rets: [], late_never_roots: Set(), open_param_closures: Set(), late_void_rets: [], open_fn_tids: Set(), rejected_values: Map(), slot_own_uses: Map(), slot_own_lets: Set(), fn_row_call: Map(), fr_flow: -1 }
 }
 let mut tc_calls: CallFacts = new_call_facts()
 
@@ -5822,9 +5815,8 @@ pub fn tc_binder_record_plant(node: Int, rec: BinderRecord) ! State {
 
 // Record an unbracketed generic call's own binder tids for tc_ud_flush_calls. Group
 // layout in tc_calls.open_tids: [sig, self_offset, n, tid..., open..., enclosing fn], -1 for a
-// slot with no bind. In open, 1 marks a key binder still open and not yet refused here, and 2
-// a binder still open. The flush judges a binder that was open here for Hash when the callee
-// uses it as a key, and for its bounds: the use that solves it can come later, and a closed
+// slot with no bind. In open, 2 marks a binder still
+// open. The flush judges its bounds: the use that solves it can come later, and a closed
 // one was judged at the call. A keyed construction records a group too (see
 // tc_note_open_ctor_key).
 fn tc_note_generic_call(sig: Int, call_node: Int, self_offset: Int, binds: Map[Str, Int]) {
@@ -5841,7 +5833,6 @@ fn tc_note_generic_call(sig: Int, call_node: Int, self_offset: Int, binds: Map[S
     tc_calls.open_tids.push(self_offset)
     tc_calls.open_tids.push(fs.type_params_count)
     for tid in own { tc_calls.open_tids.push(tid) }
-    let keyed = tc_fn_hash_obligations(sig).len() > 0
     let first = tc_calls.open_tids.len() - fs.type_params_count
     // One call has one set of binders. The body walk infers a call again after its argument
     // or statement already did, and that inference mints fresh metavariables, so an expected
@@ -5859,11 +5850,10 @@ fn tc_note_generic_call(sig: Int, call_node: Int, self_offset: Int, binds: Map[S
     while oi < fs.type_params_count {
         let tid = tc_calls.open_tids.get(first + oi).unwrap()
         let unbound = tid >= 0 && tc_tid_has_unbound_metavar(tid) != 0
-        let hash_open = keyed && unbound && tc_tid_hash_fact(tid) != -1
         // The first walk's expected type can fill the binder before this walk records it, and
         // no walk judged its bounds while it was open.
         let was_open = prev >= 0 && tc_calls.open_tids.get(prev).unwrap() == sig && tc_calls.open_tids.get(prev + 3 + fs.type_params_count + oi).unwrap() >= 2
-        tc_calls.open_tids.push((if hash_open { 1 } else { 0 }) + (if unbound || was_open { 2 } else { 0 }))
+        tc_calls.open_tids.push(if unbound || was_open { 2 } else { 0 })
         oi = oi + 1
     }
     tc_calls.open_tids.push(tc_current_fn_node)
@@ -6022,40 +6012,7 @@ fn tc_impl_has_binders(im: Int) -> Bool {
 fn tc_check_impl_bounds_at_call(im: Int, sig: Int, tids: List[Int], self_tid: Int, node: Int) ! TypeCheck.Resolve, Diag.Report {
     tc_record_impl_binders(node, im, tids)
     tc_check_impl_bounds(im, tc_impl_binds_with_self(im, tids, self_tid), node)
-    if !tc_note_impl_bound_call(node, im, sig, tids, self_tid) { tc_check_impl_binder_keys(im, sig, tids, node) }
-}
-
-// A method's signature may key a Map or Set by a binder of its impl, and nothing in the impl's
-// header says so. So a call's binder types are judged against those keys, as a generic fn's
-// call is against its own (tc_check_hash_obligations_for_binds): at the call when inference
-// has settled them, else by tc_flush_impl_bound_calls.
-fn tc_check_impl_binder_keys(im: Int, sig: Int, tids: List[Int], node: Int) ! Diag.Report {
-    if sig < 0 { return }
-    let decl = fnsig_pool.get(sig).unwrap().decl
-    if decl < 0 { return }
-    let binders = node_impl_binders(im)
-    if binders == -1 { return }
-    let roles = tc_impl_binder_key_roles(decl, binders)
-    let mut i = 0
-    while i < tids.len() && i < sublist_length(binders) {
-        let role = tc_hash_oblig_mark(roles, i)
-        let t = tids.get(i).unwrap()
-        if role != HashRole.Free && t >= 0 && tc_tid_hash_fact(t) == -1 {
-            tc_report_unhashable_bind(sig, node_name(sublist_get(binders, i)), role, t, node)
-        }
-        i = i + 1
-    }
-}
-
-// The roles the written keys of method `decl` give its impl's binders, in header order.
-fn tc_impl_binder_key_roles(decl: Int, binders: Int) -> List[HashRole] {
-    match tc_calls.impl_binder_key_roles.get(decl) {
-        Some(r) => { return r }
-        None => {}
-    }
-    let roles = tc_hash_roles_written_in(decl, tc_binder_names(binders))
-    tc_calls.impl_binder_key_roles.insert(decl, roles)
-    roles
+    let _ = tc_note_impl_bound_call(node, im, sig, tids, self_tid)
 }
 
 // The impl's binder tids in header order, as the receiver type `recv` answers them, or -1 for
@@ -6199,7 +6156,6 @@ fn tc_flush_impl_bound_calls() ! TypeCheck.Resolve, Diag.Report {
         let node = tc_calls.impl_bound_calls.get(i).unwrap()
         let rec = tc_calls.impl_bound_binds.get(node).unwrap()
         tc_judge_deferred_in_body(-1, rec.im, rec.tids, rec.self_tid, rec.enclosing, node)
-        tc_check_impl_binder_keys(rec.im, rec.sig, rec.tids, node)
     }
 }
 
@@ -6467,22 +6423,6 @@ fn tc_flush_open_keys_of(call_node: Int, g: Int) ! Diag.Report {
         let role = if type_kind(t) == TyKind.Map { HashRole.MapKey } else { HashRole.SetElement }
         tc_refuse_unhashable_tid(key, role, call_node)
         return
-    }
-    let oblig = tc_fn_hash_obligations(sig)
-    let n = tc_calls.open_tids.get(g + 2).unwrap()
-    let fs = fnsig_pool.get(sig).unwrap()
-    let mut pi = 0
-    while pi < n {
-        let role = tc_hash_oblig_mark(oblig, pi)
-        let tid = tc_calls.open_tids.get(g + 3 + pi).unwrap()
-        let was_open = tc_calls.open_tids.get(g + 3 + n + pi).unwrap()
-        if was_open % 2 != 0 {
-            let name = fnsig_type_param_names.get(fs.type_params_start + pi).unwrap()
-            if role != HashRole.Free && tc_tid_hash_fact(tid) == -1 {
-                tc_report_unhashable_bind(sig, name, role, tid, call_node)
-            }
-        }
-        pi = pi + 1
     }
 }
 
@@ -9356,7 +9296,6 @@ fn tc_check_bounds_for_binds(sig: Int, binds0: Map[Str, Int], node: Int) ! TypeC
         }
         ti = ti + 1
     }
-    tc_check_hash_obligations_for_binds(sig, binds, node)
 }
 
 // The argument of the call `node` whose parameter is written as the bare type parameter
@@ -9767,6 +9706,10 @@ fn tc_declared_core_miss(carrier: Int, concrete: Int) -> DeclaredMiss ! TypeChec
         let help = if tk_is_valueless_context(tc_tid_kind(tc_resolve(concrete))) { tc_context_bound_help(concrete, tr) } else if json { tc_json_refusal_help(leaf, tr, concrete, "") } else if fixes.len() > 0 { fixes.join("\n") } else { "use a type that implements {shown}" }
         let mut notes = tc_trait_need_notes(path, tr)
         if json { for n in tc_json_refusal_notes(leaf) { notes.push(n) } }
+        // The chain ends at the whole type, so the note names the builtin no derive can fix.
+        if tr == "Hash" && leaf >= 0 && tc_builtin_never_hashes(leaf) {
+            notes.push("`{tk_name(type_kind(leaf))}` has no Hash implementation and cannot gain one")
+        }
         return tc_declared_never_miss(DeclaredMiss { trait_key: tr, shown: shown, has: "", help: help, notes: notes, display_leaf: -1 }, concrete)
     }
     tc_no_declared_miss()
@@ -10158,8 +10101,23 @@ fn tc_check_bounds_in_ann(ann: Int) ! TypeCheck.Resolve, Diag.Report {
     if core == "Handler" || core == "Template" { return }
     let elems_sl = node_elements(ann)
     if core == "" { tc_check_written_bounds_of(name, elems_sl, ann) }
+    if (core == "Map" || core == "Set") && elems_sl != -1 && sublist_length(elems_sl) >= 1 {
+        tc_check_written_key(sublist_get(elems_sl, 0), if core == "Set" { HashRole.SetElement } else { HashRole.MapKey })
+    }
     tc_check_bounds_in_anns(elems_sl)
     tc_check_bounds_in_ann(node_type_ann(ann))
+}
+
+// `Map` and `Set` act as declarations with `K: Hash` and `T: Hash`, so a written key is under
+// that bound (sections/03_types.md, "A type parameter as a key or element in a written type").
+// A concrete key is judged where the type resolves (validate_keyed_ann).
+@allow(UnrestoredMutation)
+fn tc_check_written_key(key_ann: Int, role: HashRole) ! TypeCheck.Resolve, Diag.Report {
+    let saved_suppress = tc_suppress_ann_validation
+    tc_suppress_ann_validation = 1
+    let key_t = tc_written_arg(resolve_type_ann(key_ann))
+    tc_suppress_ann_validation = saved_suppress
+    tc_refuse_unbounded_key(key_t, role, key_ann)
 }
 
 fn tc_check_bounds_in_anns(anns_sl: Int) ! TypeCheck.Resolve, Diag.Report {
@@ -10178,6 +10136,10 @@ fn tc_check_impl_header_bounds(im: Int) ! TypeCheck.Resolve, Diag.Report {
     let recv_args = node_recv_type_args(im)
     if node_name(im) != "" && impl_binder_declared(node_impl_binders(im), node_name(im)) == 0 && tc_compiler_known_type_meant(node_name(im), -1) == "" {
         tc_check_written_bounds_of(node_name(im), recv_args, -1)
+    }
+    let head = tc_compiler_known_type_meant(node_name(im), -1)
+    if (head == "Map" || head == "Set") && recv_args != -1 && sublist_length(recv_args) >= 1 {
+        tc_check_written_key(sublist_get(recv_args, 0), if head == "Set" { HashRole.SetElement } else { HashRole.MapKey })
     }
     tc_check_bounds_in_anns(recv_args)
     tc_check_bounds_in_anns(node_type_params(im))
@@ -20778,7 +20740,6 @@ fn tc_resolve_compiler_known_type(name: Str, elems_sl: Int, ann_node: Int) -> In
             let val_t = resolve_type_ann(sublist_get(elems_sl, 1))
             if tc_suppress_ann_validation == 0 {
                 validate_keyed_ann(key_ann, Some(key_t), HashRole.MapKey)
-                tc_refuse_unbounded_written_key(key_ann, key_t, HashRole.MapKey)
             }
             return make_map_type(key_t, val_t)
         }
@@ -20790,7 +20751,6 @@ fn tc_resolve_compiler_known_type(name: Str, elems_sl: Int, ann_node: Int) -> In
             let elem_t = resolve_type_ann(elem_ann)
             if tc_suppress_ann_validation == 0 {
                 validate_keyed_ann(elem_ann, Some(elem_t), HashRole.SetElement)
-                tc_refuse_unbounded_written_key(elem_ann, elem_t, HashRole.SetElement)
             }
             return make_set_type(elem_t)
         }
@@ -21081,7 +21041,7 @@ fn resolve_type_parts_at(name: Str, elems_sl: Int, ann_node: Int, at_context: Bo
         // entirely. Gated on the same flag as the Map/Set branches above so the
         // off-path re-resolution below still cannot double-report.
         if tc_suppress_ann_validation == 0 && (type_kind(resolved) == TyKind.Struct || type_kind(resolved) == TyKind.Enum) {
-            tc_validate_type_arg_hashability(tc_hash_oblig_at(tc_tid_decl_node(resolved)), elems_sl)
+            tc_validate_nested_keys(elems_sl)
         }
         let row = tc_struct_ann_row_key(resolved, ann_node)
         if type_kind(resolved) == TyKind.Struct && elems_sl != -1 && sublist_length(elems_sl) >= 1 {
@@ -21181,9 +21141,7 @@ fn tc_alias_decl_of_written(name: Str) -> Int {
 @allow(UnrestoredMutation)
 fn tc_apply_generic_alias(decl: Int, name: Str, elems_sl: Int, ann_node: Int) -> Int ! TypeCheck.Resolve, Diag.Report {
     if tc_type_name_poisoned(name) { return tc_error_recovery_tid() }
-    if tc_suppress_ann_validation == 0 {
-        tc_validate_type_arg_hashability(tc_hash_oblig_at(decl), elems_sl)
-    }
+    if tc_suppress_ann_validation == 0 { tc_validate_nested_keys(elems_sl) }
     let saved_suppress = tc_suppress_ann_validation
     tc_suppress_ann_validation = 1
     let mut args: List[Int] = []
@@ -22812,6 +22770,11 @@ fn tc_hash_role_words(role: HashRole) -> HashRoleWords {
 // builtin with no impl, a derived Hash that fails at this instance's arguments, a written
 // impl whose bounds fail there, or a handle with no impl (one the program declares, or one
 // the standard library declares).
+fn tc_builtin_never_hashes(tid: Int) -> Bool {
+    let k = type_kind(tid)
+    k == TyKind.List || k == TyKind.Map || k == TyKind.Set || k == TyKind.Option
+}
+
 type HashRefusal { FloatKey, NoDerive, NoImpl, Instance, WrittenInstance, Handle, StdHandle }
 
 // A declared type with no Hash. A handle has no fields to derive one from, and only the
@@ -22885,6 +22848,16 @@ fn tc_report_unhashable(role: HashRole, why: HashRefusal, shown: Str, name: Str,
     }
 }
 
+fn tc_takes_no_bound(binder: Int) -> Bool {
+    if tc_calls.unboundable_tparams == -1 { return false }
+    let mut i = 0
+    while i < sublist_length(tc_calls.unboundable_tparams) {
+        if sublist_get(tc_calls.unboundable_tparams, i) == binder { return true }
+        i = i + 1
+    }
+    false
+}
+
 // A generic body is checked once, from its written bounds (sections/03_types.md §3.6), so a
 // body that keys a Map or Set by a type parameter with no Hash bound is refused at that use,
 // whatever a caller passes. Answers the first such parameter of the definition being checked
@@ -22897,7 +22870,7 @@ fn tc_unbounded_key_tparam(tid0: Int, role: HashRole, visiting: List[Int], proje
     let k = type_kind(tid)
     if k == TyKind.Typevar {
         let binder = ty_pool.get(tid).unwrap().inner1
-        if tc_binder_is_active(binder) == 0 { return -1 }
+        if tc_binder_is_active(binder) == 0 || tc_takes_no_bound(binder) { return -1 }
         if binder <= PROJECTION_BINDER_BASE { return if projections { tid } else { -1 } }
         if tc_typevar_holds(tid, "Hash") { return -1 }
         return tid
@@ -22925,7 +22898,7 @@ fn tc_unbounded_key_tparam(tid0: Int, role: HashRole, visiting: List[Int], proje
     let te = ty_pool.get(tid).unwrap()
     let mut i = 0
     while i < n {
-        let arg_role = tc_hash_oblig_mark(roles, i)
+        let arg_role = tc_hash_role_at(roles, i)
         if tc_hash_role_is_free(arg_role) == 0 {
             let found = tc_unbounded_key_tparam(ty_param_list.get(te.params_start + i).unwrap(), arg_role, inner, projections)
             if found >= 0 { return found }
@@ -22944,15 +22917,24 @@ fn tc_refuse_unbounded_key(key_tid: Int, role: HashRole, node: Int) ! Diag.Repor
     if tp < 0 { return }
     let binder = ty_pool.get(tp).unwrap().inner1
     let seen_key = tc_scoped_binder_key(binder)
-    if tc_calls.key_binders_reported.contains(seen_key) { return }
     let name = type_to_str(tp)
+    match tc_calls.key_binders_reported.get(seen_key) {
+        Some(entry) => {
+            tc_label_key_use(seen_key, entry, name, role, node, tc_unbounded_key_message(tp, key_tid, role))
+            return
+        }
+        None => {}
+    }
     let projection = tc_is_projection(tp)
-    let why = if projection { tc_projection_refusal(tp, "it has no Hash bound") } else { "type parameter `{name}` has no Hash bound" }
-    let msg = "{tc_hash_role_words(role).title} type `{tc_type_named(tc_resolve(key_tid))}` is not known to be hashable — {why}"
+    let msg = tc_unbounded_key_message(tp, key_tid, role)
     // An impl method repeats its trait method's binders (E0906), so the bound belongs on the
     // trait method, which every impl then repeats.
     let trait_method = tc_trait_method_owning_binder(binder)
-    let help = if projection {
+    // A trait's own parameter takes no bound, so the key use belongs in an impl.
+    let trait_param = tc_trait_tparam_nodes.contains(binder)
+    let help = if trait_param {
+        "a trait parameter takes no bound: move this use into each impl, and write `{name}: Hash` on the impl's binder"
+    } else if projection {
         tc_projection_use_help(name, "key a Set or Map by it")
     } else if binder == SELF_BINDER_NODE {
         "make `Hash` a supertrait of `{tc_trait_shown(tc_self_now.trait_name)}`"
@@ -22965,10 +22947,34 @@ fn tc_refuse_unbounded_key(key_tid: Int, role: HashRole, node: Int) ! Diag.Repor
     diag_error_at("MapKeyNotHashable", MAP_KEY_NOT_HASHABLE, msg, node, help)
     // A walk whose reports are dropped must not use up the binder's one report.
     if diag_entry_count() == before { return }
-    tc_calls.key_binders_reported.insert(seen_key, true)
+    tc_calls.key_binders_reported.insert(seen_key, diag_entry_count() - 1)
+    let (line, col, _) = tc_written_place(node)
+    tc_calls.key_label_sites.insert("{seen_key}|{line}|{col}")
     // No syntax writes a bound on an associated type, so it gets no fix.
-    if projection || binder == SELF_BINDER_NODE || trait_method != "" { return }
+    if trait_param || projection || binder == SELF_BINDER_NODE || trait_method != "" { return }
     tc_attach_bound_fix(binder, name, "Hash")
+}
+
+fn tc_unbounded_key_message(tp: Int, key_tid: Int, role: HashRole) -> Str {
+    let why = if tc_is_projection(tp) { tc_projection_refusal(tp, "it has no Hash bound") } else { "type parameter `{tc_type_named(tp)}` has no Hash bound" }
+    "{tc_hash_role_words(role).title} type `{tc_type_named(tc_resolve(key_tid))}` is not known to be hashable — {why}"
+}
+
+// A later keyed use of a binder that already has its E1400 is a label on that error. A use found
+// late that comes first in the source becomes the error's place.
+fn tc_label_key_use(seen_key: Str, entry: Int, name: Str, role: HashRole, node: Int, message: Str) ! Diag.Report {
+    let (line, col, end_col) = tc_written_place(node)
+    let site = "{seen_key}|{line}|{col}"
+    if tc_calls.key_label_sites.contains(site) { return }
+    tc_calls.key_label_sites.insert(site)
+    let (_, first_line, first_col) = diag_entry_site(entry)
+    if line < first_line || (line == first_line && col < first_col) {
+        let set = tc_hash_role_words(HashRole.SetElement).title
+        let was = if diag_entry_message(entry).starts_with(set) { set } else { tc_hash_role_words(HashRole.MapKey).title }
+        diag_move_primary_at(entry, line, col, end_col, message, "`{name}` is part of a {was} here too")
+    } else {
+        diag_add_label_at(entry, line, col, end_col, "`{name}` is part of a {tc_hash_role_words(role).title} here too")
+    }
 }
 
 // Attach the fix that writes `bound` on `binder` to the last diagnostic.
@@ -23262,46 +23268,6 @@ fn tc_is_blank_byte(c: Int) -> Bool {
     c == 32 || c == 9
 }
 
-// Whether node `n` is written inside the body being checked, so a type it names is a body use
-// and not the signature's.
-fn tc_written_in_body(n: Int) -> Bool {
-    let b = tc_calls.key_body
-    if b < 0 || n < 0 { return false }
-    let l = node_line(n)
-    let c = node_col(n)
-    let after_start = l > node_line(b) || (l == node_line(b) && c >= node_col(b))
-    let before_end = l < node_end_line(b) || (l == node_end_line(b) && c <= node_end_col(b))
-    after_start && before_end && diag_file_for_node(n) == diag_file_for_node(b)
-}
-
-// Whether `n` is written between the `fn` of a closure under `id` and that closure's body.
-fn tc_in_closure_signature(id: Int, n: Int) -> Bool {
-    if id < 0 { return false }
-    if node_kind(id) == NodeKind.Closure {
-        let b = node_body(id)
-        let l = node_line(n)
-        let c = node_col(n)
-        let after_fn = l > node_line(id) || (l == node_line(id) && c >= node_col(id))
-        let before_body = b >= 0 && (l < node_line(b) || (l == node_line(b) && c < node_col(b)))
-        if after_fn && before_body { return true }
-    }
-    for c in node_value_child_ids(id) {
-        if tc_in_closure_signature(c, n) { return true }
-    }
-    false
-}
-
-// A key type written in a body (an annotation or a type argument): a body use of each type
-// parameter in it.
-fn tc_refuse_unbounded_written_key(key_ann: Int, key_tid: Int, role: HashRole) ! Diag.Report {
-    if tc_calls.key_body < 0 || !tc_written_in_body(key_ann) { return }
-    if tc_unbounded_key_tparam(key_tid, role, [], true) < 0 { return }
-    // A closure's parameter and return types are not a key use; sections/03_types.md §3.6 has
-    // not settled whether they oblige the binder, so they keep the verdict they had.
-    if tc_in_closure_signature(tc_calls.key_body, key_ann) { return }
-    tc_refuse_unbounded_key(key_tid, role, key_ann)
-}
-
 // The element types of a resolved tuple of `arity` elements, or none when `key_tid` is not one.
 fn tc_tuple_part_tids(key_tid: Option[Int], arity: Int) -> List[Int] {
     let out: List[Int] = []
@@ -23425,7 +23391,7 @@ fn tc_validate_key_args(key_ann: Int, role: HashRole) ! Diag.Report {
     let arg_roles = tc_hash_roles_at_key(node_name(key_ann), role, [])
     let mut i = 0
     while i < sublist_length(args) {
-        let arg_role = tc_hash_oblig_mark(arg_roles, i)
+        let arg_role = tc_hash_role_at(arg_roles, i)
         if tc_hash_role_is_free(arg_role) == 0 { validate_keyed_ann(sublist_get(args, i), None, arg_role) }
         i = i + 1
     }
@@ -23497,72 +23463,27 @@ fn tc_refuse_unhashable_tid_in(tid0: Int, role: HashRole, node: Int, visiting: L
     tc_report_unhashable(role, HashRefusal.NoImpl, shown, tk_name(k), node)
 }
 
-// Hashability validation for a STRUCT or ENUM annotation's type arguments.
-//
-// resolve_type_ann's Map and Set branches validate their own key/element, and the builtin
-// carrier branches (Option/Result/Tuple) reach a nested Map/Set because they resolve their
-// inners through resolve_type_ann. The struct and enum branches did neither: they hand the
-// annotation straight to tc_produce_struct_instance_tid / tc_produce_enum_instance_tid and
-// return the instance tid, and those producers re-resolve the args with
-// tc_suppress_ann_validation raised. So nothing on the LIVE path had ever visited a struct
-// type-arg, and `Box[Map[Float,Int]]` was accepted while the bare `Map[Float,Int]` was
-// rejected outright.
-//
-// That was never merely a missing diagnostic. Codegen has no kops vtable for a Float key, so
-// once any tier pinned the slot, kops_table_name fell through to
-// BLINK_COMPILER_BUG_kops_unsupported_K_ct1_Float — an invalid C identifier, a gcc-level
-// failure with no Blink diagnostic, wearing a spelling that accuses the compiler for what is a
-// user program naming an illegal key. Before the slot got pinned the erased default emits
-// blink_kops_str instead: a Float hashed through the STRING vtable, a silent-hash shape.
-// Which of the two you get depends only on whether some unrelated tier happened to bind
-// the slot.
-//
-// Deliberately NOT a resolve_type_ann recursion. This walks the annotation tree and calls only
-// the two validators, so it interns nothing and appends nothing to ty_pool — which is what
-// keeps every legal program byte-identical, the concern that made the off-path producer
-// suppress in the first place. Validating HERE rather than un-suppressing THERE is also what
-// makes the diagnostic fire once per SITE: the live path visits each annotation exactly once,
-// while the off-path producer can visit one node repeatedly.
-//
-// The recursion descends through intervening carriers and struct levels alike, so
-// `Box[Box[Map[Float,Int]]]` and `Box[Option[Set[Float]]]` are both reached. A typevar or
-// unknown arg name matches neither "Map" nor "Set" and has no elements, so it costs one
-// comparison and terminates — the deferral validate_keyed_ann documents for type params stays
-// intact — being over-eager here would itself be a defect.
-//
-// `owner_oblig` is the owner's tc_key_waits.oblig entry: an argument substituted for a parameter
-// that the declaration uses as a Set element or Map key is judged here as one, so
-// `Holder[Point]` over `type Holder[T] { items: Set[T] }` is rejected like `Set[Point]`.
-fn tc_validate_type_arg_hashability(owner_oblig: List[HashRole], elems_sl: Int) ! Diag.Report {
+// The type arguments of a struct, enum or alias annotation are resolved with their reports
+// dropped (the producers can visit one node more than once), so a Map or Set written among them
+// is judged here, once per written site. The arguments themselves are judged by their bounds.
+fn tc_validate_nested_keys(elems_sl: Int) ! Diag.Report {
     if elems_sl == -1 { return }
     let mut i = 0
     while i < sublist_length(elems_sl) {
         let arg = sublist_get(elems_sl, i)
-        let arg_name = node_name(arg)
-        let shape = tc_written_builtin_shape(arg_name)
+        let shape = tc_written_builtin_shape(node_name(arg))
         let arg_elems = node_elements(arg)
-        match tc_hash_oblig_mark(owner_oblig, i) {
-            HashRole.SetElement => validate_keyed_ann(arg, None, HashRole.SetElement)
-            HashRole.MapKey => validate_keyed_ann(arg, None, HashRole.MapKey)
-            HashRole.Free => {}
+        if (shape == "Map" || shape == "Set") && arg_elems != -1 && sublist_length(arg_elems) >= 1 {
+            validate_keyed_ann(sublist_get(arg_elems, 0), None, if shape == "Set" { HashRole.SetElement } else { HashRole.MapKey })
         }
-        if shape == "Map" {
-            if arg_elems != -1 && sublist_length(arg_elems) >= 1 {
-                validate_keyed_ann(sublist_get(arg_elems, 0), None, HashRole.MapKey)
-            }
-        } else if shape == "Set" {
-            if arg_elems != -1 && sublist_length(arg_elems) >= 1 {
-                validate_keyed_ann(sublist_get(arg_elems, 0), None, HashRole.SetElement)
-            }
-        }
-        tc_validate_type_arg_hashability(tc_hash_oblig_of(arg_name), arg_elems)
+        tc_validate_nested_keys(arg_elems)
         i = i + 1
     }
 }
 
 // The role of parameter `i`; Free past the end.
-fn tc_hash_oblig_mark(oblig: List[HashRole], i: Int) -> HashRole {
-    oblig.get(i) ?? HashRole.Free
+fn tc_hash_role_at(roles: List[HashRole], i: Int) -> HashRole {
+    roles.get(i) ?? HashRole.Free
 }
 
 fn tc_hash_role_is_free(r: HashRole) -> Int {
@@ -23570,20 +23491,6 @@ fn tc_hash_role_is_free(r: HashRole) -> Int {
         HashRole.Free => 1
         _ => 0
     }
-}
-
-// The roles stored for a declaration node; empty when it has none.
-fn tc_hash_oblig_at(decl: Int) -> List[HashRole] {
-    let none: List[HashRole] = []
-    if decl < 0 { return none }
-    tc_key_waits.oblig.get(decl) ?? none
-}
-
-// The roles of a generic type as written in the module under check; empty when it has none.
-fn tc_hash_oblig_of(name: Str) -> List[HashRole] {
-    let none: List[HashRole] = []
-    if name == "" { return none }
-    tc_hash_oblig_at(tc_written_type_decl(name))
 }
 
 // The declaration a type name written in the module under check names, or -1. A renamed core
@@ -23600,14 +23507,6 @@ fn tc_written_type_decl(name: Str) -> Int {
 fn tc_written_builtin_shape(name: Str) -> Str {
     let core = tc_core_type_alias_target(name, nr_current_module)
     if core != "" { core } else { name }
-}
-
-// Gives each parameter in `names` that `ann` places in a Set element or Map key position its
-// role in `roles`: directly, inside a tuple in that position, or through another generic
-// type's role for its parameter. `key_role` is the role `ann` itself is in. Returns 1 when a
-// role changed.
-fn tc_hash_oblig_walk(ann: Int, key_role: HashRole, names: List[Str], mut roles: List[HashRole]) -> Int {
-    tc_hash_oblig_walk_in(ann, key_role, names, roles, [])
 }
 
 // The roles of the parameters of generic type `name` when the type itself stands in role
@@ -23643,7 +23542,7 @@ fn tc_hash_roles_at_decl(decl: Int, key_role: HashRole, visiting: List[Int]) -> 
     let decl_module = node_module(decl)
     let saved_module = nr_current_module
     nr_current_module = decl_module
-    let _ = tc_hash_oblig_walk_body(decl, key_role, names, roles, inner)
+    let _ = tc_hash_roles_walk_body(decl, key_role, names, roles, inner)
     nr_current_module = saved_module
     roles
 }
@@ -23689,8 +23588,8 @@ fn tc_hash_roles_of_field_ann(ann: Int, key_role: HashRole, names: List[Str], mu
 
 // Walks what a type declaration holds: an alias's target, a struct's fields and each variant's
 // fields, with `key_role` as the role of each. Returns 1 when a role changed.
-fn tc_hash_oblig_walk_body(td: Int, key_role: HashRole, names: List[Str], mut roles: List[HashRole], visiting: List[Int]) -> Int {
-    let mut grew = tc_hash_oblig_walk_in(node_value(td), key_role, names, roles, visiting)
+fn tc_hash_roles_walk_body(td: Int, key_role: HashRole, names: List[Str], mut roles: List[HashRole], visiting: List[Int]) -> Int {
+    let mut grew = tc_hash_roles_walk_in(node_value(td), key_role, names, roles, visiting)
     let flds = node_fields(td)
     let mut f = 0
     while flds != -1 && f < sublist_length(flds) {
@@ -23699,18 +23598,18 @@ fn tc_hash_oblig_walk_body(td: Int, key_role: HashRole, names: List[Str], mut ro
             let vflds = node_fields(fd)
             let mut v = 0
             while vflds != -1 && v < sublist_length(vflds) {
-                if tc_hash_oblig_walk_in(node_value(sublist_get(vflds, v)), key_role, names, roles, visiting) != 0 { grew = 1 }
+                if tc_hash_roles_walk_in(node_value(sublist_get(vflds, v)), key_role, names, roles, visiting) != 0 { grew = 1 }
                 v = v + 1
             }
         } else {
-            if tc_hash_oblig_walk_in(node_value(fd), key_role, names, roles, visiting) != 0 { grew = 1 }
+            if tc_hash_roles_walk_in(node_value(fd), key_role, names, roles, visiting) != 0 { grew = 1 }
         }
         f = f + 1
     }
     grew
 }
 
-fn tc_hash_oblig_walk_in(ann: Int, key_role: HashRole, names: List[Str], mut roles: List[HashRole], visiting: List[Int]) -> Int {
+fn tc_hash_roles_walk_in(ann: Int, key_role: HashRole, names: List[Str], mut roles: List[HashRole], visiting: List[Int]) -> Int {
     if ann == -1 { return 0 }
     let written = node_name(ann)
     let name = tc_written_builtin_shape(written)
@@ -23733,23 +23632,24 @@ fn tc_hash_oblig_walk_in(ann: Int, key_role: HashRole, names: List[Str], mut rol
         if name == "Tuple" && elems != -1 {
             let mut t = 0
             while t < sublist_length(elems) {
-                if tc_hash_oblig_walk_in(sublist_get(elems, t), key_role, names, roles, visiting) != 0 { changed = 1 }
+                if tc_hash_roles_walk_in(sublist_get(elems, t), key_role, names, roles, visiting) != 0 { changed = 1 }
                 t = t + 1
             }
             return changed
         }
     }
     if name == "Fn" {
-        if tc_hash_oblig_walk_in(node_type_ann(ann), HashRole.Free, names, roles, visiting) != 0 { changed = 1 }
+        if tc_hash_roles_walk_in(node_type_ann(ann), HashRole.Free, names, roles, visiting) != 0 { changed = 1 }
     }
     if elems == -1 { return changed }
-    let owner = if name == "Map" { [HashRole.MapKey] } else if name == "Set" { [HashRole.SetElement] } else { tc_hash_oblig_of(written) }
+    let no_roles: List[HashRole] = []
+    let owner = if name == "Map" { [HashRole.MapKey] } else if name == "Set" { [HashRole.SetElement] } else { no_roles }
     let at_key = tc_hash_roles_at_key(written, key_role, visiting)
     let mut i = 0
     while i < sublist_length(elems) {
-        let declared = tc_hash_oblig_mark(owner, i)
-        let role = if tc_hash_role_is_free(declared) != 0 { tc_hash_oblig_mark(at_key, i) } else { declared }
-        if tc_hash_oblig_walk_in(sublist_get(elems, i), role, names, roles, visiting) != 0 { changed = 1 }
+        let declared = tc_hash_role_at(owner, i)
+        let role = if tc_hash_role_is_free(declared) != 0 { tc_hash_role_at(at_key, i) } else { declared }
+        if tc_hash_roles_walk_in(sublist_get(elems, i), role, names, roles, visiting) != 0 { changed = 1 }
         i = i + 1
     }
     changed
@@ -23760,87 +23660,10 @@ fn tc_hash_roles_from(names: List[Str], prior: List[HashRole]) -> List[HashRole]
     let mut roles: List[HashRole] = []
     let mut i = 0
     while i < names.len() {
-        roles.push(tc_hash_oblig_mark(prior, i))
+        roles.push(tc_hash_role_at(prior, i))
         i = i + 1
     }
     roles
-}
-
-// Fills tc_key_waits.oblig for every generic struct, enum and alias. A parameter can be obliged
-// through another declaration's obliged parameter, so this repeats until no mark changes;
-// marks are only ever added, so it stops.
-fn tc_compute_type_hash_obligations(types_sl: Int) {
-    let mut changed = 1
-    while changed != 0 {
-        changed = 0
-        let mut i = 0
-        while i < sublist_length(types_sl) {
-            let td = sublist_get(types_sl, i)
-            let tps = node_type_params(td)
-            if tps != -1 && sublist_length(tps) > 0 {
-                let td_module = node_module(td)
-                let saved_module = nr_current_module
-                nr_current_module = td_module
-                let mut names: List[Str] = []
-                let mut p = 0
-                while p < sublist_length(tps) {
-                    names.push(node_name(sublist_get(tps, p)))
-                    p = p + 1
-                }
-                let mut roles = tc_hash_roles_from(names, tc_hash_oblig_at(td))
-                if tc_hash_oblig_walk_body(td, HashRole.Free, names, roles, []) != 0 {
-                    tc_key_waits.oblig.insert(td, roles)
-                    changed = 1
-                }
-                nr_current_module = saved_module
-            }
-            i = i + 1
-        }
-    }
-}
-
-// The roles of the generic fn behind `sig`, over its type parameters in
-// signature order: every annotation in its signature and body is scanned, so a
-// `let s: Set[T]` in the body obliges T as surely as a `Set[T]` parameter does.
-fn tc_fn_hash_obligations(sig: Int) -> List[HashRole] {
-    let fs = fnsig_pool.get(sig).unwrap()
-    let none: List[HashRole] = []
-    if fs.decl < 0 || fs.type_params_count == 0 { return none }
-    match tc_key_waits.oblig.get(fs.decl) {
-        Some(o) => { return o }
-        None => {}
-    }
-    let mut names: List[Str] = []
-    let mut i = 0
-    while i < fs.type_params_count {
-        let idx = fs.type_params_start + i
-        names.push(if idx < fnsig_type_param_names.len() { fnsig_type_param_names.get(idx).unwrap() } else { "" })
-        i = i + 1
-    }
-    let roles = tc_hash_roles_written_in(fs.decl, names)
-    tc_key_waits.oblig.insert(fs.decl, roles)
-    roles
-}
-
-// The roles the annotations in the signature of fn `decl` give the type parameters `names`, in
-// their order. A key the body writes is the body's own use, checked once from the written
-// bounds (tc_refuse_unbounded_key), so it gives the caller no role.
-fn tc_hash_roles_written_in(decl: Int, names: List[Str]) -> List[HashRole] {
-    let none: List[HashRole] = []
-    let decl_module = node_module(decl)
-    let saved_module = nr_current_module
-    nr_current_module = decl_module
-    let mut roles = tc_hash_roles_from(names, none)
-    tc_hash_oblig_walk_tree(decl, node_body(decl), names, roles)
-    nr_current_module = saved_module
-    roles
-}
-
-fn tc_hash_oblig_walk_tree(id: Int, body: Int, names: List[Str], mut roles: List[HashRole]) {
-    for sp in node_spell_child_ids(id) { tc_hash_oblig_walk(sp, HashRole.Free, names, roles) }
-    for c in node_value_child_ids(id) {
-        if c != body { tc_hash_oblig_walk_tree(c, body, names, roles) }
-    }
 }
 
 // Tri-state Hash verdict on a concrete type, by the spec's closed list
@@ -23946,47 +23769,6 @@ pub fn tc_decl_states_hash(decl: Int) -> Bool ! State {
     if decl < 0 { return false }
     if tc_decl_derives(decl, "Hash") != 0 { return true }
     tc_base_writes_impl(tc_decl_tid(decl), "Hash", "hash")
-}
-
-// E1400 at a call whose type argument is used by the callee as a Set element or Map key
-// and is provably not hashable. Only a -1 verdict reports.
-fn tc_check_hash_obligations_for_binds(sig: Int, binds: Map[Str, Int], node: Int) ! TypeCheck.Resolve, Diag.Report {
-    let oblig = tc_fn_hash_obligations(sig)
-    let fs = fnsig_pool.get(sig).unwrap()
-    let mut i = 0
-    while i < fs.type_params_count {
-        let role = tc_hash_oblig_mark(oblig, i)
-        let idx = fs.type_params_start + i
-        if role != HashRole.Free && idx < fnsig_type_param_names.len() {
-            let name = fnsig_type_param_names.get(idx).unwrap()
-            let bound = binds.get(name) ?? -1
-            // A part already known can refuse a bind that is still open (`(Float, ?)`); any
-            // other open bind is judged by tc_ud_flush_calls once a later use has solved it.
-            if bound != -1 && tc_tid_hash_fact(bound) == -1 {
-                tc_report_unhashable_bind(sig, name, role, bound, node)
-            }
-        }
-        i = i + 1
-    }
-}
-
-fn tc_report_unhashable_bind(sig: Int, name: Str, role: HashRole, bound: Int, node: Int) ! Diag.Report {
-    let fs = fnsig_pool.get(sig).unwrap()
-    let whose = if tc_sig_has_type_param(sig, name) { "its" } else { "its impl's" }
-    diag_error_at("MapKeyNotHashable", MAP_KEY_NOT_HASHABLE,
-        "`{tc_type_named(tc_resolve(bound))}` does not implement Hash — `{node_name(fs.decl)}` uses {whose} type parameter {name} as a {tc_hash_role_words(role).title}", node,
-        "use a hashable scalar (Int/sized-int/Bool/Char/Str), a tuple of hashable types, or a struct/enum with Hash and Eq for {name}")
-}
-
-fn tc_sig_has_type_param(sig: Int, name: Str) -> Bool {
-    let fs = fnsig_pool.get(sig).unwrap()
-    let mut i = 0
-    while i < fs.type_params_count {
-        let idx = fs.type_params_start + i
-        if idx < fnsig_type_param_names.len() && fnsig_type_param_names.get(idx).unwrap() == name { return true }
-        i = i + 1
-    }
-    false
 }
 
 // Does deriving `listed` oblige `tr`: the trait itself, or one its built-in supertraits
@@ -30464,7 +30246,7 @@ fn init_types() ! TypeCheck.Register {
     tc_poly_impls = PolyImplFacts { user_decl: Map(), body_binder: Map() }
     tc_method_block = Map()
     tc_active_tparams.clear()
-    tc_key_waits = TcKeyWaits { oblig: Map(), pending: None }
+    tc_key_waits = TcKeyWaits { pending: None }
     tc_bracket_sites.clear()
     tc_type_args_claimed.clear()
     tc_type_args_unresolved.clear()
@@ -30606,7 +30388,6 @@ fn tc_register_type_decls(types_sl: Int) ! TypeCheck.Register, TypeCheck.Resolve
     tc_check_alias_cycles(types_sl)
     // Before any annotation resolves, so an alias underlying or a field that applies a
     // generic type already sees which of its parameters must be hashable.
-    tc_compute_type_hash_obligations(types_sl)
     // Second pass: resolve each alias's underlying type now that every type
     // name is interned, so a target declared textually after the alias
     // resolves to its real instance tid instead of an orphan typevar.
@@ -44947,7 +44728,9 @@ fn nr_check_trait_method_defaults(traits_sl: Int) ! TypeCheck.Resolve, TypeCheck
         let mut si = 0
         while sup_sl != -1 && si < sublist_length(sup_sl) {
             nr_check_supertrait_ref(sublist_get(sup_sl, si))
+            tc_calls.unboundable_tparams = node_type_params(tr)
             tc_check_bounds_in_anns(node_elements(sublist_get(sup_sl, si)))
+            tc_calls.unboundable_tparams = -1
             si = si + 1
         }
         if methods_sl != -1 {
@@ -44977,7 +44760,9 @@ fn nr_check_trait_method_defaults(traits_sl: Int) ! TypeCheck.Resolve, TypeCheck
                 tc_push_tparam_scope(node_type_params(m))
                 nr_check_binder_bounds(node_type_params(m))
                 // The walk of a default body leaves the signature to the trait's checks.
+                tc_calls.unboundable_tparams = node_type_params(tr)
                 tc_check_bounds_in_sig(m)
+                tc_calls.unboundable_tparams = -1
                 tc_pop_tparam_scope(node_type_params(m))
                 j = j + 1
             }
@@ -59245,7 +59030,7 @@ fn tc_container_ctor_from_type_args(call_node: Int, name: Str) -> Int ! TypeChec
     if tc_suppress_ann_validation == 0 {
         let role = if declared == 1 { HashRole.SetElement } else { HashRole.MapKey }
         validate_keyed_ann(sublist_get(targs, 0), Some(first), role)
-        tc_refuse_unbounded_written_key(sublist_get(targs, 0), first, role)
+        tc_refuse_unbounded_key(first, role, sublist_get(targs, 0))
     }
     if declared == 1 { return make_set_type(first) }
     make_map_type(first, resolve_type_ann(sublist_get(targs, 1)))
@@ -59951,8 +59736,6 @@ fn tc_check_fn(fn_node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report 
     let prev_fn_name = tc_current_fn_name
     let prev_fn_ret = tc_current_fn_ret
     let prev_fn_node = tc_current_fn_node
-    let prev_key_body = tc_calls.key_body
-    tc_calls.key_body = -1
     tc_current_fn_name = fn_name
     tc_current_fn_node = fn_node
     // A body reads the signature its own declaration made, never one found by name: a method is
@@ -60074,7 +59857,6 @@ fn tc_check_fn(fn_node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report 
         tc_calls.ret_ann = ret_ann
         tc_calls.ret_site = ret_ann
         tc_calls.ret_key = -1
-        tc_calls.key_body = body
         let mark = tc_returns_mark()
         tc_check_body(body)
         let returns = tc_returns_since(mark)
@@ -60098,7 +59880,6 @@ fn tc_check_fn(fn_node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report 
         }
     }
     tc_flush_deferred_conversions()
-    tc_calls.key_body = prev_key_body
     diag_clear_allows()
     tc_pop_tparam_scope(fn_tparams)
     tc_current_fn_name = prev_fn_name
@@ -70054,9 +69835,31 @@ fn tc_impl_is_set_or_map_over_its_binders(im: Int) -> Bool {
     tc_impl_target_name(im) == "Map" && tc_tid_args_are_binders(tc_impl_recv_tids.get(im) ?? -1, binders_sl)
 }
 
-// True when no impl binder is bounded, neither a binder name nor `Self` appears in any
-// method signature (its own binders' bounds included), and no method body needs one body
-// per receiver instance (tc_mark_body_binder_impls). Such an impl cannot materialize an
+// The binder that a Set or Map receiver holds as its key, or "".
+fn tc_impl_key_binder_name(im: Int) -> Str ! State {
+    if !tc_impl_is_set_or_map_over_its_binders(im) { return "" }
+    if tc_impl_target_name(im) == "Set" { return node_name(sublist_get(node_impl_binders(im), 0)) }
+    node_name(tc_tid_binder(tc_tid_child(tc_impl_recv_tids.get(im) ?? -1, 0)))
+}
+
+// A Set or Map already requires its key to be Hash, so that bound on the key's binder, written
+// on it or in a `where` clause, gives a body nothing to use unless it holds a key.
+fn tc_bounds_are_the_receivers(key: Str, bounded: Int) -> Bool ! State {
+    let bounds_sl = node_elements(bounded)
+    if bounds_sl == -1 { return true }
+    if node_name(bounded) != key { return false }
+    let mut i = 0
+    while i < sublist_length(bounds_sl) {
+        let tr = tc_bound_trait(sublist_get(bounds_sl, i))
+        if tr != "Hash" && tc_pipe_has(tc_trait_direct_supers("Hash"), tr) == 0 { return false }
+        i = i + 1
+    }
+    true
+}
+
+// True when no impl binder has a bound beyond the receiver's own, neither a binder name nor
+// `Self` appears in any method signature (its own binders' bounds included), and no method body
+// needs one body per receiver instance (tc_mark_body_binder_impls). Such an impl cannot materialize an
 // element by value nor operate on one, so it is accepted where a per-element poly impl
 // would not be. The body part is known only after tc_stamp_program.
 pub fn impl_is_element_agnostic(im: Int) -> Int ! State {
@@ -70065,14 +69868,19 @@ pub fn impl_is_element_agnostic(im: Int) -> Int ! State {
     let nb = sublist_length(binders_sl)
     if nb == 0 { return 1 }
     if tc_poly_impls.body_binder.contains(im) { return 0 }
+    let key = tc_impl_key_binder_name(im)
     // A where-clause bounds a binder just as an inline `[T: Bound]` does.
     let where_sl = node_impl_where_bounds(im)
-    if where_sl != -1 && sublist_length(where_sl) != 0 { return 0 }
+    let mut wi = 0
+    while where_sl != -1 && wi < sublist_length(where_sl) {
+        if !tc_bounds_are_the_receivers(key, sublist_get(where_sl, wi)) { return 0 }
+        wi = wi + 1
+    }
     let mut bnames: List[Str] = []
     let mut bi = 0
     while bi < nb {
         let b = sublist_get(binders_sl, bi)
-        if node_elements(b) != -1 { return 0 }
+        if !tc_bounds_are_the_receivers(key, b) { return 0 }
         bnames.push(node_name(b))
         bi = bi + 1
     }
