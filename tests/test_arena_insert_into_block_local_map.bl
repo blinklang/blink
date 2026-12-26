@@ -1,14 +1,10 @@
-// A map, set or list a `with arena` block makes is arena-local, as a list made with `[]` is
-// (sections/05_memory_compile_errors.md §5.2.1): a value the block builds may go into it
-// with no E0700, and the block's tail copies the container and what it holds out of the
-// arena. That holds for `Map()`, `Set()`, a literal and each built-in constructor such as
-// `List.with_capacity(n)` or `Map.new[K, V]()`. A map made outside the block, or one a call
-// hands back, is not arena-local, so a value the block builds still escapes into it, and a
-// map the block made escapes when it goes to a fn without Arena.
-//
-// The refused rows run the compiler in a SUBPROCESS: a refused program is a compile error.
+// A map, set or list that a `with arena` block makes is right after the block, also as the value of
+// the block, with each key and value the block built (sections/05_memory_compile_errors.md §5.2.1).
+// That holds for `Map()`, `Set()`, a literal and each built-in constructor such as
+// `List.with_capacity(n)` or `Map.new[K, V]()`. A `Str` that the block builds may also go into a
+// map or a set from outside the block: that place has its own copy, so there is no warning.
 
-import std.process.{ProcessResult, ChildEnd}
+import compile_test_helpers
 
 @derive(Hash, Eq)
 type Point {
@@ -211,103 +207,79 @@ test "a Str built in the block goes into a list made from a non-empty literal" {
     assert_eq(xs.get(1) ?? "", "lit_1")
 }
 
-// ── A map made outside the block is not arena-local ──────────────────────────────────
+// ── A map or set made outside the block ──────────────────────────────────────────────
 
-fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
-    process.run("sh", ["-c", cmd]).unwrap()
-}
-
-fn check(tag: Str, src: Str) -> ProcessResult ! FS.Write, Process.Spawn {
-    let path = "build/_arena_insert_local_map_{tag}.bl"
-    fs.write(path, src).unwrap()
-    let r = sh("build/blink check {path} 2>&1")
-    let _ = sh("rm -f {path}")
-    r
-}
-
-fn count_of(text: Str, part: Str) -> Int {
-    text.split(part).len() - 1
-}
-
-let OUTER_MAP = #"fn main() {
+test "a Str built in the block stays right as a key of a map made outside it" {
+    let _ = compile_test_helpers.expect_arena_run(#"fn main() {
     let mut m: Map[Str, Int] = Map()
     with arena {
-        m.insert("key_{1}", 1)
+        for i in 0..40 { m.insert("key_{i}", i) }
     }
-    io.println("{m.len()}")
+    let _ = reuse_arena_memory()
+    let mut sum = 0
+    for i in 0..40 { sum = sum + m.get("key_{i}").unwrap() }
+    io.println("{m.len()} {sum}")
 }
-"#
+"#, "40 780\n")
+}
 
-let OUTER_SET = #"fn main() {
+test "a Str built in the block stays right in a set made outside it" {
+    let _ = compile_test_helpers.expect_arena_run(#"fn main() {
     let mut s: Set[Str] = Set()
     with arena {
-        s.insert("elem_{1}")
+        for i in 0..40 { s.insert("elem_{i}") }
     }
-    io.println("{s.len()}")
+    let _ = reuse_arena_memory()
+    io.println("{s.len()} {s.contains("elem_0")} {s.contains("elem_39")} {s.contains("elem_40")}")
 }
-"#
+"#, "40 true true false\n")
+}
 
-// A call may hand back a map made before the block, so a binding made from one is not
-// arena-local, even inside the block.
-let CALL_MAP = #"type Holder { m: Map[Str, Int] }
+test "a map made in the block may go to a fn without Arena, which may give it back" {
+    let _ = compile_test_helpers.expect_arena_run(#"fn count(m: Map[Str, Int]) -> Int { m.len() }
+fn same(m: Map[Str, Int]) -> Map[Str, Int] { m }
+fn main() {
+    let mut kept: Map[Str, Int] = Map()
+    let n = with arena {
+        let mut m: Map[Str, Int] = Map()
+        m.insert("k{1}", 1)
+        kept = same(m) // W0711
+        count(m)
+    }
+    let _ = reuse_arena_memory()
+    io.println("{n} {kept.get("k1").unwrap()}")
+}
+"#, "1 1\n")
+}
+
+test "a Str built in the block stays right in a map a call returned" {
+    let _ = compile_test_helpers.expect_arena_run(#"type Holder { m: Map[Str, Int] }
 fn table(h: Holder) -> Map[Str, Int] { h.m }
 fn fill(h: Holder) -> Int {
     with arena {
         let mut m = table(h)
-        m.insert("key_{1}", 1)
+        m.insert("key_{1}", 5)
         m.len()
     }
 }
-fn main() { io.println("{fill(Holder { m: Map() })}") }
-"#
+fn main() {
+    let h = Holder { m: Map() }
+    let n = fill(h)
+    let _ = reuse_arena_memory()
+    io.println("{n} {h.m.len()} {h.m.get("key_1").unwrap()}")
+}
+"#, "1 1 5\n")
+}
 
-let ALIAS_MAP = #"fn main() {
+test "a Str built in the block stays right in a map made outside it and named again in the block" {
+    let _ = compile_test_helpers.expect_arena_run(#"fn main() {
     let outer: Map[Str, Int] = Map()
     with arena {
         let mut m = outer
-        m.insert("key_{1}", 1)
+        m.insert("key_{1}", 5)
     }
-    io.println("{outer.len()}")
+    let _ = reuse_arena_memory()
+    io.println("{outer.len()} {outer.get("key_1").unwrap()}")
 }
-"#
-
-let BLOCK_MAP_TO_FN = #"fn count(m: Map[Str, Int]) -> Int { m.len() }
-fn main() {
-    let n = with arena {
-        let mut m: Map[Str, Int] = Map()
-        m.insert("k", 1)
-        count(m)
-    }
-    io.println("{n}")
-}
-"#
-
-fn expect_one_escape(tag: Str, r: ProcessResult) ! IO.Eprint {
-    let n = count_of(r.out, "error[ArenaValueEscapes]")
-    let all = count_of(r.out, "error[")
-    let ok = r.end == ChildEnd.Exited(1) && n == 1 && all == 1
-    if !ok { io.eprintln("FAIL[{tag}] want exit 1 with one ArenaValueEscapes alone, got {r.end}:\n{r.out}") }
-    assert_eq(r.end, ChildEnd.Exited(1))
-    assert_eq(n, 1)
-    assert_eq(all, 1)
-}
-
-test "a Str built in the block escapes into a map made outside it" {
-    expect_one_escape("outer_map", check("outer_map", OUTER_MAP))
-}
-
-test "a Str built in the block escapes into a set made outside it" {
-    expect_one_escape("outer_set", check("outer_set", OUTER_SET))
-}
-
-test "a map made in the block escapes when given to a fn without Arena, as a list does" {
-    expect_one_escape("block_map_to_fn", check("block_map_to_fn", BLOCK_MAP_TO_FN))
-}
-
-test "a Str built in the block escapes into a map a call returned" {
-    expect_one_escape("call_map", check("call_map", CALL_MAP))
-}
-
-test "a Str built in the block escapes into a block binding of a map made outside it" {
-    expect_one_escape("alias_map", check("alias_map", ALIAS_MAP))
+"#, "1 5\n")
 }

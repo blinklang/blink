@@ -248,8 +248,8 @@ it and is read-only **[code]**.
   on bare names, and only `tc_infer_program` calls it (`:50029`, `:50064`). Step 2 must
   key on the declaration node and cover `resolve_names` and the stamp pass, which
   requires a type on every value node **[code]**.
-- Escape: codegen reads escape results per node (`ea_is_promoted`, read only from
-  `src/cg_promote.bl`). For a call, escape reads the callee's declared name and effects
+- Escape: codegen asks escape one question per closure (`closure_spawns_unowned`, read
+  only from `src/cg_eff.bl`). For a call, escape reads the callee's declared name and effects
   from the typecheck tables, not the callee's body (`src/escape.bl:2172`-`:2193`). So the
   entry's escape results seem not to need held bodies. That comes from a partial read
   and is not confirmed **[code, partial]**.

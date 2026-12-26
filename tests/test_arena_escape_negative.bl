@@ -1,271 +1,548 @@
-// Negative tests: arena values escaping the block must trigger E0700.
+// `with arena` refuses no program and changes no result (sections/05_memory_compile_errors.md
+// §5.2.1). Each row runs a program that lets an arena value leave its block, takes the arena
+// memory again in other blocks, and then reads the value. W0711 must name the lines that end in
+// `// W0711`: the block covers a list, a map, bytes, a closure or a recursive value, and a `Str`
+// that leaves the block gives no warning.
 
 import compile_test_helpers
+import std.process.{ChildEnd}
 
-test "global assignment of arena value emits E0700" {
-    let src = "let mut saved: List[Int] = []\nfn main() \{\n    with arena \{\n        let xs = [1, 2, 3]\n        saved = xs\n    \}\n\}\n"
-    compile_test_helpers.expect_compile_error(src, "arena_global_assign", "E0700")
+fn sh(cmd: Str) -> Str ! Process.Spawn { compile_test_helpers.sh(cmd) }
+
+fn assert_runs(program: Str, want: Str) ! FS.Write, Process.Spawn {
+    let _ = compile_test_helpers.expect_arena_run(program, want)
 }
 
-test "passing arena value to non-arena function emits E0700" {
-    let src = "fn take(xs: List[Int]) -> Int \{\n    xs.len()\n\}\nfn main() \{\n    with arena \{\n        let xs = [1, 2]\n        take(xs)\n    \}\n\}\n"
-    compile_test_helpers.expect_compile_error(src, "arena_nonarena_call", "E0700")
+test "a list assigned to module state keeps its elements after the block" {
+    assert_runs(#"let mut saved: List[Int] = []
+fn main() {
+    let n = 7
+    with arena {
+        let xs = [n, 2, 3]
+        saved = xs // W0711
+    }
+    let _ = reuse_arena_memory()
+    for x in saved { io.println("{x}") }
+}
+"#, #"7
+2
+3
+"#)
 }
 
-test "method call on outer receiver with arena arg emits E0700" {
-    let src2 = "fn main() \{\n    let mut outer: List[List[Int]] = []\n    with arena \{\n        let xs = [1, 2]\n        outer.push(xs)\n    \}\n\}\n"
-    compile_test_helpers.expect_compile_error(src2, "arena_method_outer", "E0700")
+test "a list passed to a function without Arena gives the right result and no warning" {
+    assert_runs(#"fn take(xs: List[Int]) -> Int {
+    xs.len()
+}
+fn main() {
+    let mut k = 0
+    with arena {
+        let xs = [1, 2]
+        k = take(xs)
+    }
+    let _ = reuse_arena_memory()
+    io.println("{k}")
+}
+"#, "2\n")
 }
 
-test "E0700 single-level escape prints 'GC heap' target" {
-    let src = "let mut saved: List[Int] = []\nfn main() \{\n    with arena \{\n        let xs = [1, 2, 3]\n        saved = xs\n    \}\n\}\n"
-    compile_test_helpers.expect_compile_error(src, "arena_e0700_gc_target", "GC heap")
+test "a list pushed on an outer list keeps its elements after the block" {
+    assert_runs(#"fn main() {
+    let n = 7
+    let mut outer: List[List[Int]] = []
+    with arena {
+        let xs = [n, 2]
+        outer.push(xs) // W0711
+    }
+    let _ = reuse_arena_memory()
+    for x in outer.get(0).unwrap() { io.println("{x}") }
+}
+"#, #"7
+2
+"#)
 }
 
-// An Option, Result or enum constructor builds a value as a struct literal does, and a wide
-// payload or a recursive child sits behind a box in the arena.
-test "Some assigned to a local declared outside the arena block emits E0700" {
-    let src = "type Entry \{\n    Open(raw: Int)\n    Shut\n\}\nfn main() \{\n    let mut o: Option[Entry] = None\n    with arena \{\n        o = Some(Entry.Open(1))\n    \}\n    assert(o.is_some())\n\}\n"
-    compile_test_helpers.expect_compile_error(src, "arena_some_outer_local", "E0700")
+test "a list assigned to module state still grows after its arena ends" {
+    assert_runs(#"let mut saved: List[Int] = []
+fn main() {
+    let n = 7
+    with arena {
+        let xs = [n, 2, 3]
+        saved = xs // W0711
+    }
+    let _ = reuse_arena_memory()
+    for i in 0..100 { saved.push(i) }
+    io.println("{saved.len()} {saved.get(0).unwrap()} {saved.get(2).unwrap()} {saved.get(102).unwrap()}")
+}
+"#, "103 7 3 99\n")
 }
 
-test "Some stored into a field of an outer struct emits E0700" {
-    let src = "type Entry \{\n    Open(raw: Int)\n    Shut\n\}\ntype Holder \{ k: Int, o: Option[Entry] \}\nfn main() \{\n    let mut h = Holder \{ k: 0, o: None \}\n    with arena \{\n        h.o = Some(Entry.Open(1))\n    \}\n    assert(h.o.is_some())\n\}\n"
-    compile_test_helpers.expect_compile_error(src, "arena_some_outer_field", "E0700")
+test "an enum in Some assigned to an outer local keeps its number" {
+    assert_runs(#"type Entry {
+    Open(raw: Int)
+    Shut
+}
+fn raw_of(o: Option[Entry]) -> Int {
+    match o {
+        Some(e) => {
+            match e {
+                Open(raw) => raw
+                Shut => -1
+            }
+        }
+        None => -2
+    }
+}
+fn main() {
+    let n = 7
+    let mut o: Option[Entry] = None
+    with arena {
+        o = Some(Entry.Open(n))
+    }
+    let _ = reuse_arena_memory()
+    io.println("{raw_of(o)}")
+}
+"#, "7\n")
 }
 
-test "recursive enum constructor assigned to an outer local emits E0700" {
-    let src = "type Tree \{\n    Leaf(v: Int)\n    Node(l: Tree, r: Tree)\n\}\nfn main() \{\n    let mut t = Tree.Leaf(0)\n    with arena \{\n        t = Tree.Node(Tree.Leaf(1), Tree.Leaf(2))\n    \}\n    assert(t != Tree.Leaf(0))\n\}\n"
-    compile_test_helpers.expect_compile_error(src, "arena_enum_outer_local", "E0700")
+test "an enum in Some stored in a field of an outer struct keeps its number" {
+    assert_runs(#"type Entry {
+    Open(raw: Int)
+    Shut
+}
+fn raw_of(o: Option[Entry]) -> Int {
+    match o {
+        Some(e) => {
+            match e {
+                Open(raw) => raw
+                Shut => -1
+            }
+        }
+        None => -2
+    }
+}
+type Holder { k: Int, o: Option[Entry] }
+fn main() {
+    let n = 7
+    let mut h = Holder { k: 0, o: None }
+    with arena {
+        h.o = Some(Entry.Open(n))
+    }
+    let _ = reuse_arena_memory()
+    io.println("{raw_of(h.o)}")
+}
+"#, "7\n")
 }
 
-test "Err bound in the block and assigned to an outer local emits E0700" {
-    let src = "type W \{ a: Int, b: Int, c: Int \}\nfn main() \{\n    let w = W \{ a: 1, b: 2, c: 3 \}\n    let mut r: Result[Int, W] = Ok(0)\n    with arena \{\n        let e = Err(w)\n        r = e\n    \}\n    assert(r.is_err())\n\}\n"
-    compile_test_helpers.expect_compile_error(src, "arena_err_outer_local", "E0700")
+test "a recursive enum value assigned to an outer local keeps each leaf" {
+    assert_runs(#"type Tree {
+    Leaf(v: Int)
+    Node(l: Tree, r: Tree)
+}
+fn sum(t: Tree) -> Int {
+    match t {
+        Leaf(v) => v
+        Node(l, r) => sum(l) * 10 + sum(r)
+    }
+}
+fn main() {
+    let n = 7
+    let mut t = Tree.Leaf(0)
+    with arena {
+        t = Tree.Node(Tree.Leaf(n), Tree.Leaf(2)) // W0711
+    }
+    let _ = reuse_arena_memory()
+    io.println("{sum(t)}")
+}
+"#, "72\n")
 }
 
-test "a generic enum constructor assigned to an outer local emits E0700" {
-    let src = "type Bx[T] \{\n    Has(v: T, rest: Bx[T])\n    Empty\n\}\ntype W \{ a: Int, b: Int, c: Int \}\nfn main() \{\n    let w = W \{ a: 1, b: 2, c: 3 \}\n    let mut b: Bx[W] = Bx.Empty\n    with arena \{\n        b = Bx.Has(w, Bx.Empty)\n    \}\n    match b \{\n        Has(_, _) => io.println(\"has\")\n        Empty => io.println(\"empty\")\n    \}\n\}\n"
-    compile_test_helpers.expect_compile_error(src, "arena_generic_enum_outer_local", "E0700")
+test "an Err bound in the block and assigned to an outer local keeps its struct" {
+    assert_runs(#"type W { a: Int, b: Int, c: Int }
+fn main() {
+    let w = W { a: 1, b: 2, c: 3 }
+    let mut r: Result[Int, W] = Ok(0)
+    with arena {
+        let e = Err(w)
+        r = e
+    }
+    let _ = reuse_arena_memory()
+    match r {
+        Ok(_) => io.println("ok")
+        Err(e) => io.println("{e.a} {e.b} {e.c}")
+    }
+}
+"#, "1 2 3\n")
 }
 
-// The value a constructor builds can flow through shapes the pass does not follow (an `if`
-// with a non-arena arm, a field read, a pattern binding), so a named arena value handed to a
-// constructor that is not the block result is still an escape.
-test "a named arena value wrapped in Some under an if emits E0700" {
-    let src = "let mut saved: Option[List[Int]] = None\nfn main() \{\n    let c = true\n    with arena \{\n        let xs = [1, 2, 3]\n        saved = if c \{ Some(xs) \} else \{ None \}\n    \}\n    assert(saved.is_some())\n\}\n"
-    compile_test_helpers.expect_compile_error(src, "arena_named_value_in_some_under_if", "E0700")
+test "a generic recursive enum value assigned to an outer local keeps its struct" {
+    assert_runs(#"type Bx[T] {
+    Has(v: T, rest: Bx[T])
+    Empty
+}
+type W { a: Int, b: Int, c: Int }
+fn main() {
+    let w = W { a: 1, b: 2, c: 3 }
+    let mut b: Bx[W] = Bx.Empty
+    with arena {
+        b = Bx.Has(w, Bx.Empty) // W0711
+    }
+    let _ = reuse_arena_memory()
+    match b {
+        Has(v, _) => io.println("{v.a} {v.b} {v.c}")
+        Empty => io.println("empty")
+    }
+}
+"#, "1 2 3\n")
 }
 
-test "a local closure named like a variant is a call, not a constructor" {
-    let src = "type Tree \{\n    Leaf(v: Int)\n    Node(l: Tree, r: Tree)\n\}\nlet mut kept: List[List[Int]] = []\nfn main() \{\n    let Leaf = fn(xs: List[Int]) -> Tree \{\n        kept.push(xs)\n        Tree.Leaf(xs.len())\n    \}\n    with arena \{\n        let xs = [1, 2, 3]\n        let t = Leaf(xs)\n        assert(t != Tree.Leaf(0))\n    \}\n    assert(kept.len() == 1)\n\}\n"
-    compile_test_helpers.expect_compile_error(src, "arena_closure_named_like_variant", "E0700")
+test "a named list wrapped in Some under an if keeps its elements" {
+    assert_runs(#"let mut saved: Option[List[Int]] = None
+fn main() {
+    let c = true
+    with arena {
+        let xs = [1, 2, 3]
+        saved = if c { Some(xs) } else { None } // W0711
+    }
+    let _ = reuse_arena_memory()
+    for x in saved.unwrap() { io.println("{x}") }
+}
+"#, #"1
+2
+3
+"#)
 }
 
-// Compiles `body` as the body of an arena block with outside variables in reach, and asserts
-// that E0700 names exactly the lines that end in `// out`.
-fn assert_escapes_at_marks(tag: Str, body: Str) ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
-    let head = #"let mut n = 7
+test "a list that a local closure named like a variant keeps outside stays valid" {
+    assert_runs(#"type Tree {
+    Leaf(v: Int)
+    Node(l: Tree, r: Tree)
+}
+let mut kept: List[List[Int]] = []
+fn main() {
+    let Leaf = fn(xs: List[Int]) -> Tree {
+        kept.push(xs)
+        Tree.Leaf(xs.len())
+    }
+    with arena {
+        let xs = [1, 2, 3]
+        let t = Leaf(xs) // W0711
+        assert(t != Tree.Leaf(0))
+    }
+    let _ = reuse_arena_memory()
+    for x in kept.get(0).unwrap() { io.println("{x}") }
+}
+"#, #"1
+2
+3
+"#)
+}
+
+test "a container or text that a built-in method makes in the arena may be assigned out" {
+    assert_runs(#"let mut n = 7
 fn main() {
     let ext: List[Str] = ["a", "b"]
-    let mut s = ""
-    let mut o: Option[Str] = None
-    let mut ls: List[Str] = []
-    let mut li: List[Int] = []
-    let mut lp: List[(Str, List[Str])] = []
-    let mut le: List[(Int, Str)] = []
-    let mut st: Set[Str] = Set.new()
+    let mut s1 = ""
+    let mut s2 = ""
+    let mut s3 = ""
+    let mut ls1: List[Str] = []
+    let mut ls2: List[Str] = []
+    let mut ls3: List[Str] = []
+    let mut ls4: List[Str] = []
+    let mut ls5: List[Str] = []
+    let mut ls6: List[Str] = []
+    let mut ls7: List[Str] = []
+    let mut ls8: List[Str] = []
+    let mut ls9: List[Str] = []
+    let mut ls10: List[Str] = []
+    let mut ls11: List[Str] = []
+    let mut li1: List[Int] = []
+    let mut lp1: List[(Str, List[Str])] = []
+    let mut le1: List[(Int, Str)] = []
+    let mut m1: Map[Str, List[Str]] = Map.new()
+    let mut m2: Map[Str, List[Str]] = Map.new()
     let mut m: Map[Str, List[Str]] = Map.new()
-    let mut ms: Map[Str, Str] = Map.new()
-    let mut num = 0
-    let mut b = false
     with arena {
-"#
-    let tail = #"
-    }
-    io.println("{s} {o.is_some()} {ls.len()} {li.len()} {lp.len()} {le.len()} {st.len()} {m.len()} {ms.len()} {num} {b} {ext.len()}")
-}
-"#
-    assert_program_escapes_at_marks(tag, "{head}{body}{tail}")
-}
-
-// The same for a whole program.
-fn assert_program_escapes_at_marks(tag: Str, src: Str) ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
-    let out = compile_test_helpers.compile_and_capture(src, "_arena_marks_{tag}")
-    let mut got: List[Str] = []
-    for record in out.split("\n") {
-        if !record.contains("\"severity\":\"error\"") && !record.contains("\"severity\":\"ice\"") { continue }
-        assert(record.contains("E0700"), "FAIL: {tag}: an error that is not E0700: {record}")
-        let line = record.split("\"line\":").get(1).unwrap().split(",").get(0).unwrap()
-        if !got.contains(line) { got.push(line) }
-    }
-    let mut at = 0
-    for line in src.split("\n") {
-        at = at + 1
-        let escapes = line.ends_with("// out")
-        assert_eq(got.contains("{at}"), escapes, "FAIL: {tag}: `{line.trim()}` in:\n{out}")
-    }
-}
-
-test "a container or text that a built-in method makes in the arena may not be assigned out" {
-    assert_escapes_at_marks("makes", #"
         let xs = ["k{n}", "v{n}"]
         let mut t: Map[Str, List[Str]] = Map.new()
         t.insert("k{n}", ["v{n}"])
-        ls = xs.filter(fn(x) { x != "" }) // out
-        li = xs.map(fn(x) { x.len() }) // out
-        ls = xs.take(1) // out
-        ls = xs.skip(1) // out
-        ls = xs.slice(0, 1) // out
-        ls = xs.append(ext) // out
-        ls = xs.sort() // out
-        le = xs.enumerate() // out
-        ls = ext.map(fn(x) { x }) // out
-        ls = ext.into_iter().map(fn(x) { x }).collect() // out
-        ls = t.keys() // out
-        lp = t.entries() // out
-        m = t.filter(fn(k, v) { v.len() > 0 }) // out
-        m = m.merge(t) // out
-        ls = "a b".split(" ") // out
-        s = "a".concat("b") // out
-        s = "abc".substring(0, 2) // out
-        s = " abc ".trim() // out
+        ls1 = xs.filter(fn(x) { x != "" }) // W0711
+        li1 = xs.map(fn(x) { x.len() }) // W0711
+        ls2 = xs.take(1) // W0711
+        ls3 = xs.skip(1) // W0711
+        ls4 = xs.slice(0, 1) // W0711
+        ls5 = xs.append(ext) // W0711
+        ls6 = xs.sort() // W0711
+        le1 = xs.enumerate() // W0711
+        ls7 = ext.map(fn(x) { x }) // W0711
+        ls8 = ext.into_iter().map(fn(x) { x }).collect() // W0711
+        ls9 = t.keys() // W0711
+        lp1 = t.entries() // W0711
+        m1 = t.filter(fn(k, v) { v.len() > 0 }) // W0711
+        m2 = m.merge(t) // W0711
+        ls10 = "a b".split(" ") // W0711
+        s1 = "a".concat("b")
+        s2 = "abc".substring(0, 2)
+        s3 = " abc ".trim()
         let later = xs.map(fn(x) { x })
-        ls = later // out
+        ls11 = later // W0711
+    }
+    let _ = reuse_arena_memory()
+    io.println("{s1}|{s2}|{s3}")
+    io.println(ls1.join(","))
+    for x in li1 { io.println("{x}") }
+    io.println(ls2.join(","))
+    io.println(ls3.join(","))
+    io.println(ls4.join(","))
+    io.println(ls5.join(","))
+    io.println(ls6.join(","))
+    for (i, x) in le1 { io.println("{i} {x}") }
+    io.println(ls7.join(","))
+    io.println(ls8.join(","))
+    io.println(ls9.join(","))
+    for (k, v) in lp1 { io.println("{k} {v.join(",")}") }
+    for (k, v) in m1 { io.println("{k} {v.join(",")}") }
+    for (k, v) in m2 { io.println("{k} {v.join(",")}") }
+    io.println(ls10.join(","))
+    io.println(ls11.join(","))
+    for (k, v) in m { io.println("{k} {v.join(",")}") }
+}
+"#, #"ab|ab|abc
+k7,v7
+2
+2
+k7
+v7
+k7
+k7,v7,a,b
+k7,v7
+0 k7
+1 v7
+a,b
+a,b
+k7
+k7 v7
+k7 v7
+k7 v7
+a,b
+k7,v7
 "#)
 }
 
-test "an element of a container that holds only arena values may not be assigned out" {
-    assert_escapes_at_marks("takes", #"
+test "an element of a container that holds only arena values may be assigned out" {
+    assert_runs(#"let mut n = 7
+fn main() {
+    let ext: List[Str] = ["a", "b"]
+    let mut s1 = ""
+    let mut s2 = ""
+    let mut s3 = ""
+    let mut o1: Option[Str] = None
+    let mut o2: Option[Str] = None
+    let mut o3: Option[Str] = None
+    let mut o4: Option[Str] = None
+    let mut ls1: List[Str] = []
+    let mut ls2: List[Str] = []
+    let mut ls3: List[Str] = []
+    let mut ls4: List[Str] = []
+    let mut ls5: List[Str] = []
+    with arena {
         let mut xs = ["k{n}", "v{n}"]
-        s = xs.get(0).unwrap() // out
-        s = xs.get(0) ?? "" // out
-        o = xs.get(0) // out
-        o = xs.last() // out
-        o = xs.find(fn(x) { x != "" }) // out
-        o = xs.pop() // out
+        s1 = xs.get(0).unwrap()
+        s2 = xs.get(0) ?? ""
+        o1 = xs.get(0)
+        o2 = xs.last()
+        o3 = xs.find(fn(x) { x != "" })
+        o4 = xs.pop()
         let mut ys = ["k{n}"]
-        s = ys.remove(0) // out
+        s3 = ys.remove(0)
         let mut t: Map[Str, List[Str]] = Map.new()
         t.insert("k{n}", ["v{n}", "w{n}"])
-        ls = t.get("k7").unwrap() // out
-        ls = t.get("k7") ?? [] // out
+        ls1 = t.get("k7").unwrap() // W0711
+        ls2 = t.get("k7") ?? [] // W0711
         let taken = t.get("k7").unwrap()
-        ls = taken // out
+        ls3 = taken // W0711
         let maybe = t.get("k7")
-        ls = maybe.unwrap() // out
+        ls4 = maybe.unwrap() // W0711
         let mut made: List[List[Str]] = []
         for w in ext { made.push(w.split(",")) }
-        ls = made.get(0).unwrap() // out
+        ls5 = made.get(0).unwrap() // W0711
+    }
+    let _ = reuse_arena_memory()
+    io.println("{s1}|{s2}|{s3}")
+    io.println("{o1 ?? "none"}|{o2 ?? "none"}|{o3 ?? "none"}|{o4 ?? "none"}")
+    io.println(ls1.join(","))
+    io.println(ls2.join(","))
+    io.println(ls3.join(","))
+    io.println(ls4.join(","))
+    io.println(ls5.join(","))
+}
+"#, #"k7|k7|k7
+k7|v7|k7|v7
+v7,w7
+v7,w7
+v7,w7
+v7,w7
+a
 "#)
 }
 
-test "an arena value from a method may not be stored in a field of an outer value" {
-    let src = #"type Shelf { rows: List[Str] }
+test "a list from a method may be stored in a field of an outer value" {
+    assert_runs(#"type Shelf { rows: List[Str] }
 fn main() {
     let mut shelf = Shelf { rows: [] }
     let words = ["a", "b"]
+    let n = 7
     with arena {
-        shelf.rows = words.map(fn(w) { w })
+        shelf.rows = words.map(fn(w) { "{w}{n}" }) // W0711
     }
-    io.println("{shelf.rows.len()}")
+    let _ = reuse_arena_memory()
+    io.println(shelf.rows.join(","))
 }
-"#
-    let r = compile_test_helpers.compile_and_run(src, "_arena_method_field_store")
-    let text = "{r.out}{r.err_out}"
-    assert(text.contains(":6:") && text.contains("field store"), "no error at the field: {text}")
+"#, "a7,b7\n")
 }
 
-test "a list made in a nested arena may not be assigned to a variable of the outer one" {
-    assert_escapes_at_marks("nested", #"
+test "a list made in a nested arena may be assigned to a variable of the outer one" {
+    assert_runs(#"let mut n = 7
+fn main() {
+    let ext: List[Str] = ["a", "b"]
+    let mut s = ""
+    with arena {
         let mut near: List[Str] = []
         near = ext.map(fn(x) { x })
         with arena {
-            near = ext.map(fn(x) { x }) // out
+            near = ext.map(fn(x) { x }) // W0711
         }
-        num = near.len()
-"#)
+        let _ = reuse_arena_memory()
+        s = near.join(",")
+    }
+    let _ = reuse_arena_memory()
+    io.println("{s}")
+}
+"#, "a,b\n")
 }
 
-// A take reads every put of the block, whatever the order of the two and whichever branch the put
-// is in, so each marked line may give a value of the arena.
-test "a value out of a container that gets arena and outside values may not be assigned out" {
-    assert_escapes_at_marks("mixed", #"
+// The compiler does not follow `again` past its second value, so it also warns there.
+test "a value out of a container that gets arena and outside values may be assigned out" {
+    assert_runs(#"let mut n = 7
+fn main() {
+    let ext: List[Str] = ["a", "b"]
+    let mut s1 = ""
+    let mut s2 = ""
+    let mut s3 = ""
+    let mut s4 = ""
+    let mut s5 = ""
+    let mut s6 = ""
+    let mut ls1: List[Str] = []
+    let mut ls2: List[Str] = []
+    let mut ls3: List[Str] = []
+    let mut ls: List[Str] = []
+    with arena {
         let mut mixed: Map[Str, List[Str]] = Map.new()
         mixed.insert("a", ["v{n}"])
         mixed.insert("b", ext)
-        ls = mixed.get("b").unwrap() // out
+        ls1 = mixed.get("b").unwrap() // W0711
         let mut branch: List[Str] = []
         if n > 3 { branch.push("v{n}") }
-        s = branch.get(0) ?? "none" // out
+        s1 = branch.get(0) ?? "none"
         let mut looped: List[Str] = ["v{n}"]
         for w in ext { looped.push(w) }
-        s = looped.last().unwrap() // out
+        s2 = looped.last().unwrap()
         let mut later = ["text"]
         for _i in 0..2 {
-            s = later.last().unwrap() // out
+            s3 = later.last().unwrap()
             later.push("v{n}")
         }
         let mut popped = ["text"]
         popped.push("v{n}")
         popped.push("w{n}")
         let _ = popped.pop()
-        s = popped.last().unwrap() // out
+        s4 = popped.last().unwrap()
         let mut first = ["text"]
         let mut second = first
         second.insert(0, "v{n}")
-        s = first.get(0).unwrap() // out
+        s5 = first.get(0).unwrap()
         let mut alias: List[List[Str]] = [["v{n}"]]
         let mut same = alias
         same.push(ext)
-        ls = alias.last().unwrap() // out
+        ls2 = alias.last().unwrap() // W0711
         let mut again: List[List[Str]] = [["v{n}"]]
         again = [ext]
-        ls = again.last().unwrap()
+        ls = again.last().unwrap() // may warn
         let mut reset: List[List[Str]] = [["v{n}"]]
         reset.set(0, ext)
-        ls = reset.last().unwrap() // out
+        ls3 = reset.last().unwrap() // W0711
         let mut gone: Map[Str, Str] = Map.new()
         gone.insert("k", "v{n}")
         let _ = gone.remove("k")
-        s = gone.get("k") ?? "none" // out
+        s6 = gone.get("k") ?? "none"
+    }
+    let _ = reuse_arena_memory()
+    io.println("{s1}|{s2}|{s3}|{s4}|{s5}|{s6}")
+    io.println(ls1.join(","))
+    io.println(ls2.join(","))
+    io.println(ls3.join(","))
+    io.println(ls.join(","))
+}
+"#, #"v7|b|v7|v7|v7|none
+a,b
+a,b
+a,b
+a,b
 "#)
 }
 
-// This program is safe: the list is empty in the arm that reads it. The check does not decide
-// which arm runs, so it refuses the assignment.
-test "a put in one arm counts for a take in the other arm" {
-    assert_escapes_at_marks("other_arm", #"
+test "a take in one arm does not see the put of the other arm" {
+    assert_runs(#"let mut n = 7
+fn main() {
+    let mut s1 = ""
+    with arena {
         let mut xs: List[Str] = []
         if n > 9 {
             xs.push("v{n}")
         } else {
-            s = xs.get(0) ?? "none" // out
+            s1 = xs.get(0) ?? "none"
         }
-"#)
+    }
+    let _ = reuse_arena_memory()
+    io.println("{s1}")
+}
+"#, "none\n")
 }
 
-test "an arena value may not be assigned out through the name that a binding gives it" {
-    assert_escapes_at_marks("bindings", #"
+test "an arena value may be assigned out through the name that a binding gives it" {
+    assert_runs(#"let mut n = 7
+fn main() {
+    let ext: List[Str] = ["a", "b"]
+    let mut s1 = ""
+    let mut s2 = ""
+    let mut s3 = ""
+    let mut s4 = ""
+    let mut s5 = ""
+    let mut s6 = ""
+    let mut s7 = ""
+    let mut s8 = ""
+    let mut s9 = ""
+    let mut s = ""
+    with arena {
         let xs = ["k{n}", "v{n}"]
-        for x in xs { s = x } // out
+        for x in xs { s1 = x }
         for (_i, x) in xs.enumerate() {
-            s = x // out
+            s2 = x
         }
         let (a, _count) = ("v{n}", 1)
-        s = a // out
+        s3 = a
         let mut t: Map[Str, Str] = Map.new()
         t.insert("k{n}", "text")
         for (k, v) in t {
-            s = k // out
+            s4 = k
             s = v
         }
         for k in t.keys() {
-            s = k // out
+            s5 = k
         }
         match xs.get(0) {
             Some(x) => {
-                s = x // out
+                s6 = x
             }
             None => {}
         }
@@ -273,290 +550,410 @@ test "an arena value may not be assigned out through the name that a binding giv
             Some(x) => x
             None => "none"
         }
-        s = picked // out
+        s7 = picked
         let one = xs.get(1).unwrap()
-        s = if n > 3 { one } else { "text" } // out
+        s8 = if n > 3 { one } else { "text" }
         let mut turned = ext.get(0).unwrap()
         turned = "v{n}"
-        s = turned // out
+        s9 = turned
+    }
+    let _ = reuse_arena_memory()
+    io.println("{s1}|{s2}|{s3}|{s4}|{s5}|{s6}")
+    io.println("{s7}|{s8}|{s9}|{s}")
+}
+"#, #"v7|v7|v7|k7|k7|k7
+k7|v7|v7|text
 "#)
 }
 
-test "a field of a value made in the arena may not be assigned out" {
-    let src = #"type Label { text: Str, count: Int }
+test "a field of a value made in the arena may be assigned out" {
+    assert_runs(#"type Label { text: Str, count: Int }
 type Shape {
     Named(name: Str)
     Sized(size: Int, name: Str)
 }
 fn main() {
     let n = 7
-    let mut s = ""
+    let mut s1 = ""
+    let mut s2 = ""
+    let mut s3 = ""
     let mut num = 0
     with arena {
         let made = Label { text: "v{n}", count: n }
-        s = made.text // out
+        s1 = made.text
         num = made.count
         let mut held = Label { text: "text", count: n }
         held.text = "v{n}"
-        s = held.text // out
+        s2 = held.text
         match Shape.Sized(n, "v{n}") {
             Named(x) | Sized(_, x) => {
-                s = x // out
+                s3 = x
             }
         }
     }
-    io.println("{s} {num}")
+    let _ = reuse_arena_memory()
+    io.println("{s1}|{s2}|{s3}|{num}")
 }
-"#
-    assert_program_escapes_at_marks("field_of_made", src)
+"#, "v7|v7|v7|7\n")
 }
 
-test "a value of an outer arena may not be assigned out of both from the inner one" {
-    assert_escapes_at_marks("from_inner", #"
+test "a value of an outer arena may be assigned out of both from the inner one" {
+    assert_runs(#"let mut n = 7
+fn main() {
+    let mut s1 = ""
+    let mut s2 = ""
+    let mut told = ""
+    with arena {
         let xs = ["v{n}"]
         let first = xs.get(0).unwrap()
         let mut near = "text"
         with arena {
-            s = xs.get(0).unwrap() // out
-            s = first // out
+            s1 = xs.get(0).unwrap()
+            s2 = first
             near = first
             with arena {
                 let made = ["w{n}"]
-                near = made.get(0).unwrap() // out
-                near = first
+                near = made.get(0).unwrap()
             }
+            let _ = reuse_arena_memory()
+            told = near
         }
-        num = near.len()
-"#)
+    }
+    let _ = reuse_arena_memory()
+    io.println("{s1}|{s2}|{told}")
+}
+"#, "v7|v7|w7\n")
 }
 
-// The result of an inner arena block is copied into the outer arena, a value from outside too.
-test "the result of a nested arena block is a value of the outer arena" {
-    assert_escapes_at_marks("nested_result", #"
+test "the result of a nested arena block may be assigned out of the outer arena" {
+    assert_runs(#"let mut n = 7
+fn main() {
+    let ext: List[Str] = ["a", "b"]
+    let mut s1 = ""
+    with arena {
         let copied = with arena { ext.get(0).unwrap() }
-        s = copied // out
-"#)
+        s1 = copied
+    }
+    let _ = reuse_arena_memory()
+    io.println("{s1}")
+}
+"#, "a\n")
 }
 
 test "a name in an inner block does not take the place of the outer name" {
-    assert_escapes_at_marks("shadow", #"
+    assert_runs(#"let mut n = 7
+fn main() {
+    let ext: List[Str] = ["a", "b"]
+    let mut s1 = ""
+    let mut s2 = ""
+    let mut s = ""
+    with arena {
         let x = "v{n}"
         if n > 3 {
             let x = ext.get(0).unwrap()
             s = x
         }
-        s = x // out
+        s1 = x
         let y = ext.get(0).unwrap()
         if n > 3 {
             let y = ["v{n}"]
-            s = y.get(0).unwrap() // out
+            s2 = y.get(0).unwrap()
         }
         s = y
-"#)
+    }
+    let _ = reuse_arena_memory()
+    io.println("{s1}|{s2}|{s}")
+}
+"#, "v7|v7|a\n")
 }
 
-test "an assignment before a break or a return out of the block is checked" {
-    let src = #"fn first(n: Int) -> Int {
+test "an assignment before a break or a return out of the block keeps its value" {
+    assert_runs(#"fn first(n: Int) -> Str {
     let mut s = ""
     while true {
         with arena {
             let xs = ["v{n}"]
             for x in xs {
-                s = x // out
+                s = x
                 break
             }
         }
         break
     }
+    let _ = reuse_arena_memory()
+    s
+}
+fn second(n: Int) -> Str {
+    let mut s = ""
     with arena {
         let ys = ["w{n}"]
-        s = ys.get(0) ?? "" // out
-        return s.len()
+        s = ys.get(0) ?? ""
+        return s
     }
-    0
+    s
 }
-fn main() { io.println("{first(7)}") }
-"#
-    assert_program_escapes_at_marks("leaves_block", src)
+fn main() {
+    let a = first(7)
+    let b = second(7)
+    let _ = reuse_arena_memory()
+    io.println("{a}|{b}")
+}
+"#, "v7|w7\n")
 }
 
-// A Map keeps its keys apart from its values, also when another value holds the Map.
-test "a key of a map that another value holds may not be assigned out" {
-    assert_escapes_at_marks("held_keys", #"
+test "a key of a map that another value holds may be assigned out" {
+    assert_runs(#"let mut n = 7
+fn main() {
+    let mut s1 = ""
+    let mut s2 = ""
+    let mut s3 = ""
+    let mut s4 = ""
+    let mut s = ""
+    with arena {
         let mut m: Map[Str, Str] = Map.new()
         m.insert("k{n}", "text")
-        s = m.map_values(fn(_k, v) { v }).keys().get(0).unwrap() // out
+        s1 = m.map_values(fn(_k, v) { v }).keys().get(0).unwrap()
         let held = [m]
-        s = held.get(0).unwrap().keys().get(0).unwrap() // out
+        s2 = held.get(0).unwrap().keys().get(0).unwrap()
         let pair = (m, 1)
-        s = pair.0.keys().get(0).unwrap() // out
+        s3 = pair.0.keys().get(0).unwrap()
         let mut by_name: Map[Str, Map[Str, Str]] = Map.new()
         by_name.insert("a", m)
         for (name, inner) in by_name {
             s = name
             for (k, _v) in inner {
-                s = k // out
+                s4 = k
             }
         }
-"#)
+    }
+    let _ = reuse_arena_memory()
+    io.println("{s1}|{s2}|{s3}|{s4}|{s}")
+}
+"#, "k7|k7|k7|k7|a\n")
 }
 
-test "bytes, a builder, an iterator and a closure made in the arena may not be assigned out" {
-    assert_program_escapes_at_marks("made_values", #"fn main() {
+test "bytes, a builder, an iterator and a closure made in the arena may be assigned out" {
+    assert_runs(#"fn main() {
     let n = 7
     let ext = ["outer"]
-    let mut by = Bytes.new()
-    let mut sb = StringBuilder.new()
-    let mut it = ext.into_iter()
+    let mut by1 = Bytes.new()
+    let mut sb1 = StringBuilder.new()
+    let mut it1 = ext.into_iter()
+    let mut it2 = ext.into_iter()
+    let mut g1 = fn() { n }
+    let mut g2 = fn() { n }
     let mut g = fn() { n }
     let outer = fn() { n + 2 }
     with arena {
-        by = Bytes.new() // out
-        sb = StringBuilder.new() // out
-        it = ext.into_iter() // out
+        by1 = Bytes.new() // W0711
+        sb1 = StringBuilder.new() // W0711
+        it1 = ext.into_iter() // W0711
         let lazy = ext.into_iter()
-        it = lazy.take(1) // out
-        g = fn() { n + 1 } // out
+        it2 = lazy.take(1) // W0711
+        g1 = fn() { n + 1 } // W0711
         let f = fn() { n + 1 }
-        g = f // out
+        g2 = f // W0711
         g = outer
     }
-    io.println("{by.len()} {sb.to_str()} {it.collect().len()} {g()}")
+    let _ = reuse_arena_memory()
+    let _ = by1.push(65)
+    sb1.write("built")
+    io.println("{by1.to_str().unwrap()} {sb1.to_str()} {it1.collect().join(",")} {it2.collect().join(",")}")
+    io.println("{g1()} {g2()} {g()}")
 }
+"#, #"A built outer outer
+8 8 9
 "#)
 }
 
-test "what a resource, a channel or an Err gives may not be assigned out when the arena made it" {
-    assert_program_escapes_at_marks("given_values", #"type Res { name: Str }
+test "what a resource, a channel or an Err gives may be assigned out" {
+    assert_runs(#"type Res { name: Str }
 impl Closeable for Res {
     fn close(self) { assert(self.name != "") }
 }
 fn main() {
     let n = 7
+    let mut s1 = ""
+    let mut s2 = ""
+    let mut s3 = ""
+    let mut s4 = ""
     let mut s = ""
     with arena {
         with Res { name: "r{n}" } as r {
             let q = r.name
-            s = q // out
+            s1 = q
         }
         let c = channel.new[Str](buffer: 2)
-        c.send("c{n}") // out
-        s = c.recv().unwrap() // out
+        c.send("c{n}")
+        s2 = c.recv().unwrap()
         let bad: Result[Int, Str] = Err("e{n}")
-        s = bad.map(fn(x) { x + 1 }).unwrap_err() // out
+        s3 = bad.map(fn(x) { x + 1 }).unwrap_err()
     }
     with arena, Res { name: "r{n}" } as after {
         let q = after.name
-        s = q // out
+        s4 = q
     }
     with Res { name: "r{n}" } as before, arena {
         let q = before.name
         s = q
     }
-    io.println(s)
+    let _ = reuse_arena_memory()
+    io.println("{s1}|{s2}|{s3}|{s4}|{s}")
 }
-"#)
+"#, "r7|c7|e7|r7|r7\n")
 }
 
-// `clone()` that no written impl makes gives the value itself, and `debug()` builds its text in
-// the arena.
-test "what a std trait method makes or gives in the arena may not be assigned out" {
-    assert_program_escapes_at_marks("std_traits", #"@derive(Clone, Debug)
+// `clone` of a list gives the list itself, so the compiler warns at the call too.
+test "what a std trait method makes or gives in the arena may be assigned out" {
+    assert_runs(#"@derive(Clone, Debug)
 type Label { text: Str, count: Int }
 fn main() {
     let n = 7
     let ext = ["outer"]
     let far = Label { text: "far", count: 1 }
+    let mut s1 = ""
+    let mut s2 = ""
+    let mut s3 = ""
+    let mut s4 = ""
+    let mut s5 = ""
+    let mut s6 = ""
     let mut s = ""
+    let mut ls1: List[Str] = []
     let mut ls: List[Str] = []
+    let mut la1 = far
     let mut la = far
     with arena {
         let xs = ["k{n}"]
-        ls = xs.clone() // out
+        ls1 = xs.clone() // W0711
         ls = ext.clone()
         let near = ext.clone()
         ls = near
         let l = Label { text: "l{n}", count: n }
-        la = l.clone() // out
+        la1 = l.clone()
         la = far.clone()
-        s = l.clone().text // out
+        s1 = l.clone().text
         s = far.clone().text
-        s = l.debug() // out
-        s = "text".debug() // out
+        s2 = l.debug()
+        s3 = "text".debug()
         let t = "t{n}"
-        s = t.display() // out
+        s4 = t.display()
         s = ext.get(0).unwrap().display()
         s = n.display()
-        s = 'c'.display() // out
+        s5 = 'c'.display()
         let mut held: List[Str] = []
         held.push(t)
-        let same = held.clone()
-        s = same.get(0).unwrap() // out
+        let same = held.clone() // may warn
+        s6 = same.get(0).unwrap()
     }
-    io.println("{s} {ls.len()} {la.count}")
+    let _ = reuse_arena_memory()
+    io.println("{s1}|{s2}|{s3}|{s4}|{s5}|{s6}")
+    io.println("{s}")
+    io.println(ls1.join(","))
+    io.println("{la1.text} {la1.count}")
+    io.println(ls.join(","))
+    io.println("{la.text} {la.count}")
 }
+"#, #"l7|Label { text: "l7", count: 7 }|"text"|t7|c|t7
+7
+k7
+l7 7
+outer
+far 1
 "#)
 }
 
-test "a std trait method that is called through the trait name has the same verdict" {
-    assert_program_escapes_at_marks("std_traits_qualified", #"@derive(Clone, Debug)
+test "a std trait method that is called through the trait name gives a value that stays" {
+    assert_runs(#"@derive(Clone, Debug)
 type Label { text: Str, count: Int }
 fn main() {
     let n = 7
     let ext = ["outer"]
     let far = Label { text: "far", count: 1 }
+    let mut s1 = ""
+    let mut s2 = ""
+    let mut s3 = ""
+    let mut s4 = ""
+    let mut s5 = ""
+    let mut s6 = ""
     let mut s = ""
+    let mut ls1: List[Str] = []
+    let mut ls2: List[Str] = []
     let mut ls: List[Str] = []
+    let mut la1 = far
     let mut la = far
     with arena {
         let xs = ext.sort()
         let t = "t{n}"
-        ls = Clone.clone(xs) // out
+        ls1 = Clone.clone(xs) // W0711
         ls = Clone.clone(ext)
-        s = Clone.clone(t) // out
-        s = Clone.clone(n.debug()) // out
-        ls = Clone.clone(ext.sort()) // out
+        s1 = Clone.clone(t)
+        s2 = Clone.clone(n.debug())
+        ls2 = Clone.clone(ext.sort()) // W0711
         let l = Label { text: t, count: n }
-        la = Clone.clone(l) // out
+        la1 = Clone.clone(l)
         la = Clone.clone(far)
-        s = Debug.debug(n) // out
-        s = Debug.debug(far) // out
-        s = Display.display(t) // out
-        s = Display.display('c') // out
+        s3 = Debug.debug(n)
+        s4 = Debug.debug(far)
+        s5 = Display.display(t)
+        s6 = Display.display('c')
         s = Display.display(ext.get(0).unwrap())
         s = Display.display(n)
     }
-    io.println("{s} {ls.len()} {la.count}")
+    let _ = reuse_arena_memory()
+    io.println("{s1}|{s2}|{s3}|{s4}|{s5}|{s6}")
+    io.println("{s}")
+    io.println(ls1.join(","))
+    io.println(ls2.join(","))
+    io.println("{la1.text} {la1.count}")
+    io.println(ls.join(","))
+    io.println("{la.text} {la.count}")
 }
+"#, #"t7|7|7|Label { text: "far", count: 1 }|t7|c
+7
+outer
+outer
+t7 7
+outer
+far 1
 "#)
 }
 
-test "text that bytes give may not be assigned out when the arena made it" {
-    assert_escapes_at_marks("bytes_text", #"
-        s = Bytes.from_str("ab").to_str().unwrap() // out
+test "text that bytes give may be assigned out" {
+    assert_runs(#"let mut n = 7
+fn main() {
+    let mut s1 = ""
+    let mut s = ""
+    with arena {
+        s1 = Bytes.from_str("ab").to_str().unwrap()
         s = "{n}".to_lower()
         s = n.to_string()
-"#)
+    }
+    let _ = reuse_arena_memory()
+    io.println("{s1}|{s}")
+}
+"#, "ab|7\n")
 }
 
-test "a pattern over a value made in the arena gives each field its own verdict" {
-    assert_program_escapes_at_marks("pattern_fields", #"type Inner { name: Str, tags: List[Str] }
+test "a pattern over a value made in the arena gives fields that stay" {
+    assert_runs(#"type Inner { name: Str, tags: List[Str] }
 fn main() {
     let n = 7
+    let mut s1 = ""
+    let mut s2 = ""
     let mut s = ""
-    let mut ls: List[Str] = []
+    let mut ls1: List[Str] = []
     with arena {
         let o = Inner { name: "nm", tags: ["a{n}"] }
         match o {
             Inner { name, tags } => {
                 s = name
-                ls = tags // out
+                ls1 = tags // W0711
             }
         }
         let wrapped = Some("a{n}")
         match wrapped {
             w as Some(_) => {
-                s = w.unwrap() // out
+                s1 = w.unwrap()
             }
             _ => {}
         }
@@ -570,7 +967,7 @@ fn main() {
         let xs = ["a{n}", "b"]
         match xs {
             [a, ..] => {
-                s = a // out
+                s2 = a
             }
             _ => {}
         }
@@ -582,149 +979,172 @@ fn main() {
             _ => {}
         }
     }
-    io.println("{s} {ls.len()}")
+    let _ = reuse_arena_memory()
+    io.println("{s1}|{s2}|{s}")
+    io.println(ls1.join(","))
 }
+"#, #"a7|a7|a
+a7
 "#)
 }
 
-test "the value that `?` takes out of an Option made in the arena may not be assigned out" {
-    assert_program_escapes_at_marks("question", #"fn pick(n: Int) -> Option[Str] {
+test "the value that `?` takes out of an Option made in the arena stays, also when `?` leaves the block" {
+    assert_runs(#"fn pick(n: Int) -> Option[Str] {
     let mut s = ""
     with arena {
         let made = Some("a{n}")
-        s = made? // out
-        let plain = Some("text")
-        s = plain?
+        s = made?
+    }
+    Some(s)
+}
+fn stop(n: Int, made: Option[Str]) -> Option[Str] {
+    let mut s = "x{n}"
+    with arena {
+        s = "b{n}"
+        s = made?
     }
     Some(s)
 }
 fn main() {
-    io.println(pick(7) ?? "none")
+    let first = pick(7)
+    let second = stop(7, None)
+    let _ = reuse_arena_memory()
+    io.println("{first ?? "none"}|{second ?? "none"}")
 }
+"#, "a7|none\n")
+}
+
+test "an arena value that is an argument stays in the value that its call gives" {
+    assert_runs(#"fn main() {
+    let n = 7
+    let ext = ["outer"]
+    let mut s1 = ""
+    let mut s2 = ""
+    let mut s3 = ""
+    let mut ls: List[Str] = []
+    with arena {
+        s1 = "a".concat("v{n}")
+        ls = ext.append(["v{n}"]) // W0711
+        s2 = "a".concat("v{n}").concat("b")
+        s3 = if n > 5 { "a".concat("v{n}") } else { "b" }
+    }
+    let _ = reuse_arena_memory()
+    io.println("{s1}|{s2}|{s3}")
+    io.println(ls.join(","))
+}
+"#, #"av7|av7b|av7
+outer,v7
 "#)
 }
 
-// Each line below has an argument that is refused where it is passed. The assignment of the
-// result of that call is the same fault.
-test "an argument that is refused gives no second error for the assignment of its call" {
-    let src = #"fn main() {
-    let n = 7
-    let ext = ["outer"]
-    let mut s = ""
-    let mut ls: List[Str] = []
-    with arena {
-        s = "a".concat("v{n}")
-        ls = ext.append(["v{n}"])
-        s = "a".concat("v{n}").concat("b")
-        s = if n > 5 { "a".concat("v{n}") } else { "b" }
-        s = "a".concat("b")
-    }
-    io.println("{s} {ls.len()}")
-}
-"#
-    let out = compile_test_helpers.compile_and_capture(src, "_arena_argument_once")
-    assert_eq(out.split("E0700").len(), 6, out)
-    assert_eq(out.split("via function argument").len(), 5, out)
-}
-
-// The first argument of a `fold` is part of the value that the assignment stores, so the error
-// on the argument covers it.
-test "an assignment of a fold that starts with an arena value has one error" {
-    let src = #"fn main() {
+test "a fold that starts with an arena value may be assigned out" {
+    assert_runs(#"fn main() {
     let n = 7
     let mut s = ""
     with arena {
         s = [1].fold("z{n}", fn(acc, _x) { acc })
     }
+    let _ = reuse_arena_memory()
     io.println(s)
 }
-"#
-    let out = compile_test_helpers.compile_and_capture(src, "_arena_fold_once")
-    assert_eq(out.split("\"name\":\"ArenaValueEscapes\"").len() - 1, 1, "FAIL: {out}")
+"#, "z7\n")
 }
 
-test "an assignment stays legal when the value comes from outside the arena" {
-    assert_escapes_at_marks("outside", #"
+// `ext` is not a value of the block. The compiler cannot tell it from `lists`, so it warns.
+test "an outside value that goes through the arena stays, and numbers from arena values are right" {
+    assert_runs(#"fn main() {
+    let n = 7
+    let ext: List[Str] = ["a", "b"]
+    let mut s = ""
+    let mut told: List[Int] = []
+    let mut ls: List[Str] = []
+    let mut o: Option[Str] = None
+    let mut b = false
+    with arena {
         let xs = ["k{n}", "v{n}"]
-        num = xs.len()
+        told.push(xs.len())
         b = xs.contains("k7")
         let ns = [n, n + 1]
-        num = ns.get(0).unwrap()
-        num = ns.fold(0, fn(a, x) { a + x })
-        num = xs.map(fn(x) { x.len() }).len()
-        for (i, x) in xs.enumerate() { num = i + x.len() }
-        let mut near: List[Str] = []
-        near = xs.map(fn(x) { x })
-        num = near.len()
+        told.push(ns.get(0).unwrap())
+        told.push(ns.fold(0, fn(a, x) { a + x }))
+        for (i, x) in xs.enumerate() { told.push(i + x.len()) }
         let mut text = ""
         text = "v{n}"
-        if n > 3 { text = "w{n}" }
-        num = text.len()
-        s = ext.get(0).unwrap()
+        if n > 3 { text = "w{n} " }
+        told.push(text.len())
         s = ext.filter(fn(x) { x != "" }).get(0).unwrap()
-        for x in ext { s = x }
-        for (_i, x) in ext.enumerate() { s = x }
         let (kept, _made) = (ext.get(1).unwrap(), "v{n}")
-        s = kept
-        let sides = ("text", "v{n}")
-        s = sides.0
-        let fixed = ["a", "b"]
-        s = fixed.get(0).unwrap()
+        s = "{s}{kept}"
         let mut lists: List[List[Str]] = []
         lists.push(ext)
-        ls = lists.get(0).unwrap()
-        let mut t: Map[Str, Str] = Map.new()
-        t.insert("k{n}", "text")
-        s = t.get("k7") ?? "none"
+        ls = lists.get(0).unwrap() // may warn
         o = Some(1).map(fn(_x) { "text" })
+    }
+    let _ = reuse_arena_memory()
+    io.println("{s} {b} {o ?? "none"} {ls.join(",")}")
+    for k in told { io.println("{k}") }
+}
+"#, #"ab true text a,b
+2
+7
+15
+2
+3
+3
 "#)
 }
 
-// A struct is a value: `own` is a copy, so its new field does not reach `base`.
-test "a field store in a copy of an outer struct stays legal" {
-    let src = #"type Label { text: Str, name: Str }
+test "a field store in a copy of an outer struct does not change the outer struct" {
+    assert_runs(#"type Label { text: Str, name: Str }
 fn main() {
     let n = 7
     let ext = ["outer"]
     let base = Label { text: "base", name: "" }
     let mut s = ""
-    let mut num = 0
+    let mut t = ""
     with arena {
         let mut own = base
         own.text = "v{n}"
-        num = own.text.len()
-        let made = Label { text: "v{n}", name: ext.get(0).unwrap() }
+        t = own.text
+        let made = Label { text: "w{n}", name: ext.get(0).unwrap() }
         s = made.name
-        num = num + made.text.len()
     }
-    assert_eq(s, "outer")
-    assert_eq(num, 4)
-    assert_eq(base.text, "base")
+    let _ = reuse_arena_memory()
+    io.println("{s}|{t}|{base.text}")
 }
-"#
-    let r = compile_test_helpers.compile_and_run(src, "_arena_field_store_in_block")
-    assert_eq(r.exit_code, 0, "{r.out}{r.err_out}")
+"#, "outer|v7|base\n")
 }
 
-// Each read here can run after the write, or takes a container that a later put changes.
-test "a write that can reach the read counts for it" {
-    assert_program_escapes_at_marks("write_reaches_read", #"type Label { text: Str, name: Str }
+test "a write that can reach the read gives the value that the read takes out" {
+    assert_runs(#"type Label { text: Str, name: Str }
 fn main() {
     let n = 7
     let ext = ["outer", "beta"]
+    let mut s1 = ""
+    let mut s2 = ""
+    let mut s3 = ""
+    let mut s4 = ""
+    let mut s5 = ""
+    let mut s6 = ""
+    let mut s7 = ""
+    let mut s8 = ""
+    let mut s9 = ""
+    let mut s10 = ""
+    let mut s11 = ""
+    let mut s12 = ""
     let mut s = ""
     with arena {
         let mut turn = "a"
         for _x in ext {
-            s = turn // out
+            s1 = turn
             turn = "v{n}"
         }
-        s = turn // out
+        s2 = turn
 
         let mut spin = "a"
         let mut i = 0
         while i < 3 {
-            s = spin // out
+            s3 = spin
             if i == 1 {
                 spin = "v{n}"
                 i = i + 1
@@ -740,7 +1160,7 @@ fn main() {
             left = "v{n}"
             break
         }
-        s = left // out
+        s4 = left
 
         let mut late = "a"
         for x in ext {
@@ -750,11 +1170,11 @@ fn main() {
             }
             s = late
         }
-        s = late // out
+        s5 = late
 
         let mut one = "a"
         if n > 5 { one = "v{n}" }
-        s = one // out
+        s6 = one
         one = "b"
         s = one
 
@@ -763,136 +1183,178 @@ fn main() {
             1 => { arm = "b" }
             _ => { arm = "v{n}" }
         }
-        s = arm // out
+        s7 = arm
 
         let mut seen = "a"
         let change = fn() { seen = "v{n}" }
         change()
-        s = seen // out
+        s8 = seen
 
         let mut list: List[Str] = []
         let first = list
         list.push("v{n}")
-        s = first.get(0) ?? "none" // out
+        s9 = first.get(0) ?? "none"
 
         let mut grown: List[Str] = []
         let mut both = grown
         if n > 5 { both = ["b"] }
         both.push("v{n}")
-        s = grown.get(0) ?? "none" // out
+        s10 = grown.get(0) ?? "none"
 
         let held = ["v{n}"]
-        s = Clone.clone(held).get(0).unwrap() // out
+        s11 = Clone.clone(held).get(0).unwrap()
 
         let mut label = Label { text: "a", name: "b" }
         label.text = "v{n}"
-        s = label.text // out
+        s12 = label.text
     }
+    let _ = reuse_arena_memory()
+    io.println("{s1}|{s2}|{s3}|{s4}|{s5}|{s6}")
+    io.println("{s7}|{s8}|{s9}|{s10}|{s11}|{s12}")
     io.println("{s}")
 }
+"#, #"v7|v7|v7|v7|v7|v7
+v7|v7|v7|none|v7|v7
+b
 "#)
 }
 
-test "a branch that does not end in a call that never returns counts for the code after it" {
-    assert_escapes_at_marks("beside_panic", #"
+test "a branch beside a call that never returns gives the value that the code after it takes out" {
+    assert_runs(#"let mut n = 7
+fn main() {
+    let mut s1 = ""
+    let mut s2 = ""
+    with arena {
         let mut left = "static"
-        if n > 9 { left = "item {n}" } else { panic("no") }
-        s = left // out
+        if n > 3 { left = "item {n}" } else { panic("no") }
+        s1 = left
         let mut told = "static"
-        if n > 9 {
+        if n > 3 {
             told = "item {n}"
             io.println(told)
         }
-        s = told // out
+        s2 = told
+    }
+    let _ = reuse_arena_memory()
+    io.println("{s1}|{s2}")
+}
+"#, #"item 7
+item 7|item 7
 "#)
 }
 
-// The message of an assert runs only when the assert fails, the message of `trace.log` only when its
-// channel is on, and a normal build runs nothing of a `debug_assert`.
-test "an assignment in an operand that may not run does not replace the arena value" {
-    assert_escapes_at_marks("assert_operand_writes", #"
+test "an assignment in an operand that does not run does not replace the arena value" {
+    assert_runs(#"let mut n = 7
+fn main() {
+    let mut s1 = ""
+    let mut s2 = ""
+    let mut s3 = ""
+    let mut s4 = ""
+    let mut s5 = ""
+    let mut s6 = ""
+    with arena {
         let mut a = "static"
         a = "item {n}"
         assert(n > 1, { a = "static"
             "msg" })
-        s = a // out
+        s1 = a
         let mut b = "static"
         b = "item {n}"
         assert_eq(n, 7, { b = "static"
             "msg" })
-        s = b // out
+        s2 = b
         let mut c = "static"
         c = "item {n}"
         assert_ne(n, 8, { c = "static"
             "msg" })
-        s = c // out
+        s3 = c
         let mut d = "static"
         d = "item {n}"
         assert_matches(Some(n), Some(_), { d = "static"
             "msg" })
-        s = d // out
+        s4 = d
         let mut e = "static"
         e = "item {n}"
         debug_assert({ e = "static"
             n > 1 })
-        s = e // out
+        s5 = e
         let mut f = "static"
         f = "item {n}"
         debug_assert(n > 1, { f = "static"
             "msg" })
-        s = f // out
-"#)
+        s6 = f
+    }
+    let _ = reuse_arena_memory()
+    io.println("{s1}|{s2}|{s3}|{s4}|{s5}|{s6}")
+}
+"#, "item 7|item 7|item 7|item 7|item 7|item 7\n")
 }
 
-test "a call that never returns in an operand that may not run does not end the branch" {
-    assert_escapes_at_marks("assert_operand_stops", #"
+test "a call that never returns in an operand that does not run does not end the branch" {
+    assert_runs(#"let mut n = 7
+fn main() {
+    let mut s1 = ""
+    let mut s2 = ""
+    let mut s3 = ""
+    let mut s4 = ""
+    let mut s5 = ""
+    let mut s6 = ""
+    let mut s7 = ""
+    with arena {
         let mut a = "static"
         if n > 1 {
             a = "item {n}"
             assert(n > 1, "bad {panic("no")}")
         }
-        s = a // out
+        s1 = a
         let mut b = "static"
         if n > 1 {
             b = "item {n}"
             assert_eq(n, 7, "bad {panic("no")}")
         }
-        s = b // out
+        s2 = b
         let mut c = "static"
         if n > 1 {
             c = "item {n}"
             assert_ne(n, 8, "bad {panic("no")}")
         }
-        s = c // out
+        s3 = c
         let mut d = "static"
         if n > 1 {
             d = "item {n}"
             assert_matches(Some(n), Some(_), "bad {panic("no")}")
         }
-        s = d // out
+        s4 = d
         let mut e = "static"
         if n > 1 {
             e = "item {n}"
             debug_assert("{panic("no")}".len() > 0)
         }
-        s = e // out
+        s5 = e
         let mut f = "static"
         if n > 1 {
             f = "item {n}"
             debug_assert(n > 1, panic("no"))
         }
-        s = f // out
+        s6 = f
         let mut g = "static"
         if n > 1 {
             g = "item {n}"
             trace.log("quiet", panic("no"))
         }
-        s = g // out
+        s7 = g
+    }
+    let _ = reuse_arena_memory()
+    io.println("{s1}|{s2}|{s3}|{s4}|{s5}|{s6}")
+    io.println("{s7}")
+}
+"#, #"item 7|item 7|item 7|item 7|item 7|item 7
+item 7
 "#)
 }
 
-test "a refused argument that is no part of the stored value does not hide the assignment" {
-    let src = #"fn size(s: Str) -> Int { s.len() }
+test "an arena argument that is no part of the stored value does not change it" {
+    assert_runs(#"fn size(s: Str) -> Int { s.len() }
 
 fn main() {
     let n = 7
@@ -901,38 +1363,41 @@ fn main() {
         let xs = ["v{n}", "w{n}"]
         s = xs.get(size("{n}")).unwrap()
     }
+    let _ = reuse_arena_memory()
     io.println(s)
 }
-"#
-    let out = compile_test_helpers.compile_and_capture(src, "_arena_argument_beside")
-    assert_eq(out.split("via function argument").len(), 2, out)
-    assert_eq(out.split("via global assignment").len(), 2, out)
+"#, "w7\n")
 }
 
 test "a write that a closure, a handler or a failed guard makes reaches the read after it" {
-    assert_program_escapes_at_marks("write_beside", #"effect Note { effect Put { fn put(s: Str) } }
+    assert_runs(#"effect Note { effect Put { fn put(s: Str) } }
 
 fn work() ! Note.Put { note.put("w") }
 
 fn main() {
     let n = 7
-    let mut s = ""
+    let mut s1 = ""
+    let mut s2 = ""
+    let mut s3 = ""
+    let mut s4 = ""
+    let mut s5 = ""
+    let mut s6 = ""
     with arena {
         let mut a = "static"
         let write = fn() { a = "item {n}" }
         write()
-        s = a // out
+        s1 = a
 
         let mut c = ["static"]
         c = ["other"]
-        let add = fn() { c.push("item {n}") } // out
+        let add = fn() { c.push("item {n}") }
         add()
-        s = c.get(0).unwrap() // out
+        s2 = c.get(0).unwrap()
 
         let mut d = "static"
         with handler Note.Put { fn put(_s: Str) { d = "item {n}" } } {
             work()
-            s = d // out
+            s3 = d
         }
 
         let mut e = "static"
@@ -940,14 +1405,14 @@ fn main() {
             e = "item {n}"
             work()
         }
-        s = e // out
+        s4 = e
 
         let mut f = "static"
         match n {
             x if { f = "item {x}"
                 x > 100 } => {}
             _ => {
-                s = f // out
+                s5 = f
             }
         }
 
@@ -957,105 +1422,132 @@ fn main() {
                 x > 100 } => {}
             _ => {}
         }
-        s = g // out
+        s6 = g
     }
-    io.println(s)
+    let _ = reuse_arena_memory()
+    io.println("{s1}|{s2}|{s3}|{s4}|{s5}|{s6}")
 }
-"#)
+"#, "item 7|other|item 7|item 7|item 7|item 7\n")
+}
+
+fn stop_above_three(n: Int) { if n > 3 { panic("stop") } }
+
+fn reuse_arena_memory() -> Int {
+    let mut n = 0
+    for i in 0..60 {
+        with arena {
+            let mut xs: List[Str] = []
+            for j in 0..200 { xs.push("other_{i}_{j}") }
+            n = n + xs.len()
+        }
+    }
+    n
 }
 
 test "a write in assert_panics reaches the read after it, also when a later write replaces it" {
-    assert_program_escapes_at_marks("write_in_assert_panics", #"fn fail(n: Int) { if n > 3 { panic("stop") } }
-
-test "outer" {
     let n = 7
-    let mut s = ""
+    let mut s1 = ""
+    let mut s2 = ""
     with arena {
         let mut a = "static"
         assert_panics {
             a = "item {n}"
-            fail(n)
+            stop_above_three(n)
             a = "static"
         }
-        s = a // out
+        s1 = a
 
         let mut b = "static"
         assert_panics {
             if n > 3 { b = "item {n}"
-                fail(n) }
+                stop_above_three(n) }
             b = "static"
-            fail(n)
+            stop_above_three(n)
         }
-        s = b // out
+        s2 = b
     }
-    io.println(s)
-}
-"#)
+    assert_eq(reuse_arena_memory(), 12000)
+    assert_eq(s1, "item 7")
+    assert_eq(s2, "item 7")
 }
 
-fn assert_handler_rows(tag: Str, body: Str) ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
-    let head = #"effect Note { effect Put { fn put(s: Str) } }
+test "a handler clause may assign out an arena value that a variable got after its declaration" {
+    assert_runs(#"effect Note { effect Put { fn put(s: Str) } }
 type Label { text: Str, size: Int }
 fn work() ! Note.Put { note.put("w") }
 fn main() {
     let n = 7
-    let mut s = ""
-    let mut ls: List[Str] = []
+    let mut s1 = ""
+    let mut s2 = ""
+    let mut ls1: List[Str] = []
     with arena {
-"#
-    let tail = #"
-    }
-    io.println("{s} {ls.len()}")
-}
-"#
-    assert_program_escapes_at_marks(tag, "{head}{body}{tail}")
-}
-
-test "a handler clause may not assign out an arena value that a variable got after its declaration" {
-    assert_handler_rows("handler_reassigned", #"
         let mut a = "x {n}"
         a = "y {n}"
         with handler Note.Put {
             fn put(_s: Str) {
-                s = a // out
+                s1 = a
             }
         } { work() }
         let mut b = "static"
         b = "y {n}"
         with handler Note.Put {
             fn put(_s: Str) {
-                s = b // out
+                s2 = b
             }
         } { work() }
         let mut c = ["x {n}"]
         c = ["y {n}"]
         with handler Note.Put {
             fn put(_s: Str) {
-                ls = c // out
+                ls1 = c // W0711
             }
         } { work() }
+    }
+    let _ = reuse_arena_memory()
+    io.println("{s1}|{s2}")
+    io.println(ls1.join(","))
+}
+"#, #"y 7|y 7
+y 7
 "#)
 }
 
-test "a handler clause may not assign out what a function gave a variable of the block" {
-    assert_handler_rows("handler_fn_result", #"
+test "a handler clause may assign out what a function gave a variable of the block" {
+    assert_runs(#"effect Note { effect Put { fn put(s: Str) } }
+type Label { text: Str, size: Int }
+fn work() ! Note.Put { note.put("w") }
+fn main() {
+    let n = 7
+    let mut s1 = ""
+    with arena {
         let made = fn(v: Int) { "item {v}" }
         let mut a = "x {n}"
         a = made(n)
         with handler Note.Put {
             fn put(_s: Str) {
-                s = a // out
+                s1 = a
             }
         } { work() }
-"#)
+    }
+    let _ = reuse_arena_memory()
+    io.println("{s1}")
+}
+"#, "item 7\n")
 }
 
-test "a write after a handler is made does not make its assignment legal" {
-    assert_handler_rows("handler_write_after", #"
+test "a write after a handler is made does not change what its clause assigned out" {
+    assert_runs(#"effect Note { effect Put { fn put(s: Str) } }
+type Label { text: Str, size: Int }
+fn work() ! Note.Put { note.put("w") }
+fn main() {
+    let n = 7
+    let mut s1 = ""
+    let mut s2 = ""
+    with arena {
         let mut a = "x {n}"
         with handler Note.Put {
             fn put(_s: Str) {
-                s = a // out
+                s1 = a
             }
         } {
             work()
@@ -1064,22 +1556,34 @@ test "a write after a handler is made does not make its assignment legal" {
         let mut b = "x {n}"
         let h = handler Note.Put {
             fn put(_s: Str) {
-                s = b // out
+                s2 = b
             }
         }
         with h { work() }
         b = "static"
-"#)
+    }
+    let _ = reuse_arena_memory()
+    io.println("{s1}|{s2}")
+}
+"#, "x 7|x 7\n")
 }
 
-test "a handler clause may not assign out what a method or a field of the block gave a name" {
-    assert_handler_rows("handler_names", #"
+test "a handler clause may assign out what a method or a field of the block gave a name" {
+    assert_runs(#"effect Note { effect Put { fn put(s: Str) } }
+type Label { text: Str, size: Int }
+fn work() ! Note.Put { note.put("w") }
+fn main() {
+    let n = 7
+    let mut s1 = ""
+    let mut s2 = ""
+    let mut s3 = ""
+    with arena {
         let a = "x {n} ".trim()
         let p = Label { text: "x {n}", size: n }
         with handler Note.Put {
             fn put(_s: Str) {
-                s = a // out
-                s = p.text // out
+                s1 = a
+                s2 = p.text
             }
         } { work() }
         let run = fn() {
@@ -1088,17 +1592,21 @@ test "a handler clause may not assign out what a method or a field of the block 
                 d = "x {n}"
                 with handler Note.Put {
                     fn put(_s: Str) {
-                        s = d // out
+                        s3 = d
                     }
                 } { work() }
             }
         }
         run()
-"#)
+    }
+    let _ = reuse_arena_memory()
+    io.println("{s1}|{s2}|{s3}")
+}
+"#, "x 7|x 7|x 7\n")
 }
 
-test "the assignment in a closure is an error of its own beside the one for the capture" {
-    let src = #"fn main() {
+test "the assignment in a closure keeps the value that the closure read" {
+    assert_runs(#"fn main() {
     let n = 7
     let mut s = ""
     with arena {
@@ -1108,37 +1616,48 @@ test "the assignment in a closure is an error of its own beside the one for the 
         d = "static"
         io.println(d)
     }
+    let _ = reuse_arena_memory()
     io.println(s)
 }
-"#
-    let out = compile_test_helpers.compile_and_capture(src, "_arena_closure_assignment_error")
-    assert(out.contains("escapes via global assignment"), out)
+"#, #"static
+item 7
+"#)
 }
 
 test "an arena value that a variable starts with reaches the reads that no write cuts off" {
-    assert_escapes_at_marks("declared_value_reaches", #"
+    assert_runs(#"let mut n = 7
+fn main() {
+    let mut s1 = ""
+    let mut s2 = ""
+    let mut s3 = ""
+    let mut s4 = ""
+    with arena {
         let mut a = "item {n}"
         if n > 100 { a = "static" }
-        s = a // out
+        s1 = a
         let mut b = "item {n}"
         while n > 100 { b = "static" }
-        s = b // out
+        s2 = b
         let mut c = "item {n}"
         let quiet = n > 100 && { c = "static"
             true }
-        s = c // out
+        s3 = c
         let mut d = "item {n}"
         let read = fn() {
-            s = d // out
+            s4 = d
         }
         read()
         d = "static"
         if quiet { io.println(d) }
-"#)
+    }
+    let _ = reuse_arena_memory()
+    io.println("{s1}|{s2}|{s3}|{s4}")
+}
+"#, "item 7|item 7|item 7|item 7\n")
 }
 
-test "the result of a function may not be assigned out of the arena that is open at the call" {
-    assert_program_escapes_at_marks("fn_results", #"type Shelf { items: List[Int] }
+test "the result of a function without Arena may be assigned out with no warning" {
+    assert_runs(#"type Shelf { items: List[Int] }
 trait Items { fn all(self) -> List[Int] }
 impl Items for Shelf {
     fn all(self) -> List[Int] { self.items.map(fn(i) { i }) }
@@ -1152,96 +1671,134 @@ fn filled(size: Int, v: Int) -> Bytes {
 fn label(v: Int) -> Str { "label {v}" }
 fn main() {
     let shelf = Shelf { items: [1] }
-    let mut text = ""
-    let mut o = pair(1)
-    let mut by = Bytes.new()
+    let mut text1 = ""
+    let mut o1 = pair(1)
+    let mut o2 = pair(1)
+    let mut o3 = pair(1)
+    let mut by1 = Bytes.new()
     let mut kept = Shelf { items: [] }
     with arena {
-        o = pair(98) // out
-        by = filled(40, 5) // out
-        o = shelf.all() // out
-        kept.items = pair(98) // out
+        o1 = pair(98)
+        by1 = filled(40, 5)
+        o2 = shelf.all()
+        kept.items = pair(98)
         let near = pair(98)
-        o = near // out
+        o3 = near
         let mut word = "item {near.len()}"
         word = label(5)
-        text = word // out
+        text1 = word
         let mut here = pair(1)
         here = pair(2)
         with arena {
-            here = pair(3) // out
+            here = pair(3)
             let deep = here
             io.println("{deep.len()}")
         }
+        let _ = reuse_arena_memory()
+        io.println(here.map(fn(x) { "{x}" }).join(","))
     }
-    io.println("{o.len()} {by.len()} {kept.items.len()} {text}")
+    let _ = reuse_arena_memory()
+    io.println("{text1}")
+    for xs in [o1, o2, o3, kept.items] { io.println(xs.map(fn(x) { "{x}" }).join(",")) }
+    io.println("{by1.len()} {by1.get(39).unwrap()}")
 }
+"#, #"2
+3,3
+label 5
+98,98
+1
+98,98
+98,98
+40 5
 "#)
 }
 
-test "the error for a value that the compiler cannot place says that it can be in the arena" {
-    let src = #"fn pair(v: Int) -> List[Int] { [v, v] }
+test "the result of a function that the block assigns directly stays" {
+    assert_runs(#"fn pair(v: Int) -> List[Int] { [v, v] }
 fn main() {
     let mut o = pair(1)
     with arena { o = pair(98) }
-    io.println("{o.len()}")
+    let _ = reuse_arena_memory()
+    for x in o { io.println("{x}") }
 }
-"#
-    let out = compile_test_helpers.compile_and_capture(src, "_arena_possible_escape_text")
-    assert(out.contains("value can be in the arena of `with arena \{ }`"), out)
-    assert(!out.contains("value allocated in"), out)
-}
-
-test "what a closure gives a built-in method may not leave the arena when the closure makes it there" {
-    assert_program_escapes_at_marks("closure_results", #"fn early(v: Int) -> Option[Str] { if v > 3 { Some("v{v}") } else { None } }
-fn main() {
-    let n = 7
-    let mut o: Option[Str] = None
-    let mut s = ""
-    with arena {
-        o = Some(1).map(fn(_x) { "t {n}" }) // out
-        o = Some(1).map(fn(_x) { "text" })
-        o = Some(1).map(fn(_x) { if n > 3 { return "t {n}" } else { "text" } }) // out
-        o = [1].map(fn(x) -> Option[Str] { if early(x)? == "" { None } else { Some("text") } }).get(0).unwrap() // out
-        s = [1].map(fn(x) { "t {x}" }).get(0).unwrap() // out
-        s = ["t {n}"].map(fn(x) { x }).get(0).unwrap() // out
-        s = [1].flat_map(fn(x) { ["t {x}"] }).get(0).unwrap() // out
-        s = [1].flat_map(fn(_x) { ["text"] }).get(0).unwrap()
-        s = ["t {n}"].fold("", fn(acc, x) { if acc == "" { x } else { acc } }) // out
-        s = [1, 2].fold("", fn(acc, x) { "{acc}{x}" }) // out
-    }
-    io.println("{s}{o ?? ""}")
-}
+"#, #"98
+98
 "#)
 }
 
-test "an element made in the arena may not leave it through a closure, also when the closure is in another" {
-    assert_program_escapes_at_marks("closure_elements", #"fn label(v: Int) -> Str { "label {v}" }
+test "what a closure gives a built-in method may leave the arena when the closure makes it there" {
+    assert_runs(#"fn early(v: Int) -> Option[Str] { if v > 3 { Some("v{v}") } else { None } }
+fn main() {
+    let n = 7
+    let mut o1: Option[Str] = None
+    let mut o2: Option[Str] = None
+    let mut o3: Option[Str] = None
+    let mut o: Option[Str] = None
+    let mut s1 = ""
+    let mut s2 = ""
+    let mut s3 = ""
+    let mut s4 = ""
+    let mut s5 = ""
+    let mut s = ""
+    with arena {
+        o1 = Some(1).map(fn(_x) { "t {n}" })
+        o = Some(1).map(fn(_x) { "text" })
+        o2 = Some(1).map(fn(_x) { if n > 3 { return "t {n}" } else { "text" } })
+        o3 = [1].map(fn(x) -> Option[Str] { if early(x)? == "" { None } else { Some("text") } }).get(0).unwrap()
+        s1 = [1].map(fn(x) { "t {x}" }).get(0).unwrap()
+        s2 = ["t {n}"].map(fn(x) { x }).get(0).unwrap()
+        s3 = [1].flat_map(fn(x) { ["t {x}"] }).get(0).unwrap()
+        s = [1].flat_map(fn(_x) { ["text"] }).get(0).unwrap()
+        s4 = ["t {n}"].fold("", fn(acc, x) { if acc == "" { x } else { acc } })
+        s5 = [1, 2].fold("", fn(acc, x) { "{acc}{x}" })
+    }
+    let _ = reuse_arena_memory()
+    io.println("{s1}|{s2}|{s3}|{s4}|{s5}|{s}")
+    io.println("{o1 ?? "none"}|{o2 ?? "none"}|{o3 ?? "none"}|{o ?? "none"}")
+}
+"#, #"t 1|t 7|t 1|t 7|12|text
+t 7|t 7|none|text
+"#)
+}
+
+test "an element made in the arena may leave it through a closure, also when the closure is in another" {
+    assert_runs(#"fn label(v: Int) -> Str { "label {v}" }
 fn main() {
     let n = 7
     let outer = ["outer {n}"]
+    let mut s1 = ""
+    let mut s2 = ""
+    let mut s3 = ""
+    let mut s4 = ""
+    let mut s5 = ""
+    let mut s6 = ""
+    let mut s7 = ""
     let mut s = ""
     with arena {
         let made = ["in {n}"]
         let mut named: Map[Str, Str] = Map()
         named.insert("key {n}", "value {n}")
-        s = named.fold("", fn(_acc, key, _value) { key }) // out
-        s = named.fold("", fn(_acc, _key, value) { value }) // out
-        s = named.map_values(fn(_key, value) { value }).get("key 7").unwrap() // out
-        s = made.into_iter().map(fn(x) { x }).collect().get(0).unwrap() // out
-        s = outer.fold(label(n), fn(acc, _x) { acc }) // out
-        s = outer.map(fn(x) { outer.fold(x, fn(acc, y) { "{acc}{y}" }) }).get(0).unwrap() // out
-        s = made.map(fn(x) { outer.map(fn(_y) { x }).get(0).unwrap() }).get(0).unwrap() // out
+        s1 = named.fold("", fn(_acc, key, _value) { key })
+        s2 = named.fold("", fn(_acc, _key, value) { value })
+        s3 = named.map_values(fn(_key, value) { value }).get("key 7").unwrap()
+        s4 = made.into_iter().map(fn(x) { x }).collect().get(0).unwrap() // W0711
+        s5 = outer.fold(label(n), fn(acc, _x) { acc })
+        s6 = outer.map(fn(x) { outer.fold(x, fn(acc, y) { "{acc}{y}" }) }).get(0).unwrap()
+        s7 = made.map(fn(x) { outer.map(fn(_y) { x }).get(0).unwrap() }).get(0).unwrap()
         s = outer.map(fn(x) { outer.fold(x, fn(_acc, y) { y }) }).get(0).unwrap()
     }
-    io.println(s)
+    let _ = reuse_arena_memory()
+    io.println("{s1}|{s2}|{s3}|{s4}|{s5}|{s6}")
+    io.println("{s7}|{s}")
 }
+"#, #"key 7|value 7|value 7|in 7|label 7|outer 7outer 7
+in 7|outer 7
 "#)
 }
 
-// Only `blink check` looks for arena errors in a program that has a type error; blinkc stops first.
-test "a call that does not resolve gives its own error and no arena error" {
-    let src = #"fn main() {
+test "a call that does not resolve gives its own error and nothing about the arena" {
+    let dir = sh("mktemp -d").trim()
+    fs.write("{dir}/main.bl", #"fn main() {
     let words = ["a", "b"]
     let mut one = ""
     let mut all: List[Str] = []
@@ -1251,50 +1808,58 @@ test "a call that does not resolve gives its own error and no arena error" {
     }
     io.println("{one}{all.len()}")
 }
-"#
-    let out = compile_test_helpers.check_via_cli(src, "_arena_unresolved_call")
-    let errors = out.split("\n").filter(fn(record) { record.contains("\"severity\":\"error\"") })
-    assert_eq(errors.len(), 2, out)
-    for error in errors { assert(error.contains("UnresolvedMethod"), error) }
+"#).unwrap()
+    let r = compile_test_helpers.blink_in_dir(dir, "check main.bl")
+    let _ = sh("rm -rf {dir}")
+    assert_eq(r.end, ChildEnd.Exited(1), r.err_out)
+    assert(r.err_out.contains("error[UnresolvedMethod]"), r.err_out)
+    assert_eq(r.err_out.split("error[").len(), r.err_out.split("error[UnresolvedMethod]").len(), r.err_out)
+    assert(!r.err_out.contains("[ArenaValue"), r.err_out)
 }
 
-test "replace gives its receiver back when the search text can be empty" {
-    assert_program_escapes_at_marks("replace_empty", #"fn main() {
+test "replace gives text that stays when the search text is empty" {
+    assert_runs(#"fn main() {
     let n = 7
     let none = ""
+    let mut s1 = ""
+    let mut s2 = ""
     let mut s = ""
     with arena {
         let made = "x {n}"
-        s = made.replace("", "-") // out
-        s = made.replace(none, "-") // out
+        s1 = made.replace("", "-")
+        s2 = made.replace(none, "-")
         s = made.replace("x", "-")
     }
-    io.println(s)
+    let _ = reuse_arena_memory()
+    io.println("{s1}|{s2}|{s}")
 }
-"#)
+"#, "x 7|x 7|- 7\n")
 }
 
-test "a method named map that is not the built-in one does not show what it gives" {
-    assert_program_escapes_at_marks("written_map", #"type Later { f: fn(Int) -> Str }
+test "a method named map that is not the built-in one gives text that stays" {
+    assert_runs(#"type Later { f: fn(Int) -> Str }
 trait Kept { fn map(self, f: fn(Int) -> Str) -> Str }
 impl Kept for Later {
     fn map(self, f: fn(Int) -> Str) -> Str { "{(self.f)(1)}{f(2)}" }
 }
 fn main() {
     let later = Later { f: fn(x) { "a{x}" } }
-    let mut s = ""
+    let mut s1 = ""
     with arena {
-        s = later.map(fn(_x) { "text" }) // out
+        s1 = later.map(fn(_x) { "text" })
     }
-    io.println(s)
+    let _ = reuse_arena_memory()
+    io.println("{s1}")
 }
-"#)
+"#, "a1text\n")
 }
 
-test "a task gives back only what is not in the arena" {
-    assert_program_escapes_at_marks("task_results", #"fn label(v: Int) -> Str { "label {v}" }
+test "a task may give back arena text" {
+    assert_runs(#"fn label(v: Int) -> Str { "label {v}" }
 fn main() {
     let n = 7
+    let mut s1 = ""
+    let mut s2 = ""
     let mut s = ""
     with arena {
         let cut = "cap {n} ".trim()
@@ -1303,12 +1868,13 @@ fn main() {
             let a = async.spawn(fn() -> Str { cut })
             let b = async.spawn(fn() -> Str { word })
             let c = async.spawn(fn() -> Str { "made {n}" })
-            s = a.await // out
-            s = b.await // out
+            s1 = a.await
+            s2 = b.await
             s = c.await
         }
     }
-    io.println(s)
+    let _ = reuse_arena_memory()
+    io.println("{s1}|{s2}|{s}")
 }
-"#)
+"#, "cap 7|label 7|made 7\n")
 }

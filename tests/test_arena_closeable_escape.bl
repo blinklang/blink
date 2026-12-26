@@ -1,14 +1,180 @@
-// E0700 negative tests for §5.2.1 clause 6: the promoted arena tail must not
-// retain references into a Closeable's buffers.
+// §5.5 keeps a Closeable binding in its `with` block, not the data in it, and `with arena`
+// refuses no program (§5.2.1). So a part of a Closeable may go to an older place, with the
+// arena around the resource or inside it. Each row reads the part after `close` ran, both
+// blocks ended and other arenas used the memory again.
 
 import compile_test_helpers
 
-test "assigning Closeable-owned field to outer binding emits E0700" {
-    let src = "let mut saved: List[Int] = []\ntype Bufx \{ buf: List[Int] }\nimpl Closeable for Bufx \{ fn close(self) \{} }\nfn main() \{\n    with arena \{\n        with Bufx \{ buf: [1, 2, 3] } as b \{\n            saved = b.buf\n        \}\n    \}\n\}\n"
-    compile_test_helpers.expect_compile_error(src, "arena_closeable_field_escape", "E0700")
+type Inner { data: List[Int], words: List[Str] }
+
+type Bufx { name: Str, buf: List[Int], inner: Inner, rows: List[List[Str]] }
+
+let mut closed = 0
+
+impl Closeable for Bufx {
+    fn close(self) ! State { closed += 1 }
 }
 
-test "nested field chain on Closeable binding emits E0700" {
-    let src = "let mut saved: List[Int] = []\ntype Inner \{ data: List[Int] }\ntype Bufy \{ inner: Inner }\nimpl Closeable for Bufy \{ fn close(self) \{} }\nfn main() \{\n    with arena \{\n        with Bufy \{ inner: Inner \{ data: [9, 9, 9] } } as b \{\n            saved = b.inner.data\n        \}\n    \}\n\}\n"
-    compile_test_helpers.expect_compile_error(src, "arena_closeable_nested_escape", "E0700")
+fn reuse_arena_memory() -> Int {
+    let mut n = 0
+    for i in 0..60 {
+        n += with arena {
+            let mut xs: List[Str] = []
+            for j in 0..200 { xs.push("other_{i}_{j}") }
+            xs.len()
+        }
+    }
+    n
+}
+
+let mut saved: List[Int] = []
+
+test "a field of a Closeable assigned to an outer binding is valid after close" {
+    closed = 0
+    let k = 1
+    with arena {
+        with Bufx { name: "n_{k}", buf: [k, 2, 3], inner: Inner { data: [], words: [] }, rows: [] } as b {
+            saved = b.buf
+        }
+    }
+    assert_eq(closed, 1)
+    assert_eq(reuse_arena_memory(), 12000)
+    assert_eq(saved, [1, 2, 3])
+}
+
+test "a nested field of a Closeable assigned to an outer binding is valid after close" {
+    closed = 0
+    let k = 9
+    let mut data: List[Int] = []
+    let mut words: List[Str] = []
+    with arena {
+        with Bufx { name: "n_{k}", buf: [], inner: Inner { data: [k, 8, 7], words: ["w_{k}", "x_{k}"] }, rows: [] } as b {
+            data = b.inner.data
+            words = b.inner.words
+        }
+    }
+    assert_eq(closed, 1)
+    assert_eq(reuse_arena_memory(), 12000)
+    assert_eq(data, [9, 8, 7])
+    assert_eq(words, ["w_9", "x_9"])
+}
+
+test "a text and a list of lists of a Closeable are valid after close" {
+    closed = 0
+    let k = 4
+    let mut name = ""
+    let mut rows: List[List[Str]] = []
+    with arena {
+        with Bufx { name: "n_{k}", buf: [], inner: Inner { data: [], words: [] }, rows: [["a_{k}", "b_{k}"], ["c_{k}"]] } as b {
+            name = b.name
+            rows = b.rows
+        }
+    }
+    assert_eq(closed, 1)
+    assert_eq(reuse_arena_memory(), 12000)
+    assert_eq(name, "n_4")
+    assert_eq(rows, [["a_4", "b_4"], ["c_4"]])
+}
+
+test "a part of a Closeable is valid after close in both orders of the with items" {
+    closed = 0
+    let k = 5
+    let mut first: List[List[Str]] = []
+    let mut last: List[List[Str]] = []
+    with arena, Bufx { name: "", buf: [], inner: Inner { data: [], words: [] }, rows: [["f_{k}"]] } as b {
+        first = b.rows
+    }
+    with Bufx { name: "", buf: [], inner: Inner { data: [], words: [] }, rows: [["l_{k}"]] } as b, arena {
+        last = b.rows
+    }
+    assert_eq(closed, 2)
+    assert_eq(reuse_arena_memory(), 12000)
+    assert_eq(first, [["f_5"]])
+    assert_eq(last, [["l_5"]])
+}
+
+// Its `close` empties the list, so the text after the block shows what `close` did. The arena
+// must not change that text.
+type Emptied { data: List[Str] }
+
+impl Closeable for Emptied {
+    fn close(self) {
+        let mut d = self.data
+        d.clear()
+        d.push("closed")
+    }
+}
+
+fn emptied(k: Int) -> Emptied { Emptied { data: ["d_{k}", "e_{k}"] } }
+
+test "a list that close changes reads the same with and without an arena" {
+    let k = 1
+    let mut plain: List[Str] = []
+    let mut kept: List[Str] = []
+    with emptied(k) as b { plain = b.data }
+    with arena {
+        with emptied(k) as b { kept = b.data }
+    }
+    assert_eq(reuse_arena_memory(), 12000)
+    assert_eq(plain, ["closed"])
+    assert_eq(kept, plain)
+}
+
+test "a list that is the value of a Closeable block reads the same with and without an arena" {
+    let k = 5
+    let mut plain: List[Str] = []
+    let mut kept: List[Str] = []
+    if true {
+        let part = with emptied(k) as b { b.data }
+        plain = part
+    }
+    with arena {
+        let part = with emptied(k) as b { b.data }
+        kept = part
+    }
+    assert_eq(reuse_arena_memory(), 12000)
+    assert_eq(plain, ["closed"])
+    assert_eq(kept, plain)
+}
+
+test "a list of a Closeable stored through a let reads the same with and without an arena" {
+    let k = 8
+    let mut plain: List[Str] = []
+    let mut kept: List[Str] = []
+    with emptied(k) as b {
+        let part = b.data
+        plain = part
+    }
+    with arena {
+        with emptied(k) as b {
+            let part = b.data
+            kept = part
+        }
+    }
+    assert_eq(reuse_arena_memory(), 12000)
+    assert_eq(plain, ["closed"])
+    assert_eq(kept, plain)
+}
+
+test "a list of a Closeable pushed onto an outer list reads the same with and without an arena" {
+    let k = 4
+    let mut plain: List[List[Str]] = []
+    let mut kept: List[List[Str]] = []
+    with emptied(k) as b { plain.push(b.data) }
+    with arena {
+        with emptied(k) as b { kept.push(b.data) }
+    }
+    assert_eq(reuse_arena_memory(), 12000)
+    assert_eq(plain, [["closed"]])
+    assert_eq(kept, plain)
+}
+
+const WHOLE = "type Bufz \{ buf: List[Int] }\nimpl Closeable for Bufz \{ fn close(self) \{} }\nfn main() \{\n    let mut saved = Bufz \{ buf: [] }\n    OPEN\n        with Bufz \{ buf: [1] } as b \{ saved = b }\n    }\n    io.println(\"\{saved.buf.len()}\")\n}\n"
+
+test "the Closeable binding itself may not leave its with block, with or without an arena" {
+    for open in ["with arena \{", "if true \{"] {
+        let out = compile_test_helpers.compile_and_capture(WHOLE.replace("OPEN", open), "closeable_binding_leaves")
+        assert_eq(compile_test_helpers.count_of(out, "\"severity\":\"error\""), 1, out)
+        assert(out.contains("CloseableEscapesScope"), out)
+    }
 }
