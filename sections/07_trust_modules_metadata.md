@@ -4499,7 +4499,7 @@ import std.http.{Request, Response}
 
 fn handle_login(req: Request) -> Response ! IO, DB, Crypto {
     let session = auth.login(req.email, req.password)?
-    let token = auth.Token.new(session)
+    let token = auth.issue_token(session)
     // ...
 }
 ```
@@ -4510,6 +4510,7 @@ fn handle_login(req: Request) -> Response ! IO, DB, Crypto {
 - Selective imports do NOT restrict qualified access. `import auth.{login}` restricts bare `Token` but `auth.Token` still works. So a selective import binds its qualifier too: `import auth.{login}` binds `login` and `auth`, and `import auth as a.{login}` binds `login` and `a`.
 - A whole-module import binds only its qualifier. If `import foo` and `import bar` both export `helper`, nothing collides: call `foo.helper()` or `bar.helper()`. Two imports that bind one name, bare name or qualifier, are E1005 (*Imported Names*, §10.5). A module-level declaration that takes a qualifier's name is E1012 (*Imported and Declared Names*, §10.5).
 - A local binding hides a module qualifier for its scope. If `let auth = 5` is in scope, `auth.login()` is a method call on the integer, not a module-qualified call. Inside that scope `auth.y` resolves against the local binding only. There is no fallback to the qualifier, also when the local's type has no member `y`. Every local binding form in §2.2 *Local bindings* hides a qualifier this way. This is a shadow between nested scopes (§10.6 *Shadowing Rules*), so it is legal and gets no warning at the binding. A diagnostic that a hidden qualifier causes names the hidden module (§10.6 *Diagnostics that involve a shadowing name*).
+- The name of a built-in handle (`io`, `fs`, `net`, `db`, `env`, `time`, `rand`, `crypto`, `process`) is the handle in every function, also when an import binds it as a qualifier, unless a local binding hides it. The qualifier still gives each type, trait and constant whose name starts with an uppercase letter: `time.Duration`, `process.SIGTERM`. It gives no other name: with `import std.process`, `process.signal_name(9)` is E0505. Write `import std.process.{signal_name}` or `import std.process as proc` (§3c.4 *The names of the built-in handles*).
 - A listed name that equals its own qualifier hides the qualifier. In `import m.{m}`, the entry binds the name `m` to the item `m` of module `m` and binds `m` as a qualifier too. The item wins, as a local binding wins over a qualifier, so in that file `m` is the item and `m.x` is a member of the item, not an item of the module. This is not E1005, for every kind of item (fn, type, trait, const). Another entry in the file that binds the qualifier `m` is E1005 (*Imported Names*, §10.5). To reach both the item and the module, give the module an alias: `import m as k.{m}` binds `m` to the item and `k` to the module.
 - A qualified trait or type name works in every slot that takes the bare name. The qualifier is the one that this section already gives: the import's leaf name or its alias. The spelling does not change scope or the orphan check. The orphan rule, impl lookup, duplicate-impl detection and bound checks test the resolved trait and the resolved type (§3.4 *Identity, not spelling, selects behavior*). These are the slots:
   - a bound (`U: lib.Tr`) and a `where` constraint (`where U: lib.Tr`)
@@ -5322,7 +5323,7 @@ fn main() ! IO, Env {
 }
 ```
 
-A qualifier can also have the spelling of `async`, `channel`, `trace`, `ffi` or `default`. The call forms of those names, such as `channel.new`, keep their built-in meaning, and any other `q.y` uses the qualifier. The rule and its example are in §4.4 (*A module named as one of these names*).
+A qualifier can also have the spelling of `async`, `channel`, `trace`, `ffi` or `default`. The call forms of those names, such as `channel.new`, keep their built-in meaning, and any other `q.y` uses the qualifier. The rule and its example are in §4.4 (*A module named as one of these names*). For the nine names of the built-in handles, such as `fs` and `time`, `q.y` uses the qualifier only when `y` starts with an uppercase letter (§3c.4 *The names of the built-in handles*).
 
 ```
 error[E1005]: `Error` is imported twice in module `main`
@@ -5479,6 +5480,28 @@ import util.log as logging    // OK, no warning: `logging` does not name its mod
 #### Unused Imports
 
 An import entry is **used** when a name in the file resolves through it, when a method call in the file resolves to a trait that the entry puts in scope (§3.6 *Impl visibility*). An entry that is not used gets W0602 (unused import), with a machine-applicable fix that deletes it (§8.6). Deleting an unused entry never changes what the file means.
+
+A whole-module import that binds the name of a built-in handle is used only when the file reaches a type, a trait or a constant through the qualifier (§3c.4 *The names of the built-in handles*). An entry with a list is also used through each listed name:
+
+```blink
+import std.json as io        // warning[W0602]: `io` is not used; note: `io` is the built-in handle of `IO` in every function
+import std.time              // OK: `time.Duration` uses it
+
+fn show(d: time.Duration) ! IO.Print {
+    io.println("{d.to_ms()}")
+}
+```
+
+This warning can be the only sign that a call does not go to the module. Here `src/time.bl` declares `pub fn read() -> Instant`, with the types of the operation `time.read`. The call is the operation, and the program compiles and runs:
+
+```blink fragment
+import time                  // warning[W0602]: `time` is not used; note: `time` is the built-in handle of `Time` in every function
+
+fn main() {
+    let now = time.read()    // the operation of `Time`, not the function of `src/time.bl`
+    io.println("{now.to_unix_secs()}")
+}
+```
 
 A type imported only so that its methods work is unused. The impls in the type's own package go with its values, so the methods resolve without the import:
 
@@ -5890,7 +5913,7 @@ warning[W1011]: `Ok` hides the prelude variant `Result.Ok`
    - A diagnostic at `q.y` whose cause is that `y` does not resolve on the local `q` adds a `note:` that gives the location of the local binding and names the hidden module and its import. The note appears only when the hidden module has a `pub` item named `y`.
    - The W0602 that the import gets because every `q.y` in the file resolves to a local adds a `note:` that gives the location of the first hiding binding in source order.
    - When a `q.y` diagnostic with the note from the first point fires, the import gets no W0602: one mistake gives one diagnostic.
-5. When a reserved effect handle hides a module qualifier (§3c.4 *Effect Handle Operations*), the W0602 that the import gets because every `q.y` in the file resolves to a handle adds a `note:` that names the handle, its effect, and the position of the `!` row that declares the effect. An E0505 at `q.y` through the handle does not remove that W0602. The warning is in the file before the fix, so the fix for E0505 (§4.4.7) does not add it.
+5. When a reserved effect handle hides a module qualifier (§3c.4 *Effect Handle Operations*), the W0602 that the import gets because every `q.y` in the file resolves to a handle adds a `note:` that names the handle and its effect. For the handle of a user effect, the note also gives the position of the `!` row that declares the effect. For a built-in handle, the note says that the name is the built-in handle in every function. An E0505 at `q.y` through the handle does not remove that W0602. The warning is in the file before the fix, so the fix for E0505 (§4.4.7) does not add it.
 
 ```blink
 type Handler {

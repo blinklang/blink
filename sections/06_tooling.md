@@ -2955,7 +2955,7 @@ The quotes in the row `" , "` mark the end spaces; they are not part of the valu
 
 This list is not the list of `BLINK_TRACE`. In `BLINK_TRACE`, `all` beside another item is a bad filter, and a list with no items selects every event (§8.15.5).
 
-**A binding named `trace`.** `trace` is not an effect handle, and the name is not reserved. A binding named `trace` hides the built-in `trace.log` by lexical scope, as a local named `io` or `env` hides that handle in a fn that does not declare its effect (§3c.4 *Effect Handle Operations*). The binding can be a module-level fn, a parameter or a local. In the scope of that binding, `trace.log` is a method call on the binding. If the binding has no method `log`, the call is `UnresolvedMethod` (E0505):
+**A binding named `trace`.** `trace` is not an effect handle, and a binding may have this name. An effect may not be named `Trace` (E0559, §4.3). A binding named `trace` hides the built-in `trace.log` by lexical scope, as a local named `io` or `env` hides that handle in a fn that does not declare its effect (§3c.4 *Effect Handle Operations*). The binding can be a module-level fn, a parameter or a local. In the scope of that binding, `trace.log` is a method call on the binding. A built-in handle differs here: a module-level fn does not hide it (§3c.4 *The names of the built-in handles*). If the binding has no method `log`, the call is `UnresolvedMethod` (E0505):
 
 ```blink
 fn trace(phase: Str, msg: Str) { }

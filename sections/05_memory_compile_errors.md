@@ -910,7 +910,7 @@ Name lookup follows standard lexical scoping priority:
 5. Imported items (filtered by `pub` for cross-module access)
 6. Module prelude (§10.6) — built-in types, Option/Result, compiler-known traits
 
-Effect handles occupy a reserved namespace separate from variables (§3c.4). Attempting to shadow an effect handle name produces E0710 (EffectHandleShadowed).
+Effect handles occupy a reserved namespace separate from variables (§3c.4). In `name.x`, a built-in handle comes after items 1 to 3 and before items 4 to 6. A local binding with the name of a handle is E0710 (EffectHandleShadowed) in a function that declares the effect. A module-level `let` or `const` with the name of a built-in handle is always E0710, and a module-level `fn` with such a name is legal.
 
 #### 6.3.5 Error Recovery
 

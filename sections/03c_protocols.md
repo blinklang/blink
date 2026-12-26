@@ -1113,7 +1113,7 @@ Effect handles (`io`, `db`, `fs`, `net`, `env`, `time`, `rand`, `crypto`, `proce
 fn example() ! IO, DB.Read {
     let io = 42          // COMPILE ERROR EffectHandleShadowed: `io` is reserved (effect handle for IO)
     let db = "hello"     // COMPILE ERROR EffectHandleShadowed: `db` is reserved (effect handle for DB)
-    let fs = "ok"        // OK: function does not declare FS effects, `fs` is not reserved here
+    let fs = "ok"        // OK: no `FS` in the row, so a local may take the name, and it hides the handle
 }
 ```
 
@@ -1128,9 +1128,62 @@ error[EffectHandleShadowed]: cannot shadow effect handle
   = help: choose a different variable name
 ```
 
-Effect handle operations are syntactically identical to method calls (`io.println(msg)`, `db.read(query)`), but they are resolved through the effect system, not through trait lookup. The compiler knows which identifiers are effect handles from the function's `!` declaration, so there is never ambiguity between `io.println()` (effect operation) and a hypothetical trait method `println` on some type — `io` is not a value of any type, it is a capability handle. A handle op has one call form, through its handle: a value is never the receiver of a handle op, and `v.op(...)` is trait lookup only (§4.4).
+Effect handle operations are syntactically identical to method calls (`io.println(msg)`, `db.query(q)`), but they are resolved through the effect system, not through trait lookup. The nine built-in names below are always handles, and the function's `!` declaration says which names of user effects are handles, so there is never ambiguity between `io.println()` (effect operation) and a hypothetical trait method `println` on some type — `io` is not a value of any type, it is a capability handle. A handle op has one call form, through its handle: a value is never the receiver of a handle op, and `v.op(...)` is trait lookup only (§4.4).
 
-In a function that declares the effect, a handle hides a module qualifier of the same spelling. With `import util.log` and `! Audit.Log`, `log.format("x")` is a handle call, so it is E0505 when `Audit.Log` has no operation `format`. The fix for that error follows the candidate walk in §4.4.7 *Helpers in `std.random`*.
+**The names of the built-in handles.** In an expression `name.x` where `x` does not start with an uppercase letter, each of the nine names `io`, `fs`, `net`, `db`, `env`, `time`, `rand`, `crypto` and `process` is the built-in handle, in every function of every file. The row of the function says if the call is permitted. It never changes what the name means, and the members of a module never change it. Only a local binding hides the handle, where the rule above permits the binding:
+
+```blink
+fn longest(time: List[Int]) -> Int { time.len() }    // OK: a parameter, and `longest` does not declare `Time`
+```
+
+An import that binds one of the nine names as a qualifier is legal and gives no error. The name of an operation of a built-in effect never starts with an uppercase letter (§4.4 *Every handle op is in a declaration*). So an uppercase first letter after the dot means the module, in an expression, in a pattern and in a type. The qualifier reaches each type, trait and constant of the module whose name starts with an uppercase letter:
+
+```blink
+import std.process
+import std.time.{Duration}
+
+fn stop_signal() -> Int { process.SIGTERM }                       // OK: a constant of `std.process`
+fn double(d: time.Duration) -> time.Duration { d.scale(2) }       // OK: a type of `std.time`
+fn short() -> Duration { time.Duration.ms(5) }                    // error[E1007]: as for every module, use `Duration.ms(5)`
+```
+
+No other name of the module is reached through the qualifier: not a function, and not a constant such as `api_version`. Import the name, or give the module another name:
+
+```blink pending
+import std.process                  // warning[W0602]: no use reaches the module through `process`
+import std.process.{signal_name}
+import std.process as proc
+
+fn a(n: Int) -> Str { process.signal_name(n) }    // error[E0505]: `Process` has no operation `signal_name`; fix: `signal_name(n)`
+fn b(n: Int) -> Str { signal_name(n) }            // OK
+fn c(n: Int) -> Str { proc.signal_name(n) }       // OK
+```
+
+`main` and a test hold every built-in effect, so `io.println("x")` runs there with no row, also when an import alias binds `io`:
+
+```blink
+import std.json as io      // warning[W0602]: `io` is not used
+
+fn main() {
+    io.println("x")      // prints `x`: the handle, not the module `std.json`
+}
+```
+
+**A module-level declaration with the name of a built-in handle.** A `fn` is legal. The name with no dot after it, as in `process(1)`, never means the handle, and `process.run(..)` never means the fn. A module-level `let`, `let mut` or `const` is `EffectHandleShadowed` (E0710) at its name, whatever the file does with it: `rand.x` could never read the value, and `rand.int(1..=6)` would run the built-in operation in `main` with no error.
+
+```blink pending
+type Dice { sides: Int }
+
+fn process(n: Int) -> Int { n + 1 }         // OK
+fn next() -> Int { process(1) }             // OK: calls the fn
+fn list() ! Process.Spawn { let _ = process.run("ls", []) }    // OK: the handle
+
+let rand = Dice { sides: 6 }                // error[E0710]: `rand` is the built-in handle, so `rand.x` could never read this `let`; help: rename it
+let env = "prod"                            // error[E0710]: also when the file uses only the bare `env`
+const time = 5                              // error[E0710]
+```
+
+**The handle of a user effect.** Where a user effect is available (§4.4 *The effects available at a site*), its handle hides a module qualifier of the same spelling. With `import util.log` and `! Audit.Log`, `log.format("x")` is a handle call, so it is E0505 when `Audit.Log` has no operation `format`. The fix for that error follows the candidate walk in §4.4.7 *Helpers in `std.random`*.
 
 **Why reserved.** Effect handles are capability proofs (§4.4). Allowing `let io = something_else` would break the guarantee that `io.println()` always routes through the effect handler chain. The reserved namespace ensures go-to-definition on any effect operation always reaches the effect declaration, and LSP always shows effect operations in autocomplete.
 
@@ -1301,7 +1354,7 @@ W0734 is diagnostic only. It has no effect on which method a call runs. A releas
 | `(x.foo)(args)` | Call function-typed field | Field access + function application |
 | `Trait.foo(x, args)` | Qualified trait method call | Explicit trait + method |
 | `Type.foo(x, args)`, where `foo` takes `self` | Error E0567 (`MethodThroughTypeName`): a method is not a function of its type | The `T.` namespace holds no method that takes `self` (§3.4 *A method called through its type name*) |
-| `handle.op(args)` | Effect handle operation | Effect declaration (`!`) |
+| `handle.op(args)` | Effect handle operation | Built-in handle name, or a user effect that is available at the site (§4.4) |
 
 #### Interaction with Other Features
 

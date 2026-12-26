@@ -257,6 +257,16 @@ error[ReservedEffectName]: `Time` is a built-in effect name
 
 A test that needs a fake clock does not declare a second `Time`. It writes a handler for the built-in one (§4.7).
 
+`Trace`, `Channel`, `Ffi` and `Default` are reserved too, because `trace`, `channel`, `ffi` and `default` are compiler-known names (§4.4 *Compiler-known names that are not handles*). A user effect `Trace` would give the text `trace.log(a, b)` a second meaning with the same argument types, and a forgotten row would then write a trace line and give no error. The lowercase comparison covers these four too, so `effect TRACE` is E0559. They have no handle, so the message says that the name is a compiler-known name:
+
+```blink pending
+effect Trace { effect Go { fn log(a: Str, b: Str) } }    // error[E0559]: `trace` is a compiler-known name; help: another name, such as `Tracing`
+effect Channel { effect Go { fn ping() -> Int } }        // error[E0559]
+effect Ffi { effect Go { fn ping() -> Int } }            // error[E0559]
+effect Default { effect Go { fn ping() -> Int } }        // error[E0559]
+effect Tracing { effect Go { fn log(a: Str, b: Str) } }  // OK: the handle is `tracing`
+```
+
 Declaring a parent is syntactic sugar for declaring all children. `! FS` and `! FS.Read, FS.Write, FS.Delete, FS.Watch` are identical to the compiler. The short form exists for the (rare) functions that genuinely need everything; the long form is what most functions should use.
 
 **A qualified effect name.** An effect name can carry the qualifier of the module that declares it: `! lib.Log`, `! lib.Store.Read`. The form works in every slot that takes the bare name (§10.1 *Qualified Access*). The first part of a dotted name resolves by import lookup, not by case. If an import qualifier in scope has that name, the part is a module and the rest names the effect: in `lib.Store.Read`, `lib` is the module and `Store.Read` is the effect. If no import qualifier has that name, the name is parent.child, as in `FS.Read`. Case is a style rule only. It does not decide how a name resolves.
@@ -363,7 +373,7 @@ A flat list of 30+ effects is unusable. Hierarchy provides two things: (1) group
 
 ### 4.4 Effect Handles
 
-Declaring an effect in a function signature brings a **handle** into scope. The handle is the only way to access the effect's operations. There are no free functions for IO, no global `print` -- only `io.print(...)`, available when the function declares `! IO.Print` or `! IO`.
+Declaring an effect in a function signature permits the calls through its **handle**. The handle is the only way to access the effect's operations. There are no free functions for IO, no global `print` -- only `io.print(...)`, available when the function declares `! IO.Print` or `! IO`.
 
 ```blink pending
 fn example() ! IO.Print, FS.Read, DB.Read, Net.Connect, Crypto.Random {
@@ -532,7 +542,7 @@ fn main() ! IO {
 
 `State`, `Async` and `Arena` have no handle. `async.spawn` and `async.scope` are core concurrency forms, not handle ops (see *Compiler-known names that are not handles* below, and §4.13).
 
-The handle is always the lowercase form of the top-level effect name. Sub-effects do not create separate handles -- they control which *methods* on the handle are available. Declaring `! FS.Read` gives you the `fs` handle, but only `fs.read(...)`, `fs.list_dir(...)` and `fs.stat(...)` compile. Calling `fs.write(...)` with only `FS.Read` declared is a compile error:
+The handle is always the lowercase form of the top-level effect name. Sub-effects do not create separate handles -- they control which *methods* on the handle are available. With `! FS.Read` declared, only `fs.read(...)`, `fs.list_dir(...)` and `fs.stat(...)` compile. Calling `fs.write(...)` with only `FS.Read` declared is a compile error:
 
 ```blink
 fn read_only() ! FS.Read {
@@ -569,6 +579,16 @@ fn g() ! Log {
 }
 ```
 
+The available effects say if a call through a built-in handle is permitted. They do not say what the name means: `fs` is the handle of `FS` in every function (§3c.4 *The names of the built-in handles*). So a forgotten row is E0500 with the row to add, also when an import binds a module qualifier `fs`:
+
+```blink
+import std.fs.{FsError}
+
+fn load(p: Str) -> Result[Str, FsError] {
+    fs.read(p)                         // error[E0500]: `fs.read` requires `FS.Read`; fix: add effect `FS.Read`
+}
+```
+
 **Why handles instead of free functions:**
 
 When you read `fs.read(path)`, you know two things immediately: (1) this is a filesystem read, and (2) the enclosing function must declare `! FS.Read`. The handle is a visual anchor that traces directly back to the capability in the signature. An AI reading the function body can verify effect correctness locally -- no import resolution, no global namespace lookup.
@@ -583,7 +603,7 @@ Handles also enable the handler mechanism (section 4.7). Because all effect oper
 
 Rule 2 permits a second tier: a std function or method that has a row but is not a handle op, such as `udp_bind`, `unix_listen` and `tcp_connect` (§4.4.6), and `terminal_width` (§4.4.11). Rule 3 permits this only when no handle op made the value that the function consumes. The effect row gates a second-tier function as it gates a handle op, but no handler can intercept it (§4.10).
 
-**Every handle op is in a declaration.** Each op of a built-in handle (the handles of the §4.3 effects in the table above: `io`, `fs`, `db`, `net`, `env`, `time`, `rand`, `crypto` and `process`) is an operation of an effect declared in §4.4. The rule covers the handles of §4.3 effects only. The names in *Compiler-known names that are not handles* below are not handles, so the rule says nothing about them. There is no other handle op, and no list of exceptions. A call `h.name(...)` where the effect of `h` declares no op `name` is E0505, whatever the runtime can do. State that has no declared op reaches a program only through a std function that has a row: the width of the terminal, a raw file descriptor, and the error code of the last call are such state. Std binds the runtime for that function with a foreign declaration (§9.1), and the row of the function is the row of that declaration. The function is second tier. So every handle op has a row that a program can name, also in the clause row of a handler (§4.7.1).
+**Every handle op is in a declaration.** Each op of a built-in handle (the handles of the §4.3 effects in the table above: `io`, `fs`, `db`, `net`, `env`, `time`, `rand`, `crypto` and `process`) is an operation of an effect declared in §4.4. The rule covers the handles of §4.3 effects only. The names in *Compiler-known names that are not handles* below are not handles, so the rule says nothing about them. There is no other handle op, and no list of exceptions. The name of each op of a built-in effect starts with a lowercase letter, so an uppercase letter after the dot never means an op (§3c.4 *The names of the built-in handles*). A call `h.name(...)` where the effect of `h` declares no op `name` is E0505, whatever the runtime can do. State that has no declared op reaches a program only through a std function that has a row: the width of the terminal, a raw file descriptor, and the error code of the last call are such state. Std binds the runtime for that function with a foreign declaration (§9.1), and the row of the function is the row of that declaration. The function is second tier. So every handle op has a row that a program can name, also in the clause row of a handler (§4.7.1).
 
 **Compiler-known names that are not handles.** Some compiler-known names use the `name.member(...)` form of a handle but are not handles. This is the full list:
 
@@ -832,7 +852,7 @@ error[UndefinedFunction]: undefined function `tcp_read`
 
 **Rows for the database driver.** `std.db` holds the `DB` interface and no driver. The SQLite driver is the package `blinklang/sqlite`, and a program imports it as `import blinklang.sqlite` (§8.9.7 maps `org/name` to `import org.name`). The rows for `db_connect`, `sqlite_connect`, `sqlite_handler` and `db.connect` give a help line and no fix, whatever blink.toml holds. In the structured output the `fixes` list is empty (`"fixes": []`). Each rewrite changes the shape of the code: a call becomes a `with` block, and `sqlite_handler` takes a path where it took a handle. The fix adds no dependency to blink.toml and no effect to the row. The help line names the command that adds the package, the import and the call, ready to copy. (Panel vote: 6-0. See [Database Driver Package rationale](../decisions/db-driver-package.md).)
 
-A call to `db.connect` is E0505, as for any member that a module does not declare:
+A call to `db.connect` is E0505, as for any name that is not an operation of the effect. `db` is the handle of `DB`, also in a file with `import std.db` (§3c.4 *The names of the built-in handles*):
 
 ```blink
 import std.db
@@ -845,11 +865,11 @@ fn open_app() -> Result[Int, DBError] {
 ```
 
 ```
-error[UnresolvedMethod]: no member `connect` on module `db`
+error[UnresolvedMethod]: `connect` is not an operation of effect `DB`
  --> app.bl:4:13
   |
 4 |     with db.connect("app.db")? {
-  |             ^^^^^^^ `db` has no function `connect`
+  |             ^^^^^^^ `DB` has no operation `connect`
   |
   = note: `std.db` holds the DB interface and no driver
   = help: the SQLite driver is the package `blinklang/sqlite`: run `blink add blinklang/sqlite --git https://github.com/blinklang/sqlite.git`, then `import blinklang.sqlite` and `with sqlite.connect(path)? { }`
@@ -3185,7 +3205,7 @@ fn handle(req: Request) -> Response ! DB {
 
 #### 4.4.5 Filesystem Operations
 
-The `fs` handle is in scope when a function declares `! FS` or one of its sub-effects (`FS.Read`, `FS.Write`, `FS.Delete`, `FS.Watch`). Every filesystem operation can fail — a path may not exist, permission may be denied, a disk may be full — so each returns `Result[T, FsError]`. A failure is never a silent sentinel value; it is a typed error the caller must handle or propagate with `?`.
+A call through the `fs` handle needs `! FS` or one of its sub-effects in the row (`FS.Read`, `FS.Write`, `FS.Delete`, `FS.Watch`). Every filesystem operation can fail — a path may not exist, permission may be denied, a disk may be full — so each returns `Result[T, FsError]`. A failure is never a silent sentinel value; it is a typed error the caller must handle or propagate with `?`.
 
 | Operation | Signature | Effect |
 |---|---|---|
@@ -3298,7 +3318,7 @@ Do not use `fs.stat(p).is_ok()` as an existence test. It reads every error as "a
 
 **Propagation is exact.** `?` on an `fs` call propagates `FsError` unchanged; it does not convert to the enclosing function's error type. A function that reads a file and returns a different error type must adapt with `.map_err(...)` — there is no implicit `.into()` (see error propagation, §3c).
 
-`FsError`, `FsOp`, `FileInfo` and `FileKind` live in `std.fs` and are named with `import std.fs` — the same way `net.request`'s `NetError` is named with `import std.net`. The `fs` operation handle needs no import (it comes from the `! FS` effect on the signature), but the error *type* a caller matches on does.
+`FsError`, `FsOp`, `FileInfo` and `FileKind` live in `std.fs` and are named with `import std.fs` — the same way `net.request`'s `NetError` is named with `import std.net`. The `fs` operation handle needs no import (the name `fs` is built in), but the error *type* a caller matches on does.
 
 **No `errno` operation.** The `fs` handle has no `errno` operation. The error code of a failed `fs` operation is in the `Err` that the operation returns: `Err(e)` has `e.errno`, and the number is `e.errno.code`. A call `fs.errno()` is E0505. It has a note and a help line that point to the `Err`, and no machine fix, because no call can replace it (see the removed-names table in §4.4).
 
@@ -4278,7 +4298,7 @@ fn pick_server(servers: List[Str]) -> Option[Str] ! Rand {
 }
 ```
 
-**`rand.<name>` always means the handle.** `rand` is a reserved handle name (§3c.4 *Effect Handle Operations*), so `rand.shuffle(xs)` does not find the free function. It is `UnresolvedMethod` (E0505). The diagnostic lists the operations of `Rand`, names both spellings (`rand` is the handle, `random` is the module) and gives the fix:
+**`rand.<name>` always means the handle.** `rand` is the built-in handle (§3c.4 *The names of the built-in handles*), in every function, with a row or without one, so `rand.shuffle(xs)` does not find the free function. It is `UnresolvedMethod` (E0505). The diagnostic lists the operations of `Rand`, names both spellings (`rand` is the handle, `random` is the module) and gives the fix:
 
 ```
 error[E0505]: `shuffle` is not an operation of effect `Rand`
@@ -4306,7 +4326,7 @@ A selective import binds `random` as well as `shuffle`. So a `random` that the f
 Only a binding that hides the qualifier at the call lets candidate 3 meet the conditions. Two kinds of binding do this, and the rule is the same for both:
 
 - a local binding named like the qualifier, which hides it for its scope (§10.1 *Qualified Access*) and gets no warning;
-- a reserved handle of the same spelling, in a function that declares the effect (§3c.4 *Effect Handle Operations*). This happens when the handle and the module have one name, as `log` for the effect `Audit.Log` and the module `util.log`. The `rand` handle and the `random` qualifier differ in spelling, so `rand` never hides `random`.
+- a reserved handle of the same spelling (§3c.4 *Effect Handle Operations*): a built-in handle in every function, and the handle of a user effect where the effect is available (§4.4 *The effects available at a site*). This happens when the handle and the module have one name, as `log` for the effect `Audit.Log` and the module `util.log`, or `fs` for `FS` and a module `fs`. The `rand` handle and the `random` qualifier differ in spelling, so `rand` never hides `random`.
 
 If the call with the new callee would not type-check (for example, it has the wrong number of arguments), the fix is help only, whatever candidate was found. When the help says why no fix exists, it names the binding that blocks the fix and its position (`` `random` is the local at 3:9 ``). The tool never makes up an alias name, because the name is the choice of the author. The help in candidate 4 shows an alias import with a concrete example name that is not bound in the file, `rng` when it is free (`import std.random as rng`), and the call that uses it (`rng.shuffle(deck)`).
 
@@ -4413,7 +4433,7 @@ error[E0505]: `format` is not an operation of effect `Audit.Log`
 
 Candidate 1 fails, because the handle hides `log` at the call. Candidate 2 fails condition 1, because `log.format` is still a call on the handle. Candidate 3 passes. The name `format` is free, and the new import binds `log` to `util.log` again, which gives no E1005 and no W0602 (§10.5 *Imported Names*). The new line goes after the line `import util.log`. The rule is the same for each module function that a handle of the same spelling hides.
 
-When the handle and the qualifier have one spelling, the help says that the handle hides the qualifier. It gives the position of the effect in the `!` row. It does not say "`log` is the handle" and "`log` is the module" in one sentence, because that reads as a contradiction. When the two spellings differ (`rand` and `random`), the help names both, as in the cases above.
+When the handle and the qualifier have one spelling, the help says that the handle hides the qualifier. For the handle of a user effect, it gives the position of the effect in the `!` row. It does not say "`log` is the handle" and "`log` is the module" in one sentence, because that reads as a contradiction. When the two spellings differ (`rand` and `random`), the help names both, as in the cases above.
 
 After the fix, the file is this one. The edit adds no diagnostic:
 
@@ -4564,9 +4584,32 @@ error[TypeError]: mismatched types
   = fix: rand.int(0..10)
 ```
 
+**A built-in handle hides a module in every function.** Here `src/fs.bl` declares `pub fn read(x: Int) -> Int` and `pub fn tidy(x: Int) -> Int`. No function of the file has a row, and `fs` is still the handle of `FS` (§3c.4 *The names of the built-in handles*). The help says "built-in handle" and gives no row position, because no row makes the name a handle:
+
+```blink fragment
+import fs
+
+fn two() -> Int { fs.tidy(1) }       // error[E0505]: `FS` has no operation `tidy`
+fn one() -> Int { fs.read(1) }       // error[E0300] at `1`: the operation `fs.read` expects a `Str`
+```
+
+```
+error[E0505]: `tidy` is not an operation of effect `FS`
+  = help: `tidy` is a function in module `fs`; `fs` is the built-in handle of `FS` in every function, and the handle hides the module qualifier `fs`
+  = fix: add `import fs.{tidy}` and call `tidy(1)`
+```
+
+`read` is an operation of `FS` and a function of the module, so the call `fs.read(1)` is a call of the operation with a wrong argument. An error at a call through a built-in handle, whatever its code, has the note and the help below when the hidden module has a function with the name of the operation. The help is not a fix, because the tool does not choose the alias. The call gets one error, at the argument, and no E0500 beside it:
+
+```
+error[E0300]: type mismatch: expected `Str`, found `Int`
+  = note: `fs` is the built-in handle of `FS`; the module `fs` (import at 1:8) also has a function `read`
+  = help: to call the module, import it under another name and call through that name: `import fs as files`, then `files.read(1)`
+```
+
 #### 4.4.8 Process Operations
 
-The `process` handle is in scope when a function declares `! Process` or one of its sub-effects. `Process.Spawn` runs other programs, waits for them, and replaces this program with another one. It also covers the set-up of the process tree, such as `setpgid` (§9.1 *fd-Table and Process-Control Calls — Which Row*), and the limits on a child (*Child limits* below). `Process.Signal` sends signals to child processes. `Process.Trap` takes signals that are sent to this program (*Trapping signals* below).
+A call through the `process` handle needs `! Process` or one of its sub-effects in the row. `Process.Spawn` runs other programs, waits for them, and replaces this program with another one. It also covers the set-up of the process tree, such as `setpgid` (§9.1 *fd-Table and Process-Control Calls — Which Row*), and the limits on a child (*Child limits* below). `Process.Signal` sends signals to child processes. `Process.Trap` takes signals that are sent to this program (*Trapping signals* below).
 
 `ChildEnv` says which environment variables a child gets. It describes the child's environment only. The type lives in `std.process`:
 
@@ -8405,7 +8448,7 @@ effect Cd { effect Go { fn ping() -> Int } }    // OK: the handle is `cd`
 fn f() -> Int ! Ab.Go { ab.ping() }
 ```
 
-**A handle wins over a module qualifier.** In an expression, a reserved handle wins over a module qualifier of the same spelling (§3c.4 *Effect Handle Operations*). Suppose a function declares `! Log` and the file has `import util.log`. Then `log.format(...)` is a call on the handle `log`, not a call into the module. So the handle hides the qualifier in that function, and a call of a function of `util.log` through it is E0505. The help says that the handle hides the qualifier, and the fix follows the walk in §4.4.7 *The fix for a module function called through a handle*. When the function name is free, the fix is `import util.log.{format}` and `format("x")`. The alias import, `import util.log as logging`, is only the help, for the case where no candidate gives a fix. The same name outside a function that declares the effect is the module qualifier.
+**A handle wins over a module qualifier.** In an expression, a reserved handle wins over a module qualifier of the same spelling (§3c.4 *Effect Handle Operations*). Suppose a function declares `! Log` and the file has `import util.log`. Then `log.format(...)` is a call on the handle `log`, not a call into the module. So the handle hides the qualifier in that function, and a call of a function of `util.log` through it is E0505. The help says that the handle hides the qualifier, and the fix follows the walk in §4.4.7 *The fix for a module function called through a handle*. When the function name is free, the fix is `import util.log.{format}` and `format("x")`. The alias import, `import util.log as logging`, is only the help, for the case where no candidate gives a fix. Outside a function that declares `Log`, the name `log` is the module qualifier. That last point is for the handle of a user effect only: the name of a built-in handle, such as `fs` or `time`, is the handle in every function (§3c.4 *The names of the built-in handles*).
 
 **Defining effect operations:**
 
