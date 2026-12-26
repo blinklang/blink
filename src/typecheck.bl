@@ -74787,16 +74787,20 @@ fn tc_fr_slot_missing(program: Int, g: Int, w: Int, steps: List[Int], mode: Int)
             }
         }
     }
+    // The rows are equal inside a type argument, and where a list or map in a field has the row.
+    let same = mode == FR_EXACT || tc_sp_slot_is_shared(g, [])
     if mode == FR_COV {
         if !wrow.contains("_") {
             for e in grow { if !tc_er_satisfied(program, wrow, e) { missing.push(e) } }
+            if same && !grow.contains("_") {
+                for e in wrow { if !tc_er_satisfied(program, grow, e) { tc_er_push_all(missing, [e]) } }
+            }
         }
         return missing
     }
     if grow.contains("_") { return missing }
     for e in wrow { if e == "_" || !tc_er_satisfied(program, grow, e) { missing.push(e) } }
-    // Inside a type argument the two rows are equal.
-    if mode == FR_EXACT && !wrow.contains("_") {
+    if same && !wrow.contains("_") {
         for e in grow { if !tc_er_satisfied(program, wrow, e) { missing.push(e) } }
     }
     missing
@@ -75246,7 +75250,7 @@ fn tc_fr_report_inner(program: Int, v: Int, want: Int, got: Int, miss: FrMiss, s
     }
     if tc_slot_decl(miss.got) >= 0 && miss.path.contains("parameter") {
         let does = if miss.missing.contains("_") { "can give it a value with any row" } else { "can give it a value that does {x}" }
-        tc_fr_error(v, "{miss.path}: expected `{inner}`, found `{tc_fr_text(miss.got)}`", "name the row in the parameter of {vname}: `{inner}`", ["{tc_fr_slot_subject(slot)} {does}"])
+        tc_fr_error(v, "{miss.path}: expected `{inner}`, found `{tc_fr_text(miss.got)}`", "name the row in the parameter of {vname}: `{inner}`", [if tc_sp_slot_is_shared(miss.got, []) { "a list or a map in this type holds the row, so the two rows must be equal (§4.15.5)" } else { "{tc_fr_slot_subject(slot)} {does}" }])
         return
     }
     let label = "{miss.path}: expected {tc_fr_pure_word(miss.want)}`{tc_fr_text(miss.want)}`, found {tc_fr_pure_word(miss.got)}`{tc_fr_text(miss.got)}`"
@@ -78920,12 +78924,13 @@ fn tc_er_check_annotated_alias(program: Int, node: Int, owner: ErOwner) ! TypeCh
     let init = node_value(node)
     if init < 0 || (node_target(node) == -1 && node_type_name(node) == "") { return }
     let it = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(init)))
-    if it < 0 || tc_tid_kind(it) == TyKind.Fn || !tc_er_type_holds_callback(it, 0) { return }
+    if it < 0 || !tc_er_type_holds_callback(it, 0) { return }
     let places = tc_sp_stated(program, tc_lookup_node_tid(node))
     if places.len() > 0 {
         let _ = tc_sp_check(program, init, tc_lookup_node_tid(node), places, true, "`{node_name(node)}`", owner)
         return
     }
+    if tc_tid_kind(it) == TyKind.Fn { return }
     match tc_er_declared_place_row(program, init) {
         Some(src) => { if !src.contains("_") { return } }
         None => { return }
@@ -78968,6 +78973,10 @@ type SlotPlace {
     reach: SlotReach
     // Whether the value is in the body of a closure that makes it again at each call.
     in_body: Bool
+    // The written type and the place in it that this place came from, or -1 and [] when no type
+    // states it. `path` changes in the search, and these do not.
+    root: Int
+    full: List[Int]
 }
 
 // How the search for a miss got to a value.
@@ -79073,6 +79082,8 @@ type SlotMiss {
     row: List[Str]
     // Whether `row` is that of two or more rows, where one of them is narrower.
     mixed: Bool
+    // Whether the callbacks that the place names give the row to the result of a named fn.
+    given: Bool
 }
 
 // Whether a list, map, set or channel in a field of slotted type `t` holds the row of its slot: a
@@ -79121,25 +79132,26 @@ fn tc_sp_own_row(program: Int, t: Int) -> Option[List[Str]] ! TypeCheck.Resolve,
 }
 
 // Puts in `out` each place of written type `t0` that states a row. The fields of a struct are not
-// places of the type. `fns` also takes the row of a fn type.
-fn tc_sp_places(program: Int, t0: Int, path: List[Int], into: List[Bool], fns: Bool, mut out: List[SlotPlace]) ! TypeCheck.Resolve, Diag.Report {
+// places of the type. `fns` also takes the row of a fn type. In a value that a fn gives back
+// (`given_back`), a row in each type argument must be the same, also in an `Option` or a tuple.
+fn tc_sp_places(program: Int, t0: Int, path: List[Int], into: List[Bool], fns: Bool, given_back: Bool, mut out: List[SlotPlace]) ! TypeCheck.Resolve, Diag.Report {
     let t = resolve_alias_tid(tc_resolve(t0))
     if tc_tid_is_no_info(t) != 0 || path.len() > 8 { return }
     let k = tc_tid_kind(t)
     if tc_slot_decl(t) >= 0 || (fns && k == TyKind.Fn) {
         match tc_sp_own_row(program, t) {
-            Some(row) => { out.push(SlotPlace { path: path, into: into, leaf_shares: tc_sp_slot_is_shared(t, []), row: row, reach: SlotReach.Direct, in_body: false }) }
+            Some(row) => { out.push(SlotPlace { path: path, into: into, leaf_shares: tc_sp_slot_is_shared(t, []), row: row, reach: SlotReach.Direct, in_body: false, root: -1, full: [] }) }
             None => {}
         }
     }
     // A callback gives its result, and takes its parameters.
     if k == TyKind.Fn {
-        if !fns && tc_tid_child_count(t) > 0 { tc_sp_places(program, tc_tid_child(t, 0), path.append([0]), into.append([false]), fns, out) }
+        if !fns && tc_tid_child_count(t) > 0 { tc_sp_places(program, tc_tid_child(t, 0), path.append([0]), into.append([false]), fns, true, out) }
         return
     }
     let mut i = 0
     while i < tc_tid_child_count(t) {
-        tc_sp_places(program, tc_tid_child(t, i), path.append([i]), into.append([tc_sp_is_container(k) || tc_sp_param_is_shared(t, i)]), fns, out)
+        tc_sp_places(program, tc_tid_child(t, i), path.append([i]), into.append([given_back || tc_sp_is_container(k) || tc_sp_param_is_shared(t, i)]), fns, given_back, out)
         i = i + 1
     }
 }
@@ -79168,9 +79180,9 @@ fn tc_sp_param_is_shared(t: Int, i: Int) -> Bool ! State {
 // The places of written type `t` with a row to compare. A call binds a `_`, so no value differs from it.
 fn tc_sp_stated(program: Int, t: Int) -> List[SlotPlace] ! TypeCheck.Resolve, Diag.Report {
     let mut all: List[SlotPlace] = []
-    tc_sp_places(program, t, [], [], false, all)
+    tc_sp_places(program, t, [], [], false, false, all)
     let mut out: List[SlotPlace] = []
-    for p in all { if !p.row.contains("_") { out.push(p) } }
+    for p in all { if !p.row.contains("_") { out.push(SlotPlace { root: t, full: p.path, ..p }) } }
     out
 }
 
@@ -79587,7 +79599,7 @@ fn tc_sp_hides_wild(t0: Int, in_result: Bool) -> Bool {
 // The places of field type `t` that hold the slot row of the struct.
 fn tc_sp_wild_places(program: Int, t: Int) -> List[SlotPlace] ! TypeCheck.Resolve, Diag.Report {
     let mut all: List[SlotPlace] = []
-    tc_sp_places(program, t, [], [], true, all)
+    tc_sp_places(program, t, [], [], true, false, all)
     let mut out: List[SlotPlace] = []
     for p in all { if p.row.contains("_") { out.push(p) } }
     out
@@ -79711,7 +79723,7 @@ fn tc_sp_source_row(program: Int, s: SlotSource, path: List[Int], owner: ErOwner
             None => return tc_sp_read(program, s.src, path, owner)
         }
         return match tc_sp_var_on(t, path) {
-            Some(x) => tc_sp_var_row(program, s.src, tc_call_facts(s.src).decl, x, owner)
+            Some(x) => if node_kind(s.src) == NodeKind.Closure { SlotRead.Unknown } else { tc_sp_var_row(program, s.src, tc_call_facts(s.src).decl, x, owner) }
             None => tc_sp_tid_row(program, t, path, false)
         }
     }
@@ -80402,7 +80414,20 @@ fn tc_sp_is_walked(c: Int, what: Str, p: SlotPlace) -> Bool {
 // owner with `collect` set, and tc_er_walk starts the slot checks only without it.
 fn tc_sp_search(program: Int, v: Int, p: SlotPlace, fixed: Bool, owner: ErOwner) -> Option[SlotMiss] ! TypeCheck.Resolve, Diag.Report {
     tc_calls.slot_walked = Set()
-    tc_sp_miss(program, v, p, fixed, owner)
+    // The value that a fn gives back can be one that another name holds, so its rows are equal also
+    // where the place itself can take a value with fewer effects.
+    tc_sp_miss(program, v, p, fixed || tc_sp_is_given_back(p), owner)
+}
+
+// Whether a fn type on the way to place `p` gives it back.
+fn tc_sp_is_given_back(p: SlotPlace) -> Bool ! TypeCheck.Resolve {
+    let mut i = 0
+    while p.root >= 0 && i < p.full.len() {
+        let t = tc_sp_child_at(p.root, p.full.slice(0, i))
+        if t >= 0 && tc_tid_kind(t) == TyKind.Fn { return true }
+        i = i + 1
+    }
+    false
 }
 
 // The first part of `v` whose row does not fit place `p`. A new container takes the row of the
@@ -80411,7 +80436,10 @@ fn tc_sp_miss(program: Int, v0: Int, p: SlotPlace, fixed: Bool, owner: ErOwner) 
     let v = if v0 >= 0 && node_kind(v0) == NodeKind.NamedArg { node_value(v0) } else { v0 }
     if v < 0 { return None }
     let k = node_kind(v)
-    if k == NodeKind.Closure && !p.path.is_empty() && tc_sp_is_walked(v, if fixed { "=" } else { "" }, p) { return None }
+    if k == NodeKind.Closure && !p.path.is_empty() {
+        if tc_sp_is_walked(v, if fixed { "=" } else { "" }, p) { return None }
+        tc_sp_note_closure_params(v, p)
+    }
     match tc_sp_parts(v) {
         Some(parts) => {
             let mut any = false
@@ -80426,7 +80454,19 @@ fn tc_sp_miss(program: Int, v0: Int, p: SlotPlace, fixed: Bool, owner: ErOwner) 
         }
         None => {}
     }
-    let read = tc_sp_read(program, v, p.path, owner)
+    let mut read = tc_sp_read(program, v, p.path, owner)
+    let mut given = false
+    if read == SlotRead.Unknown && !p.path.is_empty() {
+        match tc_sp_given_row(program, v, p, owner) {
+            Some(g) => {
+                // The fn makes its result for any row of its callbacks, also for the wider row of the place.
+                if !g.shared && tc_sp_covers(program, p.row, g.row) { return None }
+                read = SlotRead.Holds(g.row)
+                given = true
+            }
+            None => {}
+        }
+    }
     let row = match read {
         SlotRead.Holds(r) => r
         SlotRead.Mixed(r) => r
@@ -80434,12 +80474,12 @@ fn tc_sp_miss(program: Int, v0: Int, p: SlotPlace, fixed: Bool, owner: ErOwner) 
     }
     let mut wider: List[Str] = []
     for e in row { if !tc_sp_covers(program, p.row, [e]) { wider.push(e) } }
-    if wider.len() > 0 { return Some(SlotMiss { by: SlotMissBy.Named, at: v, wider: wider, row: row, mixed: false }) }
+    if wider.len() > 0 { return Some(SlotMiss { by: SlotMissBy.Named, at: v, wider: wider, row: row, mixed: false, given: given }) }
     let shares = p.leaf_shares || p.into.contains(true)
     // Of two rows that differ, one at least is not the row of the place.
     if !fixed || !shares || (read == SlotRead.Holds(row) && tc_sp_covers(program, row, p.row)) { return None }
     if k == NodeKind.StructLit && !tc_sp_lit_shares(program, v, p, owner) { return None }
-    let whole = SlotMiss { by: SlotMissBy.Named, at: v, wider: [], row: row, mixed: read != SlotRead.Holds(row) }
+    let whole = SlotMiss { by: SlotMissBy.Named, at: v, wider: [], row: row, mixed: read != SlotRead.Holds(row), given: given }
     if k == NodeKind.FieldAccess && tc_module_global_decl(v).is_none() { return tc_sp_miss_in_member(program, v, node_obj(v), p, whole, owner) }
     if k == NodeKind.Call || k == NodeKind.MethodCall || k == NodeKind.AwaitExpr {
         // A built-in method makes a new value, or gives a part of its receiver.
@@ -80464,6 +80504,153 @@ fn tc_sp_miss(program: Int, v0: Int, p: SlotPlace, fixed: Bool, owner: ErOwner) 
         return tc_sp_miss_in_let(program, tc_tm_let_of(v), p, whole, owner)
     }
     Some(whole)
+}
+
+// The fn type of the place that `p` came from, or -1: the type that its path goes into from here.
+fn tc_sp_place_fn_tid(p: SlotPlace) -> Int ! TypeCheck.Resolve {
+    let up = p.full.len() - p.path.len()
+    if p.root < 0 || up < 0 || p.full.slice(up, p.full.len()) != p.path { return -1 }
+    let t = tc_sp_child_at(p.root, p.full.slice(0, up))
+    if t >= 0 && tc_tid_kind(t) == TyKind.Fn { t } else { -1 }
+}
+
+// A closure literal at a place gets there the values that the fn type of the place takes, so a
+// parameter with no written type holds their row. A call that already feeds the parameter wins.
+fn tc_sp_note_closure_params(c: Int, p: SlotPlace) ! TypeCheck.Resolve {
+    let place = tc_sp_place_fn_tid(p)
+    if place < 0 { return }
+    tc_sp_index()
+    let mut pi = 0
+    for q in tc_sp_list(node_params(c)) {
+        pi = pi + 1
+        let key = "{q}:{node_name(q)}"
+        if node_type_ann(q) != -1 || pi >= tc_tid_child_count(place) || tc_calls.slot_sources.contains(key) { continue }
+        tc_calls.slot_sources.insert(key, [SlotSource { src: c, steps: [], given: Some(tc_tid_child(place, pi)) }])
+    }
+}
+
+// The row that a place gives the result of a fn value, and whether that row is fixed: the argument
+// has it in a type argument, or in a container that the result can share.
+type SlotGivenRow {
+    row: List[Str]
+    shared: Bool
+}
+
+// Whether `path` in type `t0` goes into a type argument, where the row must be the same (§4.15.5).
+fn tc_sp_is_in_type_arg(t0: Int, path: List[Int]) -> Bool ! TypeCheck.Resolve {
+    let mut t = resolve_alias_tid(tc_resolve(t0))
+    for step in path {
+        if tc_tid_is_no_info(t) != 0 || step >= tc_tid_child_count(t) { return false }
+        if tc_tid_kind(t) != TyKind.Fn { return true }
+        t = resolve_alias_tid(tc_resolve(tc_tid_child(t, step)))
+    }
+    false
+}
+
+// The row at place `p` of `v`, a named fn whose written result has a `_` or a type variable there:
+// what the parameters of the fn type of the place give it (§4.15.2). None for any other value. Of
+// more than one source, each named fn gives its part.
+fn tc_sp_given_row(program: Int, v: Int, p: SlotPlace, owner: ErOwner) -> Option[SlotGivenRow] ! TypeCheck.Resolve, Diag.Report {
+    let place = tc_sp_place_fn_tid(p)
+    let got = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(v)))
+    if place < 0 || tc_tid_is_no_info(got) != 0 || tc_tid_kind(got) != TyKind.Fn { return None }
+    let cs = tc_tm_closures_of([v], owner.assigns)
+    let rest = p.path.slice(1, p.path.len())
+    let mut out: List[Str] = []
+    let mut shared = false
+    let mut found = false
+    for c in cs {
+        // The result of another source is not known here, and that does not make the row of a named fn right.
+        if node_kind(c) != NodeKind.FnDef || node_type_ann(c) == -1 { continue }
+        let ret = tc_decl_ret_tid(c)
+        let own = match tc_sp_tid_row(program, ret, rest, true) {
+            SlotRead.Holds(x) => x
+            _ => []
+        }
+        let mut pi = 0
+        for q in tc_sp_list(node_params(c)) {
+            let pt = tc_sp_param_tid(c, q, pi)
+            pi = pi + 1
+            if own.contains("_") {
+                for at in tc_sp_wild_places(program, pt) { if at.leaf_shares || tc_sp_is_in_type_arg(pt, at.path) { shared = true } }
+                continue
+            }
+            match tc_sp_var_on(ret, rest) {
+                Some(x) => {
+                    let mut spots: List[SlotFlow] = []
+                    let _ = tc_sp_var_spots(pt, x.name, [], [], spots)
+                    for s in spots {
+                        match tc_sp_tid_row(program, tc_tid_child(place, pi), s.from.append(x.rest), true) {
+                            SlotRead.Holds(row) => {
+                                found = true
+                                tc_er_push_all(out, row)
+                            }
+                            _ => {}
+                        }
+                        // At a bare parameter `T` can be the wider row, as the argument fits it.
+                        if p.leaf_shares || tc_sp_is_in_type_arg(tc_tid_child(place, pi), s.from.append(x.rest)) { shared = true }
+                    }
+                }
+                None => {}
+            }
+        }
+        if own.contains("_") {
+            let mut read = tc_sp_place_callbacks(program, got, place, p.path)
+            if read.is_none() && cs.len() > 1 {
+                // The type of `v` is one for all its sources, and can lack the `_` of this fn.
+                let mut rows: List[Str] = []
+                let mut any = false
+                let mut qi = 0
+                for q in tc_sp_list(node_params(c)) {
+                    if qi + 1 < tc_tid_child_count(place) && tc_fr_push_callback_row(program, tc_sp_param_tid(c, q, qi), tc_tid_child(place, qi + 1), 0, rows) { any = true }
+                    qi = qi + 1
+                }
+                if any { read = Some(rows) }
+            }
+            match read {
+                Some(rows) => {
+                    found = true
+                    for e in own { if e != "_" { tc_er_push_all(out, [e]) } }
+                    tc_er_push_all(out, rows)
+                }
+                None => {}
+            }
+        }
+    }
+    if found { Some(SlotGivenRow { row: out, shared: shared }) } else { None }
+}
+
+// The rows that the callbacks in type `w0` give each fn type of `g0` on the way to `path`.
+fn tc_sp_place_callbacks(program: Int, g0: Int, w0: Int, path: List[Int]) -> Option[List[Str]] ! TypeCheck.Resolve, Diag.Report {
+    let mut g = resolve_alias_tid(tc_resolve(g0))
+    let mut w = resolve_alias_tid(tc_resolve(w0))
+    let mut out: List[Str] = []
+    let mut found = false
+    for step in path {
+        if tc_tid_is_no_info(g) != 0 || tc_tid_is_no_info(w) != 0 || step >= tc_tid_child_count(g) || step >= tc_tid_child_count(w) { return None }
+        if tc_tid_kind(g) == TyKind.Fn && tc_tid_kind(w) == TyKind.Fn {
+            match tc_fr_callback_rows(program, g, w) {
+                Some(rows) => {
+                    found = true
+                    tc_er_push_all(out, rows)
+                }
+                None => {}
+            }
+        }
+        g = resolve_alias_tid(tc_resolve(tc_tid_child(g, step)))
+        w = resolve_alias_tid(tc_resolve(tc_tid_child(w, step)))
+    }
+    if found { Some(out) } else { None }
+}
+
+// The type at child path `path` of type `t0`, or -1.
+fn tc_sp_child_at(t0: Int, path: List[Int]) -> Int ! TypeCheck.Resolve {
+    let mut t = resolve_alias_tid(tc_resolve(t0))
+    for step in path {
+        if tc_tid_is_no_info(t) != 0 || step >= tc_tid_child_count(t) { return -1 }
+        t = resolve_alias_tid(tc_resolve(tc_tid_child(t, step)))
+    }
+    if tc_tid_is_no_info(t) != 0 { -1 } else { t }
 }
 
 fn tc_sp_in_body(p: SlotPlace) -> SlotPlace { SlotPlace { in_body: true, ..p } }
@@ -80750,10 +80937,10 @@ fn tc_sp_first_miss(program: Int, v: Int, places: List[SlotPlace], fixed: Bool, 
     None
 }
 
-// The row of `places` that `m` does not fit is the one its value was read against.
-fn tc_sp_missed_row(program: Int, v: Int, places: List[SlotPlace], fixed: Bool, owner: ErOwner) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
-    for p in places { if tc_sp_search(program, v, p, fixed, owner).is_some() { return p.row } }
-    []
+// The first of `places` that `v` does not fit: the one its value was read against.
+fn tc_sp_missed_place(program: Int, v: Int, places: List[SlotPlace], fixed: Bool, owner: ErOwner) -> Option[SlotPlace] ! TypeCheck.Resolve, Diag.Report {
+    for p in places { if tc_sp_search(program, v, p, fixed, owner).is_some() { return Some(p) } }
+    None
 }
 
 // Whether local `l` still fits each parameter that takes it when its type is the one of `places`.
@@ -80795,15 +80982,25 @@ fn tc_sp_check(program: Int, v0: Int, t: Int, places: List[SlotPlace], fixed: Bo
         Some(x) => x
         None => return false
     }
-    let want = tc_sp_missed_row(program, v, places, fixed, owner)
+    let mut want: List[Str] = []
+    let mut given_back = false
+    match tc_sp_missed_place(program, v, places, fixed, owner) {
+        Some(p) => {
+            want = p.row
+            given_back = tc_sp_is_given_back(p)
+        }
+        None => {}
+    }
     let holds = if want.is_empty() { "no effects" } else { tc_fr_ticks(want) }
     if m.wider.len() > 0 {
         let mut named: List[Str] = []
         tc_er_push_all(named, want)
         tc_er_push_all(named, m.wider)
+        let mut notes: List[Str] = []
+        if want.is_empty() { notes.push("a type that names no row has the empty row (§4.15.5)") }
+        if m.given { notes.push("the row of the result comes from the parameters of the fn type of {what} (§4.15.2)") }
         tc_fr_error(m.at, "this value has {tc_fr_ticks(m.wider)}, but the type of {what} holds {holds}",
-            "name the row in the type of {what}, such as `[{tc_fr_row_text(named).trim()}]`, or use a value with fewer effects",
-            if want.is_empty() { ["a type that names no row has the empty row (§4.15.5)"] } else { [] })
+            "name the row in the type of {what}, such as `[{tc_fr_row_text(named).trim()}]`, or use a value with fewer effects", notes)
         return true
     }
     let l = if node_kind(m.at) == NodeKind.Ident && m.at == v { tc_tm_let_of(v) } else { -1 }
@@ -80821,9 +81018,10 @@ fn tc_sp_check(program: Int, v0: Int, t: Int, places: List[SlotPlace], fixed: Bo
         help = "name the row in the type of the closure parameter: `{if node_is_mut(b) != 0 { "mut " } else { "" }}{node_name(b)}: {tc_fr_text(t)}`"
     }
     let shown = if m.row.is_empty() { "no effects" } else { tc_fr_ticks(m.row) }
+    let why = if given_back { "in the result of a fn, the row inside a type argument, a list or a map must be equal to the row of the place (§4.15.5)" } else { "a write through {what} can put in a value with the row of its type, and a write does not widen a slot (§4.15.5)" }
     let says = if m.mixed { "the slot of this value can hold fewer effects than the type of {what}, which holds {holds}" } else { "the slot of this value holds {shown}, but the type of {what} holds {holds}" }
     tc_fr_error(m.at, says, help,
-        ["a write through {what} can put in a value with the row of its type, and a write does not widen a slot (§4.15.5)"])
+        [why])
     true
 }
 

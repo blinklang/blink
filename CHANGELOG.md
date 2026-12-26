@@ -204,8 +204,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
   Not checked yet. These programs pass `blink check`, and an effect in such a value can run undeclared:
 
-  - A closure whose parameter names fewer effects than the type of its place, as `fn(h: Hold) { … }` for a parameter `k: fn(Hold[! IO.Print]) -> ()`.
-  - A closure whose parameter has no written type, when the closure gets to its place through a `let`, a field, a list or a result, as `let k = fn(h) { look(h) }` and then `apply(k)`.
+  - A closure whose parameter has no written type, when the closure stands in a field, a list or a result, or goes to a method through a `let`, as `Cb { cb: fn(h) { look(h) } }` for a field `cb: fn(Hold[! IO.Print]) -> ()`, or `let f = fn(h) { keep(h) }` and then `xs.filter(f)`. The same closure is checked at an argument of a fn, also through a `let`.
+  - A closure that gives back its parameter with no written type, when it goes to an argument through a `let`, as `let k = fn(h) { h }` and then `apply(k)` for a parameter `fn(Hold[! IO.Print]) -> Hold`.
   - A closure that returns a list which another name also holds, for a parameter `fn() -> List[Hold[! IO.Print]]`.
   - A list that starts empty and gets its row only from a `push`, when names are assigned to each other in a cycle, as `a = b` and `b = a`.
   - An empty list that goes to a place whose type has a type parameter, as `Box { v: xs }`, or that gets a new value later, and then gets a `push` through its first name.
@@ -247,9 +247,48 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   - Such a fn at a place that has `! _` itself, as `hof(app)` with the parameter `m: fn(fn() -> Int ! IO.Print) -> Int ! _`, or the field `run: fn(fn() -> Int ! _) -> Int ! _` of a type with a row slot.
   - Such a fn in a list that goes to a place with more effects, as `let mut xs = [app]` and then `fill(xs)` with the parameter `mut ys: List[fn(fn() -> Int) -> Int ! IO.Print]`, when the callee pushes a fn that has the effect.
   - A `let mut g = app` that then gets the value of a parameter `! _`, as `g = m`.
-  - A fn whose result is a type with a row slot, or a list of it, as `fn mkh(f: fn() -> Int ! _) -> Hold[! _]` at the type `fn(fn() -> Int ! IO.Print) -> Hold`.
 
-- **An argument must have the row that the type of its parameter names (section 4.15.5).** An argument with an effect that the parameter does not name is now `E0574 EffectMismatchInFnType` at the argument. This is so also when the parameter names no row, as in `h: Hold`. Before, `fn look(h: Hold) { (h.f)() }` took a `Hold` whose callback performs `IO.Print`, and the effect ran undeclared. The callee can write into a list, map or set that it gets through a `mut` parameter, so there the slot of the argument must have the same row, no wider and no narrower. The check reads the signature of the callee, not its body, and also covers a call of a closure. An argument with fewer effects still goes to a parameter without `mut`. A new value, such as `[]` or `[hold(quiet)]`, takes the row of the parameter.
+- **A fn value fits a fn type only when the row in its result fits (section 4.15.5).** With `type Hold[! _] { f: fn() -> Int ! _ }`, each `let` here is now `E0574 EffectMismatchInFnType`:
+
+  ```blink fragment
+  fn loud() -> Hold[! IO.Print] { Hold { f: say } }
+  fn mkh(f: fn() -> Int ! _) -> Hold[! _] { Hold { f: f } }
+
+  let a: fn() -> Hold = loud
+  let b: fn(fn() -> Int ! IO.Print) -> Hold = mkh
+  ```
+
+  Before, `blink check` passed them, and a fn with no effects could then run the callback in the `Hold`. The check covers a `let` in a fn body or at module level, and a named fn that goes directly, or through a `let` with no type, to an argument, a field, a payload, an item of a list or a return. Write the effect in the type of the place: `let a: fn() -> Hold[! IO.Print] = loud`.
+
+  A mutable container never widens in place, and a row inside a type argument must match. So these programs, which passed before, are also refused, although no effect runs in them:
+
+  | Refused | Write |
+  |---|---|
+  | `let g: fn() -> List[Hold[! IO.Print]] = quiet_list`, where `quiet_list` gives a `List[Hold]` | `let g: fn() -> List[Hold] = quiet_list` |
+  | `let g: fn(List[Hold]) -> List[Hold[! IO.Print]] = same_list` | `let g: fn(List[Hold]) -> List[Hold] = same_list` |
+  | `let g: fn() -> Option[Hold[! IO.Print]] = some_quiet`, where `some_quiet` gives an `Option[Hold]`; also a tuple or a `Box[Hold]` | `let g: fn() -> Option[Hold] = some_quiet` |
+  | `let g: fn() -> Many[! IO.Print] = quiet_many`, where `quiet_many` gives a `Many` and `type Many[! _] { fs: List[fn() -> Int ! _] }` | `let g: fn() -> Many = quiet_many` |
+  | `takes(some_quiet)` with `fn takes(g: fn() -> Option[Hold[! IO.Print]]) -> Int`; also a list, a map or a `Many` | `fn takes(g: fn() -> Option[Hold]) -> Int` |
+  | `let qs = [quiet]` and then `tk(qs)` with `fn tk(gs: List[fn() -> Hold[! IO.Print]]) -> Int`; also a map, and a list with a written type, from a call or in a field | `let qs: List[fn() -> Hold[! IO.Print]] = [quiet]`, or `tk([quiet])` |
+  | `fn count(m: Many[! IO.Print]) -> Int` for the type `fn(Many) -> Int` | `fn count(m: Many[! _]) -> Int` |
+
+  A `_` in the type of a fn parameter means every row, not only the row of this call. So `fn hof(h: Hold[! _], g: fn(Hold[! _]) -> Hold) -> Int` refuses `hof(quiet(), same)` with `fn same(h: Hold[! _]) -> Hold[! _] { h }`: for a `Hold[! IO.Print]`, `same` gives a `Hold[! IO.Print]`, not a `Hold`. Write `g: fn(Hold[! _]) -> Hold[! _]` and give `hof` the row `! _`, or write `h: Hold, g: fn(Hold) -> Hold`.
+
+  Not checked yet. These programs pass `blink check`, and the effect can run undeclared:
+
+  - A fn that goes to a generic fn whose type parameter gives the row, as `take(say, mkh)` with `fn take[T](x: T, g: fn(T) -> Hold) -> Int`.
+  - A fn in a field of a generic struct, as `let v: G[Hold[! IO.Print]] = G { g: run }` with `type G[T] { g: fn(T) -> Int }` and `fn run(h: Hold) -> Int`.
+  - `mkh` in a list, an `Option` or a tuple that a `let` with no type holds first, as `let fs = [mkh]` and then `let g: List[fn(fn() -> Int ! IO.Print) -> Hold] = fs`.
+  - A closure that calls such a fn, when a `let` with no type holds the closure first, as `let k = fn(f) { mkh(f) }` and then `let g: fn(fn() -> Int ! IO.Print) -> Hold = k`.
+  - A closure with no parameter type that gives back its parameter, when a `let` with no type holds it first, as `let k = fn(h) { h }` and then `let g: fn(Hold[! IO.Print]) -> Hold = k`, or a field of that fn type.
+  - A closure with no parameter type at a parameter whose fn type has a `_`, as `ap(loud(), fn(h) { run(h) })` with `fn ap(x: Hold[! _], g: fn(Hold[! _]) -> Int) -> Int`.
+  - A closure that calls such a fn through a `let`, as `let g = mkh` and then `fn(f) { g(f) }` for the type `fn(fn() -> Int ! IO.Print) -> Hold`.
+  - A fn in a field whose fn type gives a slotted value, as `let d: W = W { mk: loud }` with `type W[! _] { mk: fn() -> Hold[! _] }`, or the argument `W { mk: loud }` for a parameter `w: W`.
+  - A closure that gives back a list which starts empty and gets its row only from a `push`, as `let mut z = []`, then `z.push(loud())`, then `z`, for the type `fn() -> List[Hold]`.
+
+  Known limit: a closure with no parameter type fits only the first of two fn types, as `let k = fn(h) { h }`, then `let a: fn(Hold) -> Hold = k`, then `let b: fn(Hold[! IO.Print]) -> Hold[! IO.Print] = k`. A call counts as a place too: with `let a: fn(Hold) -> Hold = k`, a call `k(loud())` makes the `let` of `a` an error. Write the closure again at the second place.
+
+- **An argument must have the row that the type of its parameter names (section 4.15.5).** An argument with an effect that the parameter does not name is now `E0574 EffectMismatchInFnType` at the argument. This is so also when the parameter names no row, as in `h: Hold`. Before, `fn look(h: Hold) { (h.f)() }` took a `Hold` whose callback performs `IO.Print`, and the effect ran undeclared. The callee can write into a list, map or set that it gets through a `mut` parameter, so there the slot of the argument must have the same row, no wider and no narrower. The check reads the signature of the callee, not its body, and also covers a call of a closure. An argument with fewer effects still goes to a parameter without `mut`, except where the row is inside a type argument, a list or a map and a fn type gives it back: a `List[fn() -> Hold]` or a `fn() -> List[Hold]` needs the same row as the parameter. A new value, such as `[]` or `[hold(quiet)]`, takes the row of the parameter.
 
   Before:
 

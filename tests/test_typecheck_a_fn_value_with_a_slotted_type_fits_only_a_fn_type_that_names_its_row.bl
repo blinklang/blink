@@ -1,0 +1,637 @@
+// A type with a row slot in the result or in a parameter of a fn value states its row there too
+// (sections/04_effects.md 4.15.2 and 4.15.5). A place that names fewer effects would hide them.
+// Each line marked `// bad` must give one error, and no other line may give one.
+import compile_test_helpers { check_via_cli }
+
+let PRE = #"type Hold[! _] { f: fn() -> Int ! _ }
+
+type Many[! _] { fs: List[fn() -> Int ! _] }
+
+fn one() -> Int { 1 }
+
+fn say() -> Int ! IO.Print {
+    io.println("say")
+    1
+}
+
+fn loud() -> Hold[! IO.Print] { Hold { f: say } }
+
+fn quiet() -> Hold { Hold { f: one } }
+
+fn loud_list() -> List[Hold[! IO.Print]] { [Hold { f: say }] }
+
+fn quiet_list() -> List[Hold] { [Hold { f: one }] }
+
+fn hold(f: fn() -> Int ! _) -> Hold[! _] { Hold { f: f } }
+
+fn hold_list(f: fn() -> Int ! _) -> List[Hold[! _]] { [Hold { f: f }] }
+
+fn hold_some(f: fn() -> Int ! _) -> Option[Hold[! _]] { Some(Hold { f: f }) }
+
+fn same(h: Hold[! _]) -> Hold[! _] { h }
+
+fn same_list(hs: List[Hold[! _]]) -> List[Hold[! _]] { hs }
+
+fn run_pure(h: Hold) -> Int { (h.f)() }
+
+fn run_loud(h: Hold[! IO.Print]) -> Int ! IO.Print { (h.f)() }
+
+"#
+
+fn bad_lines(src: Str) -> List[Int] {
+    let mut at: List[Int] = []
+    let mut n = 1
+    for line in src.split("\n") {
+        if line.contains("// bad") { at.push(n) }
+        n = n + 1
+    }
+    at
+}
+
+// The line of each E0574 error; any other error fails the test.
+fn error_lines(out: Str) -> List[Int] {
+    let mut at: List[Int] = []
+    for row in out.split("\n") {
+        if !row.contains("\"severity\":\"error\"") { continue }
+        assert(row.contains("\"code\":\"E0574\""), "another error: {row}")
+        at.push((row.split("\"line\":").get(1) ?? "").split(",").get(0).unwrap().trim().parse_int().unwrap())
+    }
+    at.sort()
+}
+
+fn expect_sites(body: Str, tag: Str) ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    let src = PRE.concat(body)
+    let at = error_lines(check_via_cli(src, "{tag}_{env.pid()}"))
+    assert_eq(at.debug(), bad_lines(src).debug())
+}
+
+test "a let of a fn type refuses a result with more effects" {
+    expect_sites(#"fn named() {
+    let g: fn() -> Hold = loud // bad
+}
+
+fn in_a_list() {
+    let g: fn() -> List[Hold] = loud_list // bad
+}
+
+fn through_a_name() {
+    let f = loud
+    let g: fn() -> Hold = f // bad
+}
+
+fn of_a_closure() {
+    let g: fn() -> Hold = fn() { loud() } // bad
+}
+
+fn of_a_closure_with_a_type() {
+    let g: fn() -> Hold = fn() -> Hold[! IO.Print] { loud() } // bad
+}
+
+fn of_a_new_value() {
+    let g: fn() -> Hold = fn() { Hold { f: say } } // bad
+}
+"#, "slot_result_let")
+}
+
+test "a let of a fn type takes a result that fits" {
+    expect_sites(#"fn fits() {
+    let a: fn() -> Hold[! IO.Print] = loud
+    let b: fn() -> Hold[! IO.Print] = quiet
+    let c: fn() -> List[Hold[! IO.Print]] = loud_list
+    let d: fn() -> List[Hold] = quiet_list
+    let e: fn() -> List[Hold[! IO.Print]] = fn() { [Hold { f: one }] }
+    let f: fn() -> Hold = fn() { quiet() }
+    let g = loud
+    let h: fn() -> Hold[! IO.Print] = g
+}
+"#, "slot_result_let_fits")
+}
+
+test "a let of a fn type refuses a shared list with fewer effects" {
+    expect_sites(#"fn a_field(m: List[Hold]) {
+    let g: fn() -> List[Hold[! IO.Print]] = fn() { m } // bad
+}
+
+fn a_call() {
+    let g: fn() -> List[Hold[! IO.Print]] = fn() { quiet_list() } // bad
+}
+
+fn named() {
+    let g: fn() -> List[Hold[! IO.Print]] = quiet_list // bad
+}
+"#, "slot_result_let_shared")
+}
+
+test "a wildcard slot of a result has the row of the callbacks that the place names" {
+    expect_sites(#"type Maker { mk: fn(fn() -> Int ! IO.Print) -> Hold }
+
+type AnyMaker[! _] { mk: fn(fn() -> Int ! _) -> Hold[! _] }
+
+fn a_let() {
+    let g: fn(fn() -> Int ! IO.Print) -> Hold = hold // bad
+}
+
+fn a_list() {
+    let g: fn(fn() -> Int ! IO.Print) -> List[Hold] = hold_list // bad
+}
+
+fn an_option() {
+    let g: fn(fn() -> Int ! IO.Print) -> Option[Hold] = hold_some // bad
+}
+
+fn a_slotted_argument() {
+    let g: fn(Hold[! IO.Print]) -> Hold = same // bad
+}
+
+fn takes(g: fn(fn() -> Int ! IO.Print) -> Hold) -> Int { run_pure(g(say)) }
+
+fn an_argument() -> Int {
+    takes(hold) // bad
+}
+
+fn a_field() -> Maker {
+    Maker { mk: hold } // bad
+}
+
+fn a_result() -> (fn(fn() -> Int ! IO.Print) -> Hold) {
+    hold // bad
+}
+
+fn an_item() {
+    let g: List[fn(fn() -> Int ! IO.Print) -> Hold] = [hold] // bad
+}
+
+fn a_name() -> Int {
+    let g = hold
+    takes(g) // bad
+}
+
+fn fits() -> AnyMaker[! IO.Print] {
+    let a: fn(fn() -> Int ! IO.Print) -> Hold[! IO.Print] = hold
+    let b: fn(fn() -> Int) -> Hold = hold
+    let c: fn(fn() -> Int) -> List[Hold] = hold_list
+    let d: fn(Hold) -> Hold = same
+    let e: fn(Hold[! IO.Print]) -> Hold[! IO.Print] = same
+    let f: fn(fn() -> Int ! IO.Print) -> Hold[! (IO.Print, FS.Read)] = hold
+    let g: fn(fn() -> Int) -> List[Hold[! IO.Print]] = hold_list
+    let h: fn(List[Hold]) -> List[Hold] = same_list
+    AnyMaker { mk: hold }
+}
+"#, "slot_result_wild")
+}
+
+test "a wildcard list that the fn gets and gives back keeps its row" {
+    expect_sites(#"fn wider() {
+    let g: fn(List[Hold]) -> List[Hold[! IO.Print]] = same_list // bad
+}
+"#, "slot_result_wild_shared")
+}
+
+test "a type variable of a result has the row of the parameter that names it" {
+    expect_sites(#"fn back[T](x: T) -> T { x }
+
+fn narrower() {
+    let g: fn(Hold[! IO.Print]) -> Hold = back // bad
+}
+
+fn fits() {
+    let g: fn(Hold[! IO.Print]) -> Hold[! IO.Print] = back
+    let h: fn(Hold) -> Hold = back
+}
+"#, "slot_result_generic")
+}
+
+test "a closure parameter with no written type holds the row that its place gives it" {
+    expect_sites(#"fn a_call() {
+    let g: fn(fn() -> Int ! IO.Print) -> Hold = fn(x) { hold(x) } // bad
+}
+
+fn a_literal() {
+    let g: fn(fn() -> Int ! IO.Print) -> Hold = fn(x) { Hold { f: x } } // bad
+}
+
+fn a_local() {
+    let g: fn(fn() -> Int ! IO.Print) -> Hold = fn(x) {
+        let h = hold(x)
+        h // bad
+    }
+}
+
+fn itself() {
+    let g: fn(Hold[! IO.Print]) -> Hold = fn(h) { h } // bad
+}
+
+fn in_a_list() {
+    let g: List[fn(Hold[! IO.Print]) -> Hold] = [fn(h) { h }] // bad
+}
+
+fn feeds[T](x: T, f: fn(T) -> Hold) -> Hold { f(x) }
+
+fn fits() {
+    let a: fn(fn() -> Int ! IO.Print) -> Hold[! IO.Print] = fn(x) { hold(x) }
+    let b: fn(fn() -> Int) -> Hold = fn(x) { hold(x) }
+    let c: fn(Hold) -> Hold = fn(h) { h }
+    let d: fn(Hold[! IO.Print]) -> Hold = fn(_h) { quiet() }
+    let e: fn(List[Hold]) -> List[Hold] = fn(hs) { hs }
+    let _h = feeds(1, fn(_n) { quiet() })
+    let _k = feeds(quiet(), fn(h) { h })
+}
+"#, "slot_closure_param")
+}
+
+test "a place other than a let refuses the same fn values" {
+    expect_sites(#"type Any { A(g: fn() -> Hold) B(g: fn(Hold[! IO.Print]) -> Int) C }
+
+type Preset { g: fn() -> Hold = loud } // bad
+
+fn assigned() {
+    let mut g: fn() -> Hold = quiet
+    g = loud // bad
+    let _h = g()
+}
+
+fn payload() -> Any {
+    Any.A(loud) // bad
+}
+
+fn payload_that_takes() -> Any {
+    Any.B(run_pure) // bad
+}
+
+fn map_value() {
+    let mut m: Map[Str, fn() -> Hold] = Map()
+    m.insert("a", loud) // bad
+}
+
+fn pushed() {
+    let mut l: List[fn(Hold[! IO.Print]) -> Int] = []
+    l.push(run_pure) // bad
+}
+
+fn one_side(b: Bool) {
+    let _g: fn(fn() -> Int ! IO.Print) -> Hold = if b { fn(_f) { quiet() } } else { hold } // bad
+}
+"#, "slot_result_places")
+}
+
+test "a fn value takes a slotted parameter only of a row that it names" {
+    expect_sites(#"type Runner { g: fn(Hold[! IO.Print]) -> Int }
+
+fn takes(g: fn(Hold[! IO.Print]) -> Int) -> Int { g(Hold { f: say }) }
+
+fn run_all(hs: List[Hold]) -> Int { hs.len() }
+
+fn run_many(m: Many) -> Int { m.fs.len() }
+
+fn a_let() {
+    let g: fn(Hold[! IO.Print]) -> Int = run_pure // bad
+}
+
+fn a_field() -> Runner {
+    Runner { g: run_pure } // bad
+}
+
+fn an_argument() -> Int {
+    takes(run_pure) // bad
+}
+
+fn a_result() -> (fn(Hold[! IO.Print]) -> Int) {
+    run_pure // bad
+}
+
+fn a_closure() -> Int {
+    takes(fn(h: Hold) { (h.f)() }) // bad
+}
+
+fn a_name() -> Int {
+    let k = fn(h: Hold) { (h.f)() }
+    takes(k) // bad
+}
+
+fn a_list() {
+    let g: fn(List[Hold[! IO.Print]]) -> Int = run_all // bad
+}
+
+fn an_item() {
+    let g: List[fn(Hold[! IO.Print]) -> Int] = [run_pure] // bad
+}
+
+fn a_shared_list() {
+    let g: fn(Many[! IO.Print]) -> Int = run_many // bad
+}
+
+fn fits() {
+    let a: fn(Hold) -> Int ! IO.Print = run_loud
+    let b: fn(Hold[! IO.Print]) -> Int ! IO.Print = run_loud
+    let c: fn(Hold) -> Int = run_pure
+    let d: fn(Hold[! IO.Print]) -> Int ! IO.Print = fn(h) { (h.f)() }
+    let e: fn(List[Hold]) -> Int = run_all
+    let f: fn(Many) -> Int = run_many
+    let _n = takes(fn(_h) { 1 })
+}
+"#, "slot_param")
+}
+
+test "a callback that gives a slotted value to its own parameter fits by the row that it gives" {
+    expect_sites(#"fn feeds_loud(k: fn(Hold[! IO.Print]) -> Int) -> Int { k(loud()) }
+
+fn feeds_quiet(k: fn(Hold) -> Int) -> Int { k(quiet()) }
+
+fn refused() {
+    let g: fn(fn(Hold) -> Int) -> Int = feeds_loud // bad
+}
+
+fn fits() {
+    let g: fn(fn(Hold) -> Int) -> Int = feeds_quiet
+    let h: fn(fn(Hold[! IO.Print]) -> Int) -> Int = feeds_quiet
+}
+"#, "slot_param_of_param")
+}
+
+test "a row inside a type argument of a fn type is the same on the two sides" {
+    expect_sites(#"type Box[T] { v: T }
+
+type Taker { g: fn(Option[Hold[! IO.Print]]) -> Int }
+
+fn some_quiet() -> Option[Hold] { Some(quiet()) }
+
+fn pair_quiet() -> (Hold, Int) { (quiet(), 1) }
+
+fn box_quiet() -> Box[Hold] { Box { v: quiet() } }
+
+fn on_some(_h: Option[Hold]) -> Int { 1 }
+
+fn on_loud_some(_h: Option[Hold[! IO.Print]]) -> Int { 1 }
+
+fn on_pair(_h: (Hold[! IO.Print], Int)) -> Int { 1 }
+
+fn on_box(_h: Box[Hold[! IO.Print]]) -> Int { 1 }
+
+fn takes(g: fn(Option[Hold]) -> Int) -> Int { g(None) }
+
+fn results() {
+    let a: fn() -> Option[Hold[! IO.Print]] = some_quiet // bad
+    let b: fn() -> (Hold[! IO.Print], Int) = pair_quiet // bad
+    let c: fn() -> Box[Hold[! IO.Print]] = box_quiet // bad
+    let d: fn() -> Option[Hold[! IO.Print]] = fn() { some_quiet() } // bad
+}
+
+fn parameters() -> Int {
+    let a: fn(Option[Hold]) -> Int = on_loud_some // bad
+    let b: fn((Hold, Int)) -> Int = on_pair // bad
+    let c: fn(Box[Hold]) -> Int = on_box // bad
+    takes(on_loud_some) // bad
+}
+
+fn a_field() -> Taker {
+    Taker { g: on_some } // bad
+}
+
+fn a_wildcard() {
+    let g: fn(Option[Hold]) -> Option[Hold[! IO.Print]] = fn(h: Option[Hold]) { h } // bad
+}
+
+fn fits() -> Int {
+    let a: fn() -> Option[Hold] = some_quiet
+    let b: fn() -> (Hold, Int) = pair_quiet
+    let c: fn() -> Box[Hold] = box_quiet
+    let d: fn() -> Option[Hold[! IO.Print]] = fn() { Some(quiet()) }
+    let e: fn() -> (Hold[! IO.Print], Int) = fn() { (quiet(), 1) }
+    let f: fn() -> Box[Hold[! IO.Print]] = fn() { Box { v: quiet() } }
+    let g: fn() -> Option[Hold[! IO.Print]] = fn() { None }
+    let h: fn(fn() -> Int) -> Option[Hold[! IO.Print]] = hold_some
+    let i: fn(Option[Hold[! IO.Print]]) -> Int = on_loud_some
+    takes(on_some)
+}
+"#, "slot_type_argument")
+}
+
+test "a type variable can be the wider row of the place" {
+    expect_sites(#"type Lister { g: fn(Hold) -> List[Hold[! IO.Print]] }
+
+fn alone[T](x: T) -> List[T] { [x] }
+
+fn nothing[T](_x: T) -> Option[List[T]] { None }
+
+fn back[T](x: T) -> T { x }
+
+fn keep[T](xs: List[T]) -> List[T] { xs }
+
+fn first_of[T](o: Option[T], x: T) -> T { o ?? x }
+
+fn refused() {
+    let a: fn(List[Hold]) -> List[Hold[! IO.Print]] = keep // bad
+    let b: fn(List[Hold]) -> List[Hold[! IO.Print]] = back // bad
+    let c: fn(Many) -> Many[! IO.Print] = back // bad
+    let d: fn(Hold[! IO.Print]) -> List[Hold] = alone // bad
+}
+
+fn fits() -> Lister {
+    let a: fn(Hold) -> List[Hold[! IO.Print]] = alone
+    let b: fn(Hold) -> Option[List[Hold[! IO.Print]]] = nothing
+    let c: fn(Option[Hold], Hold) -> Hold[! IO.Print] = first_of
+    Lister { g: alone }
+}
+"#, "slot_type_variable")
+}
+
+test "a source that no signature describes does not hide the row of a named fn" {
+    expect_sites(#"fn mixed(b: Bool) {
+    let k = if b { fn(_f: fn() -> Int ! IO.Print) { quiet() } } else { hold }
+    let g: fn(fn() -> Int ! IO.Print) -> Hold = k // bad
+}
+
+fn fits(b: Bool) {
+    let k = if b { fn(_f: fn() -> Int) { quiet() } } else { hold }
+    let g: fn(fn() -> Int) -> Hold = k
+}
+"#, "slot_mixed_sources")
+}
+
+test "a parameter with a wildcard slot takes only a fn that takes any row there" {
+    expect_sites(#"fn gives(f: fn() -> Int ! _, g: fn(Hold[! _]) -> Int) -> Int { g(Hold { f: f }) }
+
+fn gives_print(g: fn(Hold[! (IO.Print, _)]) -> Int ! _) -> Int ! _ { g(loud()) }
+
+fn any(_h: Hold[! _]) -> Int { 1 }
+
+fn refused() -> Int {
+    let n = gives(say, run_pure) // bad
+    n + gives_print(run_pure) // bad
+}
+
+fn fits() -> Int {
+    gives(say, any) + gives(say, fn(_h) { 1 }) + gives_print(any)
+}
+"#, "slot_param_wildcard")
+}
+
+test "the report of a parameter names the two types" {
+    let src = PRE.concat(#"fn a_let() {
+    let g: fn(Hold[! IO.Print]) -> Int = run_pure
+}
+"#)
+    let out = check_via_cli(src, "slot_param_report_{env.pid()}")
+    assert(out.contains("parameter 1: expected `Hold[! IO.Print]`, found `Hold`"), out)
+    assert(out.contains("name the row in the parameter of `run_pure`: `Hold[! IO.Print]`"), out)
+}
+
+test "the report of a parameter with a wildcard slot says that it means every row" {
+    let src = PRE.concat(#"fn gives(f: fn() -> Int ! _, g: fn(Hold[! _]) -> Int) -> Int { g(Hold { f: f }) }
+
+fn an_argument() -> Int { gives(say, run_pure) }
+"#)
+    let out = check_via_cli(src, "slot_wild_param_report_{env.pid()}")
+    assert(out.contains("parameter 1: expected `Hold[! _]`, found `Hold`"), out)
+    assert(out.contains("can give it a value with any row"), out)
+}
+
+test "the report of a type that keeps a list says that the rows must be equal" {
+    let src = PRE.concat(#"type Kept[! _] { fs: List[fn() -> Int ! _] }
+
+fn count(k: Kept[! IO.Print]) -> Int { k.fs.len() }
+
+fn a_let() {
+    let g: fn(Kept) -> Int = count
+}
+"#)
+    let out = check_via_cli(src, "slot_kept_report_{env.pid()}")
+    assert(out.contains("parameter 1: expected `Kept`, found `Kept[! IO.Print]`"), out)
+    assert(out.contains("a list or a map in this type holds the row, so the two rows must be equal (§4.15.5)"), out)
+}
+
+test "the report of a wildcard result says where its row comes from" {
+    let src = PRE.concat(#"fn a_let() {
+    let g: fn(fn() -> Int ! IO.Print) -> Hold = hold
+}
+"#)
+    let out = check_via_cli(src, "slot_result_report_{env.pid()}")
+    assert(out.contains("this value has `IO.Print`, but the type of `g` holds no effects"), out)
+    assert(out.contains("the row of the result comes from the parameters of the fn type of `g` (§4.15.2)"), out)
+}
+
+test "a module let or const of a fn type refuses a result with more effects" {
+    expect_sites(#"let NAMED: fn() -> Hold = loud // bad
+
+const FIXED: fn() -> Hold = loud // bad
+
+let WILD: fn(fn() -> Int ! IO.Print) -> Hold = hold // bad
+
+let NARROW_LIST: fn() -> List[Hold[! IO.Print]] = quiet_list // bad
+
+let GIVEN_BACK: fn(Hold[! IO.Print]) -> Hold = fn(h) { h } // bad
+
+let STATED: fn() -> Hold[! IO.Print] = loud
+
+let PURE: fn() -> Hold = quiet
+
+let PURE_WILD: fn(fn() -> Int) -> Hold = hold
+
+let FNS: List[fn() -> Hold] = [quiet]
+
+// The row of an item of a list is that of the type of the list.
+let FROM_A_LIST: fn() -> Hold = FNS.get(0) ?? quiet
+
+fn main() { let _ = run_pure(PURE()) }
+"#, "module_level")
+}
+
+test "an argument refuses a fn that gives back a shared list with fewer effects" {
+    expect_sites(#"type Kept { xs: List[Hold] }
+
+type Taker { g: fn(Kept) -> List[Hold[! IO.Print]] }
+
+fn adds(k: Kept, g: fn(Kept) -> List[Hold[! IO.Print]]) {
+    let mut l = g(k)
+    l.push(loud())
+}
+
+fn takes_pure(k: Kept, g: fn(Kept) -> List[Hold]) -> Int { g(k).len() }
+
+fn takes_some(g: fn() -> Option[Hold[! IO.Print]]) -> Bool { g().is_some() }
+
+fn takes_many(g: fn() -> Many[! IO.Print]) -> Int { g().fs.len() }
+
+fn takes_hold(g: fn() -> Hold[! IO.Print]) -> Int ! IO.Print { run_loud(g()) }
+
+fn shared(k: Kept) -> List[Hold] { k.xs }
+
+fn some_quiet() -> Option[Hold] { Some(quiet()) }
+
+fn quiet_many() -> Many { Many { fs: [one] } }
+
+fn a_list(k: Kept) {
+    adds(k, shared) // bad
+    adds(k, fn(x) { shared(x) }) // bad
+}
+
+fn an_option() -> Bool {
+    takes_some(some_quiet) // bad
+}
+
+fn a_list_in_a_field() -> Int {
+    takes_many(quiet_many) // bad
+}
+
+fn fits(k: Kept) -> Int ! IO.Print {
+    adds(k, fn(_k) { [] })
+    adds(k, fn(_k) { [quiet()] })
+    adds(k, fn(_k) { loud_list() })
+    if takes_some(fn() { Some(quiet()) }) && takes_some(fn() { None }) { return 1 }
+    takes_pure(k, shared) + takes_many(fn() { Many { fs: [one] } }) + takes_hold(quiet)
+}
+"#, "slot_result_argument")
+}
+
+test "the report of a shared result says that the rows must be equal" {
+    let src = PRE.concat(#"fn takes(g: fn() -> List[Hold[! IO.Print]]) -> Int { g().len() }
+
+fn an_argument() -> Int { takes(quiet_list) }
+"#)
+    let out = check_via_cli(src, "slot_result_shared_report_{env.pid()}")
+    assert(out.contains("in the result of a fn, the row inside a type argument, a list or a map must be equal"), out)
+    assert(!out.contains("a write through"), out)
+}
+
+test "the report of a plain list beside a fn type speaks of a write" {
+    let src = PRE.concat(#"fn a_pair() {
+    let q = [quiet()]
+    let _p: (List[Hold[! IO.Print]], fn() -> Hold) = (q, quiet)
+}
+"#)
+    let out = check_via_cli(src, "slot_result_pair_report_{env.pid()}")
+    assert(out.contains("a write through"), out)
+    assert(!out.contains("in the result of a fn"), out)
+}
+
+test "an argument refuses a named list or map of fns that give back fewer effects" {
+    expect_sites(#"fn count(gs: List[fn() -> Hold[! IO.Print]]) -> Int { gs.len() }
+
+fn count_map(gs: Map[Str, fn() -> Hold[! IO.Print]]) -> Int { gs.len() }
+
+fn untyped() -> Int {
+    let qs = [quiet]
+    count(qs) // bad
+}
+
+fn typed() -> Int {
+    let qs: List[fn() -> Hold] = [quiet]
+    count(qs) // bad
+}
+
+fn filled() -> Int {
+    let mut qs = []
+    qs.push(quiet)
+    count(qs) // bad
+}
+
+fn a_map(qs: Map[Str, fn() -> Hold]) -> Int {
+    count_map(qs) // bad
+}
+
+fn fits() -> Int {
+    let qs: List[fn() -> Hold[! IO.Print]] = [quiet]
+    count(qs) + count([quiet])
+}
+"#, "slot_result_list_of_fns")
+}
