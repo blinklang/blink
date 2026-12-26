@@ -23,7 +23,7 @@ import parser.{
     get_annotation, is_handle_type, sublist_get, sublist_length, node_count,
 }
 import ast.{NodeKind}
-import module_table.{std_key, STD_ERRNO_KEY}
+import module_table.{std_key}
 import mono.{instances, node_tid_for_inst}
 import diagnostics.{Diag, diag_ice_at, diag_is_ice_seg, POISONED_IR_AT_SEAM, UNSOLVED_TYPEVAR_AT_CODEGEN}
 import cname.{
@@ -69,7 +69,7 @@ pub type LayoutRecord {
 // The memo is a pure cache over (tid, position), and over the two type-graph questions
 // field_embeds_owner asks again at every field read. The typedef buffer and guard set are
 // the only side effects this module owns; the binder frames are the only scope state.
-let mut layout_memo: LayoutMemo = LayoutMemo { records: Map(), acyclic: Map(), embeds: Map() }
+let mut layout_memo: LayoutMemo = LayoutMemo { records: Map(), reprs: Map(), acyclic: Map(), embeds: Map() }
 let mut typedef_buffer: List[QueuedTypedef] = []
 let mut typedef_guard: TypedefGuards = TypedefGuards { own: Map(), base: Map() }
 let mut binder_frame_parent: List[Int] = []
@@ -97,11 +97,12 @@ type BinderNames {
 // "owner field" pair of resolved tids.
 type LayoutMemo {
     records: Map[Int, LayoutRecord]
+    reprs: Map[Int, Int]
     acyclic: Map[Int, Bool]
     embeds: Map[Str, Bool]
 }
 
-fn lo_empty_memo() -> LayoutMemo { LayoutMemo { records: Map(), acyclic: Map(), embeds: Map() } }
+fn lo_empty_memo() -> LayoutMemo { LayoutMemo { records: Map(), reprs: Map(), acyclic: Map(), embeds: Map() } }
 
 // One guarded block and the tid it was queued for, so a pass that must have drained the
 // buffer can name what it left behind.
@@ -449,7 +450,7 @@ pub fn field_embeds_owner(owner_tid: Int, field_tid: Int) -> Bool ! State {
 pub fn ensure_typedef_for(tid: Int) -> Str ! State {
     let rec = layout_of(tid, Position.Local)
     if rec.decline_reason != "" { return "" }
-    let r = lo_res(tid)
+    let r = lo_repr(lo_res(tid))
     let k = tc_tid_kind(r)
     if k == TyKind.Option {
         lo_emit_option_typedef(r, rec.c_spelling)
@@ -467,7 +468,7 @@ pub fn ensure_typedef_for(tid: Int) -> Str ! State {
 // @ffi.struct whose field points at its own type, or at a struct that points back, is
 // written while its pointee is still incomplete.
 fn lo_declare_ptr_pointee(r: Int) {
-    let pointee = lo_res(tc_tid_child(r, 0))
+    let pointee = lo_repr(lo_res(tc_tid_child(r, 0)))
     let k = tc_tid_kind(pointee)
     if k == TyKind.Ptr {
         lo_declare_ptr_pointee(pointee)
@@ -486,7 +487,7 @@ fn lo_declare_ptr_pointee(r: Int) {
 // own struct typedef is not one this layout describes.
 pub fn box_gc_layout_of(tid: Int, pointee_spelling: Str) -> Str ! State {
     if lo_decline_reason_of(tid) != "" { return "" }
-    let r = lo_res(tid)
+    let r = lo_repr(lo_res(tid))
     if tc_tid_kind(r) != TyKind.Struct || lo_fits_word(r) { return "" }
     let decl = tc_tid_decl_node(r)
     if decl < 0 || cname_is_runtime_owned(decl) { return "" }
@@ -522,10 +523,10 @@ pub fn box_gc_layout_of(tid: Int, pointee_spelling: Str) -> Str ! State {
 // an ordinal or a transparent newtype; an opaque handle is a foreign pointer.
 fn lo_field_never_holds_pointer(field_tid: Int, rec: LayoutRecord) -> Bool {
     if rec.slot_form != SlotForm.InlineWord { return false }
-    let r = lo_res(field_tid)
+    let r = lo_repr(lo_res(field_tid))
     let k = tc_tid_kind(r)
-    if lo_is_transparent_newtype(r) { return true }
     if k == TyKind.Enum {
+        if lo_is_transparent_newtype(r) { return true }
         return !lo_is_opaque(r) && !lo_decl_is_data_enum(tc_tid_decl_node(r))
     }
     match k {
@@ -594,7 +595,7 @@ fn lo_member_record(r: Int, ir: Int, slot: Slot, spelling: Str) -> LayoutRecord 
         c_spelling: member,
         slot_form: form,
         carrier_tag: lo_tag_of(ir),
-        is_transparent: if lo_is_transparent_newtype(ir) { 1 } else { 0 },
+        is_transparent: if lo_is_transparent_enum(ir) { 1 } else { 0 },
         kops_table: table,
         kops_inline_key: lo_kops_inline_key(ir, table),
         slot_word: "",
@@ -626,7 +627,7 @@ pub fn varargs_spelling(tid: Int) -> Str ! State {
     let reason = lo_decline_reason_of(tid)
     if reason != "" { return "" }
     let r = lo_res(tid)
-    if lo_is_transparent_newtype(r) && tc_tid_kind(r) == TyKind.Enum { return "long long" }
+    if lo_is_transparent_enum(r) { return "long long" }
     let k = tc_tid_kind(r)
     if lo_spec_is_signed(k) { return "long long" }
     if lo_spec_is_unsigned(k) { return "unsigned long long" }
@@ -639,7 +640,7 @@ pub fn format_spec_of(tid: Int) -> Str ! State {
     let r = lo_res(tid)
     // The integer is the newtype's storage, not its face. A Display impl says how the
     // type shows itself, so no conversion prints the raw word past it.
-    if lo_is_transparent_newtype(r) && tc_tid_kind(r) == TyKind.Enum {
+    if lo_is_transparent_enum(r) {
         if lo_decl_has_display_impl(tc_tid_decl_node(r)) { return "" }
         return "%lld"
     }
@@ -815,6 +816,75 @@ fn lo_binder_index_in_frame(frame: Int, newest: Int) -> Int {
     -1
 }
 
+// ── Representation ────────────────────────────────────────────────────────
+
+// The type whose C shape holds a value of `tid`: a one-field struct is held as its field,
+// through any chain of them. This answers layout questions only. Which type the value is
+// (its methods, derives, key operations and names) is always asked of `tid` itself.
+pub fn repr_tid(tid: Int) -> Int ! State { lo_repr(lo_res(tid)) }
+
+// A struct whose value has its field's C shape, so it has no typedef and no member.
+pub fn struct_is_held_as_field(tid: Int) -> Bool ! State {
+    let r = lo_res(tid)
+    lo_repr(r) != r
+}
+
+fn lo_repr(r: Int) -> Int {
+    if r < 0 || tc_tid_kind(r) != TyKind.Struct { return r }
+    match layout_memo.reprs.get(r) {
+        Some(held) => return held
+        None => {}
+    }
+    // Provisional, for the walks below that ask again about `r`.
+    layout_memo.reprs.insert(r, r)
+    let field = lo_sole_field_tid(r)
+    // A field that reaches `r` through another struct or enum is stored boxed, and a struct
+    // held as its field has no member to hold that box.
+    let cyclic = field >= 0 && (lo_shape_reaches(field, r) || lo_embeds_owner(field, r))
+    let held = if field < 0 || cyclic { r } else { lo_repr(field) }
+    layout_memo.reprs.insert(r, held)
+    held
+}
+
+// The field of a struct that is held as its field, unless it reaches the struct again.
+fn lo_sole_field_tid(r: Int) -> Int {
+    if !lo_is_transparent_newtype(r) || tc_tid_kind(r) != TyKind.Struct { return -1 }
+    let slots = tc_struct_field_slots(r)
+    if slots.len() != 1 { return -1 }
+    let inst = if tc_tid_child_count(r) > 0 { r } else { -1 }
+    let field = tc_member_tid_at_instance(tc_sfield_tid(slots.get(0).unwrap()), inst)
+    if field < 0 { return -1 }
+    lo_res(field)
+}
+
+// Would the C spelling of `from` need that of `owner`? A carrier or pointer is spelled
+// from what it holds, and a held struct is spelled as its field, so a cycle through only
+// these has no named C type to close it on and `owner` keeps its struct.
+fn lo_shape_reaches(from: Int, owner: Int) -> Bool {
+    let mut seen: Set[Int] = Set()
+    let mut work: List[Int] = [from]
+    let mut i = 0
+    while i < work.len() {
+        let r = lo_res(work.get(i).unwrap())
+        i = i + 1
+        if r < 0 || seen.contains(r) { continue }
+        seen.insert(r)
+        let k = tc_tid_kind(r)
+        if k == TyKind.Struct {
+            if tc_tid_same_type(r, owner) { return true }
+            let field = lo_sole_field_tid(r)
+            if field >= 0 { work.push(field) }
+        } else if k == TyKind.Option || k == TyKind.Result || k == TyKind.Tuple || k == TyKind.Ptr {
+            let mut c = 0
+            while c < tc_tid_child_count(r) {
+                work.push(tc_tid_child(r, c))
+                c = c + 1
+            }
+        }
+    }
+    false
+}
+
 // ── Layout computation ────────────────────────────────────────────────────
 
 // Follows bound metavars, then a transparent `type A = X` alias to the type that owns
@@ -863,7 +933,13 @@ fn lo_compute_layout(tid: Int, position: Position) -> LayoutRecord {
     if reason != "" { return lo_declined(reason) }
     let r = lo_res(tid)
     let k = tc_tid_kind(r)
-    let transparent = if lo_is_transparent_newtype(r) { 1 } else { 0 }
+    let shape = lo_repr(r)
+    let shape_kind = tc_tid_kind(shape)
+    if shape != r {
+        let held = lo_decline_reason_of(shape)
+        if held != "" { return lo_declined(held) }
+    }
+    let transparent = if lo_is_transparent_enum(r) { 1 } else { 0 }
     let word = lo_fits_word(r)
     let mut spelling = lo_spell(r)
     if diag_is_ice_seg(spelling) { return lo_declined("cname refused the name: {spelling}") }
@@ -874,14 +950,14 @@ fn lo_compute_layout(tid: Int, position: Position) -> LayoutRecord {
     if lo_spells_void(k, position) {
         spelling = "void"
         form = SlotForm.Inline
-    } else if position == Position.ContainerSlot && (!word || k == TyKind.Float || k == TyKind.F32) {
+    } else if position == Position.ContainerSlot && (!word || lo_is_float_kind(shape_kind)) {
         // The slot is a void*: an aggregate cannot fit, and a float must not be punned
         // through an integer, so both live behind a pointer the reader dereferences.
         form = SlotForm.PointerBoxed
         spelling = pointer_spelling(spelling)
     }
     let table = lo_kops_of(r)
-    let slot_word = if position == Position.ContainerSlot && form == SlotForm.InlineWord { lo_slot_word(r, k) } else { "" }
+    let slot_word = if position == Position.ContainerSlot && form == SlotForm.InlineWord { lo_slot_word(shape, shape_kind) } else { "" }
     LayoutRecord {
         c_spelling: spelling, slot_form: form, carrier_tag: lo_tag_of(r),
         is_transparent: transparent, kops_table: table,
@@ -897,7 +973,7 @@ fn lo_compute_layout(tid: Int, position: Position) -> LayoutRecord {
 // transparent newtype or an ordinal enum is an integer.
 fn lo_slot_word(r: Int, k: TyKind) -> Str {
     if k == TyKind.Struct || k == TyKind.Enum {
-        if lo_is_transparent_newtype(r) { return "intptr_t" }
+        if lo_is_transparent_enum(r) { return "intptr_t" }
         return if lo_is_opaque(r) { "" } else { "intptr_t" }
     }
     match k {
@@ -928,7 +1004,7 @@ pub fn erased_pointer_spelling() -> Str { "void*" }
 // An element that rides its slot as an integer word puts no pointer in the list's
 // storage, so the collector need not scan that storage.
 pub fn list_slots_hold_no_pointer(list_tid: Int) -> Bool ! State {
-    let r = tc_resolve(list_tid)
+    let r = lo_repr(tc_resolve(list_tid))
     if r < 0 || tc_tid_kind(r) != TyKind.List { return false }
     layout_of(child_tid(r, Slot.Inner1), Position.ContainerSlot).slot_word != ""
 }
@@ -1070,7 +1146,7 @@ pub fn carrier_complete_children(tid: Int) -> List[Int] ! State {
     }
     if k == TyKind.Option {
         let inner = lo_res(tc_tid_child(r, 0))
-        if !lo_member_is_boxed(r, inner, Slot.Inner1) || lo_is_carrier_kind(tc_tid_kind(inner)) { out.push(inner) }
+        if !lo_member_is_boxed(r, inner, Slot.Inner1) || lo_is_carrier_kind(tc_tid_kind(lo_repr(inner))) { out.push(inner) }
         return out
     }
     if k == TyKind.Result {
@@ -1172,10 +1248,11 @@ fn lo_spells_void(k: TyKind, position: Position) -> Bool {
 
 // True when the value is one machine word: a scalar, a runtime pointer, an ordinal enum,
 // a transparent newtype, an opaque handle or an Option over an opaque handle.
-fn lo_fits_word(r: Int) -> Bool {
+fn lo_fits_word(tid: Int) -> Bool {
+    let r = lo_repr(tid)
     let k = tc_tid_kind(r)
     if k == TyKind.Struct || k == TyKind.Enum {
-        if lo_is_transparent_newtype(r) { return true }
+        if lo_is_transparent_enum(r) { return true }
         if lo_is_opaque(r) { return true }
         // A type argument does not add a payload: a generic enum whose variants carry no
         // fields is still one ordinal word.
@@ -1191,7 +1268,8 @@ fn lo_fits_word(r: Int) -> Bool {
 
 // The C spelling of a resolved tid. Scalars and runtime containers are fixed runtime
 // types; every nominal or carrier name is asked of cname.
-fn lo_spell(r: Int) -> Str {
+fn lo_spell(tid: Int) -> Str {
+    let r = lo_repr(tid)
     let k = tc_tid_kind(r)
     let scalar = lo_spell_scalar(k)
     if scalar != "" { return scalar }
@@ -1236,10 +1314,10 @@ fn lo_spell_scalar(k: TyKind) -> Str {
     }
 }
 
-// A transparent newtype is its bare payload word. Everything else, an opaque handle
+// A transparent enum is its bare payload word. Everything else, an opaque handle
 // included, is the typedef name cname spells for the tid.
 fn lo_spell_nominal(r: Int) -> Str {
-    if lo_is_transparent_newtype(r) { return "int64_t" }
+    if lo_is_transparent_enum(r) { return "int64_t" }
     c_typedef_name(r)
 }
 
@@ -1338,8 +1416,12 @@ fn lo_kops_of(r: Int) -> Str {
 fn lo_kops_inline_key(r: Int, table: Str) -> Bool {
     if table == "" { return false }
     if tc_tid_kind(r) == TyKind.Str { return false }
+    // A float in a list slot lives behind a pointer, and blink_map_keys copies this slot there.
+    if lo_is_float_kind(tc_tid_kind(lo_repr(r))) { return false }
     lo_fits_word(r)
 }
+
+fn lo_is_float_kind(k: TyKind) -> Bool { k == TyKind.Float || k == TyKind.F32 }
 
 // ── Declaration node facts ────────────────────────────────────────────────
 
@@ -1375,10 +1457,8 @@ fn lo_is_transparent_newtype(r: Int) -> Bool {
     decl >= 0 && cname_is_transparent_newtype(decl)
 }
 
-// A struct that is held as its one field: a literal is that value and a field read is a cast.
-pub fn layout_is_field_newtype(tid: Int) -> Bool ! State {
-    let r = lo_res(tid)
-    tc_tid_kind(r) == TyKind.Struct && lo_is_transparent_newtype(r)
+fn lo_is_transparent_enum(r: Int) -> Bool {
+    tc_tid_kind(r) == TyKind.Enum && lo_is_transparent_newtype(r)
 }
 
 fn lo_is_opaque(r: Int) -> Bool { lo_opaque_decl(r) >= 0 }
@@ -1393,20 +1473,8 @@ fn lo_opaque_decl(r: Int) -> Int {
     -1
 }
 
-// A declaration carries a codegen fact, and the module that declares it is what decides
-// the fact. The spelling never does: a user type is free to be named Errno, and it keeps
-// the ordinary lowering.
-type LoDeclFact {
-    module_name: Str
-    type_name: Str
-    fact: Str
-}
-
-let LO_FACT_TRANSPARENT_NEWTYPE: Str = "transparent_newtype"
-let LO_FACT_RUNTIME_OWNED: Str = "runtime_owned"
-
-// The lib/std types that runtime.h defines as `blink_<Name>`. lo_decl_fact_table marks
-// each one's declaration runtime-owned from this list.
+// The lib/std types that runtime.h defines as `blink_<Name>`. A declaration carries that
+// fact, and the module that declares it decides it: a user type is free to take the name.
 type RuntimeHeaderType {
     // The `rest` of std.`rest`, as the source spells it, so std_key makes the key.
     std_module: Str
@@ -1424,17 +1492,6 @@ let RUNTIME_HEADER_TYPES: List[RuntimeHeaderType] = [
     RuntimeHeaderType { std_module: "time", type_name: "Monotonic" },
 ]
 
-// The whole set. Errno with exactly one variant carrying exactly one Int is the
-// transparent newtype that lowers to a bare int64_t. The types runtime.h defines
-// (RUNTIME_HEADER_TYPES) keep the bare blink_<Name> the runtime declares.
-fn lo_decl_fact_table() -> List[LoDeclFact] {
-    let mut rows = [LoDeclFact { module_name: STD_ERRNO_KEY, type_name: "Errno", fact: LO_FACT_TRANSPARENT_NEWTYPE }]
-    for t in RUNTIME_HEADER_TYPES {
-        rows.push(LoDeclFact { module_name: std_key(t.std_module), type_name: t.type_name, fact: LO_FACT_RUNTIME_OWNED })
-    }
-    rows
-}
-
 // Neither the node nor the tid carries these facts, so they are marked on cname once per
 // build. Until an annotation or typecheck owns them, this pass is the interim owner.
 //
@@ -1442,21 +1499,15 @@ fn lo_decl_fact_table() -> List[LoDeclFact] {
 // writer, so reading it by bare name hands a user namesake the stdlib declaration's mark
 // and leaves the stdlib declaration bare, mis-lowering both.
 fn lo_mark_decl_facts() {
-    for row in lo_decl_fact_table() {
-        let decl = tc_type_decl_nodes.get("{row.module_name}.{row.type_name}") ?? -1
-        if decl >= 0 && node_name(decl) == row.type_name {
-            if row.fact == LO_FACT_TRANSPARENT_NEWTYPE && lo_decl_is_int_newtype_shape(decl) {
-                cname_mark_transparent_newtype(decl)
-            }
-            if row.fact == LO_FACT_RUNTIME_OWNED { cname_mark_runtime_owned(decl) }
-        }
+    for t in RUNTIME_HEADER_TYPES {
+        let decl = tc_type_decl_nodes.get("{std_key(t.std_module)}.{t.type_name}") ?? -1
+        if decl >= 0 && node_name(decl) == t.type_name { cname_mark_runtime_owned(decl) }
     }
     // After the rows above, so a type that runtime.h declares keeps its C struct.
     for name in tc_type_decl_nodes.keys() {
         let decl = tc_type_decl_nodes.get(name) ?? -1
         if !lo_is_decl_of_key(decl, name) { continue }
-        let field_ann = lo_sole_field_ann(decl)
-        if field_ann != -1 && lo_struct_is_held_as_field(decl, field_ann) { cname_mark_transparent_newtype(decl) }
+        if lo_struct_is_held_as_field(decl) { cname_mark_transparent_newtype(decl) }
     }
 }
 
@@ -1468,35 +1519,12 @@ fn lo_is_decl_of_key(decl: Int, key: Str) -> Bool {
 }
 
 // The one rule for which struct is held as its field: by shape, so every such struct is laid
-// out alike. An FFI struct keeps the C layout it mirrors.
-fn lo_struct_is_held_as_field(decl: Int, field_ann: Int) -> Bool {
-    if lo_decl_is_generic(decl) || cname_is_runtime_owned(decl) { return false }
+// out alike. A type runtime.h declares and an FFI struct keep the C layout they have.
+fn lo_struct_is_held_as_field(decl: Int) -> Bool {
+    if lo_decl_is_enum(decl) || cname_is_runtime_owned(decl) { return false }
     if is_handle_type(decl) || cname_ffi_struct_mirror(decl) { return false }
-    lo_ann_is_int(field_ann)
-}
-
-// The annotation of the only field of a one-field struct, else -1.
-fn lo_sole_field_ann(decl: Int) -> Int {
-    if lo_decl_is_enum(decl) { return -1 }
     let flds = node_fields(decl)
-    if flds == -1 || sublist_length(flds) != 1 { return -1 }
-    let field = sublist_get(flds, 0)
-    if node_kind(field) != NodeKind.TypeField { return -1 }
-    node_value(field)
-}
-
-fn lo_ann_is_int(ann: Int) -> Bool {
-    ann != -1 && node_name(ann) == "Int"
-}
-
-fn lo_decl_is_int_newtype_shape(decl: Int) -> Bool {
-    if !lo_decl_is_enum(decl) { return false }
-    let vars = node_fields(decl)
-    if sublist_length(vars) != 1 { return false }
-    let vflds = node_fields(sublist_get(vars, 0))
-    if vflds == -1 || sublist_length(vflds) != 1 { return false }
-    let ann = node_value(sublist_get(vflds, 0))
-    lo_ann_is_int(ann)
+    flds != -1 && sublist_length(flds) == 1 && node_kind(sublist_get(flds, 0)) == NodeKind.TypeField
 }
 
 // An @ffi.opaque handle is a pointer to a foreign body this compiler cannot see, so
@@ -1516,7 +1544,7 @@ pub type HoldKind { Opaque, Record, Tagged, Carrier, Tuple }
 pub fn box_holder_tid(tid: Int) -> Int ! State {
     let r = tc_resolve(tid)
     if r >= 0 && tc_tid_kind(r) == TyKind.Range { return tc_resolve(range_repr_tid(r)) }
-    r
+    lo_repr(r)
 }
 
 pub fn hold_kind_of(r: Int) -> HoldKind ! State {
@@ -1667,7 +1695,7 @@ fn reaches_tid(from: Int, target: Int, mut seen: Set[Int]) -> Bool ! State {
 // Enum or a carrier by kind and one undecorated word by shape. Width already decides, so
 // the answer is read off the same word test every spelling here is read off.
 pub fn tid_holds_tag_member(tid: Int) -> Bool ! State {
-    let r = lo_res(tid)
+    let r = lo_repr(lo_res(tid))
     let k = tc_tid_kind(r)
     if k != TyKind.Option && k != TyKind.Result && k != TyKind.Enum { return false }
     !lo_fits_word(r)
@@ -1710,7 +1738,7 @@ fn lo_is_carrier_kind(k: TyKind) -> Bool {
 
 // The C compiler must have seen a member's type before the struct that embeds it.
 fn lo_ensure_child_typedef(child: Int) {
-    let c = lo_res(child)
+    let c = lo_repr(lo_res(child))
     if lo_is_carrier_kind(tc_tid_kind(c)) { let _ = ensure_typedef_for(c) }
 }
 
@@ -1718,7 +1746,8 @@ fn lo_ensure_child_typedef(child: Int) {
 // declared by name, so the typedef walk may write its body after this carrier, which is
 // what lets a pointer close a cycle of types. A carrier typedef is anonymous and cannot
 // be declared ahead, so a carrier pointee is defined first.
-fn lo_ensure_pointee_typedef(pointee: Int) {
+fn lo_ensure_pointee_typedef(tid: Int) {
+    let pointee = lo_repr(tid)
     lo_ensure_child_typedef(pointee)
     let k = tc_tid_kind(pointee)
     if k != TyKind.Struct && k != TyKind.Enum { return }
@@ -1766,7 +1795,7 @@ fn lo_emit_result_typedef(r: Int, name: Str) {
 }
 
 fn lo_is_struct_by_pointer_err(err: Int) -> Bool {
-    let k = tc_tid_kind(err)
+    let k = tc_tid_kind(lo_repr(err))
     if k != TyKind.Struct { return false }
     !lo_fits_word(err)
 }
@@ -1792,7 +1821,8 @@ fn lo_emit_tuple_typedef(r: Int, name: Str) {
 // A carrier member drops the pointee or effect: one blink_Option_ptr must serve every
 // Ptr[T] and one blink_Option_handler every effect, or two payload types would fight
 // over one guarded typedef name.
-fn lo_member_spelling(r: Int) -> Str {
+fn lo_member_spelling(tid: Int) -> Str {
+    let r = lo_repr(tid)
     let k = tc_tid_kind(r)
     if lo_is_void_like(k) { return "int64_t" }
     if k == TyKind.Ptr || k == TyKind.Handler { return "void*" }

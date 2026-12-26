@@ -600,13 +600,14 @@ fn add_mark(id: Int, mark: Int) {
 
 // The local or global that a place is, or is a member of; "" for a node that is no place.
 pub fn ir_place_name(id: Int) -> Str ! State {
-    match ir_kind(id) {
-        IrKind.FieldGet => ir_place_name(ir_kid(id, 0))
-        IrKind.CarrierUnwrap => ir_place_name(ir_kid(id, 0))
-        IrKind.Unbox => ir_place_name(ir_kid(id, 0))
-        IrKind.VarRef => ir_c_name(id)
-        IrKind.GlobalRef => ir_c_name(id)
-        IrKind.CellRef => ir_c_name(id)
+    let at = ir_storage(id)
+    match ir_kind(at) {
+        IrKind.FieldGet => ir_place_name(ir_kid(at, 0))
+        IrKind.CarrierUnwrap => ir_place_name(ir_kid(at, 0))
+        IrKind.Unbox => ir_place_name(ir_kid(at, 0))
+        IrKind.VarRef => ir_c_name(at)
+        IrKind.GlobalRef => ir_c_name(at)
+        IrKind.CellRef => ir_c_name(at)
         _ => ""
     }
 }
@@ -778,9 +779,10 @@ fn member_read_stable(id: Int, budget: Int) -> Bool {
 
 fn reached_from_evidence(id: Int, budget: Int) -> Bool {
     if budget < 0 { return false }
-    match ir_kind(id) {
+    let at = ir_storage(id)
+    match ir_kind(at) {
         IrKind.EvidenceVector => true
-        IrKind.FieldGet => in_arena(ir_kid(id, 0)) && reached_from_evidence(ir_kid(id, 0), budget - 1)
+        IrKind.FieldGet => in_arena(ir_kid(at, 0)) && reached_from_evidence(ir_kid(at, 0), budget - 1)
         _ => false
     }
 }
@@ -1054,6 +1056,32 @@ pub fn ir_binary(tid: Int, span: Int, c_spelling: Str, op: Str, lhs: Int, rhs: I
 
 pub fn ir_cast(tid: Int, span: Int, c_spelling: Str, expr: Int) -> Int ! State {
     node1(IrKind.Cast, tid, span, c_spelling, "", SlotForm.InlineWord, expr)
+}
+
+pub const RETYPE: Str = "retype"
+
+// A value read as another type that layout holds in the same C shape. The printer writes
+// no cast for a shape C cannot cast.
+pub fn ir_is_retype(id: Int) -> Bool ! State { ir_kind(id) == IrKind.Cast && ir_c_name(id) == RETYPE }
+
+// The node whose storage `id` reads: under any retypes, else `id`. Every walk that asks
+// what a value is a place of, a member of or a read of asks it of this node.
+pub fn ir_storage(id: Int) -> Int ! State {
+    let mut at = id
+    // The verifier asks this of trees it has not checked yet: a kid can lie outside the
+    // arena, and a retype can reach itself.
+    let mut left = ir_node_count()
+    while left > 0 && in_arena(at) && ir_is_retype(at) && ir_kid_count(at) == 1 {
+        let under = ir_kid(at, 0)
+        if !in_arena(under) { return at }
+        at = under
+        left -= 1
+    }
+    at
+}
+
+pub fn ir_retype(tid: Int, span: Int, c_spelling: Str, slot_form: SlotForm, expr: Int) -> Int ! State {
+    node1(IrKind.Cast, tid, span, c_spelling, RETYPE, slot_form, expr)
 }
 
 // One of two values, chosen by a test the values themselves cannot answer. A read that
@@ -1607,9 +1635,10 @@ fn verify_frame_writes(id: Int, mut decls: List[FrameDecl], depth: Int, mut errs
 // The local an lvalue writes into: the VarRef under any field accesses. Anything else, such as
 // a cell, a global or an unboxed pointer, is not a local the setjmp rule reaches.
 fn lvalue_root_name(id: Int) -> Str {
-    let kind = ir_kind(id)
-    if kind == IrKind.FieldGet { return lvalue_root_name(ir_kid(id, 0)) }
-    if kind == IrKind.VarRef { ir_c_name(id) } else { "" }
+    let at = ir_storage(id)
+    let kind = ir_kind(at)
+    if kind == IrKind.FieldGet { return lvalue_root_name(ir_kid(at, 0)) }
+    if kind == IrKind.VarRef { ir_c_name(at) } else { "" }
 }
 
 fn innermost_decl(decls: List[FrameDecl], name: Str) -> FrameDecl {
@@ -1942,14 +1971,16 @@ fn verify_kid_shape(id: Int, kind: IrKind, i: Int, n: Int, kid: Int, mut errs: L
 // handler in force where this one was installed, which the operation's prologue binds to a
 // local. The vector holds this very operation, so reading it there would recurse without end.
 fn names_a_handler_place(read: Int) -> Bool {
-    let k = ir_kind(read)
-    k == IrKind.GlobalRef || k == IrKind.VarRef || reads_evidence_vector(read)
+    let at = ir_storage(read)
+    let k = ir_kind(at)
+    k == IrKind.GlobalRef || k == IrKind.VarRef || reads_evidence_vector(at)
 }
 
 fn reads_evidence_vector(read: Int) -> Bool {
     if ir_kind(read) != IrKind.FieldGet || ir_kid_count(read) != 1 { return false }
-    let obj = ir_kid(read, 0)
-    if !in_arena(obj) { return false }
+    let kid = ir_kid(read, 0)
+    if !in_arena(kid) { return false }
+    let obj = ir_storage(kid)
     ir_kind(obj) == IrKind.EvidenceVector
 }
 
