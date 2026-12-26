@@ -10532,6 +10532,150 @@ Without the error at `calm`, one list would have two types. A push of `say` thro
 
 (Panel vote: 6-0 on the union, the closure literals and the set of cases above; 6-0 after a second round on the untyped parameter; 5-1 on the two error sites. See [Rows of a Type Parameter rationale](../decisions/type-parameter-rows.md).)
 
+**`a ?? b`.** `a ?? b` gives the type that `match a { Some(n) => n  None => b }` gives, rows included. So `b` can be a fn with more effects than the fn in `a`. Only the row can change: with `n: Int?`, `n ?? "x"` is an error at `"x"`.
+
+```blink
+type Quiet = fn() -> Int
+type Loud = fn() -> Int ! IO.Print
+type Taker = fn(Loud) -> Int
+
+fn say() -> Int ! IO.Print {
+    io.println("say")
+    2
+}
+fn run_pure(f: Quiet) -> Int { f() }
+
+fn finish(o: Quiet?) -> Int ! IO.Print {
+    let f = o ?? say                    // OK: `f` is `fn() -> Int ! IO.Print`
+    f()                                 // OK: `finish` declares `IO.Print`
+}
+
+fn refused(o: Quiet?, t: Taker?) {
+    let l = [o ?? say]                  // OK: `l` is `List[fn() -> Int ! IO.Print]`
+    let _: List[Loud] = l               // OK
+    let _: List[Quiet] = l              // error[E0574] at `l`
+    let f = o ?? say                    // OK: nothing calls `f`
+    let _ = f()                         // error[E0500] at the call
+    let _: Quiet = o ?? say             // error[E0574] at `say`
+    let h = t ?? run_pure               // OK: `h` takes only a pure fn
+    let _ = h(say)                      // error[E0574] at `say`
+}
+```
+
+```
+error[EffectMismatchInFnType]: effect mismatch in function type
+  --> app.bl:19:26
+   |
+19 |     let _: List[Quiet] = l              // error[E0574] at `l`
+   |                          ^ expected `List[fn() -> Int]`, found `List[fn() -> Int ! IO.Print]`
+   |
+   = note: `l` has `IO.Print` because of `say` at 17:19
+```
+
+The note is required, for E0500 also. The clause row of a handler value follows the same rule:
+
+```blink pending
+fn go(o: Handler[IO.Log]?, h: Handler[IO.Log ! IO.Print]) {
+    let l = [o ?? h]                    // OK: `List[Handler[IO.Log ! IO.Print]]`
+    let _: List[Handler[IO.Log]] = l    // error[E0574] at `l`
+}
+```
+
+In a chain, each operand adds its row:
+
+```blink pending
+type Quiet = fn() -> Int
+
+fn say() -> Int ! IO.Print {
+    io.println("say")
+    2
+}
+
+fn go(o: Quiet?, p: Quiet?) {
+    let l = [o ?? p ?? say]             // OK: `List[fn() -> Int ! IO.Print]`
+    let _: List[Quiet] = l              // error[E0574] at `l`
+}
+```
+
+A closure literal on the right gives the same result as a named fn. The inner type of `a` gives a type to a closure parameter that has none. It does not limit the effects:
+
+```blink
+type Quiet = fn() -> Int
+type OnText = fn(Str) -> Int
+
+fn go(o: Quiet?, t: OnText?) {
+    let g = o ?? fn() {                 // OK: `g` is `fn() -> Int ! IO.Print`
+        io.println("none")
+        3
+    }
+    let _ = g()                         // error[E0500] at the call
+    let h = t ?? fn(s) {                // OK: `s` is `Str`, and `h` is `fn(Str) -> Int ! IO.Print`
+        io.println(s)
+        s.len()
+    }
+    let _ = h("a")                      // error[E0500] at the call
+}
+```
+
+The value in `a` exists already, however you write `a`. If it is a container, it keeps its exact row, as `n` does in the `match`. This holds also for the result of a call such as `map`, whose row is free when the call is an argument (*A container* above). Where the `match` has the error at `n`, `??` has it at `a`:
+
+```blink
+type Quiet = fn() -> Int
+type Loud = fn() -> Int ! IO.Print
+
+fn one() -> Int { 1 }
+fn say() -> Int ! IO.Print {
+    io.println("say")
+    2
+}
+
+fn go(oo: List[Quiet]?, ll: List[Loud]?, calm: List[Quiet], loud: List[Loud]) {
+    let _ = oo ?? [one]                 // OK
+    let _ = ll ?? [one]                 // OK: `one` fits, and the result is `List[Loud]`
+    let _ = oo ?? [say]                 // error[E0574] at `say`
+    let _ = Some([one]) ?? [say]        // error[E0574] at `say`
+    let _ = ll ?? calm                  // error[E0574] at `calm`
+    let _ = oo ?? loud                  // error[E0574] at `oo`
+    let _: List[Loud] = oo ?? [say]     // error[E0574] at `oo`
+    let _ = oo.map(fn(_l) { [one] }) ?? [say]   // error[E0574] at `say`
+}
+```
+
+```
+error[EffectMismatchInFnType]: effect mismatch in function type
+  --> app.bl:16:13
+   |
+16 |     let _ = oo ?? loud                  // error[E0574] at `oo`
+   |             ^^ expected `List[fn() -> Int ! IO.Print]?`, found `List[fn() -> Int]?`
+   |
+   = note: `loud` at 16:19 has `IO.Print`, and rows inside a type argument must match
+   = help: build a new list from the one in `oo`: `match oo { Some(l) => l.map(fn(f) { f })  None => loud }`
+```
+
+The help for `oo ?? [say]` builds a new list in the same way. This program compiles:
+
+```blink
+type Quiet = fn() -> Int
+type Loud = fn() -> Int ! IO.Print
+
+fn say() -> Int ! IO.Print {
+    io.println("say")
+    2
+}
+
+fn run_all(oo: List[Quiet]?) ! IO.Print {
+    let all: List[Loud] = match oo {
+        Some(l) => l.map(fn(f) { f })   // OK: a new list, and each `f` fits `Loud`
+        None => [say]
+    }
+    for f in all {
+        let _ = f()
+    }
+}
+```
+
+(Panel vote: 6-0 on each point. See [Row of `??` rationale](../decisions/coalesce-row.md).)
+
 #### 4.15.2 Wildcard Effect Forwarding
 
 When a higher-order function should propagate whatever effects its callback performs, use `! _` (wildcard) in both the callback type and the function's own effect list:

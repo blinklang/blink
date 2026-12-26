@@ -1493,7 +1493,7 @@ A **jump** is `return`, `return e`, `break` or `continue`. A jump has type `Neve
 - as the body of a match arm that has no braces
 - as the right operand of `??`
 
-In the last position, `a ?? d` means `match a { Some(n) => n  None => d }`, and `None => return e` is a legal arm. The type of the whole `??` expression comes from the left operand. The operand of `return` takes as much as it can: `o ?? return a ?? b` means `o ?? return (a ?? b)`.
+In the last position, `a ?? d` means `match a { Some(n) => n  None => d }`, and `None => return e` is a legal arm. A jump adds nothing to the type: `o ?? return e` has the type of the value in `o`. A fn value on the right can add effects, as in a `match` (§4.15.1 *Fn values with different rows for one type parameter*). The operand of `return` takes as much as it can: `o ?? return a ?? b` means `o ?? return (a ?? b)`.
 
 ```blink
 fn first_positive(xs: List[Int?]) -> Int {
