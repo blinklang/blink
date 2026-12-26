@@ -11769,7 +11769,7 @@ In a fn that is not a root, the same call is E0500 at the call, and the `note:` 
 
 A type can store a callback in a field. The row of the callback must stay on the type, or a call through the field would hide an effect. A type that stores a callback with an effect row carries one **row slot**: one anonymous row, written `[! _]` at the declaration and `[! R]` at a use site. The slot is the same kind of row as the clause row of `Handler[E ! R]` (§4.7.1) and has the same grammar. It comes after any type parameters.
 
-**Declaration.** A `! _` in a field type needs a slot on the type. A slot needs a field that uses it.
+**Declaration.** A `! _` in a field type needs a slot on the type, unless it is on a parameter of the fn type of the field (*A field whose fn type has a `! _` parameter*, below). A slot needs a field that uses it.
 
 ```blink
 type Cleanup[! _] {
@@ -11818,6 +11818,52 @@ error[RowSlotAfterName]: the row slot of `Cleanup` must be in brackets
 ```
 
 All `_` fields of one type share the one slot. The slot is the union of the rows of the closures that the value holds.
+
+**A field whose fn type has a `! _` parameter.** Such a `_` belongs to the fn type of the field and not to the slot (§4.15.2 *Whose `_` it is*). `Hold[! _]` as a parameter is a `! _` parameter too. So the field `add` here takes a `Hold` of every row:
+
+```blink pending
+type Hold[! _] {
+    f: fn(Int) -> () ! _
+}
+
+type Reg {
+    add: fn(Hold[! _]) -> ()       // OK: no slot on `Reg`, because the `_` belongs to the type of `add`
+}
+
+type Run[! _] {
+    add: fn(Hold[! _]) -> () ! _   // OK: the last `_` is the row of the `Hold` and the effects that `add` adds; the slot holds the second part
+}
+
+fn loud(_n: Int) ! IO.Print {
+    io.println("x")
+}
+
+fn use_reg(r: Reg) {
+    (r.add)(Hold { f: loud })      // OK, and charged nothing: `add` has an empty row, so it cannot call `f`
+}
+
+fn main() {
+    use_reg(Reg { add: fn(_h: Hold[! _]) {} })                 // OK
+    use_reg(Reg { add: fn(_h: Hold[! IO.Print]) {} })          // error[EffectMismatchInFnType]: `add` must take every row
+}
+```
+
+A slot that only such a parameter names has no field that uses it. The error is at the slot, and a use of `Reg[! _]` gives no second error:
+
+```blink pending
+type Hold[! _] {
+    f: fn(Int) -> () ! _
+}
+
+type Reg[! _] {                    // error[UnsourcedEffectWildcard] (E0551): no field uses the slot; fix: `type Reg`
+    add: fn(Hold[! _]) -> ()
+}
+
+fn keep(r: Reg[! _]) -> Int {      // no second error
+    let _ = r
+    1
+}
+```
 
 **Use sites.** `Name[! R]` gives the slot a row. After type arguments, the row follows `!` inside the same brackets. A name with no row is the empty row.
 

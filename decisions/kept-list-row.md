@@ -114,7 +114,15 @@ let wide: Option[Hold[! IO.Print]] = Some(h)        // OK: nothing can change an
 - Not a vote: the `Server` literal of §4.4.2 has `middleware: []`, because the middleware list carries the slot too. The panel had the measured program.
 - Not a vote: that PLT and DevOps also compare the two lists of W0709 with the type of the literal. The four other seats did not name this case, and it follows from their reason: the edit must compile.
 - Not a vote: `Hooks { first: quiet, rest: louds }` is a `Hooks[! IO.Print]`. The old list gives the slot its row, as it does in a call.
-- Not decided here: what the `_` in a field `add: fn(Hold[! _]) -> ()` means. It can be the slot of the type, or "any row" as in a signature (§4.15.2). The panel called `Sink { first: loud, ..s }` an error, but the ballot did not show the second reading, so the spec does not have this example. In both readings, no pure function prints.
+- A later quick ballot decided what the `_` in a field `add: fn(Hold[! _]) -> ()` means (**6-0**): it belongs to the fn type of `add`, as in a signature (§4.15.2), and it is not the slot of the type. So `type Reg[! _]` with only that field is E0551 at the slot.
+  - **Systems:** "The slot reading is unsound: a slot in a parameter runs the other way."
+  - **Web/Scripting:** "A field must read the same as a parameter with the same text."
+  - **PLT:** "If `_` were the slot, a smaller slot would not fit a larger one, and "the slot is the union of the rows" would be false for this field."
+  - **DevOps:** "By *Whose `_` it is*, a fn type with a `! _` parameter has its own `_`, and `Hold[! _]` is such a parameter."
+  - **AI/ML:** "A rule is needed now, as one sentence and this example in 4.15.5, because a slot in a parameter is a hole: a wider row there says that `add` takes more than it does."
+  - **Minimalism:** "The spec needs one example, because "a `! _` parameter" does not say if a type slot counts."
+- That changes a line of this panel. The seats called `Sink { first: loud, ..s }` with such a field an error, and it is legal: `add` takes every row. PLT: "today the text and that line give two answers." AI/ML: "It is legal here when `add` takes every row, and prints nothing that a row hides."
+- Not a vote: `type Reg { add: fn(Hold[! _]) -> () ! _ }`, with a `_` in the result and no slot. DevOps called it legal. Systems, PLT and AI/ML wrote that the last `_` uses the slot. The ballot did not have this program. The older rule of §4.15.5 stands for it: a `_` in the result needs a slot, so it is E0551. Without a slot, the effects that `add` adds have no place in the type.
 - Not decided here: the help at a call and at `??` still prints `map` for a copy (§4.15.1, §4.15.2). Q2 was about a struct literal.
 - Not a vote: the words of the messages and the names of the example types.
 - AI-first review (the moderator's score, not a vote): learnability passes, because one sentence covers a name, a field and a parameter. Consistency passes with a cost: `append` and a spread give two answers for two rows. Generability passes: the spread is the usual form for a copy. Debuggability passes: the error is at the place of the edit, and the help is the full literal. Token efficiency passes: a program writes a copy only where the row grows.
