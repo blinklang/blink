@@ -489,3 +489,120 @@ fn main() {
     assert_eq(warned("arena_inner_value_stays", program.replace("USE", "io.println(\"\{xs.len()}\")")), 0)
     assert_eq(warned("arena_inner_value_leaves", program.replace("USE", "kept.push(xs)")), 1)
 }
+
+test "a resource that the block opens gives a warning only when its close keeps a part of it" {
+    let program = #"
+let mut kept: List[List[Str]] = []
+type Bag { items: List[Str] }
+impl Closeable for Bag { fn close(self) ! State { USE } }
+fn main() {
+    let n = 7
+    with arena {
+        with Bag { items: ["x{n}"] } as b { io.println("{b.items.len()}") }
+    }
+    io.println("{kept.len()}")
+}
+"#
+    assert_eq(warned("arena_resource_close_keeps", program.replace("USE", "kept.push(self.items)")), 1)
+    assert_eq(warned("arena_resource_close_reads", program.replace("USE", "assert(self.items.len() == 1)")), 0)
+}
+
+test "a resource that the block of its own `with` keeps gives a warning" {
+    assert_eq(warned("arena_resource_body_keeps", #"
+let mut kept: List[List[Str]] = []
+type Bag { items: List[Str] }
+impl Closeable for Bag { fn close(self) {} }
+fn main() {
+    let n = 7
+    with arena {
+        with Bag { items: ["x{n}"] } as b { kept.push(b.items) }
+    }
+    io.println("{kept.len()}")
+}
+"#), 1)
+}
+
+test "a block handler gives a warning only for what its enter or exit keeps" {
+    let program = #"
+let mut kept: List[List[Str]] = []
+type Opens { items: List[Str] }
+impl BlockHandler for Opens {
+    type Context = List[Str]
+    fn enter(self) -> List[Str] ! State { ENTER self.items }
+    fn exit(self, _ok: Bool) ! State { EXIT }
+}
+fn main() {
+    let n = 7
+    with arena {
+        with Opens { items: ["x{n}"] } as xs { BODY }
+    }
+    io.println("{kept.len()}")
+}
+"#
+    let none = program.replace("ENTER", "").replace("EXIT", "").replace("BODY", "io.println(\"\{xs.len()}\")")
+    assert_eq(warned("arena_block_handler_none", none), 0)
+    let enter = program.replace("ENTER", "kept.push(self.items)\n").replace("EXIT", "").replace("BODY", "io.println(\"\{xs.len()}\")")
+    assert_eq(warned("arena_block_handler_enter", enter), 1)
+    let exit = program.replace("ENTER", "").replace("EXIT", "kept.push(self.items)").replace("BODY", "io.println(\"\{xs.len()}\")")
+    assert_eq(warned("arena_block_handler_exit", exit), 1)
+    let body = program.replace("ENTER", "").replace("EXIT", "").replace("BODY", "kept.push(xs)")
+    assert_eq(warned("arena_block_handler_body", body), 1)
+}
+
+test "a list that an enter with Arena in its row makes gives a warning" {
+    assert_eq(warned("arena_enter_with_the_row", #"
+type Opens { n: Int }
+impl BlockHandler for Opens {
+    type Context = List[Str]
+    fn enter(self) -> List[Str] ! Arena { ["e{self.n}"] }
+    fn exit(self, _ok: Bool) {}
+}
+fn main() {
+    let n = 7
+    with arena {
+        with Opens { n: n } as xs { io.println("{xs.len()}") }
+    }
+}
+"#), 1)
+}
+
+test "a resource with no value that an arena holds gives no warning" {
+    assert_eq(warned("arena_plain_resource", #"
+type Slot { n: Int }
+impl Closeable for Slot { fn close(self) { assert(self.n == 7) } }
+fn main() {
+    let n = 7
+    with arena {
+        with Slot { n: n } as s { io.println("{s.n}") }
+    }
+}
+"#), 0)
+}
+
+test "each resource of a `with`, nested or from a call, gives a warning when its close keeps a part of it" {
+    let program = #"
+let mut kept: List[List[Str]] = []
+type Bag { items: List[Str] }
+impl Closeable for Bag { fn close(self) ! State { USE } }
+fn open_bag(n: Int) -> Bag { Bag { items: ["c{n}"] } }
+fn open_in_arena(n: Int) -> Bag ! Arena { Bag { items: ["r{n}"] } }
+fn main() {
+    let n = 7
+    with arena { BODY }
+    io.println("{kept.len()}")
+}
+"#
+    let bodies = [
+        ("two", #"with Bag { items: ["a{n}"] } as a, Bag { items: ["b{n}"] } as b { io.println("{a.items.len() + b.items.len()}") }"#, 2),
+        ("nested", #"with Bag { items: ["a{n}"] } as a { with Bag { items: ["b{n}"] } as b { io.println("{a.items.len() + b.items.len()}") } }"#, 2),
+        ("own_arena", #"with Bag { items: ["a{n}"] } as a, arena { io.println("{a.items.len()}") }"#, 1),
+        ("call", #"with open_bag(n) as a { io.println("{a.items.len()}") }"#, 0),
+        ("arena_call", #"with open_in_arena(n) as a { io.println("{a.items.len()}") }"#, 1),
+    ]
+    for (name, body, due) in bodies {
+        let keeps = program.replace("BODY", body).replace("USE", "kept.push(self.items)")
+        assert_eq(warned("arena_resource_keeps_{name}", keeps), due, name)
+        let reads = program.replace("BODY", body).replace("USE", "assert(self.items.len() == 1)")
+        assert_eq(warned("arena_resource_reads_{name}", reads), 0, name)
+    }
+}

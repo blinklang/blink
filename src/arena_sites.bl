@@ -11,13 +11,13 @@
 // outside. That alone takes nothing out. Only a store that can reach the older one does.
 
 import arena_flow.{
-    builtin_method_of, call_builds_variant, is_async_spawn, is_container_ctor, items, kind_of, memory_walk, place_root,
+    builtin_method_of, call_builds_variant, is_async_spawn, is_container_ctor, items, kind_of, memory_walk, opens_arena, place_root,
     with_opens_arena,
 }
 import ast.{NodeKind, node_kind_name}
 import builtin_methods.{BuiltinMethod, ReceiverReach, ResultArgs, ResultMemory, builtin_result, builtin_runs_literal_now}
 import layout.{current_inst, tid_holds_box}
-import mono.{instance_for_call, instances, recorded_node_tid}
+import mono.{instance_for_call, instance_of_poly_method, instances, recorded_node_tid}
 import parser.{
     get_annotation, is_literal_string_part, node_is_mut,
     node_args, node_arms, node_body, node_condition, node_elements, node_else_body,
@@ -25,9 +25,9 @@ import parser.{
     node_scrutinee, node_stmts, node_target, node_then_body, node_value, node_value_child_ids,
 }
 import typecheck.{
-    BuiltinFn, Decl, TyKind, tc_call_decl_node, tc_call_performs_op, tc_call_row_has, tc_decl_is_trait_method, tc_decl_of, tc_decl_param_tid, tc_decl_row_has, tc_declared_field_tids, tc_ident_binder_node, tc_is_builtin_head_call,
+    BuiltinFn, Decl, TyKind, tc_call_decl_node, tc_call_performs_op, tc_call_row_has, tc_decl_is_trait_method, tc_decl_of, tc_decl_param_tid, tc_decl_ret_tid, tc_decl_row_has, tc_declared_field_tids, tc_ident_binder_node, tc_is_builtin_head_call, tc_is_panic_hook_item,
     tc_lookup_node_tid, tc_member_tid_at_instance, tc_resolve, tc_tid_child, tc_tid_child_count, tc_tid_self_reach,
-    tc_tid_decl_grows, tc_tid_has_bare_typevar, tc_tid_kind,
+    tc_tid_decl_grows, tc_tid_has_bare_typevar, tc_tid_kind, tc_with_item_methods,
 }
 
 // The class of every value that can get out of the block.
@@ -353,8 +353,10 @@ fn walk_body(fn_node: Int, counts: Bool, mut w: Walk) {
 
 // What the function that `node` calls does with its arguments. Functions that call each other
 // start with no use at all, and a round that finds one more runs again.
-fn uses_of(node: Int, decl: Int, mut w: Walk) -> Uses {
-    let row = instance_for_call(w.inst, node)
+fn uses_of(node: Int, decl: Int, mut w: Walk) -> Uses { uses_at(decl, instance_for_call(w.inst, node), w) }
+
+// `row` is the instance of `decl` that runs, or negative for a function with none.
+fn uses_at(decl: Int, row: Int, mut w: Walk) -> Uses {
     let key = if row >= 0 { -1 - row } else { decl }
     let mut known = w.summaries
     match known.settled.get(key) {
@@ -851,7 +853,10 @@ fn visit_kind(node: Int, counts: Bool, mut w: Walk) -> Int {
             fresh(w)
         }
         NodeKind.WithBlock => {
-            for item in items(node_handlers(node)) { visit_item(item, w) }
+            let mut inside = false
+            for item in items(node_handlers(node)) {
+                if opens_arena(item) { inside = true } else { visit_item(item, counts, inside, w) }
+            }
             if !with_opens_arena(node) { return visit(node_body(node), counts, w) }
             // The sites of an inner block belong to its own arena. Its value belongs to this one,
             // and the inner block puts that on the heap.
@@ -1001,19 +1006,82 @@ fn literal_class(node: Int, w: Walk) -> Option[Int] {
     w.runs.get(tc_ident_binder_node(node))
 }
 
-// Any code that runs in the block can call the operations of the handler, but none of it can
-// keep the handler.
-fn visit_item(item: Int, mut w: Walk) {
-    if node_kind(item) == NodeKind.HandlerExpr {
-        let given = fresh(w)
-        let _ = visit_handler(item, given, false, w)
-        unite(given, OUT, w)
+// An item of a `with` in the block. What it runs at the start and at the end of its own block has
+// no call in the text. After an `arena` item it runs while that inner arena is open, so what it
+// makes goes to the heap, and that needs a word.
+fn visit_item(item: Int, counts: Bool, inside_other: Bool, mut w: Walk) {
+    let binds = node_kind(item) == NodeKind.WithResource
+    let expr = if binds { node_value(item) } else { item }
+    if tc_is_panic_hook_item(expr) {
+        // The hook runs in its own block, and nothing keeps it.
+        for arg in items(node_args(expr)) { let _ = visit(arg, counts && !inside_other, w) }
         return
     }
-    match literal_class(item, w) {
-        Some(given) => unite(given, OUT, w)
-        None => leak_item(item, w)
+    w.at.push(item)
+    let value = item_value(expr, counts && !inside_other, w)
+    if counts && inside_other && can_hold_memory(expr, w) {
+        push_site(expr, value, false, w)
+        unite(value, OUT, w)
     }
+    let given = item_gives(expr, value, counts, w)
+    if binds { w.binders.insert(item, given) }
+    let _ = w.at.pop()
+}
+
+// Any code that runs in the block can call the operations of a handler, but none of it can
+// keep the handler.
+fn item_value(expr: Int, counts: Bool, mut w: Walk) -> Int {
+    if node_kind(expr) == NodeKind.HandlerExpr {
+        let given = fresh(w)
+        let class = visit_handler(expr, given, counts, w)
+        unite(given, OUT, w)
+        return class
+    }
+    match literal_class(expr, w) {
+        Some(given) => unite(given, OUT, w)
+        None => {}
+    }
+    visit(expr, counts, w)
+}
+
+// The class of what the `with` gives to the name after `as`.
+fn item_gives(expr: Int, value: Int, counts: Bool, mut w: Walk) -> Int {
+    if node_kind(expr) == NodeKind.HandlerExpr || literal_class(expr, w) != None { return value }
+    let tid = node_type(expr, w)
+    let methods = if tid < 0 || tc_tid_kind(tc_resolve(tid)) == TyKind.Handler { [] } else { tc_with_item_methods(tc_resolve(tid)) }
+    if methods.is_empty() {
+        unite(value, OUT, w)
+        return OUT
+    }
+    let mut given = value
+    for method in methods {
+        let result = fresh(w)
+        if !has_body(method) {
+            unite(value, OUT, w)
+            return OUT
+        }
+        let uses = uses_at(method, instance_of_poly_method(method, tc_resolve(tid)), w)
+        // The second argument of `exit` is a Bool.
+        give_values(uses, [expr, expr], [value, fresh(w)], result, w)
+        if uses.older { w.older.push(result) }
+        if node_name(method) != "enter" { continue }
+        let kind = tc_tid_kind(tc_resolve(tc_decl_ret_tid(method)))
+        if counts && kind != TyKind.Void && takes_arena_target(method) {
+            // No call in the text gives `enter` the arena, so its result is on the heap.
+            push_site(method, result, false, w)
+            unite(result, OUT, w)
+        }
+        match kind {
+            TyKind.Void => {}
+            // The operations of a handler give what it holds to any code in the block.
+            TyKind.Handler | TyKind.Typevar => {
+                unite(result, OUT, w)
+                given = OUT
+            }
+            _ => { given = result }
+        }
+    }
+    given
 }
 
 // Whether the node is the literal of a new list, map or set.
@@ -1168,6 +1236,12 @@ fn give_to_call(node: Int, decl: Int, result: Int, counts: Bool, mut w: Walk) ->
     let uses = uses_of(node, decl, w)
     let mut values: List[Int] = []
     for arg in args { values.push(visit(arg, counts, w)) }
+    give_values(uses, args, values, result, w)
+    uses.older
+}
+
+// `args` are the nodes of the arguments and `values` their classes.
+fn give_values(uses: Uses, args: List[Int], values: List[Int], result: Int, mut w: Walk) {
     for (i, value) in values.enumerate() {
         if uses.kept.contains(i) { unite(value, OUT, w) }
         if uses.given.contains(i) { unite(value, result, w) }
@@ -1194,7 +1268,6 @@ fn give_to_call(node: Int, decl: Int, result: Int, counts: Bool, mut w: Walk) ->
             note_read(holder, part, w)
         }
     }
-    uses.older
 }
 
 // A `mut` parameter takes the place of its argument, so the argument has no copy.
