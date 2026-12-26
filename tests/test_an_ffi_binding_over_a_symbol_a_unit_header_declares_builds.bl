@@ -29,10 +29,44 @@ fn blink_in(dir: Str, cmd: Str) -> ProcessResult ! Process.Spawn {
     sh("B=$(pwd)/build/blink; cd {dir} && rm -f a.txt b.txt c.txt && env -u BLINK_PER_MODULE -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE BLINK_CACHE_DIR={dir}/cache BLINK_BIN=$B $B {cmd} < /dev/null")
 }
 
+const WARM_C = #"#include <math.h>
+#include <pthread.h>
+#include <stdio.h>
+static void* run(void* x) { return x; }
+int main(int n, char** v) {
+    pthread_t t;
+    (void)v;
+    pthread_create(&t, 0, run, 0);
+    pthread_join(t, 0);
+    printf("%f", sin(n));
+    return 0;
+}
+"#
+
+let mut warm_zig = ""
+
+// A zig cache that holds the C library and the compiler runtime of the target, which zig builds
+// from source for an empty cache, and one program that no row builds.
+fn warm_zig_cache() -> Str ! FS.Write, Process.Spawn {
+    if warm_zig == "" {
+        let base = sh("mktemp -d /tmp/blink_ffi_zig_warm.XXXXXX").out.trim()
+        fs.write("{base}/warm.c", WARM_C).unwrap()
+        for flags in ["-O1", "-O2", "-g -O0"] {
+            let r = sh("cd {base} && ZIG_GLOBAL_CACHE_DIR={base}/cache ZIG_LOCAL_CACHE_DIR={base}/cache zig cc -target x86_64-linux-gnu {flags} -o warm warm.c -lm -pthread -Wl,--gc-sections")
+            if r.end != ChildEnd.Exited(0) { let _ = sh("rm -rf {base}") }
+            assert_eq(r.end, ChildEnd.Exited(0), "the zig cache cannot be made with {flags}: {diag(r)}")
+        }
+        warm_zig = base
+    }
+    "{warm_zig}/cache"
+}
+
 // zig cc keeps its own cache and prints no warning when it gives back a cached object, so a
-// row that reads C warnings compiles with a zig cache of its own.
-fn blink_in_fresh_zig(dir: Str, cmd: Str) -> ProcessResult ! Process.Spawn {
-    let _ = sh("rm -rf {dir}/zig-cache")
+// row that reads C warnings compiles with a zig cache that has no object of an earlier build.
+// It is a copy, so no build writes to the one that the next build starts from.
+fn blink_in_fresh_zig(dir: Str, cmd: Str) -> ProcessResult ! FS.Write, Process.Spawn {
+    let copied = sh("rm -rf {dir}/zig-cache && cp -R {warm_zig_cache()} {dir}/zig-cache")
+    assert_eq(copied.end, ChildEnd.Exited(0), diag(copied))
     sh("B=$(pwd)/build/blink; cd {dir} && env -u BLINK_PER_MODULE -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE BLINK_CACHE_DIR={dir}/cache ZIG_GLOBAL_CACHE_DIR={dir}/zig-cache ZIG_LOCAL_CACHE_DIR={dir}/zig-cache BLINK_BIN=$B $B {cmd} < /dev/null")
 }
 
@@ -328,4 +362,8 @@ fn main() {
     assert_eq(pm.out.trim(), "5", "--per-module: {diag(pm)}")
     assert_eq(one.end, ChildEnd.Exited(0), "--no-per-module: {diag(one)}")
     assert_eq(one.out.trim(), "5", "--no-per-module: {diag(one)}")
+}
+
+test "the shared zig cache goes away" {
+    if warm_zig != "" { assert_eq(sh("rm -rf {warm_zig}").end, ChildEnd.Exited(0)) }
 }
