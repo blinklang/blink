@@ -221,26 +221,6 @@ fn process_lines(path: Str) -> Result[(), AppError] ! FS.Read, IO.Log {
 
 **Why defer.** Effectful iterators interact with lazy evaluation in subtle ways: when does the effect fire? Does `.map()` over an effectful iterator inherit the effect? How does effect polymorphism compose with iterator type parameters? The effect system is powerful but young. Shipping pure iterators now and designing effectful iteration once real Blink codebases reveal the right patterns avoids baking in a wrong abstraction. (Vote: 3-2, Systems and PLT dissented wanting effects in v1.)
 
-#### Pipe Operator Interaction
-
-The `|>` pipe operator chains naturally with iterator methods:
-
-```blink
-let result = data
-    |> fn(d) { d.into_iter() }
-    |> fn(i) { i.filter(fn(x) { x > 0 }) }
-    |> fn(i) { i.map(fn(x) { x * 2 }) }
-    |> fn(i) { i.collect() }
-
-// But method chaining is usually cleaner for iterators:
-let result = data.into_iter()
-    .filter(fn(x) { x > 0 })
-    .map(fn(x) { x * 2 })
-    .collect()
-```
-
-Both forms are valid. Method chaining is idiomatic for iterator pipelines; `|>` is for composing standalone functions.
-
 ---
 
 ### 3c.2 Type Conversions: From, Into, TryFrom, TryInto

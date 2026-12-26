@@ -527,7 +527,7 @@ fn first[T](items: List[T]) -> T? { items.get(0) }
 
 Blink uses deterministic continuation rules. A statement continues to the next line when the current line ends with:
 
-- An **infix operator**: `+`, `-`, `*`, `/`, `|>`, `&&`, `||`, `==`, `!=`, `?`, etc.
+- An **infix operator**: `+`, `-`, `*`, `/`, `&&`, `||`, `==`, `!=`, `?`, etc.
 - An **opening delimiter**: `(`, `{`, `[`
 - A **comma** (inside argument lists, collection literals, etc.)
 - The `=>` of a match arm (body continues on next line)
@@ -538,12 +538,11 @@ A statement also continues when the next line starts with:
 - A **closing delimiter**: `)`, `}`, `]`
 - An **infix operator** (alternative to trailing operator style)
 
-```blink
-// Trailing operator — line ends with |>, continues
-let result = data
-    |> transform()
-    |> filter(fn(x) { x > 0 })
-    |> collect()
+```blink fragment
+// Trailing operator — the line ends with `+`, continues
+let total = price +
+    shipping +
+    tax
 
 // Method chaining — next line starts with dot
 let name = user
@@ -553,8 +552,8 @@ let name = user
 
 // Open delimiter — continues until matching close
 let config = Config(
-    host: "localhost"
-    port: 8080
+    host: "localhost",
+    port: 8080,
     debug: true
 )
 
@@ -567,19 +566,30 @@ match status {
 }
 ```
 
+The leading style gives the same value:
+
+```blink pending
+fn total(price: Int, shipping: Int, tax: Int) -> Int {
+    price
+        + shipping
+        + tax
+}
+// total(10, 2, 1) == 13
+```
+
 These rules are **deterministic and context-free** — no lookahead heuristics, no ambiguity. The formatter enforces canonical indentation for continued lines (one level deeper than the starting line).
 
 ### 2.8 Closures (Anonymous Functions)
 
 Closures use the `fn` keyword — the same keyword as named functions. There is no alternate short form.
 
-```blink pending
+```blink fragment
 let evens = numbers.filter(fn(x) { x % 2 == 0 })
 
-let doubled = data
-    |> transform()
-    |> filter(fn(x) { x > 0 })
-    |> collect()
+let doubled = data.into_iter()
+    .map(fn(x) { x * 2 })
+    .filter(fn(x) { x > 0 })
+    .collect()
 
 async.scope {
     async.spawn(fn() { fetch_user(user_id) })
@@ -588,7 +598,7 @@ async.scope {
 let add = fn(a: Int, b: Int) -> Int { a + b }
 ```
 
-**Why no `|x|` syntax:** Blink has a pipe operator `|>`. Having `|x|` closures and `|>` pipes in the same expression creates visual ambiguity. More fundamentally, Principle 2 (one way to do everything) means one syntax for function abstraction: `fn`. The AI never has to choose between two closure forms. The formatter has one rule. Tutorials teach one pattern.
+**Why no `|x|` syntax:** Principle 2 (one way to do everything) means one syntax for function abstraction: `fn`. The AI never has to choose between two closure forms. The formatter has one rule. Tutorials teach one pattern.
 
 **Panel vote: 5-0** for `fn(params) { body }`. See [OPEN_QUESTIONS.md](../OPEN_QUESTIONS.md) 1.1.
 
@@ -2258,17 +2268,16 @@ From lowest to highest binding:
 
 | Precedence | Operators | Associativity | Category |
 |:----------:|-----------|:-------------:|----------|
-| 1 (lowest) | `\|>` | left | pipe |
-| 2 | `??` | right | coalesce |
-| 3 | `\|\|` | left | logical or (short-circuit) |
-| 4 | `&&` | left | logical and (short-circuit) |
-| 5 | `==` `!=` | left | equality |
-| 6 | `<` `>` `<=` `>=` | left | comparison |
-| 7 | `..` `..=` | none | range (see *Range Operands*) |
-| 8 | `+` `-` `*` `/` `%` `<<` `>>` `&` `^` `\|` | left | integer operator groups (see below) |
-| 9 | `-` `!` `~` | right | unary prefix |
-| 10 | `?` | left | postfix unwrap |
-| 11 (highest) | `.` `()` | left | member access, call |
+| 1 (lowest) | `??` | right | coalesce |
+| 2 | `\|\|` | left | logical or (short-circuit) |
+| 3 | `&&` | left | logical and (short-circuit) |
+| 4 | `==` `!=` | left | equality |
+| 5 | `<` `>` `<=` `>=` | left | comparison |
+| 6 | `..` `..=` | none | range (see *Range Operands*) |
+| 7 | `+` `-` `*` `/` `%` `<<` `>>` `&` `^` `\|` | left | integer operator groups (see below) |
+| 8 | `-` `!` `~` | right | unary prefix |
+| 9 | `?` | left | postfix unwrap |
+| 10 (highest) | `.` `()` | left | member access, call |
 
 **Non-chaining comparisons.** `a < b < c` is a compile error. The compiler suggests `a < b && b < c`. Chained comparisons introduce context-sensitive operator semantics that contradict Blink's unambiguous-parsing priority. (Vote: 4-1)
 
@@ -2280,9 +2289,34 @@ From lowest to highest binding:
 
 The last two have help only, with no machine-applicable fix: the compiler cannot know which of the two meanings the author wanted. (Vote: 6-0)
 
+**Blink has no pipe operator.** A call, a method chain, or one `let` for each step writes the same program. `|>` is a reserved token, for the same reason as `--`: the lexer reads it, no rule of the grammar accepts it, and the error names it.
+
+```blink pending
+fn dbl(x: Int) -> Int { x * 2 }
+fn add(a: Int, b: Int) -> Int { a + b }
+
+fn main() {
+    let a = dbl(3)
+    io.println("{add(a, 4)}")       // 10
+
+    let b = 3 |> dbl()              // error[UnexpectedToken]: Blink has no pipe operator `|>`
+                                    //   help: call the function: `dbl(3)`
+    let c = 3 |> add(4)             // error[UnexpectedToken]: Blink has no pipe operator `|>`
+                                    //   help: pass the value as an argument, or use one `let` for each step
+    let d = 3 |> dbl() |> add(4)    // error[UnexpectedToken], one time for the whole chain
+                                    //   help: use one `let` for each step
+}
+```
+
+- One mistake gives one error. The compiler reports nothing about the count of arguments in `dbl()` above, and a chain of pipes gives one error, at its first `|>`.
+- The help writes out the call only when the right side is a name or a call of a name with no arguments. `3 |> add(4)` is `add(3, 4)` to a reader from Elixir and `add(4)(3)` to a reader from F#, so the help does not choose one.
+- There is help only, with no machine-applicable fix. When the types of the two readings agree, a wrong edit compiles and gives a wrong value.
+
+(Votes: no pipe operator 6-0; `UnexpectedToken` and not a new code 6-0; no machine-applicable fix 6-0)
+
 #### Integer Operator Groups
 
-Level 8 is a partial order, not one level. It holds five groups:
+Level 7 is a partial order, not one level. It holds five groups:
 
 | Group | Operators | Inside the group |
 |-------|-----------|------------------|
@@ -2292,7 +2326,7 @@ Level 8 is a partial order, not one level. It holds five groups:
 | bitwise xor | `^` | chains left |
 | bitwise or | `\|` | chains left |
 
-Each group binds tighter than the range, comparison and equality operators (levels 5 to 7), and looser than unary prefix (level 9). The five groups have no order among them. An operand of an operator in one group cannot be a bare operator expression of a different group. Write parentheses. If you do not, the compiler gives the parse error `MixedOperatorPrecedence` (E1127):
+Each group binds tighter than the range, comparison and equality operators (levels 4 to 6), and looser than unary prefix (level 8). The five groups have no order among them. An operand of an operator in one group cannot be a bare operator expression of a different group. Write parentheses. If you do not, the compiler gives the parse error `MixedOperatorPrecedence` (E1127):
 
 ```blink
 fn pack(hi: U32, lo: U32) -> U32 {
@@ -2326,7 +2360,7 @@ let same = a + b == c              // (a + b) == c
 
 #### Range Operands
 
-`..` and `..=` sit in level 7, between comparison and the integer operator groups. They have no associativity. Each operand is any expression at level 8 or higher: a name, a call, a field, a parenthesized expression, a unary expression, a `?` expression, or an arithmetic, shift or bitwise expression. Because the integer groups bind tighter, a bare arithmetic bound needs no parentheses:
+`..` and `..=` sit in level 6, between comparison and the integer operator groups. They have no associativity. Each operand is any expression at level 7 or higher: a name, a call, a field, a parenthesized expression, a unary expression, a `?` expression, or an arithmetic, shift or bitwise expression. Because the integer groups bind tighter, a bare arithmetic bound needs no parentheses:
 
 ```blink
 for i in 0..n + 1 { }            // 0..(n + 1), not (0..n) + 1
@@ -2348,14 +2382,13 @@ let s = (0..1)..2        // parses: a parenthesized range is a primary operand
                          // error[TypeError]: the bounds are a Range[Int] and an Int
 ```
 
-**Looser operators take a whole range as one operand.** The pipe, `??`, `||` and `&&` bind looser than `..`, so each takes the range as one operand:
+**Looser operators take a whole range as one operand.** `??`, `||` and `&&` bind looser than `..`, so each takes the range as one operand:
 
-```blink
-let t = 0..n |> sum              // (0..n) |> sum
+```blink fragment
 let u = opt ?? 0..n              // opt ?? (0..n)
 ```
 
-The second line is a type error when `opt` is an `Int?` and the author meant `(opt ?? 0)..n`. The help line says so: "did you mean `(opt ?? 0)..n`?". `||` and `&&` need `Bool` operands, so a range there is a type error.
+This is a type error when `opt` is an `Int?` and the author meant `(opt ?? 0)..n`. The help line says so: "did you mean `(opt ?? 0)..n`?". `||` and `&&` need `Bool` operands, so a range there is a type error.
 
 **A range next to a comparison or equality operator.** The row groups it: `..` binds tighter than `==` `!=` `<` `>` `<=` `>=`, and a bare range is a legal operand of each. There is no parse error for it. The other grouping never type-checks (`Bool` is not `Ord`), so no program gets a different value (*Why a partial order*, above).
 
@@ -2415,8 +2448,6 @@ if user.is_admin() || expensive_check(user) {
 ```
 
 **`?` and `??`** are language primitives for `Result`/`Option`. Already specified in §3.5. The right operand of `??` may be a jump (§2.11 *Jumps*), as in `x ?? return Err(NotFound)`.
-
-**`|>`** is the pipe operator. Already specified in §2.10.
 
 #### No Truthiness
 

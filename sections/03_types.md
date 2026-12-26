@@ -11114,7 +11114,7 @@ json.decode[T: Deserialize](input: Str) -> Result[T, JsonError]
 json.encode[T: Serialize](value: T) -> Str
 ```
 
-`json.decode[T]` is sugar for the two-step path `json.parse(s) |> T.from_json()`. The `Deserialize` trait's `from_json` method (§3.6.2) takes `JsonValue` — this is the canonical deserialization interface. `json.decode[T]` composes parse and from_json for convenience.
+`json.decode[T]` is sugar for two steps: `json.parse(s)`, then `T.from_json` on the value of its `Ok`. In a function that returns `Result[T, JsonError]`, that is `T.from_json(json.parse(s)?)`. The `Deserialize` trait's `from_json` method (§3.6.2) takes `JsonValue` — this is the canonical deserialization interface. `json.decode[T]` composes parse and from_json for convenience.
 
 `json.encode[T]` is sugar for `json.stringify(value.to_json())`.
 
