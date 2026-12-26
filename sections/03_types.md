@@ -8157,7 +8157,7 @@ fn g[T](x: T) -> Int { h(x) }               // error[TraitBoundNotSatisfied] (E0
 fn g2[T: Sh](x: T) -> Int { h(x) }          // ok
 
 fn k[T: Sized](x: T) -> Int { x.len() }     // ok: `Sized` gives `len`
-fn main() -> Int { k(1) }                   // error[TraitBoundNotSatisfied] (E0306) at `k(1)`: `Int` does not implement `Sized`
+fn main() { io.println("{k(1)}") }          // error[TraitBoundNotSatisfied] (E0306) at `k(1)`: `Int` does not implement `Sized`
 ```
 
 `g` is E0306 although no code calls it, and although `g(1)` would run and give `2` if the compiler let it through. The compiler does not type `g` again for `T := Int`.

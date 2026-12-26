@@ -518,6 +518,33 @@ match expr {
 }
 ```
 
+In a `main` with no result type, the help of E0508 gives the full repair: the result type `Result[(), E]` with the real error type, and the last line `Ok(())` (§2.1 *The result of `main`*):
+
+```blink
+fn load() -> Result[Int, Str] {
+    Err("no config")
+}
+
+fn main() {
+    let n = load()?      // error[QuestionMarkResultInNonResult]
+                         //   help: write `fn main() -> Result[(), Str]`, and add `Ok(())` as the last line
+    io.println("{n}")
+}
+```
+
+With the result type and no `Ok(())`, the body has the wrong type. The help names the missing line:
+
+```blink
+fn load() -> Result[Int, Str] {
+    Err("no config")
+}
+
+fn main() -> Result[(), Str] {
+    let n = load()?
+    io.println("{n}")    // error[TypeError]: help: add `Ok(())` as the last line
+}
+```
+
 **Rule 3: `?` on `Option[T]` requires the enclosing function to return `Option[U]`.** The function's return type must be an `Option`. If not, it is a compile error (E0509). Desugaring:
 
 ```blink
@@ -533,6 +560,21 @@ fn find_user_email(id: Int) -> Option[Str] ! DB {
     let user = db.find_user(id)?    // returns None if user not found
     let profile = db.get_profile(user.id)?  // returns None if no profile
     Some(profile.email)
+}
+```
+
+`main` cannot return an `Option` (§2.1), so in a `main` the help of E0509 does not name that result type. It names `.ok_or(...)`, which makes a `Result`, and `match`:
+
+```blink
+fn first_arg() -> Option[Str] {
+    None
+}
+
+fn main() {
+    let name = first_arg()?     // error[QuestionMarkOptionInNonOption]
+                                //   help: write `first_arg().ok_or("...")?` in a `fn main() -> Result[(), Str]`
+                                //         that ends with `Ok(())`, or use `match`
+    io.println(name)
 }
 ```
 

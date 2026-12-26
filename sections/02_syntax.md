@@ -99,6 +99,250 @@ fn main() {
 }
 ```
 
+**The result of `main`.** `main` has no result, or a result that says only if the program failed:
+
+| Declaration | How the program ends |
+|-------------|----------------------|
+| `fn main()`, or `fn main() -> ()` | at the end of the body, with exit code `0` |
+| `fn main() -> Result[(), E]`, where `E` has `Display` | `Ok(())`: exit code `0`, and nothing is printed. `Err(e)`: one error line on stderr, and exit code `1` |
+| `fn main() -> Never` | the body never reaches its end, so the exit code is that of the call that ends the process: `env.exit(4)` gives `4` |
+| `fn main() -> Result[Never, E]`, where `E` has `Display` | as `Never`, or `Err(e)` as above |
+
+Write `fn main()`, or `Result[(), E]` when the body uses `?`. The error line is `error: `, the `Display` text of the error, and a line end:
+
+```blink
+fn load(path: Str) -> Result[Str, Str] {
+    Err("no file {path}")
+}
+
+fn main() -> Result[(), Str] {
+    io.println("start")
+    let text = load("app.conf")?
+    io.println(text)
+    Ok(())
+}
+// stdout: start
+// stderr: error: no file app.conf
+// exit code 1
+```
+
+`blink run` gives the same text and the same exit code as the built program. A program that wants another text or another code uses a `match`:
+
+```blink
+fn load(path: Str) -> Result[Str, Str] {
+    Err("no file {path}")
+}
+
+fn main() {
+    match load("app.conf") {
+        Ok(text) => io.println(text)
+        Err(e) => {
+            io.eprintln("config: {e}")
+            env.exit(2)
+        }
+    }
+}
+```
+
+An `Err` is a failure that the program reports. It is not a panic, so no panic hook (§2.20) runs. `main` returns first, so each `with` in it closes, and all that the program wrote to stdout goes out before the error line:
+
+```blink
+import std.panic.{PanicInfo}
+
+type Lock {
+    name: Str
+}
+
+impl Closeable for Lock {
+    fn close(self) ! IO.Print {
+        io.println("unlock {self.name}")
+    }
+}
+
+fn hook(_p: PanicInfo) -> Never ! Env.Exit {
+    env.exit(70)
+}
+
+fn load(path: Str) -> Result[Str, Str] {
+    Err("no file {path}")
+}
+
+fn main() -> Result[(), Str] {
+    with on_panic(hook), Lock { name: "db" } as lock {
+        let text = load("app.conf")?
+        io.println("{lock.name}: {text}")
+    }
+    Ok(())
+}
+// stdout: unlock db
+// stderr: error: no file app.conf      (after `unlock db` when both go to one pipe)
+// exit code 1: the hook did not run
+```
+
+The error line needs no effect in the row of `main`, and no handler receives it (§4.4 *Runtime writes are not operations*). The edge cases:
+
+| Case | Result |
+|------|--------|
+| `Err("a\nb")` | stderr has two lines, `error: a` and `b`; exit code `1` |
+| stderr is closed | exit code `1` |
+| the `Display` of the error panics | the panic report and no part of the error line; exit code `101` |
+
+```blink
+fn main() -> Result[(), Str] {
+    Err("a\nb")
+}
+// stderr: error: a
+//         b
+// exit code 1
+```
+
+```blink
+type Broken {
+    code: Int
+}
+
+impl Display for Broken {
+    fn fmt(self, _sb: StringBuilder) {
+        panic("no text for {self.code}")
+    }
+}
+
+fn main() -> Result[(), Broken] {
+    Err(Broken { code: 3 })
+}
+// stderr: the panic report of "no text for 3", and no `error: `
+// exit code 101
+```
+
+A body that can end only with an `Err` needs no `Ok(())`:
+
+```blink
+fn step(n: Int) -> Result[Int, Str] {
+    if n == 3 { Err("lost the queue") } else { Ok(n + 1) }
+}
+
+fn main() -> Result[(), Str] {
+    let mut n = 0
+    loop {
+        n = step(n)?
+    }
+}
+// stderr: error: lost the queue
+// exit code 1
+```
+
+`-> Never` says that the body does not reach its end, and the compiler checks it:
+
+```blink
+fn main() -> Never ! IO.Print, Env.Exit {
+    io.println("bye")
+    env.exit(4)
+}
+// stdout: bye
+// exit code 4
+```
+
+```blink
+fn main() -> Never ! IO.Print {
+    io.println("bye")               // error[TypeError]: the body reaches its end
+}
+```
+
+`process.exec` returns only when it fails (§4.4), so a `main` can end with it. The usual form has a `?`:
+
+```blink
+import std.process.{ProcessError}
+
+fn main() -> Result[(), ProcessError] ! Process.Spawn, Env.Exit {
+    process.exec("no-such-program", ["a"])?
+}
+// stderr: `error: ` and the `Display` text of the ProcessError
+// exit code 1
+```
+
+The type of the call itself is legal too, and gives the same result:
+
+```blink
+import std.process.{ProcessError}
+
+fn main() -> Result[Never, ProcessError] ! Process.Spawn, Env.Exit {
+    process.exec("no-such-program", ["a"])
+}
+```
+
+Only the end of the process reads the result. A call `main()` from a test or a function is an ordinary call. It gives the value, prints nothing and ends nothing:
+
+```blink
+fn main() -> Result[(), Str] {
+    Err("no config")
+}
+
+test "main reports a missing config" {
+    assert(main().is_err())
+}
+```
+
+Each other result type is `InvalidMainResultType`, at the part of the type that is wrong. An exit code is not a result: `env.exit` gives it.
+
+```blink pending
+fn main() -> Int {                  // error[InvalidMainResultType]
+    3
+}
+```
+
+```
+error[InvalidMainResultType]: `fn main` cannot have the result type `Int`
+  --> app.bl:1:14
+  |
+1 | fn main() -> Int {
+  |              ^^^ nothing reads this value
+  |
+  = help: to end with an exit code, call `env.exit(3)`; else remove `-> Int`
+  = help: for a program that can fail, write `Result[(), E]`
+```
+
+| Declaration | Error | Help |
+|-------------|-------|------|
+| `fn main() -> Int` | `InvalidMainResultType` at `Int` | call `env.exit(n)` for an exit code, else remove the result type |
+| `fn main() -> Str` | `InvalidMainResultType` at `Str` | remove the result type |
+| `fn main() -> Option[Int]` | `InvalidMainResultType` at `Option[Int]` | write `Result[(), E]` |
+| `fn main() -> Result[Int, Str]` | `InvalidMainResultType` at `Int` | write `Result[(), Str]`, and end the body with `Ok(())` |
+| `fn main() -> Result[(), E]`, where `E` has no `Display` | `MissingDisplayImpl` (E0523) at `E` | `impl Display for E` |
+| `fn main() -> Result[Int, E]`, where `E` has no `Display` | both: `InvalidMainResultType` at `Int`, and `MissingDisplayImpl` at `E` | one help for each |
+| `fn main() -> Option[E]`, where `E` has no `Display` | only `InvalidMainResultType` at `Option[E]` | write `Result[(), E]` |
+
+The user wrote no bound, so the message of E0523 says that `main` requires the `Display`:
+
+```blink pending
+type Bad {
+    code: Int
+}
+
+fn main() -> Result[(), Bad] {      // error[MissingDisplayImpl]: `main` prints its error, so `Bad` must implement `Display`
+    Err(Bad { code: 3 })
+}
+```
+
+An alias has the verdict of the type that it stands for. The error is at the alias, and the message shows that type:
+
+```blink pending
+type Code = Int
+
+fn main() -> Code {                 // error[InvalidMainResultType] at `Code`: `Code` is `Int`
+    3
+}
+```
+
+```blink
+type Outcome = Result[(), Str]
+
+fn main() -> Outcome {              // OK
+    Ok(())
+}
+```
+
+These errors hold for the same `fn main` as `MainTakesNoParameters`: each one at the top level of a file, in every module and from every command that compiles the file, with exit code `1`.
+
 ### 2.2 Locked Syntax Decisions
 
 All decided through independent design and cross-team voting. None are revisitable.
@@ -106,7 +350,7 @@ All decided through independent design and cross-team voting. None are revisitab
 | Element | Choice | Rationale |
 |---------|--------|-----------|
 | Function keyword | `fn` | 2 chars, 1 token. Unambiguous start-of-declaration. Rust/Zig normalized it. Sigils (`~`/`+`) were rejected 5-0 — they conflate visibility with declaration and are unfamiliar to both humans and LLM training data. |
-| Entry point | `fn main()` | Convention-based. Compiler looks for `main`. No decorator, no annotation, no magic. It takes no parameters (§2.1). A program with no `fn main` is not an error: `blink build` writes no binary and `blink run` stops with exit `2` (§6.7.7). |
+| Entry point | `fn main()` | Convention-based. Compiler looks for `main`. No decorator, no annotation, no magic. It takes no parameters, and its result is `()`, `Never`, or a `Result` that holds only a failure (§2.1). A program with no `fn main` is not an error: `blink build` writes no binary and `blink run` stops with exit `2` (§6.7.7). |
 | Blocks | `{ }` braces | Unambiguous nesting. LLMs produce brace errors far less often than indentation errors. Enables incremental parsing of broken code. See [2.3](#23-contested-braces-vs-indentation). |
 | Statement terminator | Newline | No semicolons. Canonical formatting makes them redundant. Saves 1 token per line across every file. See [2.5](#25-contested-no-semicolons). |
 | String delimiter | `"double quotes"` only | One string syntax. No single quotes, no backticks, no raw strings. Zero style debates. A prefix (`#`, `t`) changes how the content is read, never the delimiter. See [2.4.3](#243-template-literals-t). |

@@ -502,7 +502,7 @@ fn main() ! IO {
 }
 ```
 
-**Runtime writes are not operations.** Only four kinds of write to stderr are not `IO.Eprint` operations: the panic and abort messages, the assert-failure messages, the test runner report, and the trace output (§8.15). The runtime makes these writes. They have no row, and no handler receives them. This list is closed. A `trace.log` call (§8.15.7) writes trace output, so it is on the list and adds no kind to it. A panic hook (§2.20) adds nothing to the list: the hook is Blink code, and each write in it is an ordinary operation. `main` pays the row of the hook, at the `with` that installs it (§4.7.1). Blink code that writes to stderr calls `io.eprintln`, `io.eprint` or `io.eprint_raw`, and those calls are `IO.Eprint` operations. That holds for stdlib code and for the test runner's own Blink code too: such a call is an ordinary operation. It escapes the handler of a user's `with` only when it runs outside the dynamic scope of that `with`. A panic inside `with capture_eprint(got) { ... }` still reaches the terminal, and its text does not land in `got`:
+**Runtime writes are not operations.** Only six kinds of write to stderr are not `IO.Eprint` operations: the panic and abort messages, the assert-failure messages, the test runner report, the trace output (§8.15), the line about the limit on foreign waits (§4.13 *The limit on foreign waits*), and the error line of an `Err` that `main` returns (§2.1). The runtime makes these writes. They have no row, and no handler receives them. This list is closed. A `trace.log` call (§8.15.7) writes trace output, so it is on the list and adds no kind to it. A panic hook (§2.20) adds nothing to the list: the hook is Blink code, and each write in it is an ordinary operation. `main` pays the row of the hook, at the `with` that installs it (§4.7.1). Blink code that writes to stderr calls `io.eprintln`, `io.eprint` or `io.eprint_raw`, and those calls are `IO.Eprint` operations. That holds for stdlib code and for the test runner's own Blink code too: such a call is an ordinary operation. It escapes the handler of a user's `with` only when it runs outside the dynamic scope of that `with`. A panic inside `with capture_eprint(got) { ... }` still reaches the terminal, and its text does not land in `got`:
 
 ```blink
 import std.testing.{capture_eprint}
@@ -1859,6 +1859,8 @@ type ServerError {
 
 `serve` returns `Bind(msg)` when it cannot bind its host and port, for example when another process holds the port. `msg` names the address and the reason: `Bind("0.0.0.0:8080: address already in use")`. The error handler never gets `Bind`, because no request exists before the bind.
 
+`ServerError` implements `Display`, and the text of each variant holds its `msg`. The other words can change, and the text does not start with `error`, because `main` writes `error: ` before it. So `io.eprintln("{e}")` prints it, and a `main` can return it (§2.1 *The result of `main`*).
+
 `.with_error_handler(h)` returns a new `Server` with `h` as the error handler of all routes:
 
 ```blink fragment
@@ -2058,6 +2060,14 @@ fn main() -> Result[(), ServerError] ! Net.Listen, Time.Sleep {
 }
 // GET /slow at t=0; `kill -TERM <pid>` at t=1
 // the client gets 200 at t=3; serve returns Ok(()); exit 0
+```
+
+When another process holds the port, `serve` returns `Err(ServerError.Bind(msg))`, and `main` returns it. `ServerError` has `Display` (*Error Recovery*, above), so the program prints one error line and exits with `1` (§2.1 *The result of `main`*):
+
+```
+// port 8080 is in use
+// stderr: `error: ` and the `Display` text of the ServerError, with the address and the reason
+// exit code 1
 ```
 
 A program that stops the server itself passes a channel:
