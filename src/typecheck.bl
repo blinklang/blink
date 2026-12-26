@@ -9477,6 +9477,7 @@ fn tc_check_one_bound(on: Str, bounds: Str, concrete: Int, node: Int, sink: Str,
         let tr = traits.get(i).unwrap()
         if tc_pipe_has(bounds, tr) != 0 && tc_type_satisfies_bound(concrete, tr) == -1 {
             let path = tc_trait_need(concrete, tr, [])
+            if tr == "Ord" && tc_range_refused_in_call(node, concrete) { return 1 }
             let leaf = if path.len() > 0 { path.get(path.len() - 1).unwrap() } else { -1 }
             let ask = tc_need_fix_trait(path, tr)
             let fixes = if leaf >= 0 { tc_trait_need_fixes(leaf, ask) } else { [] }
@@ -10164,6 +10165,35 @@ fn tc_check_written_bounds_of(name: Str, elems_sl: Int, ann: Int) ! TypeCheck.Re
     tc_suppress_ann_validation = saved_suppress
 }
 
+// `Range` writes `T: Ord` as a declaration would (§3.6 *Traits of Range[T]*), so a written
+// `Range[X]` is under that bound, and a failed one is E0306.
+@allow(UnrestoredMutation)
+fn tc_check_written_range_elem(elem: Int, node: Int) ! TypeCheck.Resolve, Diag.Report {
+    let path = tc_ord_need(elem, [])
+    if !tc_range_refuses(path) { return }
+    let before = diag_entries.len()
+    if tc_need_obligation_leaf(path) >= 0 {
+        tc_report_trait_need(path, "Ord", node)
+    } else {
+        diag_error_at_notes("TraitBoundNotSatisfied", TRAIT_BOUND_NOT_SATISFIED, "`{type_to_str(elem)}` does not implement `{tc_core_trait_shown("Ord")}`", node, tc_trait_need_fixes(path.get(path.len() - 1).unwrap(), tc_need_fix_trait(path, "Ord")).join("\n"), tc_trait_need_notes(path, "Ord"))
+    }
+    let (line, col, end_col) = tc_written_place(node)
+    diag_set_span_since(before, line, col, end_col)
+}
+
+// `path` is what the element of a written Range lacks Ord by.
+fn tc_range_refuses(path: List[Int]) -> Bool ! State {
+    path.len() > 0 && !tc_ord_waits_for_impl(path.get(path.len() - 1).unwrap())
+}
+
+// A trait's own parameter and `Self.Item` take no bound, so no trait can write `Ord` on them:
+// the impl that names the type answers for it.
+fn tc_ord_waits_for_impl(leaf: Int) -> Bool ! State {
+    if type_kind(leaf) != TyKind.Typevar { return false }
+    if tc_takes_no_bound(ty_pool.get(leaf).unwrap().inner1) { return true }
+    tc_self_now.tid != -1 && tc_self_now.impl_node < 0 && tc_is_projection(leaf) && tc_projection_owner(leaf) == "Self"
+}
+
 // An alias that writes no bound of its own still names the bounded type it stands for, so
 // the type it expands to at this use is judged, and the report goes on the written type.
 @allow(UnrestoredMutation)
@@ -10172,6 +10202,10 @@ fn tc_check_written_alias_bounds(head: Int, ann: Int) ! TypeCheck.Resolve, Diag.
     tc_suppress_ann_validation = 1
     let t = tc_written_arg(resolve_type_ann(ann))
     tc_suppress_ann_validation = saved_suppress
+    if t >= 0 && type_kind(t) == TyKind.Range && node_elements(ann) != -1 {
+        tc_check_written_range_elem(ty_pool.get(t).unwrap().inner1, ann)
+        return
+    }
     if t < 0 || tc_tid_decl_node(t) == tc_tid_decl_node(head) { return }
     let args = tc_instance_args(t)
     let decl = tc_bounded_decl_of_tid(t, args.len())
@@ -10204,6 +10238,14 @@ fn tc_check_bounds_in_ann(ann: Int) ! TypeCheck.Resolve, Diag.Report {
     if core == "" { tc_check_written_bounds_of(name, elems_sl, ann) }
     if (core == "Map" || core == "Set") && elems_sl != -1 && sublist_length(elems_sl) >= 1 {
         tc_check_written_key(sublist_get(elems_sl, 0), if core == "Set" { HashRole.SetElement } else { HashRole.MapKey })
+    }
+    if core == "Range" && elems_sl != -1 && sublist_length(elems_sl) == 1 {
+        let elem = sublist_get(elems_sl, 0)
+        let saved_suppress = tc_suppress_ann_validation
+        tc_suppress_ann_validation = 1
+        let elem_t = tc_written_arg(resolve_type_ann(elem))
+        tc_suppress_ann_validation = saved_suppress
+        tc_check_written_range_elem(elem_t, elem)
     }
     tc_check_bounds_in_anns(elems_sl)
     tc_check_bounds_in_ann(node_type_ann(ann))
@@ -19493,6 +19535,7 @@ fn tc_value_mismatch_at(msg: Str, at: Int, val: Int, want: Int, got: Int) ! Type
 // help never shows `?? ""`: that form brings the old confusion back (sections/04_effects.md
 // §4.4.9, "Migration").
 fn tc_report_value_mismatch(msg: Str, at: Int, val: Int, want: Int, got: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    if tc_range_already_refused(want, got) { return }
     if tc_template_literal_mismatch(val, want, got) { return }
     if tc_report_json_text_for_value("", at, val, want, got) { return }
     if tc_report_bool_int_value(msg, val, want, got) { return }
@@ -19504,6 +19547,47 @@ fn tc_report_value_mismatch(msg: Str, at: Int, val: Int, want: Int, got: Int) ! 
 // A type mismatch at `at` between `want` and `got`, with the note tc_maker_notes gives the pair.
 fn tc_mismatch_at(msg: Str, at: Int, want: Int, got: Int) ! TypeCheck.Report, Diag.Report {
     tc_mismatch_at_help(msg, at, "", want, got)
+}
+
+// A mismatch against a refused Range is held back once any error is out, since the written
+// type's E0306 says the same mistake. The compile fails either way.
+fn tc_range_already_refused(want: Int, got: Int) -> Bool ! TypeCheck.Resolve {
+    diag_count > 0 && (tc_holds_unordered_range(want, -1) || tc_holds_unordered_range(got, -1))
+}
+
+// A need that goes through a refused Range ends at the element the E0306 already named.
+fn tc_range_refused_on_path(path: List[Int]) -> Bool ! TypeCheck.Resolve {
+    if diag_count == 0 { return false }
+    for step in path {
+        if type_kind(step) == TyKind.Range && tc_range_refuses(tc_ord_need(tc_tid_child(step, 0), [])) { return true }
+    }
+    false
+}
+
+// `elem` is a bound that a call asks `Ord` of, and an argument holds it in a refused Range.
+fn tc_range_refused_in_call(call: Int, elem: Int) -> Bool ! TypeCheck.Resolve {
+    if diag_count == 0 || call < 0 || node_kind(call) != NodeKind.Call && node_kind(call) != NodeKind.MethodCall { return false }
+    let args_sl = node_args(call)
+    if args_sl == -1 { return false }
+    for i in 0..sublist_length(args_sl) {
+        if tc_holds_unordered_range(tc_lookup_node_tid(sublist_get(args_sl, i)), elem) { return true }
+    }
+    false
+}
+
+// Whether `tid0` holds, at any depth, a Range that is refused as written; `elem` other than -1
+// asks for that element only. A derive check says nothing of a field that holds one: its E0306
+// may come later, and a second error would name the same fault.
+fn tc_holds_unordered_range(tid0: Int, elem: Int) -> Bool ! TypeCheck.Resolve {
+    let tid = resolve_alias_tid(tc_resolve(tid0))
+    if type_kind(tid) == TyKind.Range {
+        let e = tc_tid_child(tid, 0)
+        if (elem == -1 || tc_tid_same_type(resolve_alias_tid(tc_resolve(e)), resolve_alias_tid(tc_resolve(elem)))) && tc_range_refuses(tc_ord_need(e, [])) { return true }
+    }
+    for i in 0..tc_tid_child_count(tid) {
+        if tc_holds_unordered_range(tc_tid_child(tid, i), elem) { return true }
+    }
+    false
 }
 
 fn tc_mismatch_at_help(msg: Str, at: Int, help: Str, want: Int, got: Int) ! TypeCheck.Report, Diag.Report {
@@ -19627,6 +19711,7 @@ fn tc_template_ctx_conflict_notes(got: Int) -> List[Str] {
 }
 
 fn tc_arg_mismatch(callee: Str, pos: Int, node: Int, want: Int, got: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    if tc_range_already_refused(want, got) { return }
     if tc_template_literal_mismatch(node, want, got) { return }
     if tc_closure_checked_against(node, want) { return }
     if tc_report_json_text_for_value(callee, node, node, want, got) { return }
@@ -19899,7 +19984,7 @@ fn tc_is_read_line_call(val: Int) -> Bool {
 }
 
 fn tc_report_declared_mismatch(msg: Str, at: Int, val: Int, declared: Int, got: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
-    tc_report_declared_mismatch_text(msg, at, val, declared, got)
+    if !tc_range_already_refused(declared, got) { tc_report_declared_mismatch_text(msg, at, val, declared, got) }
     tc_ud_blame_mismatch([declared, got])
 }
 
@@ -24861,7 +24946,7 @@ fn tc_debug_leaf_help(ann: Int, tid: Int) -> Str {
 // instance is judged by. The field is judged by its type, not by the name the type is
 // written with: `B[NoD]` names a type that derives Debug, but `B` at `NoD` has no Debug, and
 // `L = List[Plain]` holds to the rule `List[Plain]` holds to.
-fn tc_check_one_debug_field(f: Int, variant: Int, ftid: Int, tname: Str) ! Diag.Report {
+fn tc_check_one_debug_field(f: Int, variant: Int, ftid: Int, tname: Str) ! Diag.Report, TypeCheck.Resolve {
     tc_check_debug_part(node_value(f), ftid, f, tc_derive_field_label(variant, f), tname, "type")
 }
 
@@ -24869,12 +24954,13 @@ fn tc_check_one_debug_field(f: Int, variant: Int, ftid: Int, tname: Str) ! Diag.
 // its type. The refusal names the part that lacks Debug as the user wrote it, so the walk
 // follows the annotation down to that part where it can. A part that still names a type
 // parameter is judged at each instance, and a tid the pools hold no entry for is not judged.
-fn tc_check_debug_part(ann: Int, tid: Int, f: Int, field: Str, tname: Str, what: Str) ! Diag.Report {
+fn tc_check_debug_part(ann: Int, tid: Int, f: Int, field: Str, tname: Str, what: Str) ! Diag.Report, TypeCheck.Resolve {
     if tid < 0 { return }
     // A written `Void` is E0828 already, and a type gets one report (§9.1.1).
     if tc_ann_writes_void(ann) { return }
     let t = resolve_alias_tid(tc_resolve(tid))
     let shown = type_ann_text(ann)
+    if tc_field_holds_unordered_range(tname, t) { return }
     let need = tc_debug_need(t, [])
     if need.len() == 0 {
         if tc_tid_has_bare_typevar(t) != 0 { return }
@@ -24903,7 +24989,7 @@ fn tc_check_debug_part(ann: Int, tid: Int, f: Int, field: Str, tname: Str, what:
 
 // Judge each part of a List, Option, Range, Map, Set, Result or tuple annotation at its own
 // type. False when the annotation does not spell the parts, as an alias does not.
-fn tc_check_debug_parts(ann: Int, t: Int, f: Int, field: Str, tname: Str) -> Bool ! Diag.Report {
+fn tc_check_debug_parts(ann: Int, t: Int, f: Int, field: Str, tname: Str) -> Bool ! Diag.Report, TypeCheck.Resolve {
     let elems_sl = node_elements(ann)
     if elems_sl == -1 { return false }
     let k = type_kind(t)
@@ -24999,10 +25085,20 @@ fn tc_derive_field_label(variant: Int, f: Int) -> Str {
     if variant == -1 { node_name(f) } else { "{node_name(variant)}.{node_name(f)}" }
 }
 
-fn tc_check_one_derive_trait_field(f: Int, variant: Int, ftid: Int, tname: Str, tr: Str) ! Diag.Report {
+// A derive check runs outside the type's declaration, so its parameters' bounds are put back
+// for the question whether the field holds a refused Range.
+fn tc_field_holds_unordered_range(tname: Str, ftid: Int) -> Bool ! TypeCheck.Resolve {
+    let tparams = node_type_params(tc_decl_node_for_type(tname))
+    tc_push_arith_frames(tparams)
+    let held = tc_holds_unordered_range(ftid, -1)
+    tc_pop_arith_frames(tparams)
+    held
+}
+
+fn tc_check_one_derive_trait_field(f: Int, variant: Int, ftid: Int, tname: Str, tr: Str) ! TypeCheck.Resolve, Diag.Report {
     if ftid < 0 { return }
     let path = tc_trait_need(ftid, tr, [])
-    if path.len() == 0 { return }
+    if path.len() == 0 || tc_field_holds_unordered_range(tname, ftid) { return }
     let mut notes: List[Str] = []
     let shown = tc_types_named(path)
     let mut i = 0
@@ -25104,7 +25200,7 @@ fn tc_check_derive_clone_fields() ! TypeCheck.Resolve, Diag.Report {
             let mut needs: List[(Int, List[Int])] = []
             for fd in tc_derive_decl_fields(td, ttid) {
                 let (f, _variant, ftid) = fd
-                let path = if ftid < 0 { [] } else { tc_trait_need(ftid, "Clone", []) }
+                let path = if ftid < 0 || tc_field_holds_unordered_range(tname, ftid) { [] } else { tc_trait_need(ftid, "Clone", []) }
                 if path.len() > 0 { needs.push((f, path)) }
             }
             if needs.len() > 0 { tc_report_derive_clone_fields(td, tname, needs) }
@@ -25396,8 +25492,8 @@ fn tc_derived_field_tids_at(t: Int) -> List[Int] {
 // A field is judged by its declared type `ftid` against the one closed list of §3.6.2, so
 // `B[NoSer]` is refused though `B` derives the trait. A tid the pools hold no entry for is
 // not judged.
-fn tc_check_one_json_field(f: Int, variant: Int, ftid: Int, tname: Str, tr: Str) ! Diag.Report {
-    if ftid < 0 { return }
+fn tc_check_one_json_field(f: Int, variant: Int, ftid: Int, tname: Str, tr: Str) ! Diag.Report, TypeCheck.Resolve {
+    if ftid < 0 || tc_field_holds_unordered_range(tname, ftid) { return }
     let label = tc_derive_field_label(variant, f)
     let payload = tc_option_of_option_payload(ftid)
     if payload >= 0 {
@@ -51347,6 +51443,11 @@ fn tc_trait_need_fixes(leaf: Int, ask: TcAsk) -> List[Str] {
         let at_args = ask.text != tc_trait_named(tr)
         if tc_is_projection(leaf) {
             lines.push(tc_projection_use_help(type_to_str(leaf), "use it as {ask.text}"))
+        } else if tc_is_default_body_self(leaf) {
+            let imp = if at_args { "" } else { tc_core_import_in(tr, nr_current_module) }
+            if imp != "" { lines.push(imp) }
+            let shown = if at_args { tc_trait_text_written(tr, ask.text) } else { tc_core_name_in(tr, nr_current_module) }
+            lines.push("write the bound on the trait: `{tc_self_bound_header(shown)}`")
         } else if tc_typevar_binds_here(leaf) != 0 && tc_pipe_joined(tc_typevar_held_traits(leaf)) != "" {
             let imp = if at_args { "" } else { tc_core_import_in(tr, nr_current_module) }
             if imp != "" { lines.push(imp) }
@@ -51674,6 +51775,7 @@ fn reject_ord_less_operands(lt: Int, rt: Int, node: Int) -> Int ! TypeCheck.Reso
 // is that type's missing impl. An associated type and a default body's `Self` have their own
 // reports at a bare operand, so they keep this one.
 fn tc_report_need_at(path: List[Int], tr: Str, node: Int, help: Str, notes: List[Str]) ! TypeCheck.Resolve, Diag.Report {
+    if tc_range_refused_on_path(path) { return }
     let msg = "`{tc_type_named(path.get(0).unwrap())}` does not implement `{tc_core_trait_shown(tr)}`"
     if tc_report_need_as_obligation(path, tr, node, msg, help, notes) { return }
     // A `clone` call asks the bound `Self: Clone` (§3.6.1 *Diagnostic for a failed `Clone`
@@ -51805,6 +51907,15 @@ fn tc_report_assert_needs(eq_path: List[Int], debug_path: List[Int], node: Int) 
         for line in fixes { helps.push(line) }
         for line in tc_assert_need_notes(path, tr) { notes.push(line) }
         j = j + 1
+    }
+    // A trait takes one supertrait clause, so two traits missing at `Self` are one edit of it.
+    if rest.len() == 2 {
+        let a = rest.get(0).unwrap()
+        let b = rest.get(1).unwrap()
+        let leaf = a.get(a.len() - 1).unwrap()
+        if tc_is_default_body_self(leaf) && tc_resolve(leaf) == tc_resolve(b.get(b.len() - 1).unwrap()) {
+            helps = ["write the bound on the trait: `{tc_self_bound_header("{tc_core_name_in("Eq", nr_current_module)} + {tc_core_name_in("Debug", nr_current_module)}")}`"]
+        }
     }
     diag_error_at_notes("TraitBoundNotSatisfied", TRAIT_BOUND_NOT_SATISFIED, msg, node, helps.join("\n"), notes)
     // A diagnostic holds one fix, and the one that lets the failure text render comes first.
@@ -52014,7 +52125,9 @@ fn tc_sort_fix(lead: Str, recv: Int, elem: Int) -> Str ! Diag.Report {
 // that refuses it.
 fn tc_ordered_range(elem: Int, node: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     let path = tc_ord_need(elem, [])
-    if path.len() > 0 { tc_report_trait_need(path, "Ord", node) }
+    // The written type that expects this range already drew the E0306 for its element.
+    let refused = tc_construct_hint >= 0 && diag_count > 0 && tc_holds_unordered_range(tc_construct_hint, elem)
+    if path.len() > 0 && !refused { tc_report_trait_need(path, "Ord", node) }
     tc_note_deferred_use(node, elem, -1, UseJudge.RangeBound)
     make_range_type(elem)
 }
@@ -52040,6 +52153,8 @@ fn tc_refuse_unordered_sort(node: Int, recv: Int, elem: Int) -> Int ! TypeCheck.
             "implement `Ord` for `{tc_tid_shown(tc_struct_base_tid(leaf))}`"
         } else if lk == TyKind.Enum {
             "implement `Ord` for `{tc_tid_shown(tc_enum_base_tid(leaf))}`"
+        } else if tc_is_default_body_self(leaf) {
+            tc_trait_need_fixes(leaf, tc_ask_of("Ord")).join("\n")
         } else if lk == TyKind.Typevar {
             "add the bound `[{type_to_str(leaf)}: Ord]`"
         } else {
@@ -68489,7 +68604,7 @@ pub fn tc_tid_struct(tid: Int) -> Str ! State {
 
 // The element a `for` over `iter`, of type `iter_t`, binds: the walk's judge and the late
 // one's (tc_run_late_use), so both refuse what one refuses.
-fn tc_check_for_iterable(iter: Int, iter_t: Int) -> Int ! Diag.Report {
+fn tc_check_for_iterable(iter: Int, iter_t: Int) -> Int ! Diag.Report, TypeCheck.Resolve {
     let iter_tk = type_kind(iter_t)
     let elem_t = tc_tid_iter_elem(iter_t)
     // Gated on the KIND, not on `elem_t == TYPE_UNKNOWN`. A List/Set/Map is iterable whatever
@@ -68502,7 +68617,7 @@ fn tc_check_for_iterable(iter: Int, iter_t: Int) -> Int ! Diag.Report {
     // any other element type, so any other bound is refused here rather than miscompiled.
     let elem_k = type_kind(resolve_alias_tid(tc_resolve(elem_t)))
     if iter_tk == TyKind.Range { tc_note_deferred_use(iter, iter_t, -1, UseJudge.RangeWalk(false)) }
-    if iter_tk == TyKind.Range && !is_integer_type(resolve_alias_tid(tc_resolve(elem_t))) && elem_k != TyKind.Unknown {
+    if iter_tk == TyKind.Range && !is_integer_type(resolve_alias_tid(tc_resolve(elem_t))) && elem_k != TyKind.Unknown && !tc_range_already_refused(iter_t, iter_t) {
         diag_error_at("NotIterable", NOT_ITERABLE, "cannot iterate over type `{tc_type_named(iter_t)}` with a `for` loop -- only a range of an integer type can be walked", iter, "iterate a range of an integer type instead")
     }
     if !has_elem_rule {
