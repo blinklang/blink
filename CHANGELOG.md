@@ -584,6 +584,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 ## Fixes (unreleased)
 
 - **A type error names a type that the site cannot see with its module (section 10.6).** A type that is not in scope under its bare name at the site of the error now prints as `Box (a.deep)`, also inside a type argument. When two types with one name meet in one message, both print their module. A standard library type prints its public module (`Response (std.http)`). Before, two different types could print as one name, and the message did not say which module a lone type came from.
+- **The order of two `impl` blocks no longer decides whether a program passes (section 3.6).** An impl of a trait with a supertrait, written above the impl of the supertrait for the same type, was `E0911 MissingSupertraitImpl`.
 
 - A string literal inside a hole reads `\"` as a literal quote (section 2.4). Before, `\"` ended that string, so `"{"a \" b"}"` did not compile and `blink fmt` could write a file that did not parse.
 - **A broken C compiler is named on `E0863 ForeignHeaderDidNotCompile` (section 9.1).** When a header does not compile alone and the C compiler cannot compile a file that only includes `<stdio.h>` either, a new note says that its installation or its cache is the probable cause, not the header, and shows what it said. A compiler with a missing sysroot is one such case.
