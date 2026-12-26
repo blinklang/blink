@@ -8317,7 +8317,7 @@ op_sig       ::= "fn" IDENT "(" params? ")" ( "->" type )? ( "!" "_" )?
 
 `op_sig` is a function signature with no body; `params` and `type` are as in a `fn` declaration (§2). A `child_effect` has no `effect_body`, which is the two-level limit of rule 2. A `child_effect` with empty braces is the same as a bare `child_effect` (rule 4).
 
-**An operation that calls what it takes.** An operation declares no effects of its own: a call is charged the effect that holds the operation. The one row that an operation may have is `! _`, when a parameter has a `_` in its type, such as `fn() -> () ! _` or `Server[! _]` (§4.15.5). A call is then charged the effect and the row of the argument:
+**An operation that calls what it takes.** An operation declares no effects of its own: a call is charged the effect that holds the operation. The one row that an operation may have is `! _`, when a parameter is a source of `_` (§4.15.2, *Source of `_`*), such as `fn() -> () ! _` or `Server[! _]` (§4.15.5). A call is then charged the effect and the row of the argument:
 
 ```blink pending
 type Job[! _] {
@@ -10438,7 +10438,7 @@ fn main() {
 }
 ```
 
-**A container.** In a tuple literal or a constructor call that is an argument, each value fits on its own, as in a list literal. A container that exists already, under a name or as the result of a call, keeps its exact row. When the call has one such container, it fixes `T`, and the other values must fit it. When it has two that differ, neither fixes `T`: the call is an error at the first one that does not have the union, with a note at the other:
+**A container.** In a tuple literal or a constructor call that is an argument, each value fits on its own, as in a list literal. A container that exists already, under a name or as the result of a call, keeps its exact row. The result of a call fixes the row only when the signature of the fn, or a container that exists already, fixes it. The `U` of `map` is free, so `hooks.map(fn(h) { h })` takes the row that the other arguments give. When the call has one such container, it fixes `T`, and the other values must fit it. When it has two that differ, neither fixes `T`: the call is an error at the first one that does not have the union, with a note at the other:
 
 ```blink pending
 type Loud = fn() -> Int ! IO.Print
@@ -10478,7 +10478,7 @@ error[EffectMismatchInFnType]: effect mismatch in function type
    = help: give `calm` the type `List[fn() -> Int ! IO.Print]`
 ```
 
-If neither container has the union, such as one with `IO.Print` and one with `IO.Log`, the help names the union type for both. The narrow list can also be a parameter, as in `join` here. No `let` can give it another type, so the help builds a new list:
+A container fixes the `_` of a signature in the same way (§4.15.2, *A list beside another source*). If neither container has the union, such as one with `IO.Print` and one with `IO.Log`, the help names the union type for both. The narrow list can also be a parameter, as in `join` here. No `let` can give it another type, so the help builds a new list:
 
 ```blink pending
 type Loud = fn() -> Int ! IO.Print
@@ -10573,7 +10573,7 @@ fn process_items(items: List[Item]) ! DB.Read, IO.Log {
 }
 ```
 
-**Multiple wildcard parameters:** When a function takes multiple effectful callbacks, their effects are unioned:
+**Multiple wildcard parameters:** When a function takes multiple effectful callbacks, their effects are unioned. A container that exists already fixes the row instead (*A list beside another source*, below):
 
 ```blink
 fn zip_with[A, B, C](
@@ -10600,10 +10600,10 @@ Here `! IO.Log, _` means: this function always requires `IO.Log` (for its own lo
 
 1. `Handler[E ! _]` may appear only where `fn(..) ! _` may: in a parameter type of a function whose own row has `_`.
 2. Inside the callee, `_` is opaque. `with h` is charged `_`, as a call of a `fn() ! _` parameter is.
-3. At each call site, `_` is one union of the rows of all the `! _` arguments: the rows of the closures and the clause rows of the handlers. A handler with an empty clause row adds nothing.
+3. At each call site, `_` is one union of the rows of all the `! _` arguments: the rows of the closures and the clause rows of the handlers. A handler with an empty clause row adds nothing. A container that exists already fixes the row instead (*A list beside another source*, below).
 4. Projection (§4.7.1) keeps the clause row and runs before the union.
 5. The row is never reduced. The caller is charged the full row of each argument (the row of a closure or the clause row of a handler), even when the callee discharges part of it with an inner `with`. This holds the same for closure arguments and handler arguments.
-6. If the caller lacks an effect of the union, E0500 fires at the argument, with the same message shape as for closures.
+6. If the caller lacks an effect of the union, E0500 fires at the call, and the message names the argument.
 
 ```blink
 fn run_job(job: fn() -> () ! _, h: Handler[DB ! _]) ! _ {
@@ -10774,13 +10774,13 @@ fn main() ! IO.Print {
 
 A fn literal with no `! _` parameter has no `_` of its own. A `_` that it uses is the one around it, as in `alt` above.
 
-**Impl-chosen rows.** A trait method with no `! _` callback or handler parameter may still write `! _`. Then `_` means that each impl declares its own row for that method, and E0904 does not bound that row. A trait method that has a `! _` callback or handler parameter keeps the meaning above: `_` stands for the rows of the arguments. So the meaning of `_` in a trait method depends on whether the method has such a parameter.
+**Impl-chosen rows.** A trait method with no parameter that is a source of `_` (*Source of `_`*) may still write `! _`. Then `_` means that each impl declares its own row for that method, and E0904 does not bound that row. A trait method that has such a parameter keeps the meaning above: `_` stands for the rows of the arguments. So the meaning of `_` in a trait method depends on whether the method has a parameter that is a source.
 
 Only a row with no `_` bounds the impls of a trait method. Effects beside an impl-chosen `_` add to the charge at a call through a type parameter and limit no impl. They are also the row of a type that keeps the default body of the method (see *Default bodies under an impl-chosen `_`* below). For example, `! IO.Log, _` is legal on such a method, and every impl may still choose a row without `IO.Log`.
 
 The empty row stays the default contract of a trait method. Write `! _` on a method without a callback only when its impls must do effects that the trait cannot name ahead, as cleanup does. An impl for a type with a row slot takes `_` from the slot (§4.15.5). `Closeable` (§3.6) and `Scoped` (§4.7.2) are the traits of this specification that do.
 
-**Source of `_`.** A `_` in the row of a function or of an impl method needs a source: a `! _` callback or handler parameter, a callback parameter whose result has a `_` row (*Whose `_` it is*, above), a type parameter whose bound has a method with a `_` row, or the row slot of the self type of an impl (§4.15.5). A `_` in the return type of a fn is sourced by its `! _` parameters, and a parameter of the form `T[! _]` is one of them. A `_` in the declaration of a trait method has no such need, because it is the impl-chosen contract above. A `final` trait method is the one exception (see *Default bodies under an impl-chosen `_`* below). An impl method that forwards the row of a type parameter has a source:
+**Source of `_`.** A `_` in the row of a function or of an impl method needs a source: a `! _` callback or handler parameter, a callback parameter whose result has a `_` row (*Whose `_` it is*, above), a type parameter whose bound has a method with a `_` row, or the row slot of the self type of an impl (§4.15.5). A `_` in the return type of a fn is sourced by its `! _` parameters, and a parameter of the form `T[! _]` is one of them. A `_` in the type arguments of a parameter is a source too (*A list of callbacks as a source*, below). A `_` in the declaration of a trait method has no such need, because it is the impl-chosen contract above. A `final` trait method is the one exception (see *Default bodies under an impl-chosen `_`* below). An impl method that forwards the row of a type parameter has a source:
 
 ```blink
 type Guard[T] {
@@ -10814,6 +10814,310 @@ error[UnsourcedEffectWildcard]: `_` in the row of `Res.close` has no source
    |                      ^ no `! _` parameter, and no type parameter whose bound has a `_` method
    |
    = help: name the effects `close` performs
+```
+
+**A list of callbacks as a source.** A `_` at any depth in the type arguments of a parameter is a source of `_`: `List[Hold[! _]]`, `Map[Str, Hold[! _]]`, `Option[Hold[! _]]`, `List[fn() -> () ! _]`. So is a `_` in the result of a callback parameter: `make: fn() -> List[Hold[! _]]`, or `make: fn() -> Hold[! _]`. A call is charged the row that the type of the argument has:
+
+```blink pending
+type Hold[! _] {
+    f: fn() -> () ! _
+}
+
+fn quiet() {}
+
+fn loud() ! IO.Print {
+    io.println("loud")
+}
+
+fn run_all(xs: List[Hold[! _]]) ! _ {           // OK: `xs` is a source of `_`
+    for h in xs {
+        (h.f)()
+    }
+}
+
+fn run_named(m: Map[Str, List[fn() -> () ! _]]) ! _ {
+    for (_name, fs) in m {
+        for f in fs {
+            f()
+        }
+    }
+}
+
+fn run_made(make: fn() -> List[Hold[! _]]) ! _ {
+    for h in make() {
+        (h.f)()
+    }
+}
+
+fn first(xs: List[Hold[! _]]) -> Hold[! _] {    // the result has the row of `xs`
+    xs.get(0).unwrap()
+}
+
+fn count(xs: List[Hold[! _]]) -> Int {          // calls no callback, so it has no `! _`
+    xs.len()
+}
+
+fn calm() -> Int {
+    run_all([Hold { f: quiet }])                // OK: charged nothing
+    run_made(fn() { [Hold { f: quiet }] })      // OK: charged nothing
+    let h = first([Hold { f: loud }])           // OK: `first` calls nothing
+    let n = count([h])                          // OK: `count` takes a list of any row
+    (h.f)()                                     // error[UndeclaredEffect]: `h` is a `Hold[! IO.Print]`
+    n
+}
+
+fn noisy() {
+    let xs = [Hold { f: loud }]
+    run_all(xs)                                 // error[UndeclaredEffect]: `xs` has `IO.Print`
+}
+
+fn named() {
+    let m: Map[Str, List[fn() -> () ! IO.Print]] = Map.new()
+    run_named(m)                                // error[UndeclaredEffect]: the type of `m` has `IO.Print`
+}
+
+fn main() {
+    io.println("{calm()}")
+    noisy()
+    named()
+}
+```
+
+```
+error[UndeclaredEffect]: `noisy` may not perform `IO.Print`
+  --> app.bl:50:5
+   |
+50 |     run_all(xs)
+   |     ^^^^^^^^^^^ `_` of `run_all` holds `IO.Print` from the argument `xs`
+   |
+   = help: add `IO.Print` to the row of `noisy`
+```
+
+The charge comes from the type, and not from what the list holds at run time. In `named`, `m` is empty and the call is still charged `IO.Print`. As in rule 5 of *Handler parameters*, the charge can be too high, but no effect is hidden.
+
+A `_` in a parameter of a callback is not a source. It means that the callback must take any row (*Whose `_` it is*, above), so it says nothing about what the caller gives. A `_` in a parameter of a function type is never a source, also when that function type is inside a type argument:
+
+```blink
+type Hold[! _] {
+    f: fn() -> () ! _
+}
+
+fn quiet() {}
+
+fn loud() ! IO.Print {
+    io.println("loud")
+}
+
+fn run_with(k: fn(List[Hold[! _]]) -> ()) ! _ {     // error[UnsourcedEffectWildcard]
+    k([Hold { f: quiet }])
+}
+
+fn main() {
+    run_with(fn(_xs) {})
+}
+```
+
+```
+error[UnsourcedEffectWildcard]: `_` in the row of `run_with` has no source
+  --> app.bl:11:45
+   |
+11 | fn run_with(k: fn(List[Hold[! _]]) -> ()) ! _ {
+   |                                             ^ no source for this `_`
+   |
+   = note: the `_` in a parameter of `k` means that `k` takes any row
+   = help: name the effects `run_with` performs
+   = help: or take the callbacks from the caller: `xs: List[Hold[! _]]`, or `k: fn() -> List[Hold[! _]]`
+```
+
+**A list beside another source.** A signature has one `_`, and a call has one row for it. A call finds that row as it finds a type parameter `T` (§4.15.1, *A container*): a container that exists already fixes it, and the other arguments must fit.
+
+```blink pending
+type Hold[! _] {
+    f: fn() -> () ! _
+}
+
+fn quiet() {}
+
+fn loud() ! IO.Print {
+    io.println("loud")
+}
+
+fn both(xs: List[Hold[! _]], k: fn() -> () ! _) ! _ {
+    k()
+    for h in xs {
+        (h.f)()
+    }
+}
+
+fn give(ch: Channel[Hold[! _]], h: Hold[! _]) ! Async {
+    ch.send(h)
+}
+
+fn accepted() ! IO.Print {
+    let louds = [Hold { f: loud }]
+    both(louds, quiet)                          // OK: `quiet` fits, and the call is charged `IO.Print`
+    both([Hold { f: quiet }], loud)             // OK: each element of a literal fits on its own
+    let wide: List[Hold[! IO.Print]] = [Hold { f: quiet }]
+    both(wide, loud)                            // OK: `wide` has the row of `loud`
+}
+
+fn refused(ch: Channel[Hold]) ! IO.Print, Async {
+    let quiets = [Hold { f: quiet }]
+    both(quiets, loud)                          // error[EffectMismatchInFnType] at `loud`
+    give(ch, Hold { f: loud })                  // error[EffectMismatchInFnType] at `loud`
+}
+
+fn hidden() {
+    both([Hold { f: loud }], quiet)             // error[UndeclaredEffect]: `_` holds `IO.Print` from the list
+}
+
+fn main() {
+    accepted()
+    hidden()
+}
+```
+
+`both` only reads its list, and `both(quiets, loud)` is still an error. `give` has the same form, and it puts its second argument into the container. A caller sees only the signature, so the two calls have the same answer.
+
+```
+error[EffectMismatchInFnType]: effect mismatch in function type
+  --> app.bl:32:18
+   |
+32 |     both(quiets, loud)
+   |                  ^^^^ `loud` does `IO.Print`, and `_` of `both` is the empty row here
+   |
+   = note: `quiets` at 32:10 is a list that exists already, so its type `List[Hold]` fixes `_`
+   = help: give the list the row where you make it: `let quiets: List[Hold[! IO.Print]] = [Hold { f: quiet }]`
+```
+
+This rule is for a `_` inside a type argument of the parameter, such as `List[Hold[! _]]`. A parameter `T[! _]`, such as `Server[! _]`, does not fix `_`, also when a field of `T` is a list. Its slot joins the union, so a builder can add an effect to the row of its argument (§4.15.5, *A builder returns a new value*):
+
+```blink
+type Hold[! _] {
+    f: fn() -> () ! _
+}
+
+type Hooks[! _] {
+    all: List[Hold[! _]]
+}
+
+fn quiet() {}
+
+fn loud() ! IO.Print {
+    io.println("loud")
+}
+
+fn with_hook(s: Hooks[! _], h: Hold[! _]) -> Hooks[! _] {
+    Hooks { all: s.all.map(fn(x) { x }).append([h]) }
+}
+
+fn main() {
+    let s1 = with_hook(Hooks { all: [] }, Hold { f: quiet })
+    let s2 = with_hook(s1, Hold { f: loud })    // OK: a `Hooks[! IO.Print]`; `s1` keeps its empty row
+    io.println("{s1.all.len()} {s2.all.len()}") // prints "1 2"
+}
+```
+
+The rule is the same when the fn returns the list, when it takes two lists, when a callback gives the list, and when the container is a type of the program:
+
+```blink pending
+type Hold[! _] {
+    f: fn() -> () ! _
+}
+
+fn quiet() {}
+
+fn loud() ! IO.Print {
+    io.println("loud")
+}
+
+type Cell[T] {
+    put: fn(T) -> ()
+}
+
+fn run_quiet(h: Hold) {
+    (h.f)()
+}
+
+fn with_one(xs: List[Hold[! _]], h: Hold[! _]) -> List[Hold[! _]] {
+    xs.append([h])
+}
+
+fn run_two(xs: List[Hold[! _]], ys: List[Hold[! _]]) ! _ {
+    for h in xs {
+        (h.f)()
+    }
+    for h in ys {
+        (h.f)()
+    }
+}
+
+fn feed(c: Cell[Hold[! _]], h: Hold[! _]) {
+    (c.put)(h)
+}
+
+fn run_made(make: fn() -> List[Hold[! _]], k: fn() -> () ! _) ! _ {
+    k()
+    for h in make() {
+        (h.f)()
+    }
+}
+
+fn make_quiet() -> List[Hold] {
+    [Hold { f: quiet }]
+}
+
+fn main() {
+    let quiets = [Hold { f: quiet }]
+    let louds = [Hold { f: loud }]
+    let a = with_one(louds, Hold { f: quiet })      // OK: a `List[Hold[! IO.Print]]`
+    let b = with_one(quiets, Hold { f: loud })      // error[EffectMismatchInFnType] at `loud`
+    run_two(quiets, louds)                          // error[EffectMismatchInFnType] at `quiets`
+    run_made(make_quiet, loud)                      // error[EffectMismatchInFnType] at `loud`
+    let c = Cell { put: run_quiet }
+    feed(c, Hold { f: loud })                       // error[EffectMismatchInFnType] at `loud`
+    feed(Cell { put: run_quiet }, Hold { f: loud }) // error[EffectMismatchInFnType] at `run_quiet`
+    io.println("{a.len() + b.len()}")
+}
+```
+
+When two containers that exist already differ, the error is at the first one that does not have the union, as at `quiets` in the call of `run_two`. The result type of a named fn fixes the row, as `make_quiet` does. In a new `Cell`, `put` must accept the row that the other argument gives, so the error is at `run_quiet`.
+
+A list that is a parameter has no `let` that can give it another row. Then the caller passes a copy, and the help of the error shows it with the names of the program: `both(hooks.map(fn(h) { h }), loud)`. The author of a fn can make the copy unnecessary with a type parameter. In `each_and`, `T` is the type of an element, `Hold`, so `hooks` is not a source of `_`. The `_` comes from the two callbacks:
+
+```blink
+type Hold[! _] {
+    f: fn() -> () ! _
+}
+
+fn quiet() {}
+
+fn loud() ! IO.Print {
+    io.println("loud")
+}
+
+fn both(xs: List[Hold[! _]], k: fn() -> () ! _) ! _ {
+    k()
+    for h in xs {
+        (h.f)()
+    }
+}
+
+fn each_and[T](xs: List[T], run: fn(T) -> () ! _, k: fn() -> () ! _) ! _ {
+    k()
+    for x in xs {
+        run(x)
+    }
+}
+
+fn start(hooks: List[Hold]) ! IO.Print {
+    both(hooks.map(fn(h) { h }), loud)          // OK: a new list, and each `h` fits its row
+    each_and(hooks, fn(h) { (h.f)() }, loud)    // OK, with no copy: `hooks` is no source of `_`
+}
+
+fn main() {
+    start([Hold { f: quiet }])                  // prints "loud" two times
+}
 ```
 
 **Default bodies under an impl-chosen `_`.** A trait method with an impl-chosen `_` may have a default body (§3.6). In that body `_` is empty: `Self` is not a source of `_`. The body may perform only the effects written beside `_`, which are the fixed part of the row. An effect that the body performs and the fixed part does not hold is E0500 at the operation. `State` is the exception: a default body that touches module state, when the fixed part does not name `State`, is E0552 at the method name, and its first `help:` gives `! State, _` (§4.16.1 *A trait default body*). A call of a method of `Self` that has a `_` row, `m` itself included, is E0500 too, because that call is charged `_`.
@@ -10981,7 +11285,7 @@ fn main() ! IO.Log {
 }
 ```
 
-A `final` trait method has no impl that chooses its row, so the reason for the exemption above does not hold. Its `_` needs a source like the `_` of a function, and `Self` is not one. A `final` method that has neither a `! _` callback or handler parameter nor a type parameter with a bound that has a `_` method has a `_` with no source: E0551. The message says that `final` means no impl chooses the row.
+A `final` trait method has no impl that chooses its row, so the reason for the exemption above does not hold. Its `_` needs a source like the `_` of a function, and `Self` is not one. A `final` method that has neither a parameter that is a source of `_` (*Source of `_`*) nor a type parameter with a bound that has a `_` method has a `_` with no source: E0551. The message says that `final` means no impl chooses the row.
 
 ```blink
 trait Tr {
@@ -11009,9 +11313,9 @@ The repair is to remove `_`. It is a `help:` and not a `fix:`: a generic caller,
 
 - **Concrete effect function types** (`fn(T) -> U ! IO.Log`): The caller must hold the required effects at the call site.
 
-- **Wildcard forwarding** (`! _`): `_` resolves at each call site to the concrete effects of the callback argument. A `Handler[E ! _]` argument counts with its clause row (§4.15.2, *Handler parameters*).
+- **Wildcard forwarding** (`! _`): `_` resolves at each call site to the concrete effects of the callback argument. A `Handler[E ! _]` argument counts with its clause row (§4.15.2, *Handler parameters*). An argument whose type has the `_` in a type argument counts with the row in its type (§4.15.2, *A list of callbacks as a source*).
 
-- **Pure callbacks in wildcard positions**: When a pure callback is passed to a `! _` function, `_` resolves to the empty effect set. The function is pure at that call site.
+- **Pure callbacks in wildcard positions**: When every source of `_` in a call is pure, `_` resolves to the empty effect set. The function is pure at that call site.
 
 - **Call of an impl-chosen method on a concrete type** (§4.15.2, *Impl-chosen rows*): The call is charged the row of that impl. A type whose impl does not override a default method has, as its row for that method, the fixed part of the trait row (§4.15.2, *Default bodies under an impl-chosen `_`*). This includes the calls that a `with` item makes (§4.7.2, §5.5).
 
@@ -11172,9 +11476,9 @@ fn e(s: Cleanup[Int]) {}              // ERROR E0572: `Cleanup` takes a row slot
 fn f(p: Plain[! IO]) {}               // ERROR E0572: `Plain` has no row slot
 ```
 
-A `_` in a parameter type of the form `T[! _]` is a source of `_` for the fn (§4.15.2, *Source of `_`*), as a `! _` callback parameter is.
+A `_` in a parameter type of the form `T[! _]` is a source of `_` for the fn (§4.15.2, *Source of `_`*), as a `! _` callback parameter is. So is the `_` of a parameter `List[T[! _]]` (§4.15.2, *A list of callbacks as a source*).
 
-**Construction.** A struct literal infers the slot from the rows of the closures in the fields. A fn with a `! _` parameter may return the slotted type. The `_` in the return type is the union of the `! _` parameters (§4.15.2). The pass of a closure to such a fn charges nothing: the value holds the closure, and the charge happens where something calls it.
+**Construction.** A struct literal infers the slot from the rows of the closures in the fields. A fn with a `! _` parameter may return the slotted type. The `_` in the return type is the union of the `! _` parameters (§4.15.2), unless a container that exists already fixes the row (§4.15.2, *A list beside another source*). The pass of a closure to such a fn charges nothing: the value holds the closure, and the charge happens where something calls it.
 
 ```blink
 pub fn cleanup(action: fn() -> () ! _) -> Cleanup[! _] {   // OK: the return slot has a source
