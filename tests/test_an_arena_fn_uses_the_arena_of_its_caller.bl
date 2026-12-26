@@ -1,0 +1,222 @@
+// A function with `! Arena` in its row makes its values in the arena of the block that calls it,
+// and its result in that arena only when the caller keeps the result in the block.
+import std.arena.{bytes_used}
+
+type Item { id: Int, tag: Str }
+type Shelf { rows: List[List[Str]] }
+
+let mut kept: List[List[Str]] = []
+
+fn names(n: Int) -> List[Str] ! Arena {
+    let mut out: List[Str] = []
+    for i in 0..200 { out.push("name {n} {i}") }
+    out
+}
+
+fn total(n: Int) -> Int ! Arena {
+    let all = names(n)
+    all.len()
+}
+
+fn item(n: Int) -> Item ! Arena { Item { id: n, tag: "tag {n}" } }
+
+fn count_down(n: Int) -> List[Str] ! Arena {
+    if n == 0 { return [] }
+    let mut rest = count_down(n - 1)
+    rest.push("n {n}")
+    rest
+}
+
+fn same(xs: List[Str]) -> List[Str] ! Arena { xs }
+
+fn keep_one(n: Int) -> List[Str] ! Arena {
+    let xs = ["kept {n}"]
+    kept.push(xs)
+    xs
+}
+
+fn copies[T](x: T, n: Int) -> List[T] ! Arena {
+    let mut out: List[T] = []
+    for _ in 0..n { out.push(x) }
+    out
+}
+
+// Takes the chunks of a freed arena again and writes other bytes in them.
+fn reuse_chunks() {
+    with arena {
+        let mut j: List[Str] = []
+        for i in 0..20000 { j.push("ZZZZZZZZ{i}") }
+        assert_eq(j.len(), 20000)
+    }
+}
+
+test "the result of an arena function that stays in the block is in the arena" {
+    with arena {
+        let xs = names(3)
+        assert(bytes_used() > 2000)
+        assert_eq(xs.get(199).unwrap(), "name 3 199")
+    }
+}
+
+test "a value that an arena function makes for itself is in the arena" {
+    with arena {
+        assert_eq(total(3), 200)
+        assert(bytes_used() > 2000)
+    }
+}
+
+test "the result of an arena function that leaves the block stays valid" {
+    let mut out: List[List[Str]] = []
+    let mut tags: List[Str] = []
+    let last = with arena {
+        out.push(names(5))
+        tags.push(item(6).tag)
+        item(7)
+    }
+    reuse_chunks()
+    assert_eq(out.get(0).unwrap().get(150).unwrap(), "name 5 150")
+    assert_eq(tags.join(","), "tag 6")
+    assert_eq(last.tag, "tag 7")
+}
+
+test "an arena function that calls itself makes one list in the arena" {
+    let n = with arena {
+        let xs = count_down(100)
+        assert(bytes_used() > 500)
+        assert_eq(xs.get(99).unwrap(), "n 100")
+        xs.len()
+    }
+    assert_eq(n, 100)
+}
+
+test "a value put in the result of an arena function that gives an older list stays valid" {
+    let n = 4
+    let old: List[Str] = []
+    with arena {
+        let mut xs = same(old)
+        xs.push("late {n}")
+        let mut ys = keep_one(n)
+        ys.push("more {n}")
+    }
+    reuse_chunks()
+    assert_eq(old.join(","), "late 4")
+    assert_eq(kept.get(0).unwrap().join(","), "kept 4,more 4")
+}
+
+test "a generic arena function makes its result in the arena" {
+    with arena {
+        let xs = copies("a", 500)
+        let ys = copies(4, 500)
+        assert(bytes_used() > 3000)
+        assert_eq(xs.len() + ys.len(), 1000)
+    }
+}
+
+test "an arena function that no block covers gives an ordinary value" {
+    let xs = names(9)
+    reuse_chunks()
+    assert_eq(xs.get(7).unwrap(), "name 9 7")
+    assert_eq(bytes_used(), 0)
+}
+
+test "an arena function called through a value gives a list that stays valid" {
+    let mut out: List[List[Str]] = []
+    with arena {
+        let f: fn(Int) -> List[Str] ! Arena = names
+        out.push(f(2))
+    }
+    reuse_chunks()
+    assert_eq(out.get(0).unwrap().get(3).unwrap(), "name 2 3")
+}
+
+test "a task of a scope in the block gives values that stay valid" {
+    let mut out: List[List[Str]] = []
+    let n = with arena {
+        async.scope {
+            let t = async.spawn(fn() { names(8) })
+            let xs = t.await
+            out.push(xs)
+            xs.len()
+        }
+    }
+    reuse_chunks()
+    assert_eq(n, 200)
+    assert_eq(out.get(0).unwrap().get(9).unwrap(), "name 8 9")
+}
+
+fn length(t: Str) -> Int { t.len() }
+
+fn even(n: Int) -> List[Str] ! Arena { if n == 0 { [] } else { odd(n - 1) } }
+
+fn odd(n: Int) -> List[Str] ! Arena {
+    let mut xs = if n == 0 { [] } else { even(n - 1) }
+    xs.push("odd {n}")
+    xs
+}
+
+fn older(n: Int) -> List[List[Str]] ! Arena { if n == 0 { kept } else { also_older(n - 1) } }
+
+fn also_older(n: Int) -> List[List[Str]] ! Arena { older(n) }
+
+test "a list stays in the arena when a function reads one of its texts" {
+    with arena {
+        let mut xs: List[Str] = []
+        for i in 0..200 { xs.push("text {i}") }
+        assert_eq(length(xs.get(7).unwrap()), 6)
+        assert(bytes_used() > 2000)
+    }
+}
+
+test "one text of a list in the arena leaves the block as a copy" {
+    let mut out: List[Str] = []
+    let mut got = ""
+    let last = with arena {
+        let mut used = 0
+        let mut xs: List[Str] = []
+        for i in 0..200 { xs.push("text {i}") }
+        out.push(xs.get(1).unwrap())
+        out.push(if xs.len() > 3 { xs.get(3).unwrap() } else { "none" })
+        got = xs.get(4).unwrap()
+        used = bytes_used()
+        assert(used > 2000)
+        xs.get(5)
+    }
+    reuse_chunks()
+    assert_eq(out.join(","), "text 1,text 3")
+    assert_eq(got, "text 4")
+    assert_eq(last, Some("text 5"))
+}
+
+test "a literal that leaves the block keeps a copy of a text of a list" {
+    let mut fns: List[fn() -> Str] = []
+    with arena {
+        let mut xs: List[Str] = []
+        for i in 0..200 { xs.push("text {i}") }
+        let one = xs.get(9).unwrap()
+        fns.push(fn() { one })
+        assert(bytes_used() > 2000)
+    }
+    reuse_chunks()
+    let f = fns.get(0).unwrap()
+    assert_eq(f(), "text 9")
+}
+
+test "two arena functions that call each other make one list in the arena" {
+    with arena {
+        let mut xs = odd(100)
+        xs.push("last")
+        assert(bytes_used() > 200)
+        assert_eq(xs.len(), 52)
+    }
+}
+
+test "a value put in an older list that two arena functions pass on stays valid" {
+    let n = 6
+    kept.clear()
+    with arena {
+        let mut xs = older(4)
+        xs.push(["passed {n}"])
+    }
+    reuse_chunks()
+    assert_eq(kept.get(0).unwrap().get(0).unwrap(), "passed 6")
+}

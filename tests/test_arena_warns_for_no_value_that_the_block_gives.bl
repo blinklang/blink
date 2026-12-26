@@ -66,3 +66,142 @@ fn made(n: Int) -> fn(Int) -> Str {
 fn main() { io.println(made(4)(0)) }
 "#), 1)
 }
+
+test "the result of an arena function gives a warning only when it leaves the block" {
+    let make = "fn made(n: Int) -> List[Str] ! Arena \{ [\"m\{n}\"] }\n"
+    assert_eq(warned("arena_fn_result_stays", make.concat(#"
+fn main() { with arena { io.println(made(4).join(",")) } }
+"#)), 0)
+    assert_eq(warned("arena_fn_result_leaves", make.concat(#"
+let mut kept: List[List[Str]] = []
+fn main() {
+    with arena { kept.push(made(4)) }
+    io.println("{kept.len()}")
+}
+"#)), 1)
+}
+
+test "what the body of an arena function stores in an older place gives a warning" {
+    assert_eq(warned("arena_fn_body_stores", #"
+let mut kept: List[List[Str]] = []
+fn store(n: Int) ! Arena { kept.push(["m{n}"]) }
+fn main() {
+    with arena { store(4) }
+    io.println("{kept.len()}")
+}
+"#), 1)
+}
+
+test "a foreign function that gives a number and can keep nothing gives no warning" {
+    assert_eq(warned("arena_foreign_plain", #"
+import std.arena.{bytes_used}
+fn main() {
+    with arena {
+        let xs = [1, 2]
+        io.println("{bytes_used() + xs.len()}")
+    }
+}
+"#), 0)
+}
+
+test "a foreign function that can write to its argument gives a warning" {
+    let program = #"
+@ffi("c", "blink_test_no_such_symbol")
+fn reads(PARAM) -> Int ! Arena {}
+fn main() {
+    let mut b = Bytes.new()
+    b.push(1)
+    with arena { let _ = reads(b) }
+}
+"#
+    assert_eq(warned("arena_foreign_mut", program.replace("PARAM", "mut b: Bytes")), 1)
+    assert_eq(warned("arena_foreign_container", program.replace("PARAM", "b: Bytes")), 1)
+    assert_eq(warned("arena_foreign_number", program.replace("PARAM", "b: Int").replace("reads(b)", "reads(b.len())")), 0)
+}
+
+test "a foreign function that takes a function gives a warning" {
+    assert_eq(warned("arena_foreign_callback", #"
+@ffi("c", "blink_test_no_such_symbol")
+fn runs(f: fn(Int) -> Str) -> Int ! Arena {}
+fn main() {
+    with arena { let _ = runs(fn(i: Int) -> Str { "n{i}" }) }
+}
+"#), 2)
+}
+
+test "a literal that an arena function runs keeps the warning for what it makes" {
+    assert_eq(warned("arena_fn_callback", #"
+fn runs(f: fn(Int) -> Str) -> Int ! Arena { f(1).len() }
+fn main() { with arena { io.println("{runs(fn(i: Int) -> Str { "n{i}" })}") } }
+"#), 1)
+}
+
+test "a task of a scope in the block that reads or gives values gives no warning" {
+    assert_eq(warned("arena_task_reads", #"
+fn main() {
+    with arena {
+        let xs = ["a", "b"]
+        let n = async.scope {
+            let t = async.spawn(fn() { ["{xs.len()} x"] })
+            t.await.len()
+        }
+        io.println("{n}")
+    }
+}
+"#), 0)
+}
+
+test "a task that stores a value in an older place gives a warning" {
+    assert_eq(warned("arena_task_stores", #"
+fn main() {
+    let out: List[List[Str]] = []
+    async.scope {
+        let c = channel.new[List[List[Str]]](buffer: 1)
+        c.send(out)
+        with arena {
+            async.scope {
+                let t = async.spawn(fn() {
+                    let mut l = c.recv().unwrap()
+                    l.push(["{l.len()} x"])
+                })
+                t.await
+            }
+        }
+    }
+    io.println("{out.len()}")
+}
+"#), 1)
+}
+
+test "a task that the block does not wait for gives a warning" {
+    assert_eq(warned("arena_task_no_scope", #"
+fn main() {
+    async.scope {
+        let t = with arena {
+            let h = async.spawn(fn() { ["{1 + 2} x"] })
+            h
+        }
+        io.println("{t.await.len()}")
+    }
+}
+"#), 1)
+}
+
+test "a value that comes from a channel gives a warning only where the block writes to it" {
+    let program = #"
+fn main() {
+    async.scope {
+        let c = channel.new[List[Str]](buffer: 1)
+        c.send([])
+        with arena {
+            let mut xs = c.recv().unwrap()
+            io.println("{xs.len()} {xs.is_empty()}")
+            WRITE
+        }
+    }
+}
+"#
+    assert_eq(warned("arena_channel_reads", program.replace("WRITE", "")), 0)
+    assert_eq(warned("arena_channel_writes", program.replace("WRITE", "xs.push(\"x\{xs.len()}\")")), 0)
+    assert_eq(warned("arena_channel_writes_list", program.replace("List[Str]", "List[List[Str]]").replace("WRITE", "xs.push([\"x\{xs.len()}\"])")), 1)
+}

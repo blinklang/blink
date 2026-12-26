@@ -32,7 +32,7 @@ import layout.{struct_is_held_as_field,
     binder_scope_pop, binder_scope_push_under, carrier_member_layout, child_tid,
     current_binder_scope,
     ensure_typedef_for, field_layout_of, fn_pointer_spelling_of,
-    layout_of, tid_holds_tag_member, tid_of_binder,
+    arena_type_spelling, layout_of, pointer_spelling, tid_holds_tag_member, tid_of_binder,
     tid_of_node, varargs_spelling,
 }
 import cname.{
@@ -81,11 +81,11 @@ import unparse.{unparse_expr}
 import formatter.{format_pattern}
 import cg_derive.{cg_derive_debug_renders, cg_derive_debug_text}
 import cg_promote.{
-    ARENA_VALUES_STAY, cg_promote_arena_enter, cg_promote_arena_exit, cg_promote_body_enter, cg_promote_body_exit,
+    ARENA_VALUES_STAY, cg_promote_arena_enter, cg_promote_arena_exit, cg_promote_body_exit, cg_promote_fn_enter,
     cg_promote_innermost_ctx, cg_promote_needs_walk, cg_promote_on_exit, cg_promote_value,
 }
 import cg_rehome.{cg_rehome_gc_home, cg_rehome_value}
-import arena_sites.{find_arena_sites}
+import arena_sites.{find_arena_sites, find_fn_arena_sites, no_arena_sites, takes_arena_target}
 import cg_trace.{cg_trace_body_enter, cg_trace_body_leave, cg_trace_body_traced, cg_trace_exit_value, cg_trace_exit_void, cg_trace_state}
 
 // A carrier holds its discriminant in `tag`, its Option payload in `value` and its
@@ -350,7 +350,8 @@ pub fn lower_fn(fn_node: Int) -> Int ! State, Diag.Report {
     // The enter event comes before the entry checks, so a call that fails its @requires
     // shows in the trace.
     let enter = if bound { cg_trace_body_enter(fn_node) } else { [] }
-    let (entry, block, falls_off) = lower_fn_body_as_current(fn_node, bound, tail, body, scope)
+    let target = if takes_arena_target(fn_node) { c_mint_local("arena_target") } else { "" }
+    let (entry, block, falls_off) = lower_fn_body_as_current(fn_node, bound, tail, body, scope, target)
     let leave = if block >= 0 && tail != TAIL_RETURN { cg_trace_exit_void(fn_node) } else { [] }
     cg_trace_body_leave()
     cg_expr_clear_old_snapshots()
@@ -361,7 +362,9 @@ pub fn lower_fn(fn_node: Int) -> Int ! State, Diag.Report {
     if block < 0 { return -1 }
     // A shared parameter's cell holds its value before the trace and the entry checks
     // read the name, since every read of the name goes through the cell.
-    let mut stmts = cells
+    let mut stmts: List[Int] = []
+    if target != "" { stmts.push(take_arena_target(fn_node, target)) }
+    for s in cells { stmts.push(s) }
     for s in enter { stmts.push(s) }
     for s in entry { stmts.push(s) }
     if stmts.len() == 0 && falls_off.len() == 0 && leave.len() == 0 { return block }
@@ -371,25 +374,37 @@ pub fn lower_fn(fn_node: Int) -> Int ! State, Diag.Report {
     ir_block(fn_node, stmts)
 }
 
+// The first statement of a function that a caller can give an arena. It clears the target, so
+// that no other allocation of the body takes it.
+fn take_arena_target(node: Int, name: Str) -> Int {
+    let spelling = pointer_spelling(arena_type_spelling())
+    ir_let(TYPE_INT, node, spelling, name, SlotForm.PointerBoxed,
+        ir_call_runtime(TYPE_INT, node, spelling, c_runtime_helper("arena_suspend"), SlotForm.PointerBoxed, []))
+}
+
 // The body's exit checks name this function and read its own @ensures and `where`
 // predicates, so the caller's come back once the body has lowered. The body starts with no
 // exit checks. contract_entry sets this function's own after the parameter @where checks,
 // so an exit inside one of those checks runs none. `params` is the frame of the parameters.
-fn lower_fn_body_as_current(fn_node: Int, bound: Bool, tail: Int, body: Int, params: Int) -> (List[Int], Int, List[Int]) ! Diag.Report {
+fn lower_fn_body_as_current(fn_node: Int, bound: Bool, tail: Int, body: Int, params: Int, target: Str) -> (List[Int], Int, List[Int]) ! Diag.Report {
     let fn_name = fn_def_display_name(fn_node)
     let saved_fn_name = cs_current_fn_name
     cs_current_fn_name = fn_name
     let result_binder = tc_result_binder(fn_node)
     let saved_exit = cs_exit
     cs_exit = ExitChecks { ensures: [], where_decls: [], scope: params, result_binder: result_binder }
-    let lowered = lower_fn_body_with_contracts(fn_node, bound, tail, body)
+    let lowered = lower_fn_body_with_contracts(fn_node, bound, tail, body, target)
     cs_exit = saved_exit
     cs_current_fn_name = saved_fn_name
     lowered
 }
 
-fn lower_fn_body_with_contracts(fn_node: Int, bound: Bool, tail: Int, body: Int) -> (List[Int], Int, List[Int]) ! Diag.Report {
-    cg_promote_body_enter(Set())
+fn lower_fn_body_with_contracts(fn_node: Int, bound: Bool, tail: Int, body: Int, target: Str) -> (List[Int], Int, List[Int]) ! Diag.Report {
+    if target == "" {
+        cg_promote_fn_enter(no_arena_sites(), "")
+    } else {
+        cg_promote_fn_enter(find_fn_arena_sites(fn_node), target)
+    }
     let stmts = if bound && body >= 0 { contract_entry(fn_node, tail == TAIL_RETURN) } else { [] }
     let block = if !bound || body < 0 { -1 } else if tail == TAIL_RETURN { lower_block_returning(body) } else { lower_block(body) }
     // A function with no result falls off the end of its body, which is an exit too.

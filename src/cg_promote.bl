@@ -31,7 +31,7 @@ import diagnostics.{
 import layout.{
     LayoutRecord, Position, SlotForm, Slot, child_tid, carrier_member_layout, enum_tag_tid,
     field_layout_of, layout_of, tid_is_opaque_handle, ensure_typedef_for, container_slot_spelling,
-    pointer_spelling, list_slots_hold_no_pointer, repr_tid, struct_is_held_as_field,
+    pointer_spelling, tid_of_node, list_slots_hold_no_pointer, repr_tid, struct_is_held_as_field,
 }
 import cname.{
     c_field_name, c_mint_local, c_runtime_helper, c_tuple_member, c_variant_discriminant, c_variant_field_path,
@@ -40,10 +40,12 @@ import cname.{
     c_capture_table_name, c_effect_vtable_slot_name, c_vtable_userdata_member, c_vtable_promoter_name,
 }
 import cg_print.{print_fn, print_fn_decl, print_capture_desc_table}
+import arena_sites.{ArenaSites, no_arena_sites}
 import escape.{ea_closure_is_promoted}
 import cg_reg.{cg_reg_root_op_names, cg_reg_tid_for_decl}
 import cg_call.{cg_call_element_from_runtime, cg_call_element_from_word, cg_call_element_to_slot_in}
 import ir.{
+    IN_OPEN_ARENA,
     ir_arena_target, ir_assign, ir_binary, ir_block, ir_box_into, ir_break, ir_c_spelling,
     ir_call_direct, ir_call_runtime, ir_carrier_tag, ir_cast, ir_const, ir_expr_stmt, ir_field_get,
     ir_if, ir_let, ir_loop, ir_promote_ctx, ir_promote_ctx_param, ir_return, ir_switch, ir_unary,
@@ -76,16 +78,16 @@ pub let ARENA_VALUES_STAY = true
 
 // One `with arena` the lowering is inside, innermost last. `target` is the local the scope
 // binds to the arena it was entered from; `used` says whether anything read it, so a
-// scope nothing promotes out of binds nothing. `sites` are the nodes whose value stays in the block.
+// scope nothing promotes out of binds nothing. `sites` says where each value of the block goes.
 type ArenaFrame {
     target: Str
     used: Bool
-    sites: Set[Int]
+    sites: ArenaSites
 }
 
 let mut promote_frames: List[ArenaFrame] = []
 
-pub fn cg_promote_arena_enter(sites: Set[Int]) ! State {
+pub fn cg_promote_arena_enter(sites: ArenaSites) ! State {
     promote_frames.push(ArenaFrame { target: c_mint_local("arena_prev"), used: false, sites: sites })
 }
 
@@ -126,36 +128,61 @@ fn frame_target(i: Int, span: Int) -> Int {
 let mut promote_saved: List[SavedFrames] = []
 
 // `frames` are those of the body that waits. `sites` are those that the body in work got from the
-// blocks around it.
+// blocks around it, and `target` is the local that holds the arena the caller wants its given
+// values in.
 type SavedFrames {
     frames: List[ArenaFrame]
-    sites: Set[Int]
+    sites: ArenaSites
+    target: Str
 }
 
-pub fn cg_promote_body_enter(sites: Set[Int]) ! State {
-    promote_saved.push(SavedFrames { frames: promote_frames, sites: sites })
+pub fn cg_promote_body_enter(sites: ArenaSites) ! State { cg_promote_fn_enter(sites, "") }
+
+pub fn cg_promote_fn_enter(sites: ArenaSites, target: Str) ! State {
+    promote_saved.push(SavedFrames { frames: promote_frames, sites: sites, target: target })
     promote_frames = []
 }
 
-// Whether `node` is a site of a block around it.
-pub fn cg_promote_is_site(node: Int) -> Bool ! State {
-    for f in promote_frames { if f.sites.contains(node) { return true } }
+// The arena that the site `node` makes its value in, as ir_mark_arena takes it. "" is the heap.
+pub fn cg_promote_site_arena(node: Int) -> Str ! State {
+    for f in promote_frames { if f.sites.open.contains(node) { return IN_OPEN_ARENA } }
     match promote_saved.last() {
-        Some(saved) => saved.sites.contains(node)
-        None => false
+        Some(saved) => if saved.sites.open.contains(node) { IN_OPEN_ARENA } else if saved.sites.given.contains(node) { saved.target } else { "" }
+        None => ""
     }
 }
 
 // The sites of the blocks around this place. A literal lowers after the body that holds it, when
 // the frames of that body are gone, so the literal keeps this set from the start.
-pub fn cg_promote_sites_here() -> Set[Int] ! State {
-    let mut here: Set[Int] = Set()
-    for f in promote_frames { for node in f.sites { here.insert(node) } }
+pub fn cg_promote_sites_here() -> ArenaSites ! State {
+    let mut here = no_arena_sites()
+    for f in promote_frames { add_sites(f.sites, here) }
     match promote_saved.last() {
-        Some(saved) => { for node in saved.sites { here.insert(node) } }
+        Some(saved) => add_sites(saved.sites, here)
         None => {}
     }
     here
+}
+
+fn add_sites(from: ArenaSites, mut here: ArenaSites) {
+    for node in from.open { here.open.insert(node) }
+    for node in from.copies { here.copies.insert(node) }
+}
+
+// The value of `node`, or a copy of it on the heap when it leaves the block and the holder that
+// it comes from does not.
+pub fn cg_promote_leaving(node: Int, value: Int) -> Int ! State, Diag.Report {
+    if value < 0 || !leaves_as_copy(node) { return value }
+    trace.log("blink.arena-sites", "copied node {node}")
+    cg_promote_value(tid_of_node(node), value, ir_promote_ctx(node, ir_arena_target(node, "NULL")), node)
+}
+
+fn leaves_as_copy(node: Int) -> Bool {
+    for f in promote_frames { if f.sites.copies.contains(node) { return true } }
+    match promote_saved.last() {
+        Some(saved) => saved.sites.copies.contains(node)
+        None => false
+    }
 }
 
 pub fn cg_promote_body_exit() ! State {
