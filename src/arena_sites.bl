@@ -18,7 +18,7 @@ import mono.{instance_for_call, recorded_node_tid}
 import parser.{
     get_annotation, is_literal_string_part, node_is_mut,
     node_args, node_arms, node_body, node_condition, node_elements, node_else_body,
-    node_for_binder, node_guard, node_handlers, node_iterable, node_kind, node_left, node_line, node_method, node_obj, node_op, node_params, node_pattern, node_right,
+    node_for_binder, node_guard, node_handlers, node_iterable, node_kind, node_left, node_line, node_method, node_name, node_obj, node_op, node_params, node_pattern, node_right,
     node_scrutinee, node_stmts, node_target, node_then_body, node_value, node_value_child_ids,
 }
 import typecheck.{
@@ -66,11 +66,23 @@ type Walk {
     summaries: Summaries
 }
 
-// For each function that takes a target, whether its result is no older value. `asked` holds the
-// answers of the round in work, which can rest on a yes that a later answer takes back.
-type Summaries { settled: Map[Int, Bool], asked: Map[Int, Bool], rounds: List[Int] }
+// What a call does with its arguments, each named by its place in the parameter list. An older
+// place can hold a part of each one of `kept`, and the result a part of each one of `given`.
+// `older` is true when the result can be an older value.
+type Uses { kept: Set[Int], given: Set[Int], shares: List[Share], older: Bool }
 
-fn no_summaries() -> Summaries { Summaries { settled: Map(), asked: Map(), rounds: [] } }
+// The argument `holder` can hold a part of the argument `part` after the call.
+type Share { holder: Int, part: Int }
+
+fn no_uses() -> Uses { Uses { kept: Set(), given: Set(), shares: [], older: false } }
+
+fn size_of(u: Uses) -> Int { u.kept.len() + u.given.len() + u.shares.len() + (if u.older { 1 } else { 0 }) }
+
+// The uses of each function that a walk calls. `asked` holds the answers of the round in work,
+// `seen` the functions that this round did, and `rounds` is not empty while one is in work.
+type Summaries { settled: Map[Int, Uses], asked: Map[Int, Uses], seen: Map[Int, Bool], rounds: List[Int] }
+
+fn no_summaries() -> Summaries { Summaries { settled: Map(), asked: Map(), seen: Map(), rounds: [] } }
 
 // `open` are the sites that use the innermost open arena, and `given` those that use the arena
 // that the caller of the function gives. `copies` are the nodes whose value leaves as a copy.
@@ -107,10 +119,7 @@ fn judge(with_node: Int, literals: Bool) -> ArenaSites {
     }
     let result = visit(body, true, w)
     unite(result, OUT, w)
-    if !w.unknown.is_empty() {
-        trace.log("blink.arena-sites", "literals={literals} line={line} UNKNOWN NAME")
-        return sites
-    }
+    if !w.unknown.is_empty() { trace.log("blink.arena-sites", "literals={literals} line={line} UNKNOWN NAME") }
     let left = judge_exits(with_node, value_nodes(body), w)
     let mut heap = 0
     for s in w.sites {
@@ -137,6 +146,14 @@ type Leaving { out: Set[Int], due: Set[Int], own: Set[Int], copies: Set[Int] }
 // `block` is the block whose value is `value`, or -1 for a function.
 fn judge_exits(block: Int, value: Set[Int], mut w: Walk) -> Leaving {
     let mut left = Leaving { out: Set(), due: Set(), own: Set(), copies: Set() }
+    // With a name that has no class, no value is shown to stay.
+    if !w.unknown.is_empty() {
+        for s in w.sites {
+            left.out.insert(s.node)
+            left.due.insert(s.node)
+        }
+        return left
+    }
     for e in w.exits {
         if e.copied { continue }
         for s in sites_of(e, w) {
@@ -237,10 +254,7 @@ pub fn find_fn_arena_sites(fn_node: Int) -> ArenaSites ! State {
     let mut sites = no_arena_sites()
     let mut w = walk_fn(fn_node, current_inst(), no_summaries())
     let line = node_line(fn_node)
-    if !w.unknown.is_empty() {
-        trace.log("blink.arena-sites", "literals=true fn line={line} UNKNOWN NAME")
-        return sites
-    }
+    if !w.unknown.is_empty() { trace.log("blink.arena-sites", "literals=true fn line={line} UNKNOWN NAME") }
     let left = judge_exits(-1, Set(), w)
     for node in left.copies {
         trace.log("blink.arena-sites", "copy due node {node}")
@@ -272,17 +286,20 @@ pub fn find_fn_arena_sites(fn_node: Int) -> ArenaSites ! State {
 // The parameters have no class of their own, so each of them is outside the function.
 fn walk_fn(fn_node: Int, inst: Int, summaries: Summaries) -> Walk {
     let mut w = new_walk(fn_node, [OUT, RESULT], RESULT, true, inst, summaries)
-    let body = node_body(fn_node)
-    note_inside(body, w)
-    let result = visit(body, true, w)
-    unite(result, RESULT, w)
+    walk_body(fn_node, true, w)
     w
 }
 
-// Whether what the call `node` of `decl` returns is never an older value, so that a store in the
-// result stays with the result. Functions that call each other start with a yes, and a round
-// that takes one back runs again.
-fn gives_new_value(node: Int, decl: Int, mut w: Walk) -> Bool {
+fn walk_body(fn_node: Int, counts: Bool, mut w: Walk) {
+    let body = node_body(fn_node)
+    note_inside(body, w)
+    let result = visit(body, counts, w)
+    unite(result, RESULT, w)
+}
+
+// What the function that `node` calls does with its arguments. Functions that call each other
+// start with no use at all, and a round that finds one more runs again.
+fn uses_of(node: Int, decl: Int, mut w: Walk) -> Uses {
     let row = instance_for_call(w.inst, node)
     let key = if row >= 0 { -1 - row } else { decl }
     let mut known = w.summaries
@@ -290,40 +307,62 @@ fn gives_new_value(node: Int, decl: Int, mut w: Walk) -> Bool {
         Some(answer) => { return answer }
         None => {}
     }
-    if !known.rounds.is_empty() { return ask_new_value(key, decl, row, known) }
+    if !known.rounds.is_empty() { return ask_uses(key, decl, row, known) }
     known.rounds.push(key)
-    let mut answer = false
+    let mut answer = no_uses()
+    let mut found = -1
     loop {
-        known.asked.clear()
-        answer = ask_new_value(key, decl, row, known)
-        let mut taken_back = false
-        for (k, yes) in known.asked {
-            if !yes {
-                known.settled.insert(k, false)
-                taken_back = true
-            }
-        }
-        if taken_back && answer { continue }
-        if answer { for (k, _) in known.asked { known.settled.insert(k, true) } }
-        break
+        known.seen.clear()
+        answer = ask_uses(key, decl, row, known)
+        let mut total = 0
+        for (_, uses) in known.asked { total = total + size_of(uses) }
+        if total == found { break }
+        found = total
     }
+    for (k, uses) in known.asked { known.settled.insert(k, uses) }
+    known.asked.clear()
     let _ = known.rounds.pop()
     answer
 }
 
-fn ask_new_value(key: Int, decl: Int, row: Int, mut known: Summaries) -> Bool {
-    match known.asked.get(key) {
-        Some(answer) => { return answer }
-        None => {}
+fn ask_uses(key: Int, decl: Int, row: Int, mut known: Summaries) -> Uses {
+    if known.seen.contains(key) { return known.asked.get(key) ?? no_uses() }
+    known.seen.insert(key, true)
+    let params = items(node_params(decl))
+    let mut inner = new_walk(decl, [OUT, RESULT], RESULT, true, row, known)
+    let mut classes: List[Int] = []
+    for param in params {
+        let class = fresh(inner)
+        classes.push(class)
+        declare(param, class, inner)
     }
-    known.asked.insert(key, true)
-    let mut inner = walk_fn(decl, row, known)
-    let mut answer = inner.unknown.is_empty()
-    for e in inner.exits {
-        if !e.copied && reach(e.class, inner).contains(class_of(RESULT, inner)) { answer = false }
+    walk_body(decl, false, inner)
+    let uses = read_uses(classes, inner)
+    known.asked.insert(key, uses)
+    uses
+}
+
+fn read_uses(params: List[Int], mut w: Walk) -> Uses {
+    let mut uses = no_uses()
+    let known = w.unknown.is_empty()
+    uses.older = !known
+    for e in w.exits {
+        let reached = reach(e.class, w)
+        if reached.contains(class_of(RESULT, w)) { uses.older = true }
+        for (i, p) in params.enumerate() { if reached.contains(class_of(p, w)) { uses.kept.insert(i) } }
     }
-    known.asked.insert(key, answer)
-    answer
+    let result = reach(RESULT, w)
+    for (i, p) in params.enumerate() {
+        if !known { uses.kept.insert(i) }
+        if result.contains(class_of(p, w)) { uses.given.insert(i) }
+        let held = reach(p, w)
+        // A store in the result is a store in the argument that holds it.
+        if held.contains(class_of(RESULT, w)) { uses.given.insert(i) }
+        for (j, q) in params.enumerate() {
+            if i != j && held.contains(class_of(q, w)) { uses.shares.push(Share { holder: i, part: j }) }
+        }
+    }
+    uses
 }
 
 // Whether a foreign function gives back plain data and can neither run code of the program nor
@@ -412,7 +451,7 @@ fn add_captured(node: Int, body: Int, mut parts: Set[Int]) {
 // The value of a `let` that no store replaces, and what the block puts in it.
 fn add_named(binder: Int, body: Int, mut parts: Set[Int]) {
     if binder < 0 || parts.contains(binder) || node_kind(binder) != NodeKind.LetBinding { return }
-    if !items(node_elements(binder)).is_empty() || kind_of(node_value(binder)) == TyKind.Bytes { return }
+    if node_elements(binder) != -1 || kind_of(node_value(binder)) == TyKind.Bytes { return }
     if !runs_once(binder, body) || is_replaced(binder, body) { return }
     parts.insert(binder)
     add_value(node_value(binder), true, body, parts)
@@ -575,7 +614,7 @@ fn leak(node: Int, counts: Bool, mut w: Walk) -> Int {
 // The value of a name that no store changes. A literal takes the name as it is, so a copy for
 // the literal is made where the name gets its value.
 fn first_value(binder: Int) -> Int {
-    if node_kind(binder) != NodeKind.LetBinding || node_is_mut(binder) != 0 || !items(node_elements(binder)).is_empty() { return -1 }
+    if node_kind(binder) != NodeKind.LetBinding || node_is_mut(binder) != 0 || node_elements(binder) != -1 { return -1 }
     node_value(binder)
 }
 
@@ -692,7 +731,7 @@ fn visit_kind(node: Int, counts: Bool, mut w: Walk) -> Int {
             let class = if value == OUT { OUT } else { fresh(w) }
             unite(value, class, w)
             w.binders.insert(node, class)
-            for part in items(node_elements(node)) { declare(part, class, w) }
+            declare(node_elements(node), class, w)
             fresh(w)
         }
         NodeKind.Assignment | NodeKind.CompoundAssign => {
@@ -710,7 +749,6 @@ fn visit_kind(node: Int, counts: Bool, mut w: Walk) -> Int {
             for child in node_value_child_ids(node) {
                 if child != node_iterable(node) && child != node_body(node) { declare(child, from, w) }
             }
-            for part in items(node_elements(node)) { declare(part, from, w) }
             let _ = visit(node_body(node), counts, w)
             fresh(w)
         }
@@ -842,19 +880,42 @@ fn visit_unknown_call(node: Int, counts: Bool, mut w: Walk) -> Int {
         push_site(node, made, false, w)
         unite(made, OUT, w)
     }
-    give_to_call(node, decl, counts, w)
-    OUT
+    let result = fresh(w)
+    if give_to_call(node, decl, result, counts, w) { OUT } else { result }
+}
+
+// Gives each argument to the places that the body of the function puts it in. True when the
+// result can be an older value.
+fn give_to_call(node: Int, decl: Int, result: Int, counts: Bool, mut w: Walk) -> Bool {
+    let args = args_by_param(node, decl)
+    if args.is_empty() {
+        give_to_all(node, decl, counts, w)
+        // A function with no parameter still has a body that can be read.
+        return !has_body(decl) || !items(node_params(decl)).is_empty() || uses_of(node, decl, w).older
+    }
+    let uses = uses_of(node, decl, w)
+    let mut values: List[Int] = []
+    for arg in args { values.push(visit(arg, counts, w)) }
+    for (i, value) in values.enumerate() {
+        if uses.kept.contains(i) { unite(value, OUT, w) }
+        if uses.given.contains(i) { unite(value, result, w) }
+    }
+    for s in uses.shares {
+        let holder = values.get(s.holder).unwrap()
+        let part = values.get(s.part).unwrap()
+        // An edge from an older place is never read, so the part gets out here.
+        if class_of(holder, w) == OUT || uses.kept.contains(s.holder) {
+            unite(part, OUT, w)
+        } else {
+            w.reads.push(Read { value: holder, from: part })
+        }
+    }
+    uses.older
 }
 
 // A `mut` parameter takes the place of its argument, so the argument has no copy.
-fn give_to_call(node: Int, decl: Int, counts: Bool, mut w: Walk) {
-    let mut by_place = false
-    if decl >= 0 && node_kind(decl) == NodeKind.FnDef {
-        for (i, param) in items(node_params(decl)).enumerate() {
-            let tid = tc_decl_param_tid(decl, i)
-            if node_is_mut(param) != 0 && (tid < 0 || never_changes(tc_resolve(tid))) { by_place = true }
-        }
-    }
+fn give_to_all(node: Int, decl: Int, counts: Bool, mut w: Walk) {
+    let by_place = takes_a_place(decl)
     for child in node_value_child_ids(node) {
         let value = visit(child, counts, w)
         if by_place && w.fixed.contains(value) { w.fixed.insert(value, -1) }
@@ -862,13 +923,44 @@ fn give_to_call(node: Int, decl: Int, counts: Bool, mut w: Walk) {
     }
 }
 
-// The body has its own warnings, so the call answers for its result alone.
+fn takes_a_place(decl: Int) -> Bool {
+    if decl < 0 || node_kind(decl) != NodeKind.FnDef { return false }
+    for (i, param) in items(node_params(decl)).enumerate() {
+        let tid = tc_decl_param_tid(decl, i)
+        if node_is_mut(param) != 0 && (tid < 0 || never_changes(tc_resolve(tid))) { return true }
+    }
+    false
+}
+
+// Whether a call of `decl` runs the body that the text shows.
+fn has_body(decl: Int) -> Bool {
+    decl >= 0 && node_kind(decl) == NodeKind.FnDef && node_body(decl) >= 0 && !is_foreign(decl) && !tc_decl_is_trait_method(decl)
+}
+
+// The argument for each parameter in order, or nothing when the call does not show them so.
+fn args_by_param(node: Int, decl: Int) -> List[Int] {
+    if !has_body(decl) || takes_a_place(decl) { return [] }
+    let params = items(node_params(decl))
+    let mut args: List[Int] = []
+    if params.is_empty() { return args }
+    if node_kind(node) == NodeKind.MethodCall && node_name(params.get(0).unwrap()) == "self" && items(node_args(node)).len() + 1 == params.len() {
+        args.push(node_obj(node))
+    }
+    for arg in items(node_args(node)) {
+        if node_kind(arg) == NodeKind.NamedArg || node_kind(arg) == NodeKind.SpreadExpr { return [] }
+        args.push(arg)
+    }
+    if args.len() == params.len() { args } else { [] }
+}
+
+// The body has its own warnings, so the call answers for its result and its arguments.
 fn visit_arena_call(node: Int, decl: Int, counts: Bool, mut w: Walk) -> Int {
-    give_to_call(node, decl, counts, w)
+    let made = fresh(w)
+    let older = give_to_call(node, decl, made, counts, w)
     if !can_hold_memory(node, w) { return fresh(w) }
-    let made = site(node, fresh(w), counts, w)
+    let _ = site(node, made, counts, w)
     let tid = node_type(node, w)
-    if tid >= 0 && (never_changes(tc_resolve(tid)) || gives_new_value(node, decl, w)) { return made }
+    if !older || (tid >= 0 && never_changes(tc_resolve(tid))) { return made }
     unite(made, OUT, w)
     OUT
 }

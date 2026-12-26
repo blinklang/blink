@@ -7,6 +7,7 @@ fn warned(tag: Str, body: Str) -> Int ! IO, Process, FS {
     let r = process.run("env", ["BLINK_TRACE_CHANNELS=blink.arena-sites", "build/blink", "build", "--emit", "c", path]).unwrap()
     assert(r.success(), r.err_out)
     assert(r.err_out.contains("literals=true"), r.err_out)
+    assert(!r.err_out.contains("UNKNOWN NAME"), r.err_out)
     let mut n = 0
     for l in r.err_out.lines() { if l.contains("literals=true") && l.contains(" warn ") { n = n + 1 } }
     n
@@ -204,4 +205,100 @@ fn main() {
     assert_eq(warned("arena_channel_reads", program.replace("WRITE", "")), 0)
     assert_eq(warned("arena_channel_writes", program.replace("WRITE", "xs.push(\"x\{xs.len()}\")")), 0)
     assert_eq(warned("arena_channel_writes_list", program.replace("List[Str]", "List[List[Str]]").replace("WRITE", "xs.push([\"x\{xs.len()}\"])")), 1)
+}
+
+test "a function that only reads its argument gives no warning" {
+    assert_eq(warned("arena_callee_reads", #"
+type Names { all: List[Str] }
+trait Counted { fn count_all(self) -> Int }
+impl Counted for Names { fn count_all(self) -> Int { self.all.len() } }
+fn total(xs: List[Str]) -> Int {
+    let mut n = 0
+    for x in xs { n = n + x.len() }
+    n
+}
+fn how_many[T](xs: List[T]) -> Int { xs.len() }
+fn even(xs: List[Str], i: Int) -> Bool { if i >= xs.len() { true } else { odd(xs, i + 1) } }
+fn odd(xs: List[Str], i: Int) -> Bool { if i >= xs.len() { false } else { even(xs, i + 1) } }
+fn main() {
+    with arena {
+        let xs = ["{1 + 1}", "b"]
+        let names = Names { all: ["{1 + 2}"] }
+        io.println("{total(xs)} {how_many(xs)} {even(xs, 0)} {names.count_all()}")
+    }
+}
+"#), 0)
+}
+
+test "a function that keeps its argument gives a warning only for an older place" {
+    let program = #"
+fn keep[T](mut all: List[T], x: T) { all.push(x) }
+fn down(mut all: List[List[Str]], xs: List[Str], n: Int) { if n == 0 { all.push(xs) } else { up(all, xs, n) } }
+fn up(mut all: List[List[Str]], xs: List[Str], n: Int) { down(all, xs, n - 1) }
+fn main() {
+    let mut old: List[List[Str]] = []
+    with arena {
+        let mut all: List[List[Str]] = []
+        let xs = ["{1 + 1}"]
+        KEEP
+        io.println("{all.len()}")
+    }
+    io.println("{old.len()}")
+}
+"#
+    assert_eq(warned("arena_callee_keeps_inside", program.replace("KEEP", "keep(all, xs)")), 0)
+    assert_eq(warned("arena_callee_keeps_older", program.replace("KEEP", "keep(old, xs)")), 1)
+    assert_eq(warned("arena_callees_keep_inside", program.replace("KEEP", "down(all, xs, 3)")), 0)
+    assert_eq(warned("arena_callees_keep_older", program.replace("KEEP", "down(old, xs, 3)")), 1)
+    assert_eq(warned("arena_callee_keeps_what_another_kept", program.replace("KEEP", "keep(all, xs)\n        keep(old, all.get(0).unwrap())")), 1)
+}
+
+test "the result of a function holds the argument that it gives back" {
+    let program = #"
+fn same(xs: List[Str]) -> List[Str] { xs }
+fn main() {
+    let mut old: List[List[Str]] = []
+    with arena {
+        let xs = same(["{1 + 1}"])
+        USE
+    }
+    io.println("{old.len()}")
+}
+"#
+    assert_eq(warned("arena_callee_gives_back", program.replace("USE", "io.println(\"\{xs.len()}\")")), 0)
+    assert_eq(warned("arena_callee_gives_back_older", program.replace("USE", "old.push(xs)")), 1)
+}
+
+test "a name that a pattern declares holds a part of the value that it takes apart" {
+    let program = #"
+fn main() {
+    let mut old: List[List[Str]] = []
+    with arena {
+        LET
+        io.println("{a.len()}")
+        USE
+    }
+    io.println("{old.len()}")
+}
+"#
+    for (i, form) in ["let (a, n) = ([\"\{1 + 1}\"], 2)", "let ((a, _), n) = (([\"\{1 + 1}\"], true), 2)"].enumerate() {
+        let text = program.replace("LET", form)
+        assert_eq(warned("arena_let_pattern_stays_{i}", text.replace("USE", "io.println(\"\{n}\")")), 0)
+        assert_eq(warned("arena_let_pattern_leaves_{i}", text.replace("USE", "old.push(a)")), 1)
+    }
+}
+
+test "a name that the pattern of a loop declares holds a part of the list" {
+    let program = #"
+fn main() {
+    let mut old: List[List[Str]] = []
+    with arena {
+        let rows = [(["{1 + 1}"], 2)]
+        for (a, n) in rows { USE }
+    }
+    io.println("{old.len()}")
+}
+"#
+    assert_eq(warned("arena_loop_pattern_stays", program.replace("USE", "io.println(\"\{a.len()} \{n}\")")), 0)
+    assert_eq(warned("arena_loop_pattern_leaves", program.replace("USE", "old.push(a)")), 1)
 }
