@@ -22,7 +22,7 @@ import cname.{
     c_field_name, c_mint_local, c_runtime_helper, c_str_const,
     c_tid_derive_method_name, c_tuple_member, c_derived_method_symbol,
     c_variant_discriminant, c_enum_tag_member, c_variant_field_path,
-    c_global_name, c_variant_member_name, c_local_name, c_range_debug_name,
+    c_global_name, c_variant_member_name, c_local_name, c_range_debug_name, c_from_json_name, c_from_json_node_name,
 }
 import cg_print.{print_fn, print_fn_decl, print_kops_table, print_kops_table_decl, print_typedef_blocks}
 import cg_reg.{cg_reg_tid_for_decl, cg_reg_global_decls, cg_reg_module_of}
@@ -3076,6 +3076,57 @@ fn de_method(decl: Int, tid: Int, arg: Int, bodies: Bool) ! Diag.Report {
     print_typedef_blocks(layout_take_typedefs())
     print_fn(false, ret, reader, reader_params, false, rbody)
     print_fn(false, ret, entry, entry_params, false, ebody)
+}
+
+// The from_json of a built-in type, which has no declaration to derive on: the reader a
+// field of the type gets, built the first time a call reaches it. "" is a refusal already
+// reported, the first time if this is a later ask.
+pub fn cg_derive_from_json_fn(tid: Int, span: Int) -> Str ! State, Diag.Report {
+    let t = tc_resolve(tid)
+    let symbol = c_from_json_name(t)
+    let reader = c_from_json_node_name(t)
+    if diag_is_ice_seg(symbol) || diag_is_ice_seg(reader) {
+        derive_ice(span, "no from_json name for {tc_type_str(t)}: {symbol}")
+        return ""
+    }
+    match cg_promote_on_demand_claim(symbol) {
+        Some(known) => { return known }
+        None => {}
+    }
+    cg_promote_on_demand_settle(symbol, from_json_build(t, symbol, reader, span))
+}
+
+fn from_json_build(tid: Int, symbol: Str, reader: Str, span: Int) -> Bool ! Diag.Report {
+    if !cg_call_stdlib_declares(STD_JSON_KEY, "derived_finish") {
+        not_built(span, "`{tc_type_str(tid)}.from_json` with std.json not loaded, whose readers it calls")
+        return false
+    }
+    let r = de_reader_of(tid, span)
+    if !r.ok { return false }
+    let input = spelling_or_ice(layout_of(r.jv, Position.Param), "JsonValue", span)
+    let node = spelling_or_ice(layout_of(r.opt, Position.Param), "Option[JsonValue]", span)
+    if input == "" || node == "" { return false }
+    let mut read = de_read(r, tid, de_node_param(), de_top("type", tc_type_str(tid)), span)
+    if !read.ok { return false }
+    let done = de_ok(r, read.value, span)
+    if done < 0 { return false }
+    read.pre.push(done)
+    let rbody = ir_block(span, read.pre)
+    let ebody = de_entry_body(r, reader, span)
+    if ebody < 0 { return false }
+    if !from_json_verifies(rbody, de_node_param(), reader, span) { return false }
+    if !from_json_verifies(ebody, de_input_param(), symbol, span) { return false }
+    let ret = r.carrier.c_spelling
+    cg_promote_on_demand_queue(reader, ret, ["{node} {de_node_param()}"], rbody)
+    cg_promote_on_demand_queue(symbol, ret, ["{input} {de_input_param()}"], ebody)
+    true
+}
+
+fn from_json_verifies(body: Int, param: Str, symbol: Str, span: Int) -> Bool ! Diag.Report {
+    let problems = ir_verify_in_frame(cg_share_body(body, [param], []), [param])
+    if problems.len() == 0 { return true }
+    derive_ice(span, "the reader {symbol} does not verify: {problems.get(0).unwrap()}")
+    false
 }
 
 fn de_reader_of(tid: Int, span: Int) -> DeReader ! Diag.Report {

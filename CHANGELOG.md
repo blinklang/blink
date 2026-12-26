@@ -404,6 +404,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **A default that never completes does not type the `Option` that it reads (section 3.2).** With `let c = None`, a first `c ?? panic("x")` made the value of `c` a `Never`: `c ?? 5` after it passed the check and crashed, and `c = Some(2)` was `TypeError` (`cannot assign Option[Int] to Option[Never]`). In the same way, `xs.get(0) ?? panic("x")` on an empty `xs` made `xs.push(3)` an error. Now the other use gives the type. A `let` in an inner block that holds the result of the first read, as `if go { let s = c ?? panic("x") }`, still needs a written type (`E0301` at `s`), and so does a closure there, as `let f = fn() { c ?? panic("x") }`.
 
+- **`json.decode` and `T.from_json(v)` read a built-in type (section 3.6.2).** `json.decode[List[Int]](text)`, or `T.from_json(v)` with `[T: Deserialize]` and `T` an `Int`, a sized integer, `Str`, `Bool`, `Float`, `F32`, `Char`, `List`, `Option` or `Result`, passed the check and then stopped the compiler with `I0004`. It now reads the value as a struct field of that type does, with the error path from `$`, as in `$[1].x`.
+
 - **The left side of `??` is an `Option` from the first time the compiler reads it (section 3.4).** With `let g = fn(o) { o ?? panic("g") }`, a call `g(Some(3))` had the type `()`, so `let r: Int = g(Some(3))` was `TypeError`. It now gives `3`. Some programs that disagree with the default are now errors: see Breaking Changes.
 
 - **`T??` in a type is `Option[Option[T]]`, and `(A, B)?` is an optional tuple (section 3.4).** The parser stopped at each with "expected IDENT". `??` in an expression is still the default operator.
