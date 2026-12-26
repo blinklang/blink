@@ -2336,7 +2336,7 @@ fn check_foreign_headers(headers: List[ForeignHeader], targets: List[Str], outpu
                 for fh in headers {
                     if fh.header == h { named.push(fh) }
                 }
-                report_header_did_not_compile(named, target_triple_name(f.target), f.said)
+                report_header_did_not_compile(named, target_triple_name(f.target), f.said, f.control)
             }
         }
     }
@@ -2350,6 +2350,7 @@ type HeaderAlone {
     header: Str
     target: Str
     said: List[Str]
+    control: Option[List[Str]]
 }
 
 let HEADER_ALONE_JOBS = 16
@@ -2413,12 +2414,8 @@ fn headers_alone(dir: Str, todo: List[Str], inc_flags: Str, target: Str, debug_m
             let code = codes.get(j - start).unwrap()
             let path = "{dir}/alone{j}.c"
             if code > 0 && code < 126 {
-                let mut said: List[Str] = []
-                for l in build_fs.read_or_empty("{path}.err").split("\n") {
-                    if said.len() < HEADER_ALONE_LINES { said.push(l) }
-                }
-                while !said.is_empty() && said.get(said.len() - 1).unwrap() == "" { let _ = said.pop() }
-                out.push(HeaderAlone { header: todo.get(j).unwrap(), target: target, said: said })
+                let said = first_said(build_fs.read_or_empty("{path}.err"))
+                out.push(HeaderAlone { header: todo.get(j).unwrap(), target: target, said: said, control: None })
             }
             let _ = fs.delete(path)
             let _ = fs.delete("{path}.o")
@@ -2428,7 +2425,37 @@ fn headers_alone(dir: Str, todo: List[Str], inc_flags: Str, target: Str, debug_m
         let _ = fs.delete(script)
         start = stop
     }
-    out
+    if out.is_empty() { return out }
+    let control = stdio_unit_refusal(dir, cc, macros)
+    out.map(fn(f) { HeaderAlone { header: f.header, target: f.target, said: f.said, control: control } })
+}
+
+// What the C compiler said when it also refused a file that only includes <stdio.h>, which
+// each program needs, so that the report can point at the compiler and not at a header. None
+// when that file compiles. It takes no include path: a broken header of the program must not
+// look like a broken compiler.
+fn stdio_unit_refusal(dir: Str, cc: Str, macros: Str) -> Option[List[Str]] ! IO, FS.Write, Process.Spawn {
+    let path = "{dir}/control.c"
+    if fs.write(path, "{macros}\n#include <stdio.h>\n").is_err() { return None }
+    let q = foreign_decl_probe.shell_word(path)
+    let o = foreign_decl_probe.shell_word("{path}.o")
+    match process.run("sh", ["-c", "LC_ALL=C {cc} {q} -o {o}{pins_last()} 2>&1"]) {
+        Ok(r) => match r.end {
+            ChildEnd.Exited(n) => if n > 0 && n < 126 { Some(first_said(r.out)) } else { None }
+            _ => None
+        }
+        Err(_) => None
+    }
+}
+
+// The first lines of what the C compiler wrote, with no empty line at the end.
+fn first_said(output: Str) -> List[Str] {
+    let mut said: List[Str] = []
+    for l in output.split("\n") {
+        if said.len() < HEADER_ALONE_LINES { said.push(l) }
+    }
+    while !said.is_empty() && said.get(said.len() - 1).unwrap() == "" { let _ = said.pop() }
+    said
 }
 
 type HeaderProbe {

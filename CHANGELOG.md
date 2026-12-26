@@ -483,6 +483,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 ## Fixes (unreleased)
 
 - A string literal inside a hole reads `\"` as a literal quote (section 2.4). Before, `\"` ended that string, so `"{"a \" b"}"` did not compile and `blink fmt` could write a file that did not parse.
+- **A broken C compiler is named on `E0863 ForeignHeaderDidNotCompile` (section 9.1).** When a header does not compile alone and the C compiler cannot compile a file that only includes `<stdio.h>` either, a new note says that its installation or its cache is the probable cause, not the header, and shows what it said. A compiler with a missing sysroot is one such case.
+
 - `blink fmt` keeps the parentheses whose loss changes the parse: `(s?)?` (it became `s??`), `(t.0).0` (it became the float `0.0`) and a block at the start of a match arm value or of a string hole.
 - **A SIGINT that a trap or a server holds does not go to the child of a `process.run`.** The program decides what the signal does, but a child that had closed its output got it too and ended. An open request of a server that drained then lost its answer.
 - **A SIGHUP to a program ends its limited children first (section 4.4.8).** The program ended at once and left the group of a limited child running. Now it does as for SIGINT and SIGTERM: SIGTERM to each group, SIGKILL after `grace`, then exit code 129. A SIGHUP that is ignored when the program starts stays ignored.

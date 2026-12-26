@@ -1,0 +1,102 @@
+import compile_test_helpers
+// A header that does not compile alone is E0863 (section 9.1). When the C compiler cannot
+// compile a file that only includes <stdio.h>, the report says that the compiler is the
+// probable cause.
+
+import std.process.{ChildEnd, ChildLimits, ProcessResult}
+import std.time.{Duration}
+
+let TOOLCHAIN = "the C compiler cannot compile a file that only includes <stdio.h> either"
+let SAID = "blink-test-cc: cannot find its sysroot"
+
+// Refuses every run.
+let BROKEN = "echo '{SAID}' >&2\nexit 1\n"
+// Preprocesses and answers questions about itself, and refuses every compile.
+let NO_COMPILE = "case \" $* \" in\n*\" -c \"*) echo '{SAID}' >&2; exit 1 ;;\nesac\nPATH=$\{PATH#*:\} exec cc \"$@\"\n"
+// Compiles a file with no include, and refuses one that has one, as a compiler with no sysroot.
+let NO_SYSROOT = "case \" $* \" in\n*\" -c \"*)\n    for a; do\n        case $a in *.c) grep -q '#include' \"$a\" && \{ echo '{SAID}' >&2; exit 1; \} ;; esac\n    done ;;\nesac\nPATH=$\{PATH#*:\} exec cc \"$@\"\n"
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd], limits: ChildLimits { timeout: Some(Duration.seconds(300)) }).unwrap()
+}
+
+// A fresh project that binds abs from `header`, with a header of its own that does not compile.
+fn project(header: Str) -> Str ! FS.Write, Process.Spawn {
+    let dir = sh("mktemp -d /tmp/blink_cc_test.XXXXXX").out.trim()
+    let _ = sh("mkdir -p {dir}/src {dir}/bin")
+    fs.write("{dir}/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap()
+    fs.write("{dir}/blink.lock", "[metadata]\nlockfile-version = 1\n").unwrap()
+    fs.write("{dir}/src/main.bl", "@ffi(\"c\", \"abs\", header: \"{header}\")\n@trusted(audit: \"test\")\nfn my_abs(x: I32) -> I32 ! ()\n\nfn main() \{\n    io.println(\"\{my_abs(-3)\}\")\n\}\n").unwrap()
+    compile_test_helpers.pin_fixture_package(dir)
+    dir
+}
+
+// Builds in dir. A `fake` that is not "" is the body of the `cc` on PATH.
+fn build(dir: Str, fake: Str) -> ProcessResult ! FS.Write, Process.Spawn {
+    let mut path = ""
+    if fake != "" {
+        fs.write("{dir}/bin/cc", "#!/bin/sh\n{fake}").unwrap()
+        let _ = sh("chmod +x {dir}/bin/cc")
+        path = "PATH={dir}/bin:$PATH"
+    }
+    sh("B=$(pwd)/build/blink; cd {dir} && env -u BLINK_PER_MODULE -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE {path} BLINK_CACHE_DIR={dir}/cache BLINK_BIN=$B $B build src/main.bl")
+}
+
+fn diag(r: ProcessResult) -> Str {
+    "exit {r.end}\nstdout:\n{r.out}\nstderr:\n{r.err_out}"
+}
+
+// What is wrong with a build on a broken C compiler, or "".
+fn toolchain_error(r: ProcessResult) -> Str {
+    if !r.err_out.contains("ForeignHeaderDidNotCompile") { return "no E0863\n{diag(r)}" }
+    if !r.err_out.contains(TOOLCHAIN) { return "the C compiler is not named\n{diag(r)}" }
+    if !r.err_out.contains("on that file it said:\n        {SAID}") { return "what the C compiler said of that file is not shown\n{diag(r)}" }
+    if r.end != ChildEnd.Exited(1) { return "ended with {r.end}, not 1\n{diag(r)}" }
+    ""
+}
+
+test "a C compiler that refuses every run is named beside E0863" {
+    let dir = project("stdlib.h")
+    let r = build(dir, BROKEN)
+    let _ = sh("rm -rf {dir}")
+    assert_eq(toolchain_error(r), "")
+}
+
+test "a C compiler that only refuses to compile is named beside E0863" {
+    let dir = project("stdlib.h")
+    let r = build(dir, NO_COMPILE)
+    let _ = sh("rm -rf {dir}")
+    assert_eq(toolchain_error(r), "")
+}
+
+test "a C compiler with no system headers is named beside E0863" {
+    let dir = project("stdlib.h")
+    let r = build(dir, NO_SYSROOT)
+    let _ = sh("rm -rf {dir}")
+    assert_eq(toolchain_error(r), "")
+}
+
+test "a broken header in a vendored directory is E0863 with no word on the C compiler" {
+    let dir = project("bad.h")
+    let _ = sh("mkdir -p {dir}/native")
+    fs.write("{dir}/native/v.c", "").unwrap()
+    fs.write("{dir}/native/bad.h", "#error this header is broken\n").unwrap()
+    fs.write("{dir}/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[native-dependencies]\nv = \{ type = \"vendored\", path = \"native/v.c\" \}\n").unwrap()
+    compile_test_helpers.pin_fixture_package(dir)
+    let r = build(dir, "")
+    let _ = sh("rm -rf {dir}")
+    assert_eq(r.end, ChildEnd.Exited(1), diag(r))
+    assert(r.err_out.contains("ForeignHeaderDidNotCompile"), diag(r))
+    assert(!r.err_out.contains(TOOLCHAIN), diag(r))
+}
+
+test "a build whose headers compile never compiles the control file" {
+    let dir = project("stdlib.h")
+    let r = build(dir, "echo \"$*\" >> {dir}/cc.log\nPATH=$\{PATH#*:\} exec cc \"$@\"\n")
+    let log = fs.read("{dir}/cc.log").unwrap()
+    let _ = sh("rm -rf {dir}")
+    assert_eq(r.end, ChildEnd.Exited(0), diag(r))
+    assert(log.contains("-c "), log)
+    assert(!log.contains("control.c"), log)
+    assert(!r.err_out.contains(TOOLCHAIN), diag(r))
+}
