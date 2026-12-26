@@ -1,0 +1,389 @@
+// A start value with an open part (`None`, `[]`, `Ok(x)`) takes the type that the fold's closure
+// returns, and each function value in that type keeps its effects (sections/03_types.md §3.4,
+// sections/04_effects.md §4.15.1).
+
+import compile_test_helpers
+
+const HEAD = "fn plain(x: Int) -> Int \{ x \}\nfn loud(x: Int) -> Int ! IO \{\n    io.println(\"loud\")\n    x\n\}\nfn call_it(p: (Int, fn(Int) -> Int)) -> Int \{ (p.1)(1) \}\ntype Quiet \{ f: fn(Int) -> Int \}\ntype Noisy \{ f: fn(Int) -> Int ! IO \}\ntrait Give \{\n    fn give(self) -> (fn(Int) -> Int ! IO)\n\}\nimpl Give for Noisy \{\n    fn give(self) -> (fn(Int) -> Int ! IO) \{ self.f \}\n\}\nlet held = Noisy \{ f: loud \}\n"
+
+fn refused(body: Str, code: Str, tag: Str) ! FS, Process, Env, IO {
+    let r = compile_test_helpers.compile_and_capture("{HEAD}fn go() -> Int \{\n{body}\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n", tag)
+    compile_test_helpers.expect_error(r, code, tag)
+}
+
+fn plain(x: Int) -> Int { x + 1 }
+
+test "a `None` start takes the type of the value that the closure returns" {
+    let v = [1, 2].fold(None, fn(_a, i) { Some(i) })
+    assert_eq(v, Some(2))
+    let f = [1].fold(None, fn(_a, _i) { Some(plain) })
+    assert_eq(f.unwrap()(1), 2)
+    let p = [1, 2].fold((0, None), fn(_a, i) { (i, Some("n{i}")) })
+    assert_eq(p, (2, Some("n2")))
+}
+
+test "an `Ok` start takes its error type from the closure" {
+    let v = [1, 9].fold(Ok(0), fn(_a, i) { if i > 5 { Err("big") } else { Ok(i) } })
+    assert_eq(v, Err("big"))
+}
+
+test "a start that is typed in part keeps that part" {
+    let v = [3, 4].fold((plain, []), fn(_a, i) { (plain, [i]) })
+    assert_eq((v.0)(1), 2)
+    assert_eq(v.1, [4])
+}
+
+test "guard: an empty list start does not hide the effect of a returned function" {
+    refused("    let v = [1].fold([], fn(_a, _i) \{ [loud] \})\n    v.get(0).unwrap()(1)", "UndeclaredEffect", "fold_row_list_call")
+    refused("    let v = [1].fold([], fn(_a, _i) \{ [loud] \})\n    let g: List[fn(Int) -> Int] = v\n    g.get(0).unwrap()(1)", "EffectMismatchInFnType", "fold_row_list_let")
+}
+
+test "guard: a `None` start does not hide the effect of a returned function" {
+    refused("    let v = [1].fold(None, fn(_a, _i) \{ Some(loud) \})\n    v.unwrap()(1)", "UndeclaredEffect", "fold_row_none_call")
+    refused("    let v = [1].fold(None, fn(_a, _i) \{ Some(loud) \})\n    let g: Option[fn(Int) -> Int] = v\n    g.unwrap()(1)", "EffectMismatchInFnType", "fold_row_none_let")
+}
+
+test "guard: a start that a closure parameter gives does not hide the effect" {
+    refused("    let h = fn(a) \{ [1].fold(a, fn(_a, _i) \{ loud \}) \}\n    h(plain)(1)", "UndeclaredEffect", "fold_row_param")
+}
+
+test "guard: a returned function fits the function in a start that is typed in part" {
+    refused("    let v = [1].fold((plain, None), fn(_a, _i) \{ (loud, Some(1)) \})\n    (v.0)(1)", "EffectMismatchInFnType", "fold_row_part_tuple")
+    refused("    let v = [1].fold(Ok(plain), fn(_a, i) \{ if i > 5 \{ return Ok(loud) \}\n    Err(\"s\") \})\n    match v \{\n        Ok(f) => f(1)\n        Err(_) => 0\n    \}", "UndeclaredEffect", "fold_row_part_result")
+}
+
+test "guard: a closure that returns another shape is refused once" {
+    refused("    let v = [1].fold([], fn(_a, _i) \{ \"s\" \})\n    v.len()", "TypeError", "fold_shape")
+}
+
+test "guard: a result that the closure has the error for is not an error of its own" {
+    let r = compile_test_helpers.compile_and_capture("fn main() \{\n    let v = [1, 2].fold((0, None), fn(a, i) \{ (a.0 + i, 5) \})\n    io.println(\"\{v.0\}\")\n\}\n", "fold_shape_one_report")
+    compile_test_helpers.expect_error(r, "TypeError", "fold_shape_one_report")
+    assert(!r.contains("CannotInferType"), "one fault has two reports:\n{r}")
+}
+
+test "a written result type and the closure agree on an open start" {
+    let w: Option[Int] = [1].fold(None, fn(_a, i) { Some(i) })
+    assert_eq(w, Some(1))
+    let l: List[Int] = [1, 2].fold([], fn(_a, i) { [i] })
+    assert_eq(l, [2])
+}
+
+test "an early `return` in the closure gives the start its type too" {
+    let v = [1, 2].fold((plain, None), fn(_a, i) {
+        if i > 1 { return (plain, Some(i)) }
+        (plain, None)
+    })
+    assert_eq((v.0)(1), 2)
+    assert_eq(v.1, Some(2))
+}
+
+test "guard: an early `return` in the closure does not hide the effect" {
+    refused("    let v = [1, 2].fold((plain, None), fn(_a, i) \{\n        if i > 1 \{ return (loud, Some(1)) \}\n        (plain, None)\n    \})\n    (v.0)(1)", "EffectMismatchInFnType", "fold_row_return_tuple")
+    refused("    let v = [1, 2].fold([], fn(_a, i) \{\n        if i > 1 \{ return [loud] \}\n        [plain]\n    \})\n    v.get(0).unwrap()(1)", "UndeclaredEffect", "fold_row_return_list")
+}
+
+test "guard: a result that a later use completes does not hide the effect" {
+    refused("    let v = [1].fold((plain, None), fn(_a, _i) \{ (loud, None) \})\n    let _o: Int? = v.1\n    (v.0)(1)", "EffectMismatchInFnType", "fold_row_open_result")
+    refused("    let v = [[1]].fold((plain, None), fn(_a, l) \{ l.fold((plain, None), fn(_b, _i) \{ (loud, None) \}) \})\n    let _o: Int? = v.1\n    (v.0)(1)", "EffectMismatchInFnType", "fold_row_open_result_nested")
+}
+
+fn step(a: Int, i: Int) -> Int ! IO {
+    io.print("")
+    a + i
+}
+
+test "a callback value may have an effect of its own" {
+    assert_eq([1, 2].fold(0, step), 3)
+    let c = fn(_a, i: Int) { (plain, Some(i)) }
+    let v = [1, 2].fold((plain, None), c)
+    assert_eq((v.0)(1), 2)
+    assert_eq(v.1, Some(2))
+}
+
+test "guard: a callback value does not hide the effect of the function that it returns" {
+    refused("    let c = fn(_a, _i: Int) \{ (loud, Some(2)) \}\n    let v = [1].fold((plain, None), c)\n    (v.0)(1)", "EffectMismatchInFnType", "fold_row_value_open")
+    refused("    let c = fn(_a, _i: Int) \{ (loud, 2) \}\n    let v = [1].fold((plain, 1), c)\n    (v.0)(1)", "EffectMismatchInFnType", "fold_row_value_typed")
+    refused("    let c = fn(_a, _i: Int) \{ (loud, 2) \}\n    let v = [1].into_iter().fold((plain, 1), c)\n    (v.0)(1)", "EffectMismatchInFnType", "fold_row_value_iterator")
+}
+
+// `body` with `FN` as a function with an effect is refused with `code`, and with a function that
+// has none it is accepted.
+fn refused_only_when_loud(body: Str, code: Str, tag: Str) ! FS, Process, Env, IO {
+    refused(body.replace("FN", "loud"), code, tag)
+    accepted(body.replace("FN", "plain"), "", "{tag}_plain")
+}
+
+fn accepted(body: Str, row: Str, tag: Str) ! FS, Process, Env, IO {
+    let r = compile_test_helpers.compile_and_capture("{HEAD}fn go() -> Int{row} \{\n{body}\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n", tag)
+    compile_test_helpers.expect_compiles_clean(r, tag)
+}
+
+test "an open start takes the effects of each result, in either order" {
+    let shapes = [
+        "    let v = [1].fold(Ok(ONE), fn(_a, i) \{ if i > 5 \{ Err(\"s\") \} else \{ Ok(TWO) \} \})\n    match v \{\n        Ok(f) => f(1)\n        Err(_) => 0\n    \}",
+        "    let v = [1, 2].fold([], fn(_a, i) \{\n        if i > 1 \{ return [ONE] \}\n        [TWO]\n    \})\n    v.get(0).unwrap()(1)",
+        "    let v = [1, 2].fold(None, fn(_a, i) \{ if i > 1 \{ Some(ONE) \} else \{ Some(TWO) \} \})\n    v.unwrap()(1)",
+        "    let v = [1, 2].into_iter().fold(None, fn(_a, i) \{ if i > 1 \{ Some(ONE) \} else \{ Some(TWO) \} \})\n    v.unwrap()(1)",
+    ]
+    for (n, s) in shapes.enumerate() {
+        let one = s.replace("ONE", "loud").replace("TWO", "plain")
+        let two = s.replace("ONE", "plain").replace("TWO", "loud")
+        refused(one, "UndeclaredEffect", "fold_union_{n}_one")
+        refused(two, "UndeclaredEffect", "fold_union_{n}_two")
+        accepted(one, " ! IO", "fold_union_{n}_one_io")
+        accepted(two, " ! IO", "fold_union_{n}_two_io")
+    }
+}
+
+test "guard: a function that the closure takes out of an item gives its effect to the result" {
+    refused_only_when_loud("    [Some(FN)].fold(plain, fn(_a, o) \{ o.unwrap() \})(1)", "UndeclaredEffect", "fold_item_unwrap")
+    refused_only_when_loud("    [[FN]].fold(plain, fn(_a, o) \{ o.get(0).unwrap() \})(1)", "UndeclaredEffect", "fold_item_get")
+    refused_only_when_loud("    [Some(FN)].fold(plain, fn(a, o) \{ if o.is_some() \{ o.unwrap() \} else \{ a \} \})(1)", "UndeclaredEffect", "fold_item_branch")
+}
+
+test "guard: a closure that uses the accumulator does not run the effect of an earlier result" {
+    let uses = [
+        "let _n = a(1)",
+        "let _n = call_it((1, a))",
+        "if x > 1 \{ let _n = a(1) \}",
+        "let b = a\n        let _n = b(1)",
+        "let g = fn() \{ a(1) \}\n        let _n = g()",
+        "let _s = \"\{a(1)\}\"",
+    ]
+    for (n, u) in uses.enumerate() {
+        refused_only_when_loud("    let _v = [1, 2].fold(plain, fn(a, x) \{\n        {u}\n        FN\n    \})\n    1", "EffectMismatchInFnType", "fold_use_{n}")
+    }
+    refused_only_when_loud("    let mut b = Some(plain)\n    let _v = [1, 2].fold(plain, fn(a, _x) \{\n        b = Some(a)\n        FN\n    \})\n    b.unwrap()(1)", "EffectMismatchInFnType", "fold_use_outside")
+}
+
+test "guard: a closure that uses a list accumulator does not run the effect of an earlier result" {
+    refused_only_when_loud("    let _v = [1, 2].fold([plain], fn(a, _x) \{\n        let _n = a.get(0).unwrap()(1)\n        [FN]\n    \})\n    1", "EffectMismatchInFnType", "fold_list_item")
+    refused_only_when_loud("    let v = [1, 2].fold([plain], fn(mut a, _x) \{\n        a.push(FN)\n        a\n    \})\n    v.get(1).unwrap()(1)", "EffectMismatchInFnType", "fold_list_push")
+    refused_only_when_loud("    let _v = [1, 2].fold([], fn(a, _x) \{\n        for f in a \{ let _n: Int = f(1) \}\n        [FN]\n    \})\n    1", "UndeclaredEffect", "fold_open_list_item")
+    refused_only_when_loud("    let v = [1, 2].fold([], fn(mut a, _x) \{\n        a.push(FN)\n        a\n    \})\n    v.get(1).unwrap()(1)", "UndeclaredEffect", "fold_open_list_push")
+}
+
+test "a start takes the effects of the accumulator type that the callback states" {
+    let head = "    let keep = fn(_a: fn(Int) -> Int ! IO, o: fn(Int) -> Int ! IO) \{ o \}\n"
+    let calls = [
+        "{head}    [FN].fold(plain, keep)(1)",
+        "{head}    [FN].into_iter().fold(plain, keep)(1)",
+        "    [FN].fold(plain, fn(_a: fn(Int) -> Int ! IO, o) \{ o \})(1)",
+        "    [FN].fold(Some(plain), fn(_a: Option[fn(Int) -> Int ! IO], o) \{ Some(o) \}).unwrap()(1)",
+    ]
+    for (n, c) in calls.enumerate() {
+        accepted(c.replace("FN", "loud"), " ! IO", "fold_stated_{n}_io")
+        refused(c.replace("FN", "loud"), "UndeclaredEffect", "fold_stated_{n}_pure")
+    }
+}
+
+test "guard: a start with an effect does not fit an accumulator type that states none" {
+    refused_only_when_loud("    let keep = fn(a: fn(Int) -> Int, _i: Int) \{ a \}\n    let _v = [1].fold(FN, keep)\n    1", "EffectMismatchInFnType", "fold_stated_none")
+}
+
+test "guard: a list start with a second name does not take the effects that the callback states" {
+    refused("    let q: List[fn(Int) -> Int] = [plain]\n    let _v = [loud].fold(q, fn(mut a: List[fn(Int) -> Int ! IO], o) \{\n        a.push(o)\n        a\n    \})\n    q.get(1).unwrap()(1)", "EffectMismatchInFnType", "fold_stated_list")
+}
+
+test "guard: a result that comes from a value with an open type does not hide an effect" {
+    let from_start = [
+        "    let k = fn(t) \{ [1].fold(FN, fn(_a, _i) \{ t \}) \}\n    k(FN)(1)",
+        "    let k = fn(s: fn(Int) -> IntROW, t) \{ [1].fold(s, fn(_a, _i) \{ t \}) \}\n    k(plain, FN)(1)",
+    ]
+    for (n, b) in from_start.enumerate() {
+        refused(b.replace("FN", "loud").replace("ROW", " ! IO"), "UndeclaredEffect", "fold_open_name_start_{n}")
+        accepted(b.replace("FN", "loud").replace("ROW", " ! IO"), " ! IO", "fold_open_name_start_{n}_io")
+        accepted(b.replace("FN", "plain").replace("ROW", ""), "", "fold_open_name_start_{n}_plain")
+    }
+    let from_name = [
+        "    let k = fn(t) \{ [1].fold(plain, fn(_a, _i) \{ t \}) \}\n    k(FN)(1)",
+        "    let k = fn(t) \{ [1].fold(plain, fn(_a, _i) \{ t \})(1) \}\n    k(FN)",
+        "    let k = fn(t) \{\n        let v = [1].fold(plain, fn(_a, _i) \{ t \})\n        v(1)\n    \}\n    k(FN)",
+        "    let k = fn(t) \{ [1].fold([plain], fn(_a, _i) \{ [t] \}) \}\n    k(FN).get(0).unwrap()(1)",
+        "    let k = fn(t) \{ [1].fold(Some(plain), fn(_a, _i) \{ t \}) \}\n    k(Some(FN)).unwrap()(1)",
+        "    let k = fn(t) \{ [1].fold(plain, fn(_a, _i) \{ t \}) \}\n    let r = k(FN)\n    r(1)",
+        "    let k = fn(t) \{ [1].fold(plain, fn(_a, _i) \{\n        let u = t\n        u\n    \}) \}\n    k(FN)(1)",
+        "    let k = fn(t) \{ [1].fold(plain, fn(_a, _i) \{ if true \{ t \} else \{ plain \} \}) \}\n    k(FN)(1)",
+        "    let k = fn(t) \{ [1].fold(plain, fn(_a, _i) \{ fn(x: Int) \{ t(x) \} \}) \}\n    k(FN)(1)",
+        "    let k = fn(t) \{ [1].fold(Some(plain), fn(_a, _i) \{ Some(t) \}) \}\n    k(FN).unwrap()(1)",
+        "    let k = fn(t) \{ [1].into_iter().fold(plain, fn(_a, _i) \{ t \}) \}\n    k(FN)(1)",
+        "    let mut t = None\n    let _v = [1].fold(Some(plain), fn(_a, _i) \{ t \})\n    t = Some(FN)\n    let w = [1].fold(Some(plain), fn(_a, _i) \{ t \})\n    w.unwrap()(1)",
+    ]
+    for (n, b) in from_name.enumerate() {
+        refused_only_when_loud(b, "EffectMismatchInFnType", "fold_open_name_{n}")
+        let all_loud = b.replace("plain", "loud").replace("FN", "loud")
+        refused(all_loud, "UndeclaredEffect", "fold_open_name_{n}_loud")
+        accepted(all_loud, " ! IO", "fold_open_name_{n}_io")
+    }
+}
+
+test "guard: a function that a closure returns keeps its effect through a fold" {
+    let starts = [
+        "    let s = fn(_z: Int) \{ FN \}\n    let v = [true].fold(s, fn(_a, _i) \{ fn(_z: Int) \{ FN \} \})\n    v(1)(1)",
+        "    let s = fn(_z: Int) \{ FN \}\n    let v = [true].fold(s, fn(a, i) \{ if i \{ a \} else \{ fn(_z: Int) \{ FN \} \} \})\n    v(1)(1)",
+        "    [1].fold(fn(_z: Int) \{ FN \}, fn(_a, _i) \{ fn(_z: Int) \{ FN \} \})(1)(1)",
+    ]
+    for (n, b) in starts.enumerate() { refused_only_when_loud(b, "UndeclaredEffect", "fold_returned_fn_{n}") }
+}
+
+test "a start and a result that are closures give the effects of both, in either order" {
+    let shapes = [
+        "    [1].fold(fn(_z: Int) \{ ONE \}, fn(_a, _i) \{ fn(_z: Int) \{ TWO \} \})(1)(1)",
+        "    let s = fn(_z: Int) \{ ONE \}\n    [1].fold(s, fn(_a, _i) \{ fn(_z: Int) \{ TWO \} \})(1)(1)",
+        "    [1].into_iter().fold(fn(_z: Int) \{ ONE \}, fn(_a, _i) \{ fn(_z: Int) \{ TWO \} \})(1)(1)",
+    ]
+    for (n, s) in shapes.enumerate() {
+        let one = s.replace("ONE", "loud").replace("TWO", "plain")
+        let two = s.replace("ONE", "plain").replace("TWO", "loud")
+        refused(one, "UndeclaredEffect", "fold_closures_{n}_one")
+        refused(two, "UndeclaredEffect", "fold_closures_{n}_two")
+        accepted(one, " ! IO", "fold_closures_{n}_one_io")
+        accepted(two, " ! IO", "fold_closures_{n}_two_io")
+    }
+}
+
+test "a start that never completes takes its return from the closure" {
+    let start = "fn(_x: Int) \{ panic(\"no\") \}"
+    accepted("    [1].fold({start}, fn(_a, i) \{ fn(x: Int) \{ x + i \} \})(1)", "", "fold_never_start")
+    accepted("    let v = [1].fold({start}, fn(_a, i) \{ fn(x: Int) \{ x + i \} \})\n    v(1)", "", "fold_never_start_let")
+    refused("    [1].fold({start}, fn(_a, _i) \{ fn(x: Int) \{ loud(x) \} \})(1)", "UndeclaredEffect", "fold_never_start_loud")
+}
+
+test "the error for a named callback that states more effects than the start names the start" {
+    let step = "fn step(_a: List[fn(Int) -> Int ! IO], _i: Int) -> List[fn(Int) -> Int ! IO] \{ [loud] \}\n"
+    let main_fn = "fn main() \{ io.println(\"\{go()\}\") \}\n"
+    let bad = compile_test_helpers.compile_and_capture("{HEAD}{step}fn go() -> Int ! IO \{ [1].fold([plain], step).get(0).unwrap()(1) \}\n{main_fn}", "fold_start_help")
+    compile_test_helpers.expect_error(bad, "EffectMismatchInFnType", "fold_start_help")
+    compile_test_helpers.expect_contains(bad, "give the start value the type `List[fn(Int) -> Int ! IO]`", "fold_start_help")
+    let good = compile_test_helpers.compile_and_capture("{HEAD}{step}fn go() -> Int ! IO \{\n    let s: List[fn(Int) -> Int ! IO] = [plain]\n    [1].fold(s, step).get(0).unwrap()(1)\n\}\n{main_fn}", "fold_start_help_way")
+    compile_test_helpers.expect_compiles_clean(good, "fold_start_help_way")
+}
+
+test "guard: a container that a start closure is in does not hide the effect of a later function" {
+    let shapes = [
+        "    let v = [1].fold([fn(_z: Int) \{ plain \}], fn(_a, _i) \{ [fn(_z: Int) \{ FN \}] \})\n    v.get(0).unwrap()(1)(1)",
+        "    let v = [1].fold([fn(_z: Int) \{ plain \}], fn(_a, _i) \{ if true \{ [fn(_z: Int) \{ FN \}] \} else \{ [] \} \})\n    v.get(0).unwrap()(1)(1)",
+        "    let v = [1].fold(Some(fn(_z: Int) \{ plain \}), fn(_a, _i) \{ Some(fn(_z: Int) \{ FN \}) \})\n    v.unwrap()(1)(1)",
+        "    let v = [1].fold([fn(_z: Int) -> (fn(Int) -> Int) \{ plain \}], fn(_a, _i) \{ [fn(_z: Int) \{ FN \}] \})\n    v.get(0).unwrap()(1)(1)",
+    ]
+    for (n, s) in shapes.enumerate() {
+        refused_only_when_loud(s, "UndeclaredEffect", "fold_closure_in_container_{n}")
+        accepted(s.replace("FN", "loud"), " ! IO", "fold_closure_in_container_{n}_io")
+    }
+    let written = "    let v = [1].fold([fn(_z: Int) \{ plain \}], fn(_a, _i) \{ [fn(_z: Int) -> (fn(Int) -> Int ! IO) \{ loud \}] \})\n    let q: List[fn(Int) -> (fn(Int) -> Int)] = v\n    q.len()"
+    refused(written, "EffectMismatchInFnType", "fold_closure_in_container_written")
+}
+
+test "a closure that reads the accumulator keeps the effect of the start or of the result" {
+    let shapes = [
+        "    [1].fold(fn(_z: Int) -> (fn(Int) -> Int ! IO) \{ plain \}, fn(a, _i) \{ fn(z: Int) \{ if true \{ loud \} else \{ a(z) \} \} \})(1)(1)",
+        "    [1].fold(fn(_z: Int) \{ loud \}, fn(a, _i) \{ fn(z: Int) \{\n        let _h = a(z)\n        plain\n    \} \})(1)(1)",
+    ]
+    for (n, s) in shapes.enumerate() {
+        accepted(s, " ! IO", "fold_reads_acc_{n}_io")
+        refused(s, "UndeclaredEffect", "fold_reads_acc_{n}")
+    }
+}
+
+test "guard: an item with an open type does not hide its effect" {
+    let shapes = [
+        "    let k = fn(t) \{ [t].fold(plain, fn(_a, g) \{ g \}) \}\n    k(loud)(1)",
+        "    let k = fn(t) \{ [t].fold(plain, fn(_a, g) \{\n        let h = g\n        h\n    \}) \}\n    k(loud)(1)",
+        "    let k = fn(t) \{ [(t, 1)].fold(plain, fn(_a, g) \{\n        let (h, _n) = g\n        h\n    \}) \}\n    k(loud)(1)",
+        "    let k = fn(t) \{ [t].enumerate().fold(plain, fn(_a, p) \{ p.1 \}) \}\n    k(loud)(1)",
+    ]
+    for (n, s) in shapes.enumerate() {
+        refused(s, "EffectMismatchInFnType", "fold_open_item_{n}")
+        accepted(s.replace("fn(t)", "fn(t: fn(Int) -> Int ! IO)"), " ! IO", "fold_open_item_{n}_io")
+    }
+}
+
+test "guard: a generic struct that holds a start closure does not hide the effect of a later function" {
+    let body = "type Box[T] \{ f: T \}\nfn go() -> Int \{\n    let v = [1].fold(Box \{ f: fn(_z: Int) \{ plain \} \}, fn(_a, _i) \{ Box \{ f: fn(_z: Int) \{ loud \} \} \})\n    let g = v.f\n    g(1)(1)\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n"
+    let r = compile_test_helpers.compile_and_capture("{HEAD}{body}", "fold_closure_in_box")
+    compile_test_helpers.expect_error(r, "UndeclaredEffect", "fold_closure_in_box")
+}
+
+test "the help about the start value is only for an error in the accumulator" {
+    let step = "fn step(a: Int, _i: List[fn(Int) -> Int ! IO]) -> Int \{ a \}\n"
+    let r = compile_test_helpers.compile_and_capture("{HEAD}{step}fn go() -> Int ! IO \{ [[plain]].fold(0, step) \}\nfn main() \{ io.println(\"\{go()\}\") \}\n", "fold_item_help")
+    compile_test_helpers.expect_error(r, "EffectMismatchInFnType", "fold_item_help")
+    assert_eq(compile_test_helpers.count_of(r, "give the start value"), 0)
+}
+
+test "guard: an empty element before a function does not hide the effect of that function" {
+    let shapes = [
+        "    let v = [1].fold([Some(fn(_z: Int) \{ plain \})], fn(_a, _i) \{ [None, Some(fn(_z: Int) \{ FN \})] \})\n    v.get(1).unwrap().unwrap()(1)(1)",
+        "    let v = [1].fold([[fn(_z: Int) \{ plain \}]], fn(_a, _i) \{ [[], [fn(_z: Int) \{ FN \}]] \})\n    v.get(1).unwrap().get(0).unwrap()(1)(1)",
+        "    let v = [1].fold(fn(_z: Int) \{ [Some(plain)] \}, fn(_a, _i) \{ fn(_z: Int) \{ [None, Some(FN)] \} \})(1)\n    v.get(1).unwrap().unwrap()(1)",
+        "    let v = [1].fold([fn(_z: Int) \{ plain \}], fn(_a, _i) \{ [fn(_z: Int) \{ plain \}, fn(_z: Int) \{ FN \}] \})\n    v.get(1).unwrap()(1)(1)",
+    ]
+    for (n, s) in shapes.enumerate() {
+        refused_only_when_loud(s, "UndeclaredEffect", "fold_empty_first_{n}")
+        accepted(s.replace("FN", "loud"), " ! IO", "fold_empty_first_{n}_io")
+    }
+}
+
+test "a start closure keeps its effect in a tuple, with a local, and from a call" {
+    let shapes = [
+        "    let v = [1].fold((fn(_z: Int) \{ loud \}, 1), fn(a, i) \{ if i > 5 \{ (fn(_z: Int) \{ plain \}, 1) \} else \{ a \} \})\n    let g = v.0\n    g(1)(1)",
+        "    let v = [1].fold(fn(_z: Int) \{\n        let h = loud\n        h\n    \}, fn(a, _i) \{ fn(z: Int) \{ if z > 5 \{ plain \} else \{ a(z) \} \} \})\n    v(1)(1)",
+        "    let v = [1].fold(fn(_z: Int) \{ fn(q: Int) \{ loud(q) \} \}, fn(a, _i) \{ fn(z: Int) \{ if z > 5 \{ plain \} else \{ a(z) \} \} \})\n    v(1)(1)",
+        "    let v = [1].fold(fn(z: Int) \{ if z > 5 \{ plain \} else \{ loud \} \}, fn(a, _i) \{ fn(z: Int) \{ if z > 5 \{ plain \} else \{ a(z) \} \} \})\n    v(1)(1)",
+    ]
+    for (n, s) in shapes.enumerate() {
+        accepted(s, " ! IO", "fold_start_effect_{n}_io")
+        refused(s, "UndeclaredEffect", "fold_start_effect_{n}")
+    }
+}
+
+test "a start and a result in a tuple give the effects of both, whatever names the function" {
+    let quiet = "(fn(_z: Int) \{ plain \}, 1)"
+    let noisy = [
+        "(fn(_z: Int) \{ loud \}, 1)",
+        "(fn(_z: Int) \{ b.f \}, 1)",
+        "(fn(_z: Int) \{ b.give() \}, 1)",
+        "(fn(_z: Int) \{ xs.get(0).unwrap() \}, 1)",
+        "(fn(_z: Int) \{ held.f \}, 1)",
+        "(fn(_z: Int) \{ fn(q: Int) \{\n        io.println(\"q\")\n        q\n    \} \}, 1)",
+        "(fn(_z: Int) \{\n        let c = Noisy \{ f: loud \}\n        c.f\n    \}, 1)",
+    ]
+    for (n, l) in noisy.enumerate() {
+        let head = "    let b = Noisy \{ f: loud \}\n    let xs = [b.f]\n    let _ = xs.len()\n"
+        let late = "{head}    let v = [1].fold({quiet}, fn(_a, _i) \{ {l} \})\n    (v.0)(1)(1)"
+        let early = "{head}    let v = [1].fold({l}, fn(_a, _i) \{ {quiet} \})\n    (v.0)(1)(1)"
+        accepted(late, " ! IO", "fold_tuple_late_{n}_io")
+        accepted(early, " ! IO", "fold_tuple_early_{n}_io")
+        refused(late, "UndeclaredEffect", "fold_tuple_late_{n}")
+        refused(early, "UndeclaredEffect", "fold_tuple_early_{n}")
+    }
+}
+
+test "a name that a closure of a fold binds is not the outer one of that name" {
+    let quiet = "(fn(_z: Int) \{ plain \}, 1)"
+    let shapes = [
+        "    let b = Noisy \{ f: loud \}\n    let _ = b.f\n    let v = [1].fold((fn(_z: Int) \{\n        let b = Quiet \{ f: plain \}\n        b.f\n    \}, 1), fn(_a, _i) \{ (fn(_z: Int) \{ loud \}, 1) \})\n    (v.0)(1)(1)",
+        "    let b = Quiet \{ f: plain \}\n    let _ = b.f\n    let v = [1].fold({quiet}, fn(_a, _i) \{\n        let b = Noisy \{ f: loud \}\n        (fn(_z: Int) \{ b.f \}, 1)\n    \})\n    (v.0)(1)(1)",
+        "    let b = Quiet \{ f: plain \}\n    let _ = b.f\n    let v = [1].fold({quiet}, fn(_a, _i) \{\n        match Some(Noisy \{ f: loud \}) \{\n            Some(b) => (fn(_z: Int) \{ b.f \}, 1)\n            None => {quiet}\n        \}\n    \})\n    (v.0)(1)(1)",
+    ]
+    for (n, s) in shapes.enumerate() {
+        accepted(s, " ! IO", "fold_shadow_{n}_io")
+        refused(s, "UndeclaredEffect", "fold_shadow_{n}")
+    }
+    accepted("    let v = [1].fold({quiet}, fn(_a, _i) \{\n        let held = Quiet \{ f: plain \}\n        (fn(_z: Int) \{ held.f \}, 1)\n    \})\n    (v.0)(1)(1)", "", "fold_shadow_module_value")
+}
+
+test "a closure that calls its accumulator beside a function with an effect joins the start" {
+    let shapes = [
+        "    [1].fold(fn(_z: Int) \{ plain \}, fn(a, _i) \{ fn(z: Int) \{ if z > 5 \{ FN \} else \{ a(z) \} \} \})(9)(1)",
+        "    [1].into_iter().fold(fn(_z: Int) \{ plain \}, fn(a, _i) \{ fn(z: Int) \{ if z > 5 \{ FN \} else \{ a(z) \} \} \})(9)(1)",
+        "    [1].fold(fn(_z: Int) \{ plain \}, fn(a, _i) \{\n        let g = a\n        fn(z: Int) \{ if z > 5 \{ FN \} else \{ g(z) \} \}\n    \})(9)(1)",
+        "    [1].fold(fn(_z: Int) \{ plain \}, fn(a, i) \{ if i > 5 \{ a \} else \{ fn(z: Int) \{ if z > 5 \{ FN \} else \{ a(z) \} \} \} \})(9)(1)",
+        "    [FN].fold(fn(_z: Int) \{ plain \}, fn(a, g) \{ fn(z: Int) \{ if z > 5 \{ g \} else \{ a(z) \} \} \})(9)(1)",
+    ]
+    for (n, s) in shapes.enumerate() {
+        refused_only_when_loud(s, "UndeclaredEffect", "fold_calls_acc_{n}")
+        accepted(s.replace("FN", "loud"), " ! IO", "fold_calls_acc_{n}_io")
+    }
+}
