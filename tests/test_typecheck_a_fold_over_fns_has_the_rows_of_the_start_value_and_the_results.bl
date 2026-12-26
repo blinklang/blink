@@ -1,0 +1,79 @@
+// The accumulator of a fold over fn values is the start value or a result of the callback, so its
+// row is the union of both (sections/04_effects.md 4.15.1).
+
+import compile_test_helpers
+
+fn base_src() -> Str {
+    #"fn say() -> Int ! IO {
+    io.println("say")
+    3
+}
+fn quiet() -> Int { 4 }
+fn held(o: Option[fn() -> Int ! _]) -> (fn() -> Int ! _) { o.unwrap() }
+"#
+}
+
+fn check(tag: Str, src: Str) -> Str ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read, IO.Print {
+    compile_test_helpers.compile_and_capture("{base_src()}{src}\n", tag)
+}
+
+fn expect_clean(tag: Str, expr: Str) ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read, IO.Print {
+    compile_test_helpers.expect_compiles_clean(check(tag, "fn main() ! IO \{\n    let v = {expr}\n    io.println(\"\{v}\")\n}"), tag)
+}
+
+fn expect_refused(tag: Str, expr: Str) ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read, IO.Print {
+    let out = check(tag, "fn f() -> Int \{ {expr} }\nfn main() ! IO \{ io.println(\"\{f()}\") }")
+    compile_test_helpers.expect_error(out, "E0500", "{tag} is charged IO")
+}
+
+fn through_a_fn(seed: Str, elem: Str) -> Str { "[{elem}].fold({seed}, fn(_a, o) \{ held(o) })()" }
+fn through_unwrap(seed: Str, elem: Str) -> Str { "[{elem}].fold({seed}, fn(_a, o) \{ o.unwrap() })()" }
+fn of_the_elem(seed: Str, elem: Str) -> Str { "[{elem}].fold({seed}, fn(_a, o) \{ o })()" }
+
+test "a callback result a fn gives back may add the row" {
+    expect_clean("foldrow_held", through_a_fn("quiet", "Some(say)"))
+    expect_refused("foldrow_held_pure", through_a_fn("quiet", "Some(say)"))
+}
+
+test "a callback result read out of the element may add the row" {
+    expect_clean("foldrow_unwrap", through_unwrap("quiet", "Some(say)"))
+    expect_refused("foldrow_unwrap_pure", through_unwrap("quiet", "Some(say)"))
+}
+
+test "a fold kept in a local has the row of its results" {
+    let body = "let g = [Some(say)].fold(quiet, fn(_a, o) \{ held(o) })\n    g()"
+    compile_test_helpers.expect_compiles_clean(check("foldrow_let", "fn main() ! IO \{\n    {body}\n}"), "a local")
+    let out = check("foldrow_let_pure", "fn f() -> Int \{\n    {body}\n}\nfn main() ! IO \{ io.println(\"\{f()}\") }")
+    compile_test_helpers.expect_error(out, "E0500", "the call of the local is charged IO")
+}
+
+test "a fold over fns with no effect stays pure" {
+    let out = check("foldrow_quiet", "fn f() -> Int \{ {through_a_fn("quiet", "Some(quiet)")} }\nfn main() ! IO \{ io.println(\"\{f()}\") }")
+    compile_test_helpers.expect_compiles_clean(out, "no effect")
+}
+
+test "a callback that returns the element gives the element's row" {
+    expect_clean("foldrow_elem", of_the_elem("quiet", "say"))
+    expect_refused("foldrow_elem_pure", of_the_elem("quiet", "say"))
+}
+
+test "the row of the start value stays when the callback gives a pure fn" {
+    expect_clean("foldrow_seed", of_the_elem("say", "quiet"))
+    expect_refused("foldrow_seed_pure", of_the_elem("say", "quiet"))
+}
+
+test "a written accumulator type is not widened" {
+    let out = check("foldrow_written", "fn main() ! IO \{\n    let v = [say].fold(quiet, fn(_a: fn() -> Int, o) \{ o })()\n    io.println(\"\{v}\")\n}")
+    compile_test_helpers.expect_error(out, "E0574", "the written type refuses the fn with a row")
+}
+
+test "a callback that calls the accumulator does not widen it" {
+    let out = check("foldrow_called", "fn f() -> Int \{\n    [1, 2].fold(quiet, fn(a, _x) \{\n        let _ = a()\n        say\n    })\n    1\n}\nfn main() ! IO \{ io.println(\"\{f()}\") }")
+    compile_test_helpers.expect_error(out, "E0574", "the accumulator the body calls stays pure")
+}
+
+test "a branch of an if result adds its row" {
+    let body = "[1].fold(quiet, fn(a, x) \{ if x > 0 \{ a } else \{ say } })()"
+    expect_clean("foldrow_branch", body)
+    expect_refused("foldrow_branch_pure", body)
+}
