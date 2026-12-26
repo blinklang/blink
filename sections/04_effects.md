@@ -1572,10 +1572,10 @@ if admin {
 }
 ```
 
-An assignment does not change the type of the binding (§4.15.5). When a handler in the loop has effects, the type of the binding names them. A `let` with that type and `net.listen(..)` alone is E0574, because `net.listen` gives a `Server` and a `Server` keeps its routes in a list (§4.15.5, *A slot inside a type argument*). Give the new value an empty list of its own:
+An assignment does not change the type of the binding (§4.15.5). When a handler in the loop has effects, the type of the binding names them. A `let` with that type and `net.listen(..)` alone is E0574, because `net.listen` gives a `Server` and a `Server` keeps its routes and its middleware in lists (§4.15.5, *A slot inside a type argument*). Give the new value empty lists of its own:
 
 ```blink fragment
-let mut server: Server[! IO.Log] = Server { routes: [], ..net.listen("0.0.0.0", 8080) }
+let mut server: Server[! IO.Log] = Server { routes: [], middleware: [], ..net.listen("0.0.0.0", 8080) }
 for page in ["/users/:id", "/members/:id"] {
     server = server.get(page, show_user)       // OK: `show_user` does `IO.Log`
 }
@@ -1929,7 +1929,7 @@ server.get("/pages/:slug", handle_page).on_error(html_error_handler)    // error
 // help: for all routes, write `.with_error_handler(html_error_handler)`
 ```
 
-`net.serve` calls the error handlers too. So the row of `h` joins the slot of the new `Server` or `Route`:
+`net.serve` calls the error handlers too. So the row of `h` joins the slot of the new `Server` or `Route`. The struct update `c` keeps the lists of `server`, so it is an error (§4.15.5, *A new value that keeps an old list*). `.with_error_handler` copies them:
 
 ```blink fragment
 fn log_error(req: Request, err: ServerError) -> Response ! IO.Log {
@@ -1940,7 +1940,8 @@ fn log_error(req: Request, err: ServerError) -> Response ! IO.Log {
 let server = net.listen("0.0.0.0", 8080)                                   // Server
 let a = server.with_error_handler(log_error)                               // Server[! IO.Log]
 let b = server.add(Route.get("/health", health).on_error(log_error))       // Server[! IO.Log]
-let c = Server { error_handler: log_error, ..server }                      // Server[! IO.Log]: struct update gives the same type
+let c = Server { error_handler: log_error, ..server }                      // error[EffectMismatchInFnType] at `server`
+// help: write `server.with_error_handler(log_error)`
 ```
 
 The default error handler returns a plain-text response: 500 for `HandlerPanic` and `Internal`, 503 for `Timeout`. Its body never holds the text of a panic message. A panic in a route handler does not stop the server (*A panic in a request*, below).
@@ -10373,7 +10374,7 @@ error[EffectMismatchInFnType]: effect mismatch in function type
 
 `EffectMismatchInFnType` (E0574) fires when the two function types have the same parameter and return types and only a row does not fit, or when two types differ only in the row of a slot (§4.15.5). If a parameter or return type also differs, `TypeError` (E0300) fires alone. One site gets one of the two errors, never both. E0574 is an error, so `@allow` does not apply to it, and it has no machine-applicable fix: the writer chooses between a wider slot and a callback with fewer effects.
 
-It fires at each place where a value meets a declared type: the sites of `InsufficientHandlerCoverage` (E0563, §4.7.1), and each element of a list or map literal that has a declared element type. It also fires at a value whose row has no fit in a generic call, an `if`, a `match` or a list literal, with or without a declared type (*Fn values with different rows for one type parameter* below). A `let` with no type takes the full row of its value, so the `let` adds no error of its own:
+It fires at each place where a value meets a declared type: the sites of `InsufficientHandlerCoverage` (E0563, §4.7.1), and each element of a list or map literal that has a declared element type. It also fires at a value whose row has no fit in a generic call, an `if`, a `match`, a list literal or the literal of a slotted type, with or without a declared type (*Fn values with different rows for one type parameter* below; §4.15.5, *A new value that keeps an old list*). A `let` with no type takes the full row of its value, so the `let` adds no error of its own:
 
 ```blink
 fn main() ! IO.Log {
@@ -10413,7 +10414,7 @@ error[EffectMismatchInFnType]: effect mismatch in function type
   = help: or remove `IO.Log` from the callback
 ```
 
-**A function type inside a type argument.** In a type argument (of `List`, `Map`, `Option`, a tuple or any other type), the row of a function type must match the expected row exactly. `Arena` does not count here either: a `List[fn() -> Str ! Arena]` fits a `List[fn() -> Str]`, and the other way round (§5.2.1). Each element of a list or map literal fits on its own, by the rule above. The same rule holds for the row of a slot: a `List[Hold]` is not a `List[Hold[! IO.Print]]` (§4.15.5, *A slot inside a type argument*). A callback whose own parameter has a `! _`, such as middleware, follows §4.15.2 *Whose `_` it is*.
+**A function type inside a type argument.** In a type argument (of `List`, `Map`, `Channel` or any other type except the three below), the row of a function type must match the expected row exactly. An `Option`, a `Result` or a tuple cannot change after it exists, so it fits when what it holds fits: an `Option[fn() -> Int]` fits an `Option[fn() -> Int ! IO.Log]`. An `Option[List[fn() -> Int]]` does not fit an `Option[List[fn() -> Int ! IO.Log]]`, because of the list. `Arena` does not count here either: a `List[fn() -> Str ! Arena]` fits a `List[fn() -> Str]`, and the other way round (§5.2.1). Each element of a list or map literal fits on its own, by the rule above. The same rule holds for the row of a slot: a `List[Hold]` is not a `List[Hold[! IO.Print]]` (§4.15.5, *A slot inside a type argument*). A callback whose own parameter has a `! _`, such as middleware, follows §4.15.2 *Whose `_` it is*.
 
 ```blink
 fn pure_f() -> Int {
@@ -10646,7 +10647,7 @@ fn main() {
 }
 ```
 
-**A container.** In a tuple literal or a constructor call that is an argument, each value fits on its own, as in a list literal. A container that exists already, under a name or as the result of a call, keeps its exact row. The result of a call fixes the row only when the signature of the fn, or a container that exists already, fixes it. The `U` of `map` is free, so `hooks.map(fn(h) { h })` takes the row that the other arguments give. When the call has one such container, it fixes `T`, and the other values must fit it. When it has two that differ, neither fixes `T`: the call is an error at the first one that does not have the union, with a note at the other:
+**A container.** In a tuple literal or a constructor call that is an argument, each value fits on its own, as in a list literal. A container that exists already, under a name or as the result of a call, keeps its exact row. An `Option`, a `Result` or a tuple is not a container in this rule, but a list in it is. The result of a call fixes the row only when the signature of the fn, or a container that exists already, fixes it. The `U` of `map` is free, so `hooks.map(fn(h) { h })` takes the row that the other arguments give. When the call has one such container, it fixes `T`, and the other values must fit it. When it has two that differ, neither fixes `T`: the call is an error at the first one that does not have the union, with a note at the other:
 
 ```blink pending
 type Loud = fn() -> Int ! IO.Print
@@ -10699,7 +10700,7 @@ fn join(calm: List[fn() -> Int], loud: List[Loud]) -> List[Loud] {
 }
 ```
 
-**`if`, `match` and list literals.** With no expected type, the branches of an `if`, the arms of a `match` and the elements of a list literal follow the rules of the arguments above:
+**`if`, `match` and list literals.** With no expected type, the branches of an `if`, the arms of a `match` and the elements of a list literal follow the rules of the arguments above. The source of a spread does not fix the type: each of its elements counts as an element of the literal (§2.16 *List Literal Spread*):
 
 ```blink pending
 fn one() -> Int { 1 }
@@ -11342,7 +11343,7 @@ error[EffectMismatchInFnType]: effect mismatch in function type
    = help: give the list the row where you make it: `let quiets: List[Hold[! IO.Print]] = [Hold { f: quiet }]`
 ```
 
-This rule is for a `_` inside a type argument of the parameter, such as `List[Hold[! _]]`. A parameter `T[! _]`, such as `Server[! _]`, does not fix `_`, also when a field of `T` is a list. Its slot joins the union, so a builder can add an effect to the row of its argument (§4.15.5, *A builder returns a new value*):
+This rule is for a `_` inside a type argument of the parameter, such as `List[Hold[! _]]`. A parameter `T[! _]`, such as `Server[! _]`, does not fix `_`, also when a field of `T` is a list. Its slot joins the union, so a builder can add an effect to the row of its argument (§4.15.5, *A builder returns a new value*). An `Option`, a `Result` or a tuple does not fix `_` either, because it fits when what it holds fits (§4.15.5, *A slot inside a type argument*). A list in it does. The body of the builder must make a new list, as the spread does here (§4.15.5, *A new value that keeps an old list*):
 
 ```blink
 type Hold[! _] {
@@ -11360,7 +11361,7 @@ fn loud() ! IO.Print {
 }
 
 fn with_hook(s: Hooks[! _], h: Hold[! _]) -> Hooks[! _] {
-    Hooks { all: s.all.map(fn(x) { x }).append([h]) }
+    Hooks { all: [..s.all, h] }
 }
 
 fn main() {
@@ -11830,7 +11831,7 @@ fn f(p: Plain[! IO]) {}               // ERROR E0572: `Plain` has no row slot
 
 A `_` in a parameter type of the form `T[! _]` is a source of `_` for the fn (§4.15.2, *Source of `_`*), as a `! _` callback parameter is. So is the `_` of a parameter `List[T[! _]]` (§4.15.2, *A list of callbacks as a source*).
 
-**Construction.** A struct literal infers the slot from the rows of the closures in the fields. A fn with a `! _` parameter may return the slotted type. The `_` in the return type is the union of the `! _` parameters (§4.15.2), unless a container that exists already fixes the row (§4.15.2, *A list beside another source*). The pass of a closure to such a fn charges nothing: the value holds the closure, and the charge happens where something calls it.
+**Construction.** A struct literal infers the slot: it is the union of the rows of all the fields, and the row of an old list counts. A list that exists already must have exactly that row (*A new value that keeps an old list*, below). A fn with a `! _` parameter may return the slotted type. The `_` in the return type is the union of the `! _` parameters (§4.15.2), unless a container that exists already fixes the row (§4.15.2, *A list beside another source*). The pass of a closure to such a fn charges nothing: the value holds the closure, and the charge happens where something calls it.
 
 ```blink
 pub fn cleanup(action: fn() -> () ! _) -> Cleanup[! _] {   // OK: the return slot has a source
@@ -11905,7 +11906,7 @@ type Server[! _] {
 
 fn server_get(s: Server[! _], path: Str, h: fn(Request) -> Response ! _) -> Server[! _] {
     // `_` of the result = the slot of `s` + the row of `h`
-    Server { routes: s.routes.append([Route { path: path, handler: h }]) }
+    Server { routes: [..s.routes, Route { path: path, handler: h }] }
 }
 
 fn serve(s: Server[! _]) ! Net.Listen, _ {       // `serve` calls the routes: it is charged the slot
@@ -11929,6 +11930,27 @@ fn bad() ! Net.Listen {
 ```
 
 `s1` still has the empty row after `s2` exists. The builder copies the list: this costs O(n) per route, once at start-up.
+
+The spread puts each old element in a new list, where it must fit the new row on its own (§2.16 *List Literal Spread*). `append` also makes a new list, but its signature has one `T`, and the old list fixes it, as for `filter` (*The result of a call*, below). So `append` takes only elements that fit the old list:
+
+```blink pending
+type Hold[! _] {
+    f: fn() -> () ! _
+}
+
+fn quiet() {}
+
+fn loud() ! IO.Print {
+    io.println("loud")
+}
+
+fn main() {
+    let xs = [Hold { f: quiet }]
+    let a = xs.append([Hold { f: quiet }])      // OK: List[Hold]
+    let b = xs.append([Hold { f: loud }])       // error[EffectMismatchInFnType]; help: `[..xs, Hold { f: loud }]`
+    let c = [..xs, Hold { f: loud }]            // OK: List[Hold[! IO.Print]]; `xs` is still a `List[Hold]`
+}
+```
 
 **A change through a field.** A value never widens its slot. A program may assign to a field of a `let mut` binding, or push to a list in it, when the row of the new callback fits the slot. When it does not fit, the change is E0574, and the slot stays as it is:
 
@@ -11957,7 +11979,7 @@ fn main() {
     let mut r = h.rest
     r.push(loud)                                                     // error[EffectMismatchInFnType]: `r` is the same list
     add(h.rest, loud)                                                // error[EffectMismatchInFnType]
-    let h2 = Hooks { first: loud, ..h }                              // OK: a new value, Hooks[! IO.Print]
+    let h2 = Hooks { first: loud, rest: [] }                         // OK: a new value, Hooks[! IO.Print]
     let mut wide: Hooks[! IO.Print] = Hooks { first: quiet, rest: [] }
     wide.first = loud                                                // OK: `loud` fits the slot
 }
@@ -11971,12 +11993,202 @@ error[EffectMismatchInFnType]: effect mismatch in function type
    |               ^^^^ expected pure `fn() -> ()`, found `fn() -> () ! IO.Print`
    |
    = note: `h` is `Hooks` with an empty slot, and an assignment does not widen a slot
-   = help: make a new value: `Hooks { first: loud, ..h }`
+   = help: make a new value: `Hooks { first: loud, rest: [..h.rest], ..h }`
 ```
 
 For a field of `Server`, the help names the method that makes the new value, for example `.with_error_handler(log_error)` (§4.4.2).
 
-**A slot inside a type argument.** A slotted value with a smaller row fits a larger one when each of its fields fits: a `Hold` whose callback is pure goes to a parameter `Hold[! IO.Print]`. Inside a type argument the two rows must be equal, except for `Arena`, as for a function type there (§4.15.1). A list can have two names, and a callback that one name adds is a callback that the other name calls:
+**A new value that keeps an old list.** Each field of a struct literal must fit the slot of the new value. A list that exists already keeps its row, and `..h` or `rest: h.rest` puts that same list in the new value. So a literal that adds an effect and keeps an old list is E0574 at the old value, also when the program writes no slot type:
+
+```blink pending
+type Hold[! _] {
+    f: fn() -> () ! _
+}
+
+type Hooks[! _] {
+    first: fn() -> () ! _
+    rest: List[Hold[! _]]
+}
+
+fn quiet() {}
+
+fn loud() ! IO.Print {
+    io.println("loud")
+}
+
+type Two[! _] {
+    a: fn() -> () ! _
+    b: fn() -> () ! _
+}
+
+fn look(xs: List[Hold]) {                               // pure: it calls only pure callbacks
+    for h in xs {
+        (h.f)()
+    }
+}
+
+fn refused(h: Hooks, xs: List[Hold], ok: Bool) {
+    let mut h2 = Hooks { first: loud, ..h }             // error[EffectMismatchInFnType] at `h`
+    h2.rest.push(Hold { f: loud })                      // `h2.rest` is the list of `h`
+    look(h.rest)                                        // if `h2` were legal, this would print "loud"
+    let h3 = Hooks { first: loud, ..h }                 // error[EffectMismatchInFnType]: also with no push
+    let h4 = Hooks { first: loud, rest: h.rest }        // error[EffectMismatchInFnType] at `h.rest`
+    let h5 = Hooks { first: loud, rest: xs }            // error[EffectMismatchInFnType] at `xs`
+    let h6 = if ok { h } else { Hooks { first: loud, rest: [] } }   // error[EffectMismatchInFnType] at `h`
+}
+
+fn accepted(h: Hooks, louds: List[Hold[! IO.Print]], t: Two) {
+    let mut h2 = Hooks { first: loud, rest: [..h.rest], ..h }       // OK: a new list, Hooks[! IO.Print]
+    h2.rest.push(Hold { f: loud })                      // OK: `h.rest` does not change
+    look(h.rest)                                        // prints nothing
+    let h3 = Hooks { first: loud, rest: h.rest.map(fn(x) { x }) }   // OK: `map` makes a new list too
+    let h4 = Hooks { first: loud, rest: [] }            // OK
+    let h5 = Hooks { first: quiet, ..h }                // OK: the slot stays empty, and the two values share the list
+    let h6 = Hooks { first: quiet, rest: louds }        // OK: Hooks[! IO.Print], the row of `louds`
+    let t2 = Two { a: loud, ..t }                       // OK: no list, so nothing is shared
+}
+```
+
+```
+error[EffectMismatchInFnType]: effect mismatch in function type
+  --> app.bl:28:41
+   |
+28 |     let mut h2 = Hooks { first: loud, ..h }
+   |                                 ----    ^ `rest` of `h` is a `List[Hold]`, and this value needs a `List[Hold[! IO.Print]]`
+   |                                 |
+   |                                 `loud` does `IO.Print`, so the slot of the new value has it
+   |
+   = note: with `..h`, the new value has the same list in `rest` as `h`
+   = note: `.clone()` gives the same list, not a copy
+   = help: make a new list: `Hooks { first: loud, rest: [..h.rest], ..h }`
+```
+
+The error names the field, and its second label shows what gives the slot its row: the callback, or the written type. The help prints the full literal, or the method for a `Server` (above), but `blink fix` does not apply it (§8.6): after the copy, a push to `h.rest` does not reach `h2.rest`, and only the author knows if that is right.
+
+The rule is the same for each field that keeps its row (*A slot inside a type argument*, below), such as a `Map`, a `Set` or a `Channel`. A `Map` has `map_values` for the copy. A `Channel` has no copy, so the help says to give it the wide row where you make it. When each element keeps a list of its own, a copy of the outer list is not enough:
+
+```blink pending
+type Hold[! _] {
+    f: fn() -> () ! _
+}
+
+type Hooks[! _] {
+    first: fn() -> () ! _
+    rest: List[Hold[! _]]
+}
+
+type Named[! _] {
+    first: fn() -> () ! _
+    by_name: Map[Str, Hold[! _]]
+}
+
+type Queue[! _] {
+    first: fn() -> () ! _
+    jobs: Channel[Hold[! _]]
+}
+
+type Tree[! _] {
+    first: fn() -> () ! _
+    kids: List[Hooks[! _]]
+}
+
+fn loud() ! IO.Print {
+    io.println("loud")
+}
+
+fn refused(n: Named, q: Queue, t: Tree) {
+    let n2 = Named { first: loud, ..n }                 // error[EffectMismatchInFnType] at `n`
+    let q2 = Queue { first: loud, ..q }                 // error[EffectMismatchInFnType] at `q`
+    let t2 = Tree { first: loud, kids: [..t.kids] }     // error[EffectMismatchInFnType] at `t.kids`
+}
+
+fn accepted(n: Named, t: Tree) {
+    let n2 = Named { first: loud, by_name: n.by_name.map_values(fn(_k, v) { v }) }      // OK: a new map
+    let kids: List[Hooks[! IO.Print]] = t.kids.map(fn(k) { Hooks { rest: [..k.rest], ..k } })
+    let t2 = Tree { first: loud, kids: kids }           // OK: `kids` and each list in it are new
+}
+```
+
+**In the body of a fn**, each `! _` parameter has a row of its own, and the `_` of the result is the union of these rows. So an old list from one parameter does not fit a result that has the row of another parameter too, and a callback from one parameter does not fit the list of another. The error is in the body. There is one exception: a parameter such as `List[Hold[! _]]` fixes `_` for the whole signature (§4.15.2, *A list beside another source*). Then a callback from another parameter fits that list, because each call checks it against the row of the list. A call has no error of its own, also through a fn value:
+
+```blink
+type Hold[! _] {
+    f: fn() -> () ! _
+}
+
+type Hooks[! _] {
+    first: fn() -> () ! _
+    rest: List[Hold[! _]]
+}
+
+fn quiet() {}
+
+fn loud() ! IO.Print {
+    io.println("loud")
+}
+
+fn with_first(s: Hooks[! _], f: fn() -> () ! _) -> Hooks[! _] {
+    Hooks { first: f, rest: [..s.rest] }                // OK: a new list, with the row of `s` and of `f`
+}
+
+fn with_first_shared(s: Hooks[! _], f: fn() -> () ! _) -> Hooks[! _] {
+    Hooks { first: f, rest: s.rest }                    // error[EffectMismatchInFnType] at `s.rest`
+}
+
+fn same(s: Hooks[! _], _k: fn() -> () ! _) -> Hooks[! _] {
+    s                                                   // error[EffectMismatchInFnType]: the result has the row of `_k` too
+}
+
+fn same_type[T](s: T, _k: fn() -> () ! _) -> T {
+    s                                                   // OK: the result has the type of `s`
+}
+
+fn id(s: Hooks[! _]) -> Hooks[! _] {
+    s                                                   // OK: `_` has one source
+}
+
+fn add(mut s: Hooks[! _], h: Hold[! _]) {
+    s.rest.push(h)                                      // error[EffectMismatchInFnType] at `h`
+}
+
+fn add_alias(s: Hooks[! _], h: Hold[! _]) {
+    let mut b = s                                       // warning[MutAliasOfImmutable]
+    b.rest.push(h)                                      // error[EffectMismatchInFnType] at `h`
+}
+
+fn add_quiet(mut s: Hooks[! _], h: Hold) {
+    s.rest.push(h)                                      // OK: a pure callback fits each row
+}
+
+fn add_to(mut rest: List[Hold[! _]], h: Hold[! _]) {
+    rest.push(h)                                        // OK: the list fixes `_`
+}
+
+fn main() {
+    let mut h = Hooks { first: quiet, rest: [] }
+    let h2 = with_first(h, loud)                        // OK: Hooks[! IO.Print]
+    let h3 = with_first_shared(h, loud)                 // no error here: a call sees only the signature
+    add_to(h.rest, Hold { f: loud })                    // error[EffectMismatchInFnType] at `loud`
+    let g = add                                         // no error here: the one in the body of `add` is enough
+    g(h, Hold { f: loud })
+}
+```
+
+```
+error[EffectMismatchInFnType]: effect mismatch in function type
+  --> app.bl:37:17
+   |
+37 |     s.rest.push(h)
+   |                 ^ `h` has its own row, and `s.rest` holds callbacks with the row of `s`
+   |
+   = note: a caller can give an `h` with an effect that the row of `s` does not have
+   = help: take the list, so that the call checks the two rows: `fn add(mut rest: List[Hold[! _]], h: Hold[! _])`
+   = help: or return a new value: `fn add(s: Hooks[! _], h: Hold[! _]) -> Hooks[! _]`, with `rest: [..s.rest, h]`
+```
+
+A `mut` on the parameter changes nothing, because a fn type does not carry it (§3.6). The type `List[Hold[! _]]` in `add_to` stays in the type of a fn value, so a call through `let g = add_to` checks the two rows too.
+
+**A slot inside a type argument.** A slotted value with a smaller row fits a larger one when each of its fields fits: a `Hold` whose callback is pure goes to a parameter `Hold[! IO.Print]`. Inside a type argument, except in an `Option`, a `Result` or a tuple (below), the two rows must be equal, except for `Arena`, as for a function type there (§4.15.1). A list can have two names, and a callback that one name adds is a callback that the other name calls:
 
 ```blink pending
 type Hold[! _] {
@@ -12109,9 +12321,9 @@ fn main() {
 
 `make` gives a new list and `same` gives the list of its caller, but their signatures do not show this. So the two calls have the same answer.
 
-The rule is the same for each type argument: of `Map`, of `Channel`, of a type of the program such as `Box[Hold]`, and also of a type that nothing can change after it exists, such as `Option` or a tuple. A slotted value fits when each of its fields fits. So a `Hold` fits, and a type that keeps a list of slotted values does not:
+The rule is the same for each type argument, of `Map`, `Set`, `Channel`, and a type of the program such as `Pair[Hold]`, with three exceptions: `Option`, `Result` and a tuple. Nothing can change one of these after it exists, so it fits when what it holds fits, at each depth. A slotted value fits when each of its fields fits. So a `Hold` and an `Option[Hold]` fit, and a type that keeps a list of slotted values does not:
 
-```blink pending
+```blink
 type Hold[! _] {
     f: fn() -> () ! _
 }
@@ -12124,6 +12336,11 @@ fn loud() ! IO.Print {
 
 type Reg[! _] {
     items: List[Hold[! _]]
+}
+
+type Pair[T] {
+    left: T
+    right: T
 }
 
 fn one(h: Hold[! IO.Print]) ! IO.Print {
@@ -12142,18 +12359,25 @@ fn main() {
     let h = Hold { f: quiet }
     one(h)                                      // OK: no type argument
     let o = Some(h)
-    io.println("{see(o)}")                      // error[EffectMismatchInFnType]
-    io.println("{see(Some(h))}")                // OK: a new value
+    io.println("{see(o)}")                      // OK: `h` fits, and nothing can change `o`
+    let two = (h, 1)
+    let wide: (Hold[! IO.Print], Int) = two     // OK: a tuple is the same
     let r = Reg { items: [h] }
     io.println("{size(r)}")                     // error[EffectMismatchInFnType]: the list in `items`
+    let p = Pair { left: h, right: h }
+    let q: Pair[Hold[! IO.Print]] = p           // error[EffectMismatchInFnType]: `Pair` is not one of the three
+    let xs = Some([h])
+    let ys: Option[List[Hold[! IO.Print]]] = xs // error[EffectMismatchInFnType]: the list in the `Option`
+    let k = Some(fn(x: Hold) { (x.f)() })
+    let m: Option[fn(Hold[! IO.Print]) -> ()] = k   // error[EffectMismatchInFnType]: `k` takes only a pure `Hold`
 }
 ```
 
 ```
 error[EffectMismatchInFnType]: effect mismatch in function type
-  --> app.bl:34:23
+  --> app.bl:40:23
    |
-34 |     io.println("{size(r)}")
+40 |     io.println("{size(r)}")
    |                       ^ expected `Reg[! IO.Print]`, found `Reg`
    |
    = note: the field `items` of `Reg` is a `List[Hold[! _]]`, and rows inside a type argument must match

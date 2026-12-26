@@ -864,8 +864,8 @@ items.clear()                        // items is now [], capacity retained
 
 **Concatenation.** Each concatenation has one form:
 
-- Two lists: `a.append(b)`.
-- A list literal with extra elements, or three or more sources: spread, `[..a, x, ..b]` (§2.16 *List Literal Spread*).
+- Two lists of the same type, effect rows included: `a.append(b)`.
+- A list literal with extra elements, three or more sources, or two lists that differ in an effect row: spread, `[..a, x, ..b]` (§2.16 *List Literal Spread*).
 
 Both forms make a new list in O(`a.len() + b.len()`) time, and neither operand changes. There is no `+` on lists, no `List.chain` and no `list_concat` (§3.2 *Removed function forms*). For a lazy sequence that does not copy, use `Iterator.chain` (§3c.1).
 
@@ -875,7 +875,7 @@ let framed = [header, ..rows, footer]     // literal with extra elements
 let merged = [..a, ..b, ..c]              // three sources
 ```
 
-A list literal of exactly two spreads and nothing else gets the warning `BareSpreadConcat` (W0709), unless one of the two sources is itself a list literal. `blink fix` rewrites the literal to `a.append(b)`. It only suggests the edit when a comment sits inside the literal. A first source that is not a primary or postfix expression goes in parentheses in the edit. ERROR_CATALOG.md has the full rule.
+A list literal of exactly two spreads and nothing else gets the warning `BareSpreadConcat` (W0709), unless one of the two sources is itself a list literal, or an effect row differs (below). `blink fix` rewrites the literal to `a.append(b)`. It only suggests the edit when a comment sits inside the literal. A first source that is not a primary or postfix expression goes in parentheses in the edit. ERROR_CATALOG.md has the full rule.
 
 ```blink
 let bad = [..a, ..b]                      // W0709: write a.append(b)
@@ -893,6 +893,24 @@ warning[W0709]: two lists join with `append`, not a spread
   |             ^^^^^^^^^^ two spreads and no other element
   |
   = help: write `x.append(y)`
+```
+
+The warning comes only when the two lists and the new list have the same type, effect rows included. If a row differs, `append` is E0574 (§4.15.5, *A builder returns a new value*), so the spread is the correct form and has no warning:
+
+```blink pending
+fn quiet() {}
+
+fn loud() ! IO.Print {
+    io.println("loud")
+}
+
+fn main() {
+    let calm = [quiet]
+    let noisy = [loud]
+    let all = [..calm, ..noisy]                                // OK: a List[fn() -> () ! IO.Print]
+    let wide: List[fn() -> () ! IO.Print] = [..calm, ..calm]   // OK: `calm.append(calm)` does not have this type
+    let twice = [..calm, ..calm]                               // W0709: write calm.append(calm)
+}
 ```
 
 (Panel vote: 5-1, Minimalism dissenting for spread only; 6-0 on the cost text. See [Duplicate APIs rationale](../decisions/duplicate-apis.md).)

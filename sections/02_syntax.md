@@ -2555,12 +2555,28 @@ let interleaved = [..heads, separator, ..tails]
 
 **Rules:**
 
-- The spread source must be a `List[T]` with the same element type as the list being constructed. Type mismatches are compile errors.
+- The spread source must be a `List[T]` with the same element type as the list being constructed. Type mismatches are compile errors. Only an effect row may differ: each element of the source must fit the new element type on its own, as a plain element does (§4.15.5, *A builder returns a new value*):
+
+```blink pending
+fn quiet() {}
+
+fn loud() ! IO.Print {
+    io.println("loud")
+}
+
+fn main() {
+    let calm = [quiet]
+    let all: List[fn() -> () ! IO.Print] = [..calm, loud]   // OK: `quiet` fits, and `calm` does not change
+    let xs = [1, 2]
+    let ys: List[Float] = [..xs]                            // error[TypeError]: a spread converts nothing
+}
+```
+
 - **Multiple** `..source` spreads are allowed per literal (unlike struct copy-update which allows only one).
 - Spreads can appear at **any position** (unlike struct `..source` which must be last) — lists are ordered sequences with no key conflicts.
 - Spreads evaluate **left-to-right** and produce a new list (eager copy, not lazy view). `[..a, ..a]` copies `a` twice. Spreads and plain elements evaluate together in written order (§2.22).
 - Runtime cost: O(n) per spread source — same as any eager list construction.
-- Two lists and nothing else join with `a.append(b)`, not `[..a, ..b]` (§3.2.2 *Concatenation*; warning `BareSpreadConcat`, W0709).
+- Two lists of the same type, effect rows included, and nothing else join with `a.append(b)`, not `[..a, ..b]` (§3.2.2 *Concatenation*; warning `BareSpreadConcat`, W0709).
 
 **Panel vote: 5-0** for including list spread in v1. The pattern/construction duality (`[first, ..]` deconstructs, `[..list, extra]` constructs) and absence of `.clone()` on lists made this essential. See [DECISIONS.md](../DECISIONS.md).
 

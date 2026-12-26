@@ -131,7 +131,7 @@ let c: List[Hold[! IO.Print]] = ys.map(fn(h) { h })             // legal, 6-0
 
 The first program was in §4.4.2 as the start of a loop that adds routes, and all six seats asked for another form there. Web/Scripting ran one: `Server { routes: [], ..net.listen("127.0.0.1", 0) }`. The section now shows it.
 
-Not decided here: a struct update that gives a callback with more effects to the new value and shares a list of the old one, `Hooks { first: loud, ..h }`; and a fn that runs the callbacks of a `List[Hold[! _]]` and declares `! _`.
+Not decided here: a struct update that gives a callback with more effects to the new value and shares a list of the old one, `Hooks { first: loud, ..h }`; and a fn that runs the callbacks of a `List[Hold[! _]]` and declares `! _`. Later panels answered both: [A new value that keeps an old list](kept-list-row.md), which also makes `Option`, `Result` and a tuple exceptions to Q2, and [A list of callbacks](row-of-a-list-parameter.md).
 
 ### Final Spec
 

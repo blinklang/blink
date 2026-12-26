@@ -117,7 +117,7 @@ The list fixes `_`, 5-1. Web/Scripting changed its vote.
 
 The text meets the condition of Systems: it shows the copy, `hooks.map(fn(h) { h })`, and a form with a type parameter that needs no copy.
 
-Not decided here: two values that share one list through a field, such as `Hooks { first: loud, ..h }`, or a fn that returns its `All[! _]` argument with a wider row.
+Not decided here: two values that share one list through a field, such as `Hooks { first: loud, ..h }`, or a fn that returns its `All[! _]` argument with a wider row. A later panel answered both: [A new value that keeps an old list](kept-list-row.md).
 
 ### Final Spec
 
