@@ -875,6 +875,12 @@ pub fn lex(source: Str) ! State, Lex.Tokenize, Diag.Report, IO.Eprint {
     let mut string_open_lines: List[Int] = []
     let mut string_open_cols: List[Int] = []
     let mut string_open_widths: List[Int] = []
+    // Whether each open string was opened by `\"`. Only such a string closes at `\"`; in any
+    // other the escape is a literal quote.
+    let mut string_opened_escaped: List[Bool] = []
+    // Last `\"` that left a nested string open, for the help of an unterminated literal.
+    let mut open_quote_line = 0
+    let mut open_quote_col = 0
     mode_stack.push(MODE_NORMAL)
     brace_depth_stack.push(0)
 
@@ -1001,6 +1007,7 @@ pub fn lex(source: Str) ! State, Lex.Tokenize, Diag.Report, IO.Eprint {
                 let open_width = if templ || escaped_open { 2 } else { 1 }
                 string_open_cols.push(open_col)
                 string_open_widths.push(open_width)
+                string_opened_escaped.push(escaped_open)
                 string_buf.clear()
                 continue
             }
@@ -1505,6 +1512,7 @@ pub fn lex(source: Str) ! State, Lex.Tokenize, Diag.Report, IO.Eprint {
                     let open_width = if templ { hash_count + 2 } else { hash_count + 1 }
                     string_open_cols.push(open_col)
                     string_open_widths.push(open_width)
+                    string_opened_escaped.push(false)
                     string_buf.clear()
                     continue
                 }
@@ -1553,9 +1561,8 @@ pub fn lex(source: Str) ! State, Lex.Tokenize, Diag.Report, IO.Eprint {
 
             // Inside an interpolation `{ ... }`, accept `\"` as a redundant
             // escape for a literal `"` — drop the backslash so the next
-            // iteration's `"` handler starts a nested string. The matching
-            // closing `\"` is handled symmetrically in the MODE_STRING
-            // backslash branch below.
+            // iteration's `"` handler starts a nested string, which then
+            // closes at `\"` too.
             if ch == CH_BACKSLASH && brace_depth > 0 && peek_at(source, source_len, scan_pos, 1) == CH_DQUOTE {
                 scan_pos = scan_pos + 1
                 col = col + 1
@@ -1658,6 +1665,7 @@ pub fn lex(source: Str) ! State, Lex.Tokenize, Diag.Report, IO.Eprint {
                     string_open_lines.pop()
                     string_open_cols.pop()
                     string_open_widths.pop()
+                    string_opened_escaped.pop()
                     continue
                 } else {
                     // Extended string: check for exactly sdepth # chars after "
@@ -1682,6 +1690,7 @@ pub fn lex(source: Str) ! State, Lex.Tokenize, Diag.Report, IO.Eprint {
                         string_open_lines.pop()
                         string_open_cols.pop()
                         string_open_widths.pop()
+                        string_opened_escaped.pop()
                         continue
                     } else {
                         // Not enough # — literal "
@@ -1707,16 +1716,16 @@ pub fn lex(source: Str) ! State, Lex.Tokenize, Diag.Report, IO.Eprint {
                     col = col + 1
                     continue
                 }
-                // Nested string opened from inside an interpolation: the
-                // opening `\"` was lexed as a bare `"` (see MODE_NORMAL
-                // branch above), so the matching closing `\"` must also be
-                // treated as a bare `"`. Skip the backslash and let the
-                // `"` handler emit StringEnd. mode_stack.len() > 2 means
-                // this string sits inside at least one `{ ... }` frame.
-                if mode_stack.len() > 2 && peek_at(source, source_len, scan_pos, 1) == CH_DQUOTE {
+                // A string opened by `\"` closes at `\"`: skip the backslash and let the `"`
+                // handler end it.
+                if string_opened_escaped.get(string_opened_escaped.len() - 1).unwrap() && peek_at(source, source_len, scan_pos, 1) == CH_DQUOTE {
                     scan_pos = scan_pos + 1
                     col = col + 1
                     continue
+                }
+                if mode_stack.len() > 2 && peek_at(source, source_len, scan_pos, 1) == CH_DQUOTE {
+                    open_quote_line = line
+                    open_quote_col = col
                 }
                 // A backslash that ends the file is part of the unclosed literal, which the end of
                 // the file reports.
@@ -1796,8 +1805,12 @@ pub fn lex(source: Str) ! State, Lex.Tokenize, Diag.Report, IO.Eprint {
             closer.write("#")
             h = h + 1
         }
+        let mut help = "close the literal with `{closer.to_str()}`"
+        if open_quote_line > o_line || (open_quote_line == o_line && open_quote_col > o_col) {
+            help = "{help}. The `\\\"` at line {open_quote_line}, col {open_quote_col} is a literal quote: only a string opened with `\\\"` closes there"
+        }
         diag_error_span_notes("UnterminatedLiteral", UNTERMINATED_LITERAL, "unterminated {kind} literal", o_line, o_col, o_col + o_width,
-            "close the literal with `{closer.to_str()}`",["the literal reaches the end of the file at line {line}, col {col}"])
+            help,["the literal reaches the end of the file at line {line}, col {col}"])
         diag_cut_after(o_line, o_col)
         while mode_stack.len() > 1 {
             if mode_stack.get(mode_stack.len() - 1).unwrap() == MODE_STRING {

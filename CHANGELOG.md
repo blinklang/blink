@@ -29,6 +29,15 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
   To fix it, declare the effect on the function.
 
+- **`\"` no longer closes a string that a bare `"` opened inside a hole (section 2.4).** There it is a literal quote, as it is outside a hole. A string that `\"` opened still closes at `\"`.
+
+  ```blink fragment
+  io.println("{"a\"==\"a"}")   // printed true, now prints a"=="a
+  io.println("{"a\"}")         // printed a, now E1126 UnterminatedLiteral
+  ```
+
+  To fix it, open and close the string the same way: `"{"a"}"`.
+
 - **The default of `??` gives the type of a left side that has no type yet (section 3.4).** With `let f = fn(o) { o ?? 200 }`, `o` is an `Option[Int]`, and a later call does not change that. These calls are now `E0300`:
 
   - `f(a)` with `a: U8? = Some(3)`. It ran and gave `3`.
@@ -472,6 +481,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 ## Fixes (unreleased)
 
+- A string literal inside a hole reads `\"` as a literal quote (section 2.4). Before, `\"` ended that string, so `"{"a \" b"}"` did not compile and `blink fmt` could write a file that did not parse.
 - `blink fmt` keeps the parentheses whose loss changes the parse: `(s?)?` (it became `s??`), `(t.0).0` (it became the float `0.0`) and a block at the start of a match arm value or of a string hole.
 - **A SIGINT that a trap or a server holds does not go to the child of a `process.run`.** The program decides what the signal does, but a child that had closed its output got it too and ended. An open request of a server that drained then lost its answer.
 - **A SIGHUP to a program ends its limited children first (section 4.4.8).** The program ended at once and left the group of a limited child running. Now it does as for SIGINT and SIGTERM: SIGTERM to each group, SIGKILL after `grace`, then exit code 129. A SIGHUP that is ignored when the program starts stays ignored.
