@@ -14,7 +14,11 @@ import std.process.{ChildEnd, ChildLimits, LimitKind, SIGINT, SIGTERM}
 import std.time.{Duration}
 
 // args: mode, pid file, grace in ms, child kind. Kind "tree" starts a grandchild, "trap" writes
-// "term" next to the pid file on SIGTERM and exits, "deaf" ignores SIGTERM.
+// "term" next to the pid file on SIGTERM and exits, "stay" writes it and goes on, "deaf" ignores
+// SIGTERM. Mode "sig_A_B" sends A to the helper, waits until the child has its SIGTERM, and sends
+// B. In mode "return_A_B" main returns, and then a child with no limit sends A and B. A third
+// signal can follow in each. The sender stops when the helper is gone, so that a runtime that
+// kills the child too soon does not leave it to signal a pid that another process then has.
 fn helper_program() -> Str {
     [
         #"import std.process.{ChildLimits}"#,
@@ -24,6 +28,7 @@ fn helper_program() -> Str {
         #"    match kind {"#,
         #"        "tree" => "sleep 30 & echo $$ $! > \"$0.tmp\"; mv \"$0.tmp\" \"$0\"; wait""#,
         #"        "trap" => "trap 'echo term > \"$0.term\"; exit 0' TERM; echo $$ > \"$0.tmp\"; mv \"$0.tmp\" \"$0\"; while :; do sleep 0.05; done""#,
+        #"        "stay" => "trap 'echo term > \"$0.term\"' TERM; echo $$ > \"$0.tmp\"; mv \"$0.tmp\" \"$0\"; while :; do sleep 0.05; done""#,
         #"        _ => "trap '' TERM; echo $$ > \"$0.tmp\"; mv \"$0.tmp\" \"$0\"; while :; do sleep 0.05; done""#,
         #"    }"#,
         #"}"#,
@@ -53,7 +58,22 @@ fn helper_program() -> Str {
         #"            let _ = process.run("kill", ["-KILL", "{env.pid()}"])"#,
         #"            time.sleep(Duration.seconds(30))"#,
         #"        }"#,
-        #"        _ => {}"#,
+        #"        _ => {"#,
+        #"            let parts = mode.split("_")"#,
+        #"            if parts.len() >= 3 {"#,
+        #"                let pid = env.pid()"#,
+        #"                let term = "while ! test -e {file}.term; do kill -0 {pid} 2>/dev/null || exit 0; sleep 0.05; done""#,
+        #"                let first = "kill -{parts.get(1).unwrap()} {pid}""#,
+        #"                let second = "kill -{parts.get(2).unwrap()} {pid}""#,
+        #"                let third = if parts.len() == 4 { "; sleep 0.5; kill -{parts.get(3).unwrap()} {pid}" } else { "" }"#,
+        #"                if parts.get(0).unwrap() == "sig" {"#,
+        #"                    let _ = process.run("sh", ["-c", "{first}; {term}; {second}{third}"])"#,
+        #"                    time.sleep(Duration.seconds(40))"#,
+        #"                }"#,
+        #"                let waits = "{term}; {first}; sleep 0.5; {second}{third}""#,
+        #"                let _ = process.spawn("sh", ["-c", waits]).unwrap()"#,
+        #"            }"#,
+        #"        }"#,
         #"    }"#,
         #"}"#,
         #""#,
@@ -178,6 +198,50 @@ test "at program exit a child that ignores SIGTERM gets SIGKILL after its grace"
     assert_eq(r.end, ChildEnd.Exited(0))
     assert(r.ms >= 500, "the exit did not wait for the grace: {r.ms} ms")
     assert(r.ms < 15000, "the exit took {r.ms} ms")
+    assert_all_ended(r)
+}
+
+// The grace is 20 s, so an end before 15 s is the work of the second signal.
+test "a second SIGTERM in the exit grace sends SIGKILL at once" {
+    let r = run_helper("sig_TERM_TERM", 20000, "stay")
+    assert_eq(r.end, ChildEnd.Signaled(SIGTERM))
+    assert(r.ms < 15000, "the exit waited out the grace: {r.ms} ms")
+    assert_all_ended(r)
+}
+
+test "a SIGINT after a SIGTERM is the second signal, and the program ends by it" {
+    let r = run_helper("sig_TERM_INT", 20000, "stay")
+    assert_eq(r.end, ChildEnd.Signaled(SIGINT))
+    assert(r.ms < 15000, "the exit waited out the grace: {r.ms} ms")
+    assert_all_ended(r)
+}
+
+test "after a SIGHUP the SIGTERM is the first stop signal and the SIGINT is the second" {
+    let r = run_helper("sig_HUP_TERM_INT", 20000, "stay")
+    assert_eq(r.end, ChildEnd.Signaled(SIGINT))
+    assert(r.ms < 15000, "the exit waited out the grace: {r.ms} ms")
+    assert_all_ended(r)
+}
+
+// The grace is long, as the last signal must come before its end for the case to prove anything.
+test "a SIGHUP after a SIGTERM does not count, so the grace goes on" {
+    let r = run_helper("sig_TERM_HUP", 6000, "stay")
+    assert_eq(r.end, ChildEnd.Signaled(SIGTERM))
+    assert(r.ms >= 6000, "the exit did not wait for the grace: {r.ms} ms")
+    assert_all_ended(r)
+}
+
+test "a second signal after main has returned ends the grace and keeps the exit code" {
+    let r = run_helper("return_TERM_TERM", 20000, "stay")
+    assert_eq(r.end, ChildEnd.Exited(0))
+    assert(r.ms < 15000, "the exit waited out the grace: {r.ms} ms")
+    assert_all_ended(r)
+}
+
+test "a SIGHUP and one SIGTERM after main has returned leave the grace and the exit code" {
+    let r = run_helper("return_HUP_TERM", 6000, "stay")
+    assert_eq(r.end, ChildEnd.Exited(0))
+    assert(r.ms >= 6000, "the exit did not wait for the grace: {r.ms} ms")
     assert_all_ended(r)
 }
 

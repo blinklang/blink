@@ -609,6 +609,7 @@ typedef struct blink_limit_rec {
     int status;
     int exit_live;      /* the program-exit path still waits for its group */
     int64_t exit_kill_at;
+    int exit_killed;    /* the program-exit path sent SIGKILL */
     /* The pipes of a spawned child, which the thread reads from spawn on (§4.4.8 A late wait
      * on a limited child gives the same result as run) until a wait takes them, both reach
      * end of file, or stop_at passes. -1 once closed at end of file or never given. The
@@ -641,13 +642,15 @@ typedef struct {
     pthread_cond_t served;
     int started;
     int ending;         /* the program-exit path has begun: no fork is served from then on */
-    volatile sig_atomic_t pending_sig;
+    volatile sig_atomic_t pending_sig;  /* the signal that ends the program: the first one */
+    /* SIGINT and SIGTERM count together, and SIGHUP does not count (§4.4.2 Which signals count). */
+    volatile sig_atomic_t first_stop, second_stop;
     int wake_rd, wake_wr;
     blink_limit_rec* recs;
     blink_limit_req* reqs;
 } blink_limits_state;
 
-#define BLINK_LIMITS_STATE_INIT { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, -1, -1, NULL, NULL }
+#define BLINK_LIMITS_STATE_INIT { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0, 0, -1, -1, NULL, NULL }
 
 #ifdef BLINK_USE_EXTERN_RUNTIME_STORAGE
   #ifdef BLINK_RUNTIME_STORAGE_DEFINE
@@ -1579,7 +1582,7 @@ static void blink_limits_fork_locked(blink_limit_req* req) {
  * until its group, and its cgroup when it has one, is gone. Interim choice, the one place
  * for it: SIGTERM, then SIGKILL after the child's own grace (at once for a grace of zero,
  * and no later than a SIGKILL that its deadline already set); all groups at once, so the
- * exit waits at most the longest grace. A
+ * exit waits at most the longest grace. A second SIGINT or SIGTERM ends each grace. A
  * zombie leader still counts as a member of its group, so the exit reaps it, keeps its
  * status for a run or wait that comes later, and then waits until no process is left with
  * that pgid; a pgid with a live member cannot pass to another process. A child that a run or
@@ -1598,9 +1601,9 @@ static void blink_limits_end_locked(void) {
         pthread_mutex_lock(&rec->mu);
         if (!rec->reaped) {
             rec->exit_live = 1;
-            if (rec->grace == 0 || rec->stage == BLINK_LIMIT_KILLED) {
+            if (rec->grace == 0 || rec->stage == BLINK_LIMIT_KILLED || blink_limits.second_stop != 0) {
                 blink_limits_signal_locked(rec, SIGKILL);
-                rec->exit_kill_at = BLINK_LIMIT_NEVER;
+                rec->exit_killed = 1;
             } else {
                 if (rec->stage != BLINK_LIMIT_TERMED) blink_limits_signal_locked(rec, SIGTERM);
                 rec->exit_kill_at = blink_limits_add(now, rec->grace);
@@ -1653,13 +1656,13 @@ static void blink_limits_end_locked(void) {
                 } else if (rec->reaped && !rec->reaped_at_exit) {
                     /* A run or wait reaped it meanwhile. */
                     rec->exit_live = 0;
-                } else if (now >= rec->exit_kill_at) {
+                } else if (!rec->exit_killed && (now >= rec->exit_kill_at || blink_limits.second_stop != 0)) {
 #if defined(__linux__)
                     if (rec->cg != NULL) blink_cg_kill(rec);
 #endif
                     /* A group with no member left may pass its pgid to another process. */
                     if (!group_gone) kill(-rec->pid, SIGKILL);
-                    rec->exit_kill_at = BLINK_LIMIT_NEVER;
+                    rec->exit_killed = 1;
                 }
                 live |= rec->exit_live;
             }
@@ -1689,8 +1692,16 @@ static void blink_limits_reraise(int sig) {
     _exit(128 + sig);
 }
 
+/* Caller holds blink_limits.mu. A second SIGINT or SIGTERM is the one that ends the program. */
+static void blink_limits_end_by_signal_locked(int sig) {
+    blink_limits_end_locked();
+    int second = blink_limits.second_stop;
+    blink_limits_reraise(second != 0 ? second : sig);
+}
+
 static void blink_limits_at_exit(void) {
     pthread_mutex_lock(&blink_limits.mu);
+    int sig = blink_limits.pending_sig;
     blink_limits_end_locked();
 #if defined(__linux__)
     /* The tick that removes the cgroup of a released record, or of a left one, may not come
@@ -1702,14 +1713,24 @@ static void blink_limits_at_exit(void) {
     }
     blink_cg_left_locked();
 #endif
-    int sig = blink_limits.pending_sig;
-    if (sig != 0) blink_limits_reraise(sig);
+    if (sig != 0) blink_limits_end_by_signal_locked(sig);
+    /* The exit code was fixed when the exit began, so a signal that came since then only ended
+     * the wait. The limits thread must not see it. One that comes later ends the program, as an
+     * exit handler that runs after this one can block. */
+    blink_limits.pending_sig = 0;
     pthread_mutex_unlock(&blink_limits.mu);
 }
 
 /* Async-signal-safe: the limits thread does the work, as the handler can take no lock. */
 static void blink_limits_on_signal(int sig) {
-    blink_limits.pending_sig = sig;
+    sig_atomic_t none = 0;
+    __atomic_compare_exchange_n(&blink_limits.pending_sig, &none, sig, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    none = 0;
+    if ((sig == SIGINT || sig == SIGTERM) &&
+        !__atomic_compare_exchange_n(&blink_limits.first_stop, &none, sig, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+        none = 0;
+        __atomic_compare_exchange_n(&blink_limits.second_stop, &none, sig, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    }
     blink_limits_wake();
 }
 
@@ -1726,8 +1747,7 @@ static void* blink_limits_main(void* arg) {
     for (;;) {
         int sig = blink_limits.pending_sig;
         if (sig != 0) {
-            blink_limits_end_locked();
-            blink_limits_reraise(sig);
+            blink_limits_end_by_signal_locked(sig);
         }
         int served = 0;
         while (!blink_limits.ending && blink_limits.reqs != NULL) {

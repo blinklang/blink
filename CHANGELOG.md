@@ -547,6 +547,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 - `blink fmt` keeps the parentheses whose loss changes the parse: `(s?)?` (it became `s??`), `(t.0).0` (it became the float `0.0`) and a block at the start of a match arm value or of a string hole.
 - **A SIGINT that a trap or a server holds does not go to the child of a `process.run`.** The program decides what the signal does, but a child that had closed its output got it too and ended. An open request of a server that drained then lost its answer.
 - **A SIGHUP to a program ends its limited children first (section 4.4.8).** The program ended at once and left the group of a limited child running. Now it does as for SIGINT and SIGTERM: SIGTERM to each group, SIGKILL after `grace`, then exit code 129. A SIGHUP that is ignored when the program starts stays ignored.
+- **A second SIGINT or SIGTERM in the exit grace of a limited child sends SIGKILL at once (section 4.4.8).** The program ignored it and waited for the full `grace`. Now the program ends by the second signal. When `main` had returned first, the exit code stays the one that `main` gave. A SIGHUP does not count as a second signal.
 
 - **A SIGINT is no longer lost when a second `process.run` starts to wait (section 4.4.8).** With two runs at once, the second one cleared the note that a SIGINT had come during the first, and the program went on after both. Now the signal ends the program at once, and no later run starts.
 
