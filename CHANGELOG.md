@@ -524,44 +524,39 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **A handler that captures a `let mut` may not be installed in a spawned task (sections 4.7 and 2.8).** A `let`-held `handler E { }` captures as a closure does, so `async.spawn(fn() { with h { f() } })` is now `E0650 MutableCaptureInSpawn` when an operation of `h`, or a closure it calls, reads a `let mut` or another mutable root. Before, the task and the spawner shared the binding with no order between them. Copy the value into a `let` that the handler reads, or send values over a channel. A handler in force around the scope is not a capture and stays legal.
 
-- **A value that a built-in method makes in an arena, or takes from an arena container, may not be assigned out of the block (section 5.2.1).** Inside `with arena { }`, an assignment to a variable outside the block, or to its field, is now `E0700 ArenaValueEscapes` when the value is a new `Str`, `Bytes` or container from a method, such as `xs.map(f)` or `s.concat("b")`. It is also E0700 when the value may come out of a container, a struct or an enum that holds a value made in the arena, by a method, a field, a pattern, a `for` binding or another name, and when an inner arena block assigns a value of the outer one to a variable outside both. A put counts for every take in the block, whatever the order and whichever arm of an `if` it is in. So `if c { xs.push("v{n}") } else { got = xs.get(0) ?? "none" }` is an error although it is safe: take from a container that gets only outside values, or give the value as the result of the block. Before, only a literal or the container's own name was checked, and the program read freed memory.
+- **An arena refuses no program, and the value of a `with arena { }` block is no copy (section 5.2.1).** A value made in the block stays valid for as long as the program can reach it. The `}` frees each value that the compiler can show stays in the block. The garbage collector frees the others, and a new warning, `W0711 ArenaValueKept`, names them.
 
-  Before:
+  The errors `E0700`, `E0701`, `E0702`, `E0702a` and `E0702d` are gone. Each program that they refused is now legal, and prints what it prints with no arena. Remove these names from `[lints]` and `@allow`: an entry with one of them does nothing now.
 
-  ```blink fragment
-  let mut got: List[Str] = []
-  with arena {
-      let mut t: Map[Str, List[Str]] = Map.new()
-      t.insert("k{n}", ["v{n}"])
-      got = t.get("k7").unwrap()
-  }
-  ```
-
-  After, the element is the value of the block, which copies it out:
+  Before, the `}` made a copy of the value of the block. A list that the value held twice became two lists, and an older list that the block gave became a new list. Now the value is the value of the last expression, as in each block, so a write to it can change the older list:
 
   ```blink fragment
-  let got = with arena {
-      let mut t: Map[Str, List[Str]] = Map.new()
-      t.insert("k{n}", ["v{n}"])
-      t.get("k7").unwrap()
-  }
+  let older = ["a"]
+  let mut same = with arena { older }
+  same.push("b")
+  io.println("{older.len()}")    // 2; it was 1
   ```
 
-  Two assignments that were errors are now legal, because the value stays in the block: a value made in the arena that goes to a `let mut` of the same block, and one that goes to a field of the block's own copy of an outer struct.
+  To get a copy, make one in the block: `with arena { [..older] }`.
 
-  `clone()` gives the value itself (section 3.6.1), so `xs.clone()` of a list made in the arena is in the arena too, and `debug()` makes its text there. Both are now errors in such an assignment, and so are the calls through the trait name, `Clone.clone(xs)`, `Debug.debug(n)` and `Display.display(s)`. The check goes by the contract of the method, which is a new value, so `s.split("")` and the `debug()` of a variant with no payload are errors too. The help of E0700 no longer says to copy the value; it says to make the value the result of the block.
+  A program that `blink check --strict` passes can fail with the warning. To fix it, make the value the value of the block and store it after the block:
 
-  A result that the compiler cannot place counts as a value of the arena that is open at the call. This is the result of a function, of a function value or of a trait method with a written `impl`, and the `Result` of a parse or of a checked number conversion. With `fn pair(v: Int) -> List[Int] { [v, v] }`, the assignment `got = pair(98)` in the block is now E0700, and the message says that the value can be in the arena. It is an error also when the function gives an outside value or a static text. Write `got = with arena { pair(98) }`, which copies the result out. A result whose type holds no arena memory, such as `Int` or a struct of numbers, is legal. For a closure written in the call, the check reads the closure as code that runs at the call: `o.map(fn(x) { "text" })` is legal and `o.map(fn(x) { "t {x}" })` is an error. What a task makes is outside the arena, so `got = task.await` is legal unless the task captures a value of the arena.
+  ```blink fragment
+  with arena { groups.push(rows(7)) }    // W0711 when the row of `rows` has `Arena`
+  groups.push(with arena { rows(7) })    // no warning
+  ```
 
-  Not checked yet: the result of an effect operation, such as `s = io.read_line()`, which is in the arena when a user handler makes it there; a function value that captures nothing; what an iterator made outside the block gives in it, such as `it.collect()` where the closure of a `map` runs in the block and makes the elements there; an assignment in a closure or a handler of what a call or an operator gives there, also through a variable of the closure or handler; a put through the result of a function; and a value out of a container, or one that a call gives, that is pushed, sent, captured or passed. Until these are checked, a program that keeps such a value outside the block can pass `blink check` and read freed memory.
+  The counters of `std.arena` can give other numbers than before.
 
-  Some legal assignments are errors: one of a value from outside the arena, such as a text literal, that a struct, tuple or variant holds beside an arena value. This occurs when the program reads the value through a container, an `Option` or a `for` loop, as in `s = ps.get(0).unwrap().name`, from a variant's payload, from a `let mut` struct, or from a struct literal with no name. A `let` struct or tuple that a literal gives, and a pattern over it, tell the fields apart: `let p = P { name: "a", tag: "{n}" }`, then `s = p.name`.
+  Known limits. Each value below stays valid, and the garbage collector frees it.
 
-  `Clone.clone(xs)` on a value of the arena is legal in the block, as `xs.clone()` is. It was an error, because the call through the trait name counted `xs` as an argument that leaves the block.
-
-  An assignment counts only for the reads that it can reach. In `out = left`, then `left = "item {n}"`, the first line takes the old value and is legal, unless a loop brings the second line back to it. A read in a closure or a handler counts every assignment, and an assignment in a closure or a handler counts for every read, because that code can run at any time. So with `let mut left = "item {n}"`, then `left = "static"`, a handler clause that does `out = left` is still an error.
-
-  In a closure or a handler, `out = left` is now an error also when `left` is a variable of the block that a built-in method gave an arena value, or that got one after its declaration, and so is `out = left.text`. Such a program passed `blink check` and read freed memory when a handler clause made the assignment.
+  - A list that a std function makes for its own use can go to the heap with no warning, when the result of the call leaves the block. `with arena { xs.sort() }` with 1000 `Int` items puts 139 KB of merge buffers on the heap. If the result stays in the block, the buffers are in the arena.
+  - A callback that puts a value into an older list through its own parameter gives a `W0711` also when the value is a copy.
+  - A value that a task, an inner block form or the body of `assert_panics` makes is on the heap, with a `W0711`. This includes the value of an inner `with arena` block that the outer block only reads.
+  - The short texts that `debug()` builds for the parts of a container, and that a `Float`, an `F32` or a `Char` needs in a text such as `"{x}"`, are on the heap with no warning: 40 to 430 bytes for each call. The text that the program gets is in the arena. Only that text can hold these bytes. The garbage collector frees them, so no value of the program points to memory that is gone.
+  - A call through a second name of a function literal, such as `let g = f` or `let g = f.clone()` and then `g(1)`, gives a `W0711` for `g`.
+  - `W0701` finds only a function whose block has a call with `Arena` in its row. It says nothing of a function such as `fn width(n: Int) -> Int ! Arena { with arena { ["a_{n}"].len() } }`, where `! Arena` adds nothing too.
+  - The warning `ArenaCoversNothing` of section 5.2.1 is not in the compiler yet. A `with arena { }` block that covers no value gives no warning.
 
 - **`Clone.clone(xs)` on a list literal of structs is charged the row of the closures in `xs` (section 4.15.5).** With `let xs = [Hold { f: fn() { } }, Hold { f: leak }]`, where `leak` performs `IO.Print`, a call of any item of `Clone.clone(xs)`, the pure one too, is now E0500 in a fn that does not declare `IO.Print`, as the same call on `xs` already is.
 
@@ -858,7 +853,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **A task that fills a `List`, `Map`, `Set` or `StringBuilder` made in another task's `with arena` block no longer allocates in that arena (section 5.2).** Two tasks that did so at the same time could corrupt the arena and crash. The storage now moves to the GC heap at its first growth in the task, and an element that the container keeps in a box goes there too. A container also keeps its own copy of a boxed element that another task made in that task's arena; before, the element broke when that arena closed. The checks have a cost: a program that opens an arena per request and makes 200 boxed stores in it took 5% more cycles with 12 threads and 6% more with one.
 
-- **A box inside a value that a fn sends on a channel while `with arena` is open stays valid after the block (section 5.2.1).** A `Some(..)` whose payload is wider than a word, a child of a recursive enum, and a struct or tuple that holds one of these stayed in the arena of the sender, so `recv()` gave garbage after that arena closed. A `List` or `Bytes` that the sender makes in the arena is still not copied.
+- **A box inside a value that a fn sends on a channel while `with arena` is open stays valid after the block (section 5.2.1).** A `Some(..)` whose payload is wider than a word, a child of a recursive enum, and a struct or tuple that holds one of these stayed in the arena of the sender, so `recv()` gave garbage after that arena closed. A `List` that the block makes and sends is not copied: it stays valid too, with a `W0711`.
 
 - **A print, `fs.stat` and `fs.delete` are foreign waits (section 4.13).** A task that printed to a pipe that nobody read kept its run slot, so on one CPU no other task ran until the reader came. The task now gives its slot back while it prints, and so do `fs.stat`, `fs.delete`, `crypto.random_bytes` and `std.libc.getentropy_bytes`. A task that its scope stopped now ends at the start of these calls, so it no longer prints or deletes a file. The first draw of `Rand` on a thread gives the slot back too, and is not a stop point. A print also counts toward `BLINK_MAX_FOREIGN_WAITS`, so when that many calls wait, it waits until one of them ends.
 
