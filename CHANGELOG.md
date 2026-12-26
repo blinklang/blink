@@ -65,6 +65,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
   A task may not have `State` (section 4.16.6), so `bytes_used` in the function that `async.spawn` takes is now `E0651 SpawnTouchesModuleState`. To repair, read the count before the spawn and after the `await`, outside the task.
 
+- **A `with arena { }` block does not give an effect that the program declares with the name `Arena` (section 5.2).** With `effect Arena { effect Grow { fn grow() -> Int } }`, a call in the block that needs `Arena.Grow` had no error when the function did not declare it. It is now `E0500`. Write the effect in the row of the function, or install a handler for it.
+
 - **The row of a slot in a parameter of a function type is checked (sections 4.15.1 and 4.15.5).** A function or closure that names `Hold`, the empty row, no longer fits `fn(Hold[! IO.Print]) -> ()`: the function type can give it a `Hold` with an effect that it did not name, and the effect ran undeclared. It is now `E0574`. A `_` there (`fn(Hold[! _]) -> ()`) takes only a function that takes any row, and inside a type argument (`fn(List[Hold[! IO.Print]]) -> ()`) the two rows must be equal. Where a type parameter gives the type, as in `fn w[T](x: T, k: fn(T) -> ())`, the row is that of the value of `x`, so `w(hold(quiet), fn(h: Hold) {})` fits. To fix it, name the row in the parameter and declare the effect:
 
   ```blink
