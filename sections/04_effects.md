@@ -2039,7 +2039,7 @@ fn slow(req: Request) -> Response ! Time.Sleep {
 
 `serve` runs until a stop. It never returns `Ok(())` without one. A stop comes from one of two places:
 
-- **SIGTERM or SIGINT, with no code.** While `serve` runs under the built-in `Net.Listen` handler, the server holds SIGTERM and SIGINT, and each one starts a drain. When `serve` returns, the default action of each signal comes back. A program that has opened a trap on a signal (§4.4.8 *Trapping signals*) before it calls `serve` keeps that signal, and `serve` does not hold it. A mock handler holds no signal.
+- **SIGTERM or SIGINT, with no code.** While `serve` runs under the built-in `Net.Listen` handler, the server holds SIGTERM and SIGINT, and the first one of the count starts a drain. *A second signal* (below) says what the next one does, also after `serve` returns. When `serve` returns, it holds the signals no more. A program that has opened a trap on a signal (§4.4.8 *Trapping signals*) before it calls `serve` keeps that signal, and `serve` does not hold it. A mock handler holds no signal.
 - **`.stop_on(ch)`.** It returns a new `Server` that stops on `ch`, a `Channel[T]` of any `T`. A drain starts when a value arrives on `ch`, or when `ch` closes. A program that calls `stop_on` keeps the SIGTERM and SIGINT drain as well.
 
 A program that needs no stop code writes none:
@@ -2110,11 +2110,142 @@ fn stuck(req: Request) -> Response ! Time.Sleep {
 // t=60: `stuck` returns; serve returns Err(ServerError.Timeout("drain: 1 request still open after 5s"))
 ```
 
-**A second signal.** While a drain that the server's own SIGTERM or SIGINT started runs, a second SIGTERM or SIGINT ends the process at once. The exit code is 128 plus the number of the signal: 143 for SIGTERM, 130 for SIGINT. No `exit()` or `close()` runs. When the program holds the signal with its own trap, this rule does not apply: the program decides what a second signal does.
+**A second signal.** The first SIGTERM or SIGINT asks the program to stop, and the second one ends the process at once. "At once" includes the limited children (§4.4.8): the runtime sends SIGKILL to each limited group that is still alive, with no SIGTERM before it and no `grace`. The exit code is 128 plus the number of the signal that ends the process: 143 for SIGTERM, 130 for SIGINT. No `exit()` or `close()` runs. (When the program is already in its exit, its exit code does not change: *After `serve` returns*, below.)
 
-**What the server writes to stderr.** The server writes one line when a drain starts, one line at the drain deadline if requests are still open, and one line when the drain ends. The spec requires these facts and no other words:
+```blink
+import std.http.{Request, Response, ServerError}
+import std.process.{ChildLimits}
+import std.time.{Duration}
+
+fn job(_req: Request) -> Response ! Process.Spawn {
+    let limits = ChildLimits { timeout: Some(Duration.minutes(5)), grace: Duration.seconds(30) }
+    match process.spawn("sh", ["-c", "trap '' TERM; while :; do sleep 1; done"], limits: limits) {
+        Ok(_) => Response.ok("started")
+        Err(_) => Response.ok("not started")
+    }
+}
+
+fn slow(_req: Request) -> Response ! Time.Sleep {
+    time.sleep(Duration.seconds(15))
+    Response.ok("done")
+}
+
+fn main() -> Result[(), ServerError] ! Net.Listen, Process.Spawn, Time.Sleep {
+    net.serve(net.listen("0.0.0.0", 8080).get("/job", job).get("/slow", slow))
+}
+```
+
+`GET /job` has returned, and `GET /slow` came at t=0 and is open:
+
+```
+two signals
+t=0   SIGTERM   the drain starts; the child gets no signal, because an open request can still use it
+t=1   SIGTERM   SIGKILL to the group of the child; the process ends, exit code 143 (with SIGINT here: 130)
+
+one signal
+t=0   SIGTERM   the drain starts
+t=15  none      /slow ends, `serve` returns Ok(()), and `main` returns; the child gets SIGTERM
+t=45  none      its grace of 30 s is over: SIGKILL; the process ends, exit code 0
+```
+
+So a child that needs its `grace` to clean up gets it after one signal, and not after two.
+
+*Which signals count.* SIGTERM and SIGINT count together, for the process and not for each server. The count starts with the first signal that a server holds. The next SIGTERM or SIGINT is the second one, whether a server holds it or not. `stop_on` is not a signal. So when `stop_on` started the drain and the count is zero, the first signal does not end the drain, and it does not move the drain deadline. The server writes one line, so that the sender sees that the signal arrived:
+
+```
+t=0   stop.close()   the drain starts, with one open request; the deadline is t=20
+t=1   SIGTERM        the drain goes on; the deadline stays t=20
+                     blink: SIGTERM: already draining 1 open request (19s left); a second SIGTERM or SIGINT ends the process
+t=2   SIGTERM        the process ends, exit code 143
+```
+
+If no signal comes at t=2, `serve` returns as after each other drain.
+
+When a program has two servers and `stop_on` has started a drain in one of them, the first signal starts the drain of the other, and the second one ends the process:
+
+```
+t=0   stop_a.close()   server A drains; server B goes on
+t=1   SIGTERM          server A goes on with its drain; server B starts one
+t=2   SIGTERM          the process ends, exit code 143
+```
+
+A signal that the program holds with its own trap (§4.4.8 *Trapping signals*) does not count, and the server writes no line for it. The program decides what each one does. If the program passes the channel of the trap to `stop_on`, the signal starts a drain as each other value on the channel does. Here the program traps SIGTERM and not SIGINT:
+
+```
+t=0   SIGTERM   the trap gets it: no drain, and the count stays zero
+t=1   SIGINT    the first signal of the count: the drain starts
+t=2   SIGTERM   the trap gets it: the drain goes on
+t=3   SIGINT    the second signal: the process ends, exit code 130
+```
+
+*After `serve` returns.* The sender of a signal cannot see that `serve` has returned, so the count goes on until the process ends, with no time limit:
+
+```
+t=0   SIGTERM   the drain starts
+t=5   none      `serve` returns, and `main` starts its cleanup
+t=6   SIGTERM   the second signal: SIGKILL to each limited group; the process ends, exit code 143;
+                the rest of the cleanup does not run
+```
+
+The same holds for a program that works on after its server has stopped:
+
+```
+t=0    SIGTERM   the drain starts
+t=5    none      `serve` returns, and `main` starts a job of two hours
+t=1 h  SIGTERM   the second signal: SIGKILL to each limited group; the process ends, exit code 143
+```
+
+A program that wants another result opens a trap on the signal after `serve` returns.
+
+When `main` has returned, the exit code is fixed. A second signal then only ends the wait for the limited children:
+
+```
+t=0   SIGTERM   the drain starts
+t=5   none      `serve` returns, and `main` returns Ok(()); a limited child gets SIGTERM, and its grace of 30 s starts
+t=6   SIGTERM   the second signal: SIGKILL to the group of the child; the process ends, exit code 0
+```
+
+If `serve` returned and no signal came before that, for example because `stop_on` stopped the server, a signal has its default action: the program ends, and each limited child gets SIGTERM and its `grace` (§4.4.8).
+
+*A new server.* The count starts again at zero at the moment when a server opens its port, if no other server runs at that moment. So the first signal to a new server starts a drain:
+
+```blink
+import std.http.{Server, ServerError}
+
+fn one_then_the_other(first: Server[! _], second: Server[! _]) -> Result[(), ServerError] ! Net.Listen, _ {
+    net.serve(first)?
+    net.serve(second)
+}
+// t=0   SIGTERM   `first` drains
+// t=5   none      `serve` returns, and `second` starts: the count is zero
+// t=60  SIGTERM   the first signal of `second`: it drains
+// t=61  SIGTERM   the second signal: the process ends, exit code 143
+```
+
+A server that starts while another one still runs does not change the count:
+
+```
+t=0   SIGTERM   server A drains
+t=1   none      another task starts server B; A still drains
+t=2   SIGTERM   the second signal: the process ends, exit code 143
+```
+
+If server A returns at t=5 and no signal has come since t=0, the count is still one, because A ran when B opened its port.
+
+The count does not start again after the exit of the program has started. A second signal then sends SIGKILL to each limited group (§4.4.8), also when a task has started a server.
+
+A `serve` that cannot open its port does not change the count either. A signal that comes before the port is open is still the second one:
+
+```
+t=0   SIGTERM   the first server drains
+t=5   none      `net.serve(second)` returns Err(ServerError.Bind(..)), and `main` starts its cleanup
+t=6   SIGTERM   the second signal: SIGKILL to each limited group; the process ends, exit code 143
+```
+
+**What the server writes to stderr.** The server writes one line when a drain starts, one line at the first signal of the count if it comes in a drain that `stop_on` started, one line at the drain deadline if requests are still open, and one line when the drain ends. It writes no line at a second signal, because that signal ends the process at once. The spec requires these facts and no other words. A line about a second signal names only the signals that count, so not a signal that the program traps:
 
 - At the start: what started the drain (the signal, or `stop_on`), the number of open requests, the drain time, and, for a signal that the server holds, that a second signal ends the process.
+- At the first signal of the count, in a drain that `stop_on` started: the signal, that a drain runs already, the number of open requests, the time left until the drain deadline (0 after the deadline), and that a second signal ends the process.
 - At the deadline: the number of requests that are still open, and that `serve` waits for their handlers.
 - At the end: the time that the drain took, and the counts of 408, 413 and 431 responses since `serve` started.
 
@@ -4690,7 +4821,8 @@ pub type ChildLimits {
     /// The time between SIGTERM and SIGKILL, for an end that the runtime starts: the deadline,
     /// the leftovers of a child whose leader has exited, and program exit. `memory` and
     /// `processes` end the tree at once. `Duration.seconds(0)` sends SIGKILL at once, with no
-    /// SIGTERM. It has no effect when none of `timeout`, `memory` and `processes` is set.
+    /// SIGTERM. A second SIGTERM or SIGINT to this program ends the wait: SIGKILL at once.
+    /// `grace` has no effect when none of `timeout`, `memory` and `processes` is set.
     grace: Duration = Duration { nanos: 2000000000 }
 
     /// Memory of the whole tree of the child, in bytes. `None`: no limit.
@@ -4893,6 +5025,7 @@ After the `Err`, a later `process.wait` on that child blocks with no bound, as f
 **A limited child does not outlive this program.** When this program ends by a return from `main`, by `exit`, by a panic, or by SIGINT, SIGTERM or SIGHUP, the runtime first ends each limited process group (or cgroup) that is still alive: SIGTERM, then SIGKILL after the `grace` of that child. Then the program ends with its exit code. Every limited group or cgroup that is still populated at that point is ended. Under *The leader exits first* it is almost always empty. This rule does not cover a child with no limit (*A child with no limit gets no signal from the runtime*).
 
 - A second SIGINT or SIGTERM during this exit grace sends SIGKILL to every limited group at once. A child with a `grace` of 30 seconds does not hold the program for 30 seconds after a user types Ctrl-C twice.
+- A signal that came while a server held it counts as the first one (§4.4.2 *A second signal*, which also says when the count starts again). When the count is one, the next SIGINT or SIGTERM that no trap holds sends SIGKILL to every limited group at once, also when this exit grace has not started.
 - SIGHUP starts the exit path only when its action would end the program anyway, that is, when it has its default disposition. If SIGHUP is ignored when the program starts (as under `nohup`), the runtime keeps it ignored. The same holds for SIGINT and SIGTERM.
 - A limited `run` or `spawn` that races the exit, after the exit path has started, blocks until the program ends. It does not return and it does not start a child.
 - During the exit grace, other threads keep running user code: they can print, write files and start children with no limit.
@@ -5051,7 +5184,7 @@ The errors of `process.trap` have `op: ProcessOp.Trap`, and `cmd` holds the name
 | `process.trap([SIGTERM])` while `serve` holds SIGTERM | `Err` with `EBUSY` |
 | `process.trap([SIGTERM])` before `serve` starts | `Ok`: the trap keeps SIGTERM, and `serve` does not hold it |
 
-`serve` takes SIGTERM and SIGINT only when it starts. A trap that closes while `serve` runs, for example a trap that another task opened, gives the signal back to its default action, not to `serve`. From then on that signal ends the process at once.
+`serve` takes SIGTERM and SIGINT only when it starts. A trap that closes while `serve` runs, for example a trap that another task opened, gives the signal back to its default action, not to `serve`. From then on that signal ends the process with no drain.
 
 A trap stays open until its `with` ends. A trap that `main` opens around the whole program keeps its signals from each `serve` that runs inside it.
 
