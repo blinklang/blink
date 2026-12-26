@@ -1,11 +1,14 @@
-// The escape rules (sections/05_memory_compile_errors.md §5.2.1 E0700 and E0701, sections/07_trust_modules_metadata.md
-// *Scope tags* E0601) hold in every body that runs code: a function, an impl method, a trait
-// default method, a derived effect operation, a test block and a module `let` initializer. E0700 and
-// E0650 are checked in the same bodies. `blink check` and `blink build`
-// both report them, and the build stops before it makes code: exit 1, no internal error.
+// Two rules hold in every body that runs code: a function, an impl method, a trait default method, a
+// derived effect operation, a test block and a module `let` initializer.
+// 1. A value may leave a `with arena` block and stays right; W0711 names the line that keeps it
+//    (sections/05_memory_compile_errors.md §5.2.1).
+// 2. E0601 (sections/07_trust_modules_metadata.md *Scope tags*) and E0650 are errors. `blink check`
+//    and `blink build` both report them, and the build stops before it makes code: exit 1, no
+//    internal error.
 //
 // Rows run the compiler in a SUBPROCESS: a refused program is a compile error.
 
+import compile_test_helpers
 import std.process.{ProcessResult, ChildEnd}
 
 fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
@@ -159,167 +162,170 @@ fn main() { }
     expect_refused("closeable_test/check", check("closeable_test", src), "CloseableEscapesScope", 1)
 }
 
-// ── E0701: a value whose type holds itself leaves an arena ───────────────────────────
+// ── A recursive value leaves an arena ────────────────────────────────────────────────
 
-let CYCLE_METHOD = #"type Node { v: Int, next: Option[Node] }
+test "an arena in an impl method gives a recursive value" {
+    let _ = compile_test_helpers.expect_arena_run(#"type Node { v: Int, next: Option[Node] }
 type Maker { k: Int }
 trait Mk { fn make(self) -> Node }
 impl Mk for Maker {
     fn make(self) -> Node {
-        with arena { Node { v: self.k, next: None } }
+        with arena { Node { v: self.k, next: Some(Node { v: 2, next: None }) } }
     }
 }
-fn main() { io.println("{Maker { k: 1 }.make().v}") }
-"#
+fn main() {
+    let n = Maker { k: 1 }.make()
+    let _ = reuse_arena_memory()
+    io.println("{n.v} {n.next.unwrap().v}")
+}
+"#, "1 2\n")
+}
 
-let CYCLE_DEFAULT = #"type Node { v: Int, next: Option[Node] }
+test "an arena in a trait default method gives a recursive value" {
+    let _ = compile_test_helpers.expect_arena_run(#"type Node { v: Int, next: Option[Node] }
 type Maker { k: Int }
 trait Mk {
+    fn key(self) -> Int
     fn make(self) -> Node {
-        with arena { Node { v: 1, next: None } }
+        with arena { Node { v: self.key(), next: Some(Node { v: 2, next: None }) } }
     }
 }
 impl Mk for Maker {
-    fn make(self) -> Node { Node { v: self.k, next: None } }
+    fn key(self) -> Int { self.k }
 }
-fn main() { io.println("{Maker { k: 1 }.make().v}") }
-"#
+fn main() {
+    let n = Maker { k: 1 }.make()
+    let _ = reuse_arena_memory()
+    io.println("{n.v} {n.next.unwrap().v}")
+}
+"#, "1 2\n")
+}
 
-let CYCLE_DERIVED_OP = #"type Node { v: Int, next: Option[Node] }
+test "an arena in a derived effect operation gives a recursive value" {
+    let _ = compile_test_helpers.expect_arena_run(#"type Node { v: Int, next: Option[Node] }
 effect Probe {
     effect Inner {
         fn tick() -> Int
         fn make() -> Node {
-            with arena { Node { v: probe.tick(), next: None } }
+            with arena { Node { v: probe.tick(), next: Some(Node { v: 2, next: None }) } }
         }
     }
 }
 fn main() {
     with handler Probe { fn tick() -> Int { 1 } } {
-        io.println("{probe.make().v}")
+        let n = probe.make()
+        let _ = reuse_arena_memory()
+        io.println("{n.v} {n.next.unwrap().v}")
     }
 }
-"#
+"#, "1 2\n")
+}
 
-let CYCLE_TEST = #"type Node { v: Int, next: Option[Node] }
+test "an arena in a test block gives a recursive value" {
+    compile_test_helpers.expect_arena_tests_pass(#"type Node { v: Int, next: Option[Node] }
 test "make" {
-    let n = with arena { Node { v: 1, next: None } }
-    assert_eq(n.v, 1)
+    let k = 1
+    let n = with arena { Node { v: k, next: Some(Node { v: 2, next: None }) } }
+    let _ = reuse_arena_memory()
+    assert_eq("{n.v} {n.next.unwrap().v}", "1 2")
 }
 fn main() { }
-"#
-
-test "a recursive value that leaves an arena in an impl method is E0701 in check and build" {
-    expect_refused("cycle_method/check", check("cycle_method", CYCLE_METHOD), "ArenaTypeContainsCycle", 1)
-    expect_refused("cycle_method/build", build("cycle_method", CYCLE_METHOD), "ArenaTypeContainsCycle", 1)
+"#)
 }
 
-test "a recursive value that leaves an arena in a trait default method is E0701 in check and build" {
-    expect_refused("cycle_default/check", check("cycle_default", CYCLE_DEFAULT), "ArenaTypeContainsCycle", 1)
-    expect_refused("cycle_default/build", build("cycle_default", CYCLE_DEFAULT), "ArenaTypeContainsCycle", 1)
+test "an arena in a module let initializer gives a recursive value" {
+    let _ = compile_test_helpers.expect_arena_run(#"type Node { v: Int, next: Option[Node] }
+let G = with arena { Node { v: 1, next: Some(Node { v: 2, next: None }) } }
+fn main() {
+    let _ = reuse_arena_memory()
+    io.println("{G.v} {G.next.unwrap().v}")
+}
+"#, "1 2\n")
 }
 
-test "a recursive value that leaves an arena in a derived effect operation is E0701 in check and build" {
-    expect_refused("cycle_op/check", check("cycle_op", CYCLE_DERIVED_OP), "ArenaTypeContainsCycle", 1)
-    expect_refused("cycle_op/build", build("cycle_op", CYCLE_DERIVED_OP), "ArenaTypeContainsCycle", 1)
-}
+// ── A list of the arena is stored where it outlives the block ────────────────────────
 
-test "a recursive value that leaves an arena in a test block is E0701 in check and test" {
-    expect_refused("cycle_test/check", check("cycle_test", CYCLE_TEST), "ArenaTypeContainsCycle", 1)
-    expect_refused("cycle_test/test", run_tests("cycle_test", CYCLE_TEST), "ArenaTypeContainsCycle", 1)
-}
-
-test "a recursive value that leaves an arena in a module let initializer is E0701 in check and build" {
-    let src = #"type Node { v: Int, next: Option[Node] }
-let G = with arena { Node { v: 1, next: None } }
-fn main() { io.println("{G.v}") }
-"#
-    expect_refused("cycle_let/check", check("cycle_let", src), "ArenaTypeContainsCycle", 1)
-    expect_refused("cycle_let/build", build("cycle_let", src), "ArenaTypeContainsCycle", 1)
-}
-
-// ── E0700: an arena value is stored where it outlives the block ──────────────────────
-
-test "an arena list pushed onto an outside list in a test block is E0700" {
-    let src = #"test "escape" {
+test "an arena list pushed on an outside list in a test block stays right and is W0711" {
+    compile_test_helpers.expect_arena_tests_pass(#"test "kept" {
     let mut keep: List[List[Int]] = []
     with arena {
         let xs = [1, 2, 3]
-        keep.push(xs)
+        keep.push(xs) // W0711
     }
-    assert_eq(keep.len(), 1)
+    let _ = reuse_arena_memory()
+    assert_eq(keep, [[1, 2, 3]])
 }
 fn main() { }
-"#
-    expect_refused("arena_push_test/check", check("arena_push_test", src), "ArenaValueEscapes", 1)
-    expect_refused("arena_push_test/test", run_tests("arena_push_test", src), "ArenaValueEscapes", 1)
+"#)
 }
 
-let PUSH_METHOD = #"type Bag { k: Int }
-trait Fill { fn fill(self) -> Int }
+test "an arena list pushed on an outside list in an impl method stays right and is W0711" {
+    let _ = compile_test_helpers.expect_arena_run(#"type Bag { k: Int }
+trait Fill { fn fill(self) -> List[List[Int]] }
 impl Fill for Bag {
-    fn fill(self) -> Int {
+    fn fill(self) -> List[List[Int]] {
         let mut keep: List[List[Int]] = []
         with arena {
             let xs = [self.k, 2]
-            keep.push(xs)
+            keep.push(xs) // W0711
         }
-        keep.len()
+        keep
     }
 }
-fn main() { io.println("{Bag { k: 1 }.fill()}") }
-"#
+fn main() {
+    let got = Bag { k: 1 }.fill()
+    let _ = reuse_arena_memory()
+    io.println(got.debug())
+}
+"#, "[[1, 2]]\n")
+}
 
-let PUSH_DEFAULT = #"type Bag { k: Int }
+test "an arena list pushed on an outside list in a trait default method stays right and is W0711" {
+    let _ = compile_test_helpers.expect_arena_run(#"type Bag { k: Int }
 trait Fill {
-    fn fill(self) -> Int {
+    fn key(self) -> Int
+    fn fill(self) -> List[List[Int]] {
         let mut keep: List[List[Int]] = []
         with arena {
-            let xs = [1, 2]
-            keep.push(xs)
+            let xs = [self.key(), 2]
+            keep.push(xs) // W0711
         }
-        keep.len()
+        keep
     }
 }
 impl Fill for Bag {
-    fn fill(self) -> Int { self.k }
+    fn key(self) -> Int { self.k }
 }
-fn main() { io.println("{Bag { k: 1 }.fill()}") }
-"#
+fn main() {
+    let got = Bag { k: 1 }.fill()
+    let _ = reuse_arena_memory()
+    io.println(got.debug())
+}
+"#, "[[1, 2]]\n")
+}
 
-let PUSH_DERIVED_OP = #"effect Probe {
+test "an arena list pushed on an outside list in a derived effect operation stays right and is W0711" {
+    let _ = compile_test_helpers.expect_arena_run(#"effect Probe {
     effect Inner {
         fn tick() -> Int
-        fn fill() -> Int {
+        fn fill() -> List[List[Int]] {
             let mut keep: List[List[Int]] = []
             with arena {
                 let xs = [probe.tick(), 2]
-                keep.push(xs)
+                keep.push(xs) // W0711
             }
-            keep.len()
+            keep
         }
     }
 }
 fn main() {
     with handler Probe { fn tick() -> Int { 1 } } {
-        io.println("{probe.fill()}")
+        let got = probe.fill()
+        let _ = reuse_arena_memory()
+        io.println(got.debug())
     }
 }
-"#
-
-test "an arena list pushed onto an outside list in an impl method is E0700" {
-    expect_refused("push_method/check", check("push_method", PUSH_METHOD), "ArenaValueEscapes", 1)
-    expect_refused("push_method/build", build("push_method", PUSH_METHOD), "ArenaValueEscapes", 1)
-}
-
-test "an arena list pushed onto an outside list in a trait default method is E0700" {
-    expect_refused("push_default/check", check("push_default", PUSH_DEFAULT), "ArenaValueEscapes", 1)
-    expect_refused("push_default/build", build("push_default", PUSH_DEFAULT), "ArenaValueEscapes", 1)
-}
-
-test "an arena list pushed onto an outside list in a derived effect operation is E0700" {
-    expect_refused("push_op/check", check("push_op", PUSH_DERIVED_OP), "ArenaValueEscapes", 1)
-    expect_refused("push_op/build", build("push_op", PUSH_DERIVED_OP), "ArenaValueEscapes", 1)
+"#, "[[1, 2]]\n")
 }
 
 // ── E0650: a spawned task captures a mutable root ────────────────────────────────────

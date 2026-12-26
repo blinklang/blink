@@ -867,3 +867,74 @@ pub fn compile_and_run_vendored(src: Str, tag: Str, header: Str, header_text: St
     let r = blink_in_project(vendored_header_project(tag, header, header_text, src), "run src/main.bl")
     RunResult { exit_code: run_code(r.end), out: r.out, err_out: r.err_out }
 }
+
+// Other blocks take the arena memory again, so a value that was freed too soon reads as "other_".
+let REUSE_ARENA_MEMORY = #"
+fn reuse_arena_memory() -> Int {
+    let mut n = 0
+    for i in 0..60 {
+        with arena {
+            let mut xs: List[Str] = []
+            for j in 0..200 { xs.push("other_{i}_{j}") }
+            n = n + xs.len()
+        }
+    }
+    n
+}
+"#
+
+// The lines that get W0711, in order.
+pub fn arena_warning_lines(err_out: Str) -> List[Int] {
+    let mut found: List[Int] = []
+    let mut mine = false
+    for l in err_out.lines() {
+        if l.contains("[ArenaValueKept]") {
+            mine = true
+        } else if mine && l.trim().starts_with("--> ") {
+            let parts = l.trim().split(":")
+            let line = parts.get(parts.len() - 2).unwrap().parse_int().unwrap()
+            if !found.contains(line) { found.push(line) }
+            mine = false
+        }
+    }
+    found.sort()
+}
+
+// W0711 names each line that ends in `// W0711` and no other line, but it may also name one that
+// ends in `// may warn`: the spec lets the compiler warn when it cannot show that the value is
+// freed (sections/05_memory_compile_errors.md §5.2.1).
+pub fn expect_arena_warnings(src: Str, err_out: Str) {
+    let mut want: List[Int] = []
+    let mut may: List[Int] = []
+    for (i, l) in src.split("\n").enumerate() {
+        if l.ends_with("// W0711") { want.push(i + 1) }
+        if l.ends_with("// may warn") { may.push(i + 1) }
+    }
+    assert_eq(arena_warning_lines(err_out).filter(fn(n) { !may.contains(n) }), want, err_out)
+}
+
+// Runs `program`, which may call `reuse_arena_memory()`. It must end with 0 and print `want`.
+pub fn expect_arena_run(program: Str, want: Str) -> ProcessResult ! FS.Write, Process.Spawn {
+    let src = "{program}{REUSE_ARENA_MEMORY}"
+    let dir = sh("mktemp -d").trim()
+    fs.write("{dir}/main.bl", src).unwrap()
+    let r = blink_in_dir(dir, "run main.bl")
+    let _ = sh("rm -rf {dir}")
+    assert_eq(r.end, ChildEnd.Exited(0), r.err_out)
+    assert_eq(r.out, want)
+    expect_arena_warnings(src, r.err_out)
+    r
+}
+
+// The same for a program of test blocks. `blink test` prints no warning, so `blink check` gives them.
+pub fn expect_arena_tests_pass(program: Str) ! FS.Write, Process.Spawn {
+    let src = "{program}{REUSE_ARENA_MEMORY}"
+    let dir = sh("mktemp -d").trim()
+    fs.write("{dir}/main.bl", src).unwrap()
+    let checked = blink_in_dir(dir, "check main.bl")
+    let ran = blink_in_dir(dir, "test main.bl")
+    let _ = sh("rm -rf {dir}")
+    assert_eq(checked.end, ChildEnd.Exited(0), checked.err_out)
+    expect_arena_warnings(src, checked.err_out)
+    assert_eq(ran.end, ChildEnd.Exited(0), "{ran.out}{ran.err_out}")
+}

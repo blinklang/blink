@@ -1,26 +1,87 @@
+// A value whose type holds itself may leave a `with arena` block. It is right after the block, and
+// as the value of the block it gives no warning (sections/05_memory_compile_errors.md §5.2.1).
 import compile_test_helpers
 
-test "self-referential struct returned from arena emits E0701" {
-    let src = "type Node \{\n    next: Node\n    value: Int\n}\nfn wrap(n: Node) -> Node \{\n    with arena \{\n        Node \{ next: Node \{ next: n, value: 1 }, value: 2 }\n    \}\n}\nfn main() \{\n}\n"
-    compile_test_helpers.expect_compile_error(src, "arena_cycle_self", "E0701")
+// No value of this type can be built, so the row proves only that the program builds and runs.
+test "an arena may give a struct that holds itself directly" {
+    let _ = compile_test_helpers.expect_arena_run(#"type Node {
+    next: Node
+    value: Int
+}
+fn wrap(n: Node) -> Node {
+    with arena { Node { next: Node { next: n, value: 1 }, value: 2 } }
+}
+fn main() {
+    let f = wrap
+    let _ = f
+    io.println("built")
+}
+"#, "built\n")
 }
 
-test "mutually recursive types returned from arena emit E0701" {
-    let src = "type A \{\n    b: B\n}\ntype B \{\n    a: A\n}\nfn wrap(a: A) -> A \{\n    with arena \{\n        A \{ b: B \{ a: A \{ b: B \{ a: a } } } }\n    \}\n}\nfn main() \{\n}\n"
-    compile_test_helpers.expect_compile_error(src, "arena_cycle_mutual", "E0701")
+test "an arena may give mutually recursive structs" {
+    let _ = compile_test_helpers.expect_arena_run(#"type A { b: B, n: Int }
+type B { a: Option[A], n: Int }
+fn wrap(a: A) -> A {
+    with arena { A { b: B { a: Some(A { b: B { a: Some(a), n: 4 }, n: 3 }), n: 2 }, n: 1 } }
+}
+fn digits(a: A) -> Str {
+    match a.b.a {
+        Some(inner) => "{a.n}{a.b.n}{digits(inner)}"
+        None => "{a.n}{a.b.n}"
+    }
+}
+fn main() {
+    let a = wrap(A { b: B { a: None, n: 6 }, n: 5 })
+    let _ = reuse_arena_memory()
+    io.println(digits(a))
+}
+"#, "123456\n")
 }
 
-test "a generic body whose parameter stands for a recursive type emits E0701 at the instance" {
-    let src = "type Node \{\n    next: Option[Node]\n    v: Int\n}\nfn keep[T](x: T) -> T \{\n    with arena \{ x }\n}\nfn main() \{\n    let n = keep(Node \{ next: None, v: 1 })\n    let _ = n.v\n}\n"
-    compile_test_helpers.expect_compile_error(src, "arena_cycle_generic_instance", "E0701")
+test "a generic body may give a recursive value out of an arena" {
+    let _ = compile_test_helpers.expect_arena_run(#"type Node { next: Option[Node], v: Str }
+fn keep[T](x: T) -> T {
+    with arena { x }
+}
+fn main() {
+    let n = keep(Node { next: Some(Node { next: None, v: "in{2}" }), v: "out{1}" })
+    let _ = reuse_arena_memory()
+    io.println("{n.v} {n.next.unwrap().v}")
+}
+"#, "out1 in2\n")
 }
 
-test "a return of a recursive type from inside an arena emits E0701" {
-    let src = "type Node \{\n    next: Option[Node]\n    v: Int\n}\nfn make(k: Int) -> Node \{\n    with arena \{\n        if k > 0 \{\n            return Node \{ next: None, v: k }\n        }\n    }\n    Node \{ next: None, v: 0 }\n}\nfn main() \{\n    let _ = make(1).v\n}\n"
-    compile_test_helpers.expect_compile_error(src, "arena_cycle_return", "E0701")
+test "a return from inside an arena may give a recursive value" {
+    let _ = compile_test_helpers.expect_arena_run(#"type Node { next: Option[Node], v: Str }
+fn make(k: Int) -> Node {
+    with arena {
+        if k > 0 {
+            return Node { next: Some(Node { next: None, v: "in{k}" }), v: "out{k}" }
+        }
+    }
+    Node { next: None, v: "none" }
+}
+fn main() {
+    let n = make(1)
+    let _ = reuse_arena_memory()
+    io.println("{n.v} {n.next.unwrap().v} {make(0).v}")
+}
+"#, "out1 in1 none\n")
 }
 
-test "a closure's own return inside an arena crosses nothing" {
-    let src = "type Node \{\n    next: Option[Node]\n    v: Int\n}\nfn main() \{\n    let n = with arena \{\n        let f = fn(k: Int) -> Int \{\n            let x = Node \{ next: None, v: k }\n            return x.v\n        }\n        f(3)\n    }\n    assert_eq(n, 3)\n}\n"
-    compile_test_helpers.expect_no_error(src, "arena_cycle_closure_return", "E0701")
+test "a closure's own return inside an arena gives its value to the caller of the closure" {
+    let _ = compile_test_helpers.expect_arena_run(#"type Node { next: Option[Node], v: Int }
+fn main() {
+    let n = with arena {
+        let f = fn(k: Int) -> Int {
+            let x = Node { next: None, v: k }
+            return x.v
+        }
+        f(3) + 1
+    }
+    let _ = reuse_arena_memory()
+    io.println("{n}")
+}
+"#, "4\n")
 }
