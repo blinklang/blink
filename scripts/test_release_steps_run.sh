@@ -17,11 +17,18 @@ R="$WORK/repo"
 mkdir -p "$R/scripts" "$R/bootstrap" "$R/build/std" "$R/src" "$WORK/bin"
 export MARKS="$WORK/marks"
 
-# The leaf tasks that need a real compiler or another tool do nothing here.
+# The leaf tasks that need a real compiler or another tool only log their name here. They keep
+# each other key, so a `sources:` list on one of them still counts.
 awk '
-    /^  [^ #]/ { stub = 0 }
-    !stub { print }
-    /^  (__test-installed|__fmt-goldens|check-stdlib-registry):$/ { stub = 1; print "    cmds: [\"true\"]" }
+    /^  [^ #]/ { leaf = 0; cut = 0 }
+    leaf && /^    [^ #]/ { cut = /^    (cmds|deps):/ }
+    !cut { print }
+    /^  (__test-installed|__fmt-goldens|check-stdlib-registry):$/ {
+        leaf = 1
+        name = $1
+        gsub(/[_:]/, "", name)
+        print "    cmds: [\"echo " name " >> $MARKS\"]"
+    }
 ' Taskfile.yml > "$R/Taskfile.yml"
 
 for s in scripts/*.sh; do printf '#!/bin/sh\nexit 0\n' > "$R/$s"; done
@@ -29,6 +36,8 @@ for s in scripts/*.sh; do printf '#!/bin/sh\nexit 0\n' > "$R/$s"; done
 cp scripts/link_opt.sh "$R/scripts/"
 printf '#!/bin/sh\necho 2\n' | tee "$R/scripts/default_jobs.sh" > "$R/scripts/inner_jobs.sh"
 printf '#!/bin/bash\nshift 2\nBLINK_GATE_SCOPE=fake exec "$@"\n' > "$R/scripts/capped.sh"
+printf '#!/bin/sh\necho corpus >> "$MARKS"\n' > "$R/scripts/corpus.sh"
+printf '#!/bin/sh\necho corpus-check >> "$MARKS"\n' > "$R/scripts/corpus_per_module_check.sh"
 # KILL_RUN: end the whole run here, as a lost machine or an OOM kill does.
 cat > "$R/scripts/blink_test_capped.sh" <<'SH'
 #!/bin/bash
@@ -51,7 +60,14 @@ while [ $# -gt 0 ]; do [ "$1" = -o ] && cp build/blink "$2"; shift; done
 exit 0
 SH
 printf '#!/bin/sh\nexit 0\n' > "$WORK/bin/zig"
-printf '#!/bin/sh\necho "Bootstrap verified"\n' > "$R/bootstrap/bootstrap.sh"
+# MARK_BUILD: log a build too. KILL_BUILD: end the whole run in that build.
+cat > "$R/scripts/stub_build.sh" <<'SH'
+#!/bin/bash
+[ -z "${MARK_BUILD:-}" ] || echo "$1" >> "$MARKS"
+[ "${KILL_BUILD:-}" != "$1" ] || { kill -KILL -- -"$(ps -o pgid= $$ | tr -d ' ')"; sleep 5; }
+SH
+printf '#!/bin/sh\nscripts/stub_build.sh bootstrap\necho "Bootstrap verified"\n' > "$R/bootstrap/bootstrap.sh"
+printf '#!/bin/sh\nscripts/stub_build.sh build-cli\n' > "$R/scripts/stage_tls_engine.sh"
 echo a > "$R/build/std/libblink_std.a"
 ln -s std/libblink_std.a "$R/build/libblink_std.a"
 echo 0.0.0 > "$R/VERSION"
@@ -59,12 +75,44 @@ echo a > "$R/src/cli.bl"
 chmod +x "$R"/scripts/*.sh "$R/bootstrap/bootstrap.sh" "$R/build/blink" "$R/build/blinkc" "$WORK/bin/zig"
 git -C "$R" init -q
 
+# Every task that ci-release reaches, read from the Taskfile, so a new step is covered.
+# Prints each one that has a `sources:` or `status:` list; "reached <n>" comes last.
+steps_with_a_list() {
+    awk '
+        /^  [^ #][^ ]*:$/ { t = $1; sub(/:$/, "", t); known[t] = 1; next }
+        /^  [^ #]/ { t = "" }
+        t == "" { next }
+        /^    (sources|status):/ { list[t] = 1 }
+        /^    cmds: [*&]capped/ { calls[t] = calls[t] " __" t }
+        /^    deps: *\[/ { d = $0; sub(/^[^[]*\[/, "", d); gsub(/[],]/, " ", d); calls[t] = calls[t] " " d }
+        /^ +- task: [a-z_]/ { calls[t] = calls[t] " " $3 }
+        END {
+            todo[n = 1] = "__ci-release"
+            for (i = 1; i <= n; i++) {
+                if (seen[todo[i]]++) continue
+                reached++
+                if (!(todo[i] in known)) print "unknown:" todo[i]
+                if (todo[i] in list) print todo[i]
+                k = split(calls[todo[i]], next_ones, " ")
+                for (j = 1; j <= k; j++) todo[++n] = next_ones[j]
+            }
+            print "reached " reached
+        }
+    ' "$1"
+}
+steps_with_a_list Taskfile.yml > "$WORK/log"
+reached=$(sed -n 's/^reached //p' "$WORK/log")
+[ "${reached:-0}" -ge 20 ] || bad "the walk of ci-release found only ${reached:-0} tasks"
+# These two are builds, and a killed one leaves no mark (below).
+extra=$(grep -v -e '^reached ' -e '^__bootstrap$' -e '^__build-cli$' "$WORK/log" | tr '\n' ' ')
+[ -z "$extra" ] || bad "steps of ci-release that Task can skip: $extra"
+
 # run <task> [VAR=value ...]: its exit code, with the log of the run in $WORK/log.
 run() {
     local t="$1"
     shift
     : > "$MARKS"
-    (cd "$R" && env -u CI -u BLINK_GATE_SCOPE PATH="$WORK/bin:$PATH" "$@" setsid -w task "$t") > "$WORK/log" 2>&1
+    (cd "$R" && env -u CI -u BLINK_GATE_SCOPE -u BLINK_GEN1_PER_UNIT PATH="$WORK/bin:$PATH" "$@" setsid -w task "$t") > "$WORK/log" 2>&1
 }
 marks() { LC_ALL=C sort -u "$MARKS" | tr '\n' ' '; }
 
@@ -77,14 +125,26 @@ runs_again() {
         [ "$(marks)" = "$2 " ] || bad "$1, $n run on the same tree: did [$(marks)], not [$2 ]"
     done
 }
-runs_again ci-monolith "blink-test smoke"
+runs_again ci-monolith "blink-test check-stdlib-registry fmt-goldens smoke test-installed"
 runs_again ci-per-module-checks "per-module"
-runs_again ci-release-rest "per-module smoke"
+runs_again corpus-per-module "corpus corpus-check"
+runs_again ci-release-rest "per-module smoke test-installed"
 
 rm -rf "$R/.task"
 { run ci-monolith KILL_RUN=1; } 2> /dev/null && bad "ci-monolith: a killed run passed"
 run ci-monolith || bad "ci-monolith after a killed run: exit $?"
-[ "$(marks)" = "blink-test smoke " ] || bad "ci-monolith after a killed run: did [$(marks)]"
+[ "$(marks)" = "blink-test check-stdlib-registry fmt-goldens smoke test-installed " ] || bad "ci-monolith after a killed run: did [$(marks)]"
+
+# A build that was killed runs again; one that ended does not.
+for step in bootstrap build-cli; do
+    rm -rf "$R/.task"
+    [ "$step" = bootstrap ] || run bootstrap || bad "bootstrap: exit $?"
+    { run "$step" KILL_BUILD="$step"; } 2> /dev/null && bad "$step: a killed run passed"
+    for want in "$step " ""; do
+        run "$step" MARK_BUILD=1 || bad "$step after a killed run: exit $?"
+        [ "$(marks)" = "$want" ] || bad "$step after a killed run: did [$(marks)], not [$want]"
+    done
+done
 
 [ "$fail" -eq 0 ] && echo "test_release_steps_run: ok"
 exit "$fail"

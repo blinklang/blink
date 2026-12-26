@@ -9,6 +9,8 @@
 # Runs an unmodified copy of the script in a throwaway git repo, so it takes
 # seconds and never touches this checkout's build/.
 set -u
+# The caller's own switch would answer for the probe of case 14.
+unset CORPUS_PRIVATE_NET
 cd "$(dirname "$0")/.."
 SCRIPT="$PWD/scripts/ci_corpus_stamp.sh"
 REAL_CHECK="$PWD/scripts/corpus_check.sh"
