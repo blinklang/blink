@@ -971,7 +971,7 @@ error[AmbiguousMethodCall]: ambiguous method call
 
 #### Qualified Method Calls
 
-Any trait method can be called using qualified syntax: `TraitName.method(receiver, args)`. The receiver is passed explicitly as the first argument (the `self` parameter). A method without `self` (an associated function) has no receiver to pass; *Impl-Qualified Calls* below gives its form.
+Any trait method can be called using qualified syntax: `TraitName.method(receiver, args)`. The receiver is passed explicitly as the first argument (the `self` parameter). When the method declares `mut self`, the call changes that first argument, as `receiver.method(args)` does, and it needs a mutable root (§3.6 *Writes Through `mut self`*). A method without `self` (an associated function) has no receiver to pass; *Impl-Qualified Calls* below gives its form.
 
 The call resolves on the receiver's type, as `receiver.method(args)` does. When that type has no impl of the trait, the call is `UnresolvedMethod` (E0505). `Never` has only the impls that §3.2 *Built-in Types* lists for it, so `Clone.clone(panic("x"))` is valid, and `Sized.len(panic("x"))` is E0505, as `panic("x").len()` is.
 
@@ -1007,7 +1007,7 @@ fn main() ! IO {
 }
 ```
 
-**The trait-qualified name with no call.** `Display.display` with no argument list is a function value. A method that takes `self` has the type `fn(Self, ..) -> R`, and the expected type fixes `Self` through the receiver parameter. With nothing to fix it, the name is E0301, and with a fixed `Self` that has no impl of the trait, it is E0306. A name that is an associated function is an error (*Impl-Qualified Calls* below). The rule and its examples are in §3.4 *A trait-qualified method named as a value*.
+**The trait-qualified name with no call.** `Display.display` with no argument list is a function value. A method that declares `mut self` is not a value (E0610). A method that takes plain `self` has the type `fn(Self, ..) -> R`, and the expected type fixes `Self` through the receiver parameter. With nothing to fix it, the name is E0301, and with a fixed `Self` that has no impl of the trait, it is E0306. A name that is an associated function is an error (*Impl-Qualified Calls* below). The rule and its examples are in §3.4 *A trait-qualified method named as a value*.
 
 ```blink
 type User { name: Str }

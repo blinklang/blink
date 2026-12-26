@@ -6477,7 +6477,7 @@ with handler_expression {
 }
 ```
 
-A `handler E { ... }` expression captures bindings from its enclosing scope exactly as a closure does (§2.8). A captured `let mut` binding is a shared cell (§3.6 *Shared cells*): writes in a handler op are visible to the enclosing scope and to any closure that captured the same binding. This differs from `Scoped` block bodies (§4.7.2), which run in the caller's scope and capture nothing. The `std.testing` mock controllers (§8.10.3) depend on this rule.
+A `handler E { ... }` expression captures bindings from its enclosing scope exactly as a closure does (§2.8). A captured `let mut` binding is a shared cell (§3.6 *Shared cells*): writes in a handler op are visible to the enclosing scope and to any closure that captured the same binding. `self` in a `mut self` method is not shared in this way: a handler op reads the value from when the handler was made, and a write to `self` in it is E0612 (§3.6 *Writes Through `mut self`*). This differs from `Scoped` block bodies (§4.7.2), which run in the caller's scope and capture nothing. The `std.testing` mock controllers (§8.10.3) depend on this rule.
 
 #### Testing: mock handlers
 
@@ -7509,7 +7509,7 @@ let result = with db.transaction()? {
 
 #### Implementing Scoped
 
-Any type can implement `Scoped`. A scoped value gets all its state when it is built: `self` is a by-value copy (§3.6), so `enter()` cannot pass new state to `exit()`. Put the build in a function, and call that function in the `with` item. Step 1 of the *Order* below evaluates the item right before `enter()`, so each `with` gets a new value:
+Any type can implement `Scoped`. A scoped value gets all its state when it is built: `enter()` declares plain `self`, which is a copy (§3.6), so it cannot pass new state to `exit()`. Put the build in a function, and call that function in the `with` item. Step 1 of the *Order* below evaluates the item right before `enter()`, so each `with` gets a new value:
 
 ```blink
 pub type Timer {
@@ -7542,7 +7542,7 @@ Nested items are correct for the same reason. In `with timer("a") { with timer("
 
 A value that is stored and then goes into two `with` items runs `exit()` twice on one state. The scope lints (§5.5) warn about this: W0610 for a value that reaches no `with`, and W0611 for a value that reaches more than one.
 
-`enter()` cannot write to `self`. An assignment such as `self.start = time.read()` is a parameter assignment, which is a compile error (§3.6). Inside `enter()` of a `Scoped` impl, that error's help text names the fix: set the field when the value is built, and build the value in the `with` item.
+`enter()` declares plain `self`, so it cannot write to `self`. An assignment such as `self.start = time.read()` is a parameter assignment, which is a compile error (§3.6). Inside `enter()` of a `Scoped` impl, that error's help text names the fix: set the field when the value is built, and build the value in the `with` item.
 
 #### Closeable types are scoped values
 
@@ -7896,7 +7896,7 @@ The rule applies only when `T.Context` normalizes to `Handler[E]` with a concret
 
 **Binding.** `with expr as name { }` installs the handler and binds `name` to the same `Handler[E]` value. `name` follows the scoping rules in *Interaction with async* below.
 
-**Acquire before the block.** `self` is passed by value, so `enter()` cannot hand new state to `exit()`. A scoped effect handler therefore holds its resource from construction, like a `Closeable`. Build it in the `with` item, as `sqlite.connect` does above. Entering the same value in two `with` blocks runs `exit()` twice; W0611 (§5.5) warns about it.
+**Acquire before the block.** `enter()` declares plain `self`, which is a copy, so it cannot hand new state to `exit()`. A scoped effect handler therefore holds its resource from construction, like a `Closeable`. Build it in the `with` item, as `sqlite.connect` does above. Entering the same value in two `with` blocks runs `exit()` twice; W0611 (§5.5) warns about it.
 
 A second `exit()` on a value whose resource is already released should do nothing, or should fail with a defined error. The stdlib's native handles do this: after `close`, a call on the handle returns an error such as `Err(ConnectionError("connection is closed"))`, not a use-after-free. The `Connection` above does this: the sweep marks each entry, and the `closed` field of its state guards the close. This is guidance for user impls, not a rule the compiler checks. `std.testing`'s `Cleanup` runs its action on each `exit()`, so a second entry runs the action a second time.
 

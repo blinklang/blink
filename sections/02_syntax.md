@@ -949,6 +949,26 @@ results.for_each(fn(r) {
 io.println("Total: {total}, Errors: {errors}")  // both reflect actual values
 ```
 
+**`self` in a `mut self` method.** `self` is the place of the receiver there (§3.6 *Writes Through `mut self`*), and the closure can live longer than the call. So the closure does not share `self`. It holds the value that `self` had when the closure was made:
+
+```blink pending
+type Counter { n: Int }
+
+trait Show {
+    fn show(mut self) ! IO.Print
+}
+
+impl Show for Counter {
+    fn show(mut self) ! IO.Print {
+        let f = fn() { self.n }
+        self.n = self.n + 1
+        io.println("{f()} {self.n}")     // for `n: 0`, prints 0 1; a captured `let mut` would give 1 1
+    }
+}
+```
+
+A closure that writes `self` is `error[ParamAssign]` (E0612, §3.6). The same two rules hold for a handler (§4.7).
+
 **Snapshot idiom.** When you want a copy independent of future mutations, bind a value type to a new `let`:
 
 ```blink
@@ -1237,6 +1257,7 @@ fn main() {
 - All captures are **shared reference** (the closure and the enclosing scope see one binding)
 - `let` captures: immutable. Equivalent to a copy, except that a change to a shared cell (§3.6) through another name shows through the capture
 - `let mut` captures: mutations visible across closure boundary
+- `self` in a `mut self` method: the closure holds the value from when it was made; a write to `self` in the closure is compile error E0612 (§3.6)
 - No explicit capture syntax (no `move`, no capture lists)
 - `async.spawn` closures: immutable captures only. A capture of a mutable root is compile error E0650: a `let mut` binding, a `mut` pattern binder (§3.5 *Mutable Binders*), a `mut` parameter, a `mut` binder in a parameter pattern, or `mut self`
 - A function value passed to `async.spawn` whose row contains `State`, closure or named function, is compile error E0651 (§4.16.6)
@@ -4660,7 +4681,7 @@ An implementation may evaluate in another order only when no program can observe
 
 These follow from the rule. They are not extra rules.
 
-- **Call:** the callee, when it is an expression, then the receiver of a method call, then the arguments as written. Keyword arguments run in written order, not declaration order, and bind to their parameters after all of them are evaluated. Omitted keyword arguments take const defaults (§2.21), so their placement cannot be observed.
+- **Call:** the callee, when it is an expression, then the receiver of a method call, then the arguments as written. Keyword arguments run in written order, not declaration order, and bind to their parameters after all of them are evaluated. When the method declares `mut self`, the receiver is a place: the call finds the place, runs the arguments, and then the body works on the value that the place holds at that time (§3.6 *Writes Through `mut self`*). Omitted keyword arguments take const defaults (§2.21), so their placement cannot be observed.
 - **Operator:** left operand, then right operand, then the trait method. `x + y` is `Add.add(x, y)` (§2.19), so the call rule covers it.
 - **Range:** `lo..hi` and `lo..=hi` are operators, so the rule covers them. The start runs, then the end, once each, when the range value is created. A `for` loop does not run them again on each turn, and a range passed as an argument runs them before the call (§2.10 *Ranges*).
 - **Literal:** list elements and spreads (§2.16), tuple elements, struct-literal fields and variant payloads, as written. Struct-literal fields run in written order, not declaration order.
@@ -4708,7 +4729,7 @@ fn main() {
 
 #### Assignment places
 
-A place is a `let mut` binding, or a field path `s.f.g` whose root is a `let mut` binding. Each step of a field path names a struct field (`s.f`) or a tuple field (`t.0`), so a path such as `s.f.0` has no sub-expressions that have effects or can fail. No step goes through a `Ptr`: for `p: Ptr[S]`, `p.f = v` is not an assignment to a place, and the help calls `write` on the same path (§9.1.3, *Writes that are not to a place* below). `place = rhs` evaluates `rhs`, then reads the root binding, then stores. So a write that `rhs` makes to the same binding, through a closure, is not lost. Storage the compiler shares between values is never a place. A feature that adds places must keep that rule (§3.6.1 *Clone Semantics*). A store to a place is rule 1 of E0601 (§9.1.1 *Scope tags*).
+A place is a `let mut` binding, `self` in a `mut self` method (§3.6 *Writes Through `mut self`*), or a field path `s.f.g` whose root is one of these. Each step of a field path names a struct field (`s.f`) or a tuple field (`t.0`), so a path such as `s.f.0` has no sub-expressions that have effects or can fail. No step goes through a `Ptr`: for `p: Ptr[S]`, `p.f = v` is not an assignment to a place, and the help calls `write` on the same path (§9.1.3, *Writes that are not to a place* below). `place = rhs` evaluates `rhs`, then reads the root, then stores. So a write that `rhs` makes to the same binding, through a closure, is not lost. Storage the compiler shares between values is never a place. A feature that adds places must keep that rule (§3.6.1 *Clone Semantics*). A store to a place is rule 1 of E0601 (§9.1.1 *Scope tags*).
 
 ```blink
 type Stats {
@@ -4754,8 +4775,8 @@ The formatter never reorders arguments, struct-literal fields or list elements, 
 The left side of `=` or `op=` must be a place. When it is not, the compiler checks four cases in this order and reports only the first that applies. So the help is always the last fix the line needs:
 
 1. **A step goes through a `Ptr`.** `error[NotAPlace]` (E0611). The `Ptr` can be the root (`p.f = v` for `p: Ptr[S]`) or a field in the middle of the path (`s.p.f = v` for `s.p: Ptr[S]`). The root kind does not matter: a `let`, a `let mut` and a parameter all give E0611.
-2. **The root is a temporary**, such as a call result: `mk().x = 5`. `error[NotAPlace]` (E0611). No name reaches the value, so the store is lost. To find the root, strip the parentheses and the field steps from the left side. If what is left is not a `let mut` name, it is a temporary. Sometimes no field step is left, and the whole left side is the temporary: `mk() = c`, `1 = 2`, `a + b = 3`, `(a, b) = (b, a)`. A tuple literal and a struct literal are temporaries too, so `(a, 2).0 = 5` and `C { x: 1 }.x = 5` are case 2. A name in parentheses is still that name: `(a) = 3` and `(a).x = 1` are places.
-3. **The root is a parameter**, `self` included. `error[ParamAssign]` (E0612, §3.6 *Mutable Parameters*).
+2. **The root is a temporary**, such as a call result: `mk().x = 5`. `error[NotAPlace]` (E0611). No name reaches the value, so the store is lost. To find the root, strip the parentheses and the field steps from the left side. If what is left is not a name, it is a temporary. Sometimes no field step is left, and the whole left side is the temporary: `mk() = c`, `1 = 2`, `a + b = 3`, `(a, b) = (b, a)`. A tuple literal and a struct literal are temporaries too, so `(a, 2).0 = 5` and `C { x: 1 }.x = 5` are case 2. A name in parentheses is still that name: `(a) = 3` and `(a).x = 1` are places.
+3. **The root is a parameter**, plain `self` included. `error[ParamAssign]` (E0612, §3.6 *Mutable Parameters*). `self` in a `mut self` method is a place, so this case does not apply to it. In a closure or handler inside that method, it does (§3.6 *Writes Through `mut self`*).
 4. **The root is an immutable binding.** `error[MutationRequiresMut]` (E0610, §3.2.2 *Construction and Mutability*).
 
 When two cases apply, the first one in the list wins. For `mk().p.f = v` case 1 wins, and the help is `mk().p.f.write(v)`. For `fn f(p: Ptr[S]) { p.f = 1 }` case 1 wins over case 3. A `Ptr` write is legal through a plain `let`, a parameter or a temporary (§3.6 *What `mut self` covers*), so "add `mut`" or "copy it to a new name" would not fix the line.
@@ -4768,7 +4789,7 @@ h.q.b = v      // fix: h.q.read().b.write(v)   (`q` is a `Ptr` field of `h: Ptr[
 s.p.f = v      // fix: s.p.f.write(v)          (`s` is a value; `s.p` is a `Ptr` value)
 ```
 
-`place = rhs` runs `rhs` and then reads the root, but a method call reads its receiver before its arguments (*What each form evaluates*). So `p.f.write(rhs)` reads `p` before `rhs` runs, and when `rhs` changes `p` through a closure, the two forms store to different memory. The fix keeps the order of `place = rhs`:
+`place = rhs` runs `rhs` and then reads the root, but `write` declares plain `self`, and a call to such a method reads its receiver before its arguments (*What each form evaluates*). So `p.f.write(rhs)` reads `p` before `rhs` runs, and when `rhs` changes `p` through a closure, the two forms store to different memory. The fix keeps the order of `place = rhs`:
 
 - **`rhs` is inert:** a literal, a name, or a field path of names (`cfg.limit`). It has no operator, call or other sub-expression, so it cannot run code. The machine-applicable fix writes `p.f.write(rhs)`.
 - **Any other `rhs`, when the assignment is a statement in a block:** the machine-applicable fix binds `rhs` to a new name on the line before, with the type of the field, and then writes the name: `let v: T = rhs` and `p.f.write(v)`. The name is one that is not in scope at that line.

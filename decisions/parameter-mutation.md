@@ -1,5 +1,7 @@
 [< All Decisions](../DECISIONS.md)
 
+**Superseded in part:** `self` in a `mut self` method is the place of the receiver. E0612 does not cover it, and `mut` says more there than on another parameter. See [mut-self-write.md](mut-self-write.md).
+
 # Parameter Mutation — Design Rationale
 
 The spec stated the mutation rule for bindings only. It said nothing about parameters. A function could call `push` on a collection it received as a parameter, with no `mut` on the parameter, and the caller's list changed. This made the stated reason for `let mut` false: `grep "let mut"` did not find every mutation source. The earlier decision [Non-Local Mutable State](non-local-mutable-state.md) voted 5-0 to defer "mutate collection received as parameter" to v2. This decision closes that gap for parameters, without the ownership or alias tracking that decision deferred.

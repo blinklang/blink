@@ -673,7 +673,7 @@ The type arguments of an empty value come from the annotation, from the expected
 
 `Map()`, `Map[K, V]()`, `Set()`, `Set[T]()`, `Bytes()`, `List.new()` and `List.new[T]()` are not forms of an empty value (§3.2 *Removed empty forms*). `List.with_capacity(n)` also makes an empty list (see *Capacity* below).
 
-A **mutating method** is a method that declares `mut self` (§3.6 *Mutable Parameters*): `push`, `pop`, `insert`, `remove`, `set` and `clear` on collections, every `write` method on `StringBuilder`, and every writer on `Bytes` (§3.2.3 *Bytes*). A mutation needs a mutable **root**: the first name of the receiver path or of the place must be a `let mut` binding, a `mut` pattern binder (§3.5 *Mutable Binders*) or a `mut` parameter. A mutation is a call to a mutating method, or an assignment `=` or `op=` (§2.22 *Assignment places*). `p.xs.push(x)` needs `p` to be mutable. An immutable root can only call non-mutating methods (`get`, `contains`, `len`, `keys`, `values`, etc.). A violation is `error[E0610] MutationRequiresMut`. A `mut` parameter is a mutable root only for a call. An assignment to a parameter, or to a field of one, is `error[E0612] ParamAssign` with or without `mut` (§3.6 *Mutable Parameters*), and the compiler reports it in place of E0610 (§2.22 *Writes that are not to a place*).
+A **mutating method** is a method that declares `mut self` (§3.6 *Mutable Parameters*): `push`, `pop`, `insert`, `remove`, `set` and `clear` on collections, every `write` method on `StringBuilder`, and every writer on `Bytes` (§3.2.3 *Bytes*). A mutation needs a mutable **root**: the first name of the receiver path or of the place must be a `let mut` binding, a `mut` pattern binder (§3.5 *Mutable Binders*) or a `mut` parameter. A mutation is a call to a mutating method, or an assignment `=` or `op=` (§2.22 *Assignment places*). `p.xs.push(x)` needs `p` to be mutable. An immutable root can only call non-mutating methods (`get`, `contains`, `len`, `keys`, `values`, etc.). A violation is `error[E0610] MutationRequiresMut`. A `mut` parameter other than `self` is a mutable root only for a call. An assignment to it, or to a field of it, is `error[E0612] ParamAssign` with or without `mut` (§3.6 *Mutable Parameters*), and the compiler reports it in place of E0610 (§2.22 *Writes that are not to a place*). `self` in a `mut self` method is a root for both: `self.n = 1` is legal there and changes the caller's value (§3.6 *Writes Through `mut self`*).
 
 The fix for E0610 depends on how the root is declared:
 
@@ -1571,7 +1571,7 @@ fn first(b: Bytes) -> Result[Int, Str] {
 
 (Panel vote: 4-2, Web and Minimalism dissented: only the `u64` methods use a sized type, and the others keep `Int`. See [integer bit patterns rationale](../decisions/integer-bit-patterns.md).)
 
-**`Bytes` is a value.** `Bytes` is not a shared cell (§3.6 *Shared cells*). A write through one name never shows through another name. This holds for every copy: bind, pass, return, `clone()`, a struct field and a template hole. Every writer (`set`, `set_*`, `push`, `write_*` and `with_mut_ptr`) declares `mut self`, so a call to one needs a mutable root (§3.2.2 *Construction and Mutability*). A call on an immutable root is `error[E0610] MutationRequiresMut`.
+**`Bytes` is a value.** `Bytes` is not a shared cell (§3.6 *Shared cells*). A write through one name never shows through another name. This holds for every copy: bind, pass, return, `clone()`, a struct field and a template hole. Every writer (`set`, `set_*`, `push`, `write_*` and `with_mut_ptr`) declares `mut self`, so a call to one needs a mutable root (§3.2.2 *Construction and Mutability*). A call on an immutable root is `error[E0610] MutationRequiresMut`. A `mut self` method on a user type changes its receiver in the same way (§3.6 *Writes Through `mut self`*).
 
 ```blink
 fn main() ! IO {
@@ -1691,6 +1691,25 @@ fn copy_demo() ! IO.Print {
     let ab = Sha256.of(Bytes.from_str("ab"))
     io.println("{h.finish() == abc}")   // true
     io.println("{h2.finish() == ab}")   // true
+}
+```
+
+An argument is a copy too. `feed_all` above feeds its own hasher, and the caller's hasher stays as it was before the call:
+
+```blink
+import std.digest.{DigestWriter, Sha256, Sha256State}
+
+fn feed_all[D, W: DigestWriter[D]](mut w: W, parts: List[Bytes]) -> D {
+    for p in parts { w.update(p) }
+    w.finish()
+}
+
+fn main() ! IO.Print {
+    let mut h = Sha256State.new()
+    h.update(Bytes.from_str("ab"))
+    let d: Sha256 = feed_all(h, [Bytes.from_str("c")])
+    io.println("{d == Sha256.of(Bytes.from_str("abc"))}")             // true
+    io.println("{h.finish() == Sha256.of(Bytes.from_str("ab"))}")     // true
 }
 ```
 
@@ -4295,7 +4314,8 @@ fn main() {
 
 **A trait-qualified method named as a value.** `Trait.m`, written with no argument list, depends on the method. The rule is the one for `Some` above: the name is legal exactly when its closure form is legal at that place, and it then has the type of that closure.
 
-- **A method that takes `self` is a function value.** Its type is the declared type of the method with the receiver as the first parameter: `fn(Self, P2, ..., Pn) -> R`, with the effect row of the method. `Same.same` is `fn(Self, Self) -> Bool`, `Display.display` is `fn(Self) -> Str`, and `Clone.clone` is `fn(Self) -> Self`. `Self`, the type parameters of the trait and the type parameters of the method are the binders of the reference. The expected type fixes them. `Self` comes from the receiver parameter of the expected function type, which is the place that the receiver argument fills in the call `Same.same(x, y)`. The value never takes more type information than the call takes.
+- **A method that takes plain `self` is a function value.** Its type is the declared type of the method with the receiver as the first parameter: `fn(Self, P2, ..., Pn) -> R`, with the effect row of the method. `Same.same` is `fn(Self, Self) -> Bool`, `Display.display` is `fn(Self) -> Str`, and `Clone.clone` is `fn(Self) -> Self`. `Self`, the type parameters of the trait and the type parameters of the method are the binders of the reference. The expected type fixes them. `Self` comes from the receiver parameter of the expected function type, which is the place that the receiver argument fills in the call `Same.same(x, y)`. The value never takes more type information than the call takes.
+- **A method that declares `mut self` is not a value.** `Append.add` with no argument list is `error[MutationRequiresMut]` (E0610) at the reference, for each `Self`, also a type that holds a `List`. The closure form `fn(p, x) { p.add(x) }` is the same error at `p`, because `p` is not `mut`. A function type has no `mut`, so a call through the value could not show that its first argument changes. The second example below shows the help.
 - **Nothing fixes a binder.** The error is `error[CannotInferType]` (E0301) at the reference. The help names an annotation.
 - **The fixed `Self` has no impl of the trait.** The error is `error[TraitBoundNotSatisfied]` (E0306) at the reference.
 - **An associated function has no `self`.** `From.from` and `Alpha.make`, named with no call, are `error[AssociatedFnThroughTrait]` (E0568) at the reference. It is the code of the call `From.from(3)` (§3c.4 *Impl-Qualified Calls*). The trait names no type whose impl to run, and `Self` never comes from a return slot or from an expected type. The closure `fn(n) { From.from(n) }` is the same error, so the name is not a value.
@@ -4329,6 +4349,33 @@ fn main() ! IO {
     let ss = xs.map(Display.display)          // OK -- ss: List[Str]
     let ok = [1, 2].map(W.from)               // OK -- a type-scoped value, as above
     io.println("{f(1, 1)} {ys.len()} {ss.len()} {ok.len()}")   // prints: true 2 2 2
+}
+```
+
+```blink pending
+type Page { b: Bytes }
+
+trait Append {
+    fn add(mut self, x: Int)
+}
+
+impl Append for Page {
+    fn add(mut self, x: Int) { self.b.push(x) }
+}
+
+fn main() {
+    let mut s = Page { b: Bytes.new() }
+    let f: fn(Page, Int) = Append.add       // error[MutationRequiresMut] at `Append.add`
+                                            // help: name the receiver in a closure:
+                                            //   `fn(x) { s.add(x) }`
+    let g = fn(x: Int) { s.add(x) }         // OK: a call to `g` changes `s`
+    let h = fn(mut p: Page, x: Int) -> Page {
+        p.add(x)                            // OK: changes the copy `p`
+        p
+    }
+    g(1)
+    s = h(s, 2)
+    io.println("{s.b.len()}")
 }
 ```
 
@@ -6946,9 +6993,37 @@ A static call through `Self` in a default body follows the guarantee set of *Ope
 
 `Self` outside a trait declaration and an impl body is E0569, with no change: `Self.x`, `Self(..)`, `Self { .. }` and a `Self.V` pattern in a free fn are `SelfOutsideTraitOrImpl`.
 
-**`self` is always passed by value.** Blink has no by-reference vs by-move distinction. The `self` parameter is a value like any other parameter. No `&self`, `&mut self`, or `self: Box[Self]` forms exist. `mut self` is a mutable parameter (see *Mutable Parameters* below), not a reference.
+**Plain `self` is a value.** The `self` of a method that declares plain `self` is a value like any other parameter: the method has its own copy. An assignment to it, or to a field of it, is a compile error (*Mutable Parameters* below).
 
-A method cannot change its caller's value through `self`. State that must persist across calls lives in a `let mut` binding captured by a closure or handler (§2.8, §4.7). An assignment to a field of `self`, or of any parameter, is a compile error (see *Mutable Parameters*).
+**`mut self` is the place of the receiver.** In a method that declares `mut self`, `self` is the place that the call has as its receiver: `s` in `s.add(2)`. A write to `self` is a write to that place, and it happens at once. The rule is the same for each type: a user type, `Bytes`, and the hashers of `std.digest` (§3.2.3). A copy is another place, so it does not change:
+
+```blink pending
+type Page { b: Bytes, n: Int }
+
+trait Append {
+    fn add(mut self, x: Int)
+}
+
+impl Append for Page {
+    fn add(mut self, x: Int) {
+        self.b.push(x)
+        self.n = self.n + 1
+    }
+}
+
+fn main() {
+    let mut s = Page { b: Bytes.new(), n: 0 }
+    let t = s
+    s.add(2)
+    io.println("{s.b.len()} {s.n} {t.b.len()} {t.n}")    // 1 1 0 0
+}
+```
+
+The receiver needs a mutable root (§3.2.2 *Construction and Mutability*): `t.add(2)` is `error[MutationRequiresMut]` (E0610).
+
+`mut` on `self` says more than `mut` on another parameter. Each other parameter is a copy, with or without `mut`, and only a shared cell in it is common with the caller. *Writes Through `mut self`* below gives the cases.
+
+`self` is not a reference that a program can keep. The forms `&self`, `&mut self` and `self: Box[Self]` do not exist. `let p = self`, `return self` and a struct field that gets `self` copy the value. State that two holders must share, such as a handler and the test that reads it, lives in a `let mut` binding that a closure or handler captured (§2.8, §4.7).
 
 **Shared cells.** Passing or binding a struct copies its fields. A field whose value is a shared cell refers to the same cell after the copy. After `let mut b = a` and `b.x = 2`, `a.x` is unchanged; after `b.xs.push(5)`, `a.xs` holds the new element too. The shared cells are:
 
@@ -6969,11 +7044,11 @@ A type joins this list only if each operation on it is safe from any task, and a
 
 An effect handle name such as `io` or `db` is not on either list. It is not a value and cannot be bound, passed or sent (§3c.4 *Effect Handle Operations*). A `Handler[E]` value is a shared cell when its captures reach a `let mut` binding, as listed above.
 
-Only a shared cell or a synchronized object can change through a second name. A value of any other type, at any depth, cannot. This holds for every copy: bind, pass, return and `clone()` (§3.6.1 *Clone Semantics*).
+Only a shared cell or a synchronized object can change through a second name. A value of any other type, at any depth, cannot. This holds for every copy: bind, pass, return and `clone()` (§3.6.1 *Clone Semantics*). `self` in a `mut self` method is not a copy: it is the receiver's place under another name, for the time of the call (*Writes Through `mut self`* below).
 
 #### Mutable Parameters
 
-A parameter is a binding and follows the binding rule (§3.2.2 *Construction and Mutability*). A parameter is immutable unless it is declared `mut`. A `mut` parameter, `self` included, may be the root of a mutating method call. The caller shares every collection it passes, so a `mut` parameter tells the caller: **this function may change the shared cells you pass.**
+A parameter is a binding and follows the binding rule (§3.2.2 *Construction and Mutability*). A parameter is immutable unless it is declared `mut`. A `mut` parameter, `self` included, may be the root of a mutating method call. The caller shares every collection it passes, so a `mut` parameter tells the caller: **this function may change the shared cells you pass.** `mut self` tells the caller more: this method may change the receiver itself (*Writes Through `mut self`* below).
 
 ```blink
 fn add_route(mut srv: Server, r: Route) {
@@ -7005,7 +7080,7 @@ fn fill((mut xs, n): (List[Int], Int)) -> Int {
 }
 ```
 
-**A parameter is never assigned.** An assignment to a parameter, or to a field of one, is always a compile error, `error[E0612] ParamAssign`, with or without `mut`, `self` included. Such a write changes only the callee's copy of the value (§3.6 *`self` is always passed by value*), so the caller never sees it. To change a value locally, copy it to a `let mut` name. The copy can keep the parameter's name, and each later use names the copy:
+**A parameter is never assigned.** An assignment to a parameter, or to a field of one, is a compile error, `error[E0612] ParamAssign`, with or without `mut`. Plain `self` is such a parameter. The one exception is `self` in a `mut self` method, which is the caller's place; a closure or handler in that method still cannot write it (*Writes Through `mut self`* below). A write to any other parameter changes only the callee's copy of the value, so the caller never sees it. To change a value locally, copy it to a `let mut` name. The copy can keep the parameter's name, and each later use names the copy:
 
 ```blink
 fn gcd(a: Int, b: Int) -> Int {
@@ -7085,9 +7160,22 @@ error[ParamAssign]: cannot assign to parameter `c`
   = help: shadow it at the top of the body: `let mut c = c`
 ```
 
-Two cases have help only and no fix. A write to `self`, or to a field of `self`, has no fix because `self` is not a legal `let` name (§2.23): the help says to build a new value and return it, as `with_x` above does. A write in `Scoped.enter()` has no fix either, as the next diagnostic shows.
+Three cases have help only and no fix. The first is a write to plain `self`, or to a field of it: `self` is not a legal `let` name (§2.23), and `mut self` changes the signature. The help gives the two repairs. When a trait declares the method, the help names the trait's signature, because an impl alone cannot add the `mut` (*Traits and impls* below):
 
-Inside `enter()` of a `Scoped` impl, a write to a field of `self` gets a different help line. The usual cause is an attempt to keep state for `exit()`, and a local copy does not reach `exit()`:
+```
+error[ParamAssign]: cannot assign to parameter `self`
+ --> counter.bl:9:9
+  |
+9 |         self.n = self.n + 1
+  |         ^^^^^^ `self` is not `mut`
+  |
+  = help: to change the caller's value, declare `fn inc(mut self)` in the trait `Inc` (counter.bl:4) and in this impl
+  = help: or build a new value and return it
+```
+
+The second is a write to `self` in a closure or handler of a `mut self` method, which has two repairs (*Writes Through `mut self`* below). The third is a write in `Scoped.enter()`, as the next diagnostic shows.
+
+Inside `enter()` of a `Scoped` impl, which declares plain `self`, a write to a field of `self` gets a different help line. The usual cause is an attempt to keep state for `exit()`, and a local copy does not reach `exit()`:
 
 ```
 error[ParamAssign]: cannot assign to parameter `self`
@@ -7100,9 +7188,9 @@ error[ParamAssign]: cannot assign to parameter `self`
   = help: set `start` when the value is built, and build it in the `with` item (§4.7.2)
 ```
 
-This help text appears only in `Scoped.enter()`. A write to any other parameter gets the `shadow it` help above, with a fix.
+This help text appears only in `Scoped.enter()`. A write to a parameter other than `self` gets the `shadow it` help above, with a fix.
 
-**What `mut self` covers.** A method is mutating if and only if it declares `mut self`. The standard library declares `mut self` on methods that change state Blink holds as a value: the contents of a `List`, `Map`, `Set` or `StringBuilder`. A change to state outside the language — memory behind a `Ptr`, a socket, a file, a database — is an effect, tracked by the effect row (§4) and the `@trusted` boundary (§9), not by `mut`. So `Ptr.write` (§9 *Pointer Operations*) and `TcpConn.write` take plain `self`, and a plain `let` pointer can write through.
+**What `mut self` covers.** A method is mutating if and only if it declares `mut self`. The standard library declares `mut self` on methods that change state Blink holds as a value: the contents of a `List`, `Map`, `Set`, `StringBuilder` or `Bytes`, and the state of a hasher (§3.2.3). A change to state outside the language — memory behind a `Ptr`, a socket, a file, a database — is an effect, tracked by the effect row (§4) and the `@trusted` boundary (§9), not by `mut`. So `Ptr.write` (§9 *Pointer Operations*) and `TcpConn.write` take plain `self`, and a plain `let` pointer can write through.
 
 **Traits and impls.** A trait method's `mut` markers are part of its contract. An impl may drop a `mut` that the trait declares, because an implementation that does not mutate satisfies a contract that allows mutation. An impl may not add a `mut` that the trait does not declare: `error[ImplAddsMut]`, with a related span on the trait's signature.
 
@@ -7122,12 +7210,13 @@ impl Display for Marker {
 
 **Foreign functions.** An `@ffi` or `@runtime` function has no Blink body to check. Its author declares `mut` on each parameter whose Blink value the foreign code changes (for example the `@runtime` binding `sb_write(mut sb: StringBuilder, s: Str)`). The compiler trusts this declaration and cannot verify it; it is part of the audited premise of the `@ffi` boundary (§9). `mut` marks a param of a Blink value type (`List`, `Set`, `Map`, `Bytes`, `StringBuilder`). It is not used on a `Ptr` or an `@ffi.opaque` handle param, because the state behind those is outside the language. A missing `mut` is an audit defect, not a compile error (§9.1 *Handle Operations and `mut` on an `@ffi` Param*).
 
-**Lints.** Two warnings support the rule. Neither is a guarantee:
+**Lints.** Three warnings support the rule. None is a guarantee:
 
 | Warning | Fires on | Help |
 |---|---|---|
 | `MutAliasOfImmutable` | An argument to a `mut` parameter, or the right side of `let mut b = a`, when it is a place with a non-`mut` root | "`b` shares `a`'s collections; a change through `b` is visible through `a`" |
 | `UnusedMut` | A `let mut` binding, `mut` pattern binder or `mut` parameter whose body never uses the mutability. It fires on each binder alone | Remove `mut` from that name. Does not fire on a `mut` an impl keeps from its trait, or on `@ffi` parameters |
+| `LostWrite` | A write that no name can see: a `mut self` call that returns `()` on a temporary, or a `mut` parameter that the body only writes (*Writes Through `mut self`* below) | For a temporary: bind the value with `let mut`, call the method, and store the value back. For a parameter: return the new value |
 
 `MutAliasOfImmutable` checks direct aliases only. An alias made through a call result (`id(a)`) or a struct literal (`W { xs: a }`) passes it. A local immutable `let` is not a promise that the value behind it never changes (§3.2.2). A module-level `let` is (§2.12.1).
 
@@ -7151,6 +7240,338 @@ fn dec(n: Int) -> Int {
     n
 }
 ```
+
+#### Writes Through `mut self`
+
+This subsection gives the cases of the rule *`mut self` is the place of the receiver* above. The examples use `Page` and `Append` from that rule, and write them again.
+
+**One rule for each type.** A generic function does not need to know what the type holds:
+
+```blink
+type Page { b: Bytes }
+
+type Stack { items: List[Int] }
+
+trait Append {
+    fn add(mut self, x: Int)
+}
+
+impl Append for Page {
+    fn add(mut self, x: Int) { self.b.push(x) }
+}
+
+impl Append for Stack {
+    fn add(mut self, x: Int) { self.items.push(x) }
+}
+
+fn twice[A: Append](mut a: A) -> A {
+    a.add(1)
+    a.add(2)
+    a
+}
+
+fn main() {
+    let p = twice(Page { b: Bytes.new() })
+    let s = twice(Stack { items: [] })
+    io.println("{p.b.len()} {s.items.len()}")     // 2 2
+}
+```
+
+**The receiver can be a field path.** The write goes to the field that the path names. In a `mut self` method the path can start at `self`, so a call on a field of `self` changes the caller's value too:
+
+```blink
+type Page { b: Bytes }
+
+type Book { cover: Page }
+
+trait Append {
+    fn add(mut self, x: Int)
+}
+
+impl Append for Page {
+    fn add(mut self, x: Int) { self.b.push(x) }
+}
+
+impl Append for Book {
+    fn add(mut self, x: Int) { self.cover.add(x) }
+}
+
+fn main() {
+    let mut k = Book { cover: Page { b: Bytes.new() } }
+    let old = k
+    k.add(1)                                // changes `k.cover.b`
+    k.cover.add(2)                          // the same place
+    io.println("{k.cover.b.len()} {old.cover.b.len()}")    // 2 0
+}
+```
+
+**`self = v` replaces the value.** It is legal in a `mut self` method, and the caller's place gets the value. An enum has no field to assign, so this is its form:
+
+```blink pending
+type Light { Red, Green }
+
+trait Flip {
+    fn flip(mut self)
+}
+
+impl Flip for Light {
+    fn flip(mut self) {
+        self = match self {
+            Red => Light.Green
+            Green => Light.Red
+        }
+    }
+}
+
+fn main() {
+    let mut a = Light.Red
+    a.flip()
+    match a {
+        Red => io.println("red")
+        Green => io.println("green")        // prints: green
+    }
+}
+```
+
+**A write stays when the method ends early.** The method can end with `return`, with `?` or with a panic. Each write that ran before that stays. Code that goes on after a panic can thus see a change that is only half done: a test after `assert_panics` (§2.20), or a server after a request that panics (§4.4 *A panic in a request*):
+
+```blink
+type Page { b: Bytes }
+
+trait Append {
+    fn add_two(mut self, x: Int)
+}
+
+impl Append for Page {
+    fn add_two(mut self, x: Int) {
+        self.b.push(x)
+        if x > 9 { panic("too large") }
+        self.b.push(x)
+    }
+}
+
+test "the first write stays" {
+    let mut s = Page { b: Bytes.new() }
+    assert_panics { s.add_two(10) }
+    assert_eq(s.b.len(), 1)
+}
+```
+
+**The place, then the arguments, then the body.** The call finds the place, runs the arguments, and then runs the body on the value that the place holds at that time. So a write that an argument makes to the same place stays:
+
+```blink pending
+type Page { b: Bytes, n: Int }
+
+trait Append {
+    fn add(mut self, x: Int)
+}
+
+impl Append for Page {
+    fn add(mut self, x: Int) {
+        self.b.push(x)
+        self.n = self.n + 1
+    }
+}
+
+fn main() {
+    let mut b = Bytes.new()
+    b.push(b.len())                         // pushes 0, the old length
+
+    let mut s = Page { b: Bytes.new(), n: 0 }
+    s.add({
+        s.add(9)
+        1
+    })
+    io.println("{s.b.len()} {s.n}")         // 2 2: both calls stay
+    s.add({
+        s.n = 5
+        7
+    })
+    io.println("{s.n}")                     // 6: the body starts from 5
+}
+```
+
+A method with plain `self` reads its receiver before the arguments run (§2.22 *What each form evaluates*).
+
+**A closure argument can write the same place.** The place has one value. Each write goes to it in the order in which the writes run, and none is lost. There is no diagnostic:
+
+```blink
+type Page { b: Bytes }
+
+trait Each {
+    fn each(mut self, f: fn())
+}
+
+impl Each for Page {
+    fn each(mut self, f: fn()) {
+        self.b.push(1)
+        f()
+        self.b.push(2)
+    }
+}
+
+fn main() {
+    let mut s = Page { b: Bytes.new() }
+    s.each(fn() { s.b.push(9) })
+    io.println("{s.b.len()}")               // 3: the bytes 1, 9, 2
+}
+```
+
+**A closure or handler in the method cannot write `self`.** The closure can live longer than the call, and then the place can be gone. An assignment to `self` or to a field of it, and a `mut self` call on `self` or on a field path of it, is `error[ParamAssign]` (E0612) in a closure or a handler. One call stays legal: a call on a field path whose type is itself a `List`, `Map`, `Set` or `StringBuilder`, because the closure holds the same cell. The error is the same when the closure does not leave the method, as with `visit` here:
+
+```blink
+type Tally { n: Int, b: Bytes, seen: List[Int] }
+
+fn visit(xs: List[Int], f: fn(Int)) {
+    for x in xs { f(x) }
+}
+
+trait Sum {
+    fn sum(mut self, xs: List[Int]) ! IO.Print
+}
+
+impl Sum for Tally {
+    fn sum(mut self, xs: List[Int]) ! IO.Print {
+        visit(xs, fn(x) { self.seen.push(x) })          // OK: `seen` is a `List`
+        visit(xs, fn(x) { self.n = self.n + x })        // error[ParamAssign] at `self.n`
+        let f = fn() { self.b.push(1) }                 // error[ParamAssign] at `self.b`
+        let h = handler IO.Print {
+            fn print(msg: Str) { self.n = msg.len() }   // error[ParamAssign] at `self.n`
+        }
+        with h { f() }
+    }
+}
+```
+
+The help shows the two repairs, a `for` loop, or a `let mut` copy that the method assigns back:
+
+```blink pending
+type Tally { n: Int }
+
+fn visit(xs: List[Int], f: fn(Int)) {
+    for x in xs { f(x) }
+}
+
+trait Sum {
+    fn sum(mut self, xs: List[Int])
+    fn sum_copy(mut self, xs: List[Int])
+}
+
+impl Sum for Tally {
+    fn sum(mut self, xs: List[Int]) {
+        for x in xs { self.n = self.n + x }
+    }
+
+    fn sum_copy(mut self, xs: List[Int]) {
+        let mut n = self.n
+        visit(xs, fn(x) { n = n + x })
+        self.n = n
+    }
+}
+```
+
+A closure that only reads `self` is legal. It holds the value that `self` had when the closure was made (§2.8 *`self` in a `mut self` method*).
+
+**The call through the trait name.** `Append.add(s, 1)` is the call `s.add(1)`. The first argument is the receiver, so the call changes `s`, and an immutable root is the same error:
+
+```blink pending
+type Page { b: Bytes }
+
+trait Append {
+    fn add(mut self, x: Int)
+}
+
+impl Append for Page {
+    fn add(mut self, x: Int) { self.b.push(x) }
+}
+
+fn main() {
+    let mut s = Page { b: Bytes.new() }
+    Append.add(s, 1)                        // `s.b.len()` is 1
+    let t = Page { b: Bytes.new() }
+    Append.add(t, 1)                        // error[MutationRequiresMut] at `t`
+}
+```
+
+`Append.add` with no argument list is not a value (§3.4 *A trait-qualified method named as a value*).
+
+**A write that no name can see.** `warning[LostWrite]` reports two shapes in which a write to a value is lost. In both, the type reaches no shared cell (*Shared cells* above):
+
+1. **The receiver is a temporary, and the method returns `()`.** The caret is at the receiver. A method that returns a value gets no report, because the result can be the purpose of the call.
+2. **The body only writes a `mut` parameter other than `self`.** Each use of the parameter is the root of the receiver of a `mut self` call that returns `()`: `b.push(1)`, or `p.b.push(1)` for a parameter `p`. The caret is at the first write, and there is one report for each parameter. A body that reads the parameter at any place gets no report, also when the read is before the last write.
+
+A type that is, or contains, a type parameter gets no report, because the write can reach the caller for some types. The program compiles and runs in each case.
+
+```blink
+type Page { b: Bytes }
+
+trait Append {
+    fn add(mut self, x: Int)
+    fn bump(mut self) -> Int
+}
+
+impl Append for Page {
+    fn add(mut self, x: Int) { self.b.push(x) }
+
+    fn bump(mut self) -> Int {
+        self.b.push(0)
+        self.b.len()
+    }
+}
+
+fn mk() -> Page { Page { b: Bytes.new() } }
+
+fn put(mut b: Bytes) {
+    b.push(1)                               // warning[LostWrite]: the caller's value does not change
+    b.push(2)                               // no second report for `b`
+}
+
+fn put_page(mut p: Page) {
+    p.b.push(1)                             // warning[LostWrite]: `p.b` is a part of the copy
+}
+
+fn drop_len(mut p: Page) {
+    let _ = p.bump()                        // no report: `bump` returns a value
+}
+
+fn put_any[A: Append](mut a: A) {
+    a.add(1)                                // no report: `A` can hold a `List`
+}
+
+fn put_and_read(mut b: Bytes) ! IO.Print {
+    b.push(1)
+    io.println("{b.len()}")
+    b.push(2)                               // no report: the body reads `b`
+}
+
+fn with_one(mut b: Bytes) -> Bytes {
+    b.push(1)                               // no report: the body returns `b`
+    b
+}
+
+fn main() {
+    mk().add(1)                             // warning[LostWrite] at `mk()`
+    let n = mk().bump()                     // no report: `bump` returns a value
+
+    let mut xs = [mk()]
+    xs.get(0).unwrap().add(1)               // warning[LostWrite] at `xs.get(0).unwrap()`
+    let mut p = xs.get(0).unwrap()          // the repair in the help
+    p.add(1)
+    xs.set(0, p)
+
+    let rows = [[1]]
+    rows.get(0).unwrap().push(2)            // no report: a `List` is a shared cell
+
+    put(Bytes.new())
+    put_page(mk())
+    drop_len(mk())
+    put_any(mk())
+    put_and_read(Bytes.new())
+    io.println("{n} {with_one(Bytes.new()).len()} {xs.len()}")
+}
+```
+
+**Panel vote: 6-0** that the place changes at once, that `self = v` is legal, on both closure rules, on a closure argument that writes the place, on the order, and on the call through the trait name. A warning for a temporary receiver: 4-1-1 (AI/ML and Minimalism voted for an error). A warning for the lost write to a `mut` parameter: 5-1 (Minimalism voted for E0612); a field path counts as a write to the parameter and a type parameter gets no report: 6-0; a call that returns a value gets no report: 5-1 (DevOps dissents). The caret at the write: 4-2 (Systems and DevOps voted for the parameter). The method is not a value: 5-1 (Systems dissents). See [decisions/mut-self-write.md](../decisions/mut-self-write.md).
 
 #### Operations on `Self` in a Default Body
 

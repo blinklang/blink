@@ -1,5 +1,7 @@
 [< All Decisions](../DECISIONS.md)
 
+**Superseded in part:** a method that declares `mut self` now changes its receiver, so "`self` is always passed by value" and "`self.f = x` never persists to the caller" hold only for plain `self`. A controller still keeps its state in captured bindings. See [mut-self-write.md](mut-self-write.md).
+
 # Mock Controller Expressibility (`mock_clock`, `mock_env`, `mock_rand`) — Design Rationale
 
 ### Panel Deliberation
