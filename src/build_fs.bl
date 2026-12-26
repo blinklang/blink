@@ -652,6 +652,18 @@ pub fn find_program(name: Str) -> Str ! IO, FS.Read, Env.Read {
     ""
 }
 
+// Why no program name can start: "not found on PATH", or "not executable" when PATH holds a
+// file of that name that this process may not run. "" when find_program finds one.
+pub fn why_not_runnable(name: Str) -> Str ! IO, FS.Read, Env.Read {
+    if find_program(name) != "" { return "" }
+    let path = env.var("PATH") ?? "/bin:/usr/bin"
+    for d in path.split(":") {
+        let candidate = if d == "" { name } else { "{d}/{name}" }
+        if path_exists(candidate) && !path_is_dir(candidate) { return "not executable" }
+    }
+    "not found on PATH"
+}
+
 fn is_executable(path: Str) -> Bool ! IO, FS.Read {
     if path_is_dir(path) { return false }
     let mut rc = -1
@@ -729,18 +741,30 @@ pub fn plain_words(cmd: Str) -> List[Str] {
     words
 }
 
+// How a program ended: the signal that ended it, else 0 and its exit code. The code is -1
+// with a signal, and when no child could be made.
+pub type ProgramEnd {
+    exit_code: Int
+    signal: Int
+}
+
 // Runs program with args as sh runs a command: on this process's stdin, stdout and stderr,
 // which a captured run would turn into pipes and so take a compiler's colors away. Its exit
 // code, 127 when it could not start, as sh gives, or -1 when a signal ended it or no child
 // could be made.
 pub fn run_program(program: Str, args: List[Str]) -> Int ! IO, Process.Spawn, Env.Exit {
+    run_program_end(program, args).exit_code
+}
+
+// run_program, for a caller that must tell a signal from an exit code.
+pub fn run_program_end(program: Str, args: List[Str]) -> ProgramEnd ! IO, Process.Spawn, Env.Exit {
     // The child inherits what stdout holds unflushed, and exec flushes it there.
     io.print_raw("")
     let pid = bfs_fork()
     if pid == 0 {
         exec_in_child(program, args)
     }
-    if pid < 0 { return -1 }
+    if pid < 0 { return ProgramEnd { exit_code: -1, signal: 0 } }
     let mut status = -1
     with ffi.scope() as scope {
         let cell = scope.alloc[I32]()
@@ -754,8 +778,9 @@ pub fn run_program(program: Str, args: List[Str]) -> Int ! IO, Process.Spawn, En
             if r != -4 { break }
         }
     }
-    if status < 0 || (status & 127) != 0 { return -1 }
-    (status >> 8) & 255
+    if status < 0 { return ProgramEnd { exit_code: -1, signal: 0 } }
+    if (status & 127) != 0 { return ProgramEnd { exit_code: -1, signal: status & 127 } }
+    ProgramEnd { exit_code: (status >> 8) & 255, signal: 0 }
 }
 
 // The line cmd as sh -c runs it, through run_program: on this process's stdin, stdout and
@@ -989,11 +1014,13 @@ fn wait_status(pid: I32, options: I32) -> Int ! IO, Process.Spawn {
 
 // What reap_to_files answers. Its own type, not std.process.ProcessResult: the pinned gen0
 // builds src against its own lib/std, so src must not depend on the shape that type has in
-// this tree's lib.
+// this tree's lib. signal is the signal that ended the child, else 0: an exit code of 137 can
+// also be the child's own.
 pub type ReapedChild {
     out: Str
     err_out: Str
     exit_code: Int
+    signal: Int
 }
 
 // Waits for child to end, unless wait_children saw it end, and answers its exit code (128
@@ -1004,6 +1031,7 @@ pub fn reap_to_files(child: FileChild) -> ReapedChild ! IO, Process.Spawn, FS.De
         let _ = bfs_close_pipe(child.live)
     }
     let mut exit_code = -1
+    let mut signal = 0
     let mut err_note = ""
     if child.pid > 0 {
         let status = if child.status == -1 { wait_status(child.pid, 0) } else { child.status }
@@ -1011,7 +1039,8 @@ pub fn reap_to_files(child: FileChild) -> ReapedChild ! IO, Process.Spawn, FS.De
             if (status & 127) == 0 {
                 exit_code = (status >> 8) & 255
             } else if (status & 127) != 127 {
-                exit_code = 128 + (status & 127)
+                signal = status & 127
+                exit_code = 128 + signal
             }
         }
     } else {
@@ -1021,7 +1050,7 @@ pub fn reap_to_files(child: FileChild) -> ReapedChild ! IO, Process.Spawn, FS.De
     let err_out = read_or_empty(child.err_path)
     let _ = fs.delete(child.out_path)
     let _ = fs.delete(child.err_path)
-    ReapedChild { out: out, err_out: "{err_out}{err_note}", exit_code: exit_code }
+    ReapedChild { out: out, err_out: "{err_out}{err_note}", exit_code: exit_code, signal: signal }
 }
 
 // An @ffi function's C name has no module part, so these carry the module in their own names.

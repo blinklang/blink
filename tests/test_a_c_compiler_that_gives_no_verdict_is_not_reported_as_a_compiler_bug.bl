@@ -1,0 +1,288 @@
+import compile_test_helpers
+// A C compiler that cannot start, or that a signal ends, gave no verdict on the generated C:
+// the stop is CCompilerDidNotRun (E0860) with exit 1 (section 6.7.3). A C compiler that exits
+// non-zero gave one, whatever the number: that stop stays I0017 with exit 101.
+
+import std.process.{ChildEnd, ChildLimits, ProcessResult}
+import std.time.{Duration}
+import std.json
+import std.json.{JsonValue}
+
+let NAME = "CCompilerDidNotRun"
+let GET_CC = "help: install a C compiler or put it on PATH"
+let GET_ZIG = "help: install `zig` or put it on PATH"
+let FREE_MEMORY = "help: the host stopped the C compiler; check memory and run again"
+
+let REAL_CC = "PATH=$\{PATH#*:\} exec cc \"$@\"\n"
+let ONE_UNIT = "--no-per-module"
+let UNITS = "--per-module --jobs 2"
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd], limits: ChildLimits { timeout: Some(Duration.seconds(300)) }).unwrap()
+}
+
+// A program of two modules, a test of it, and an empty bin/ for the tools of the build.
+fn project() -> Str ! FS.Write, Process.Spawn {
+    let dir = sh("mktemp -d /tmp/blink_cc_stop.XXXXXX").out.trim()
+    let _ = sh("mkdir -p {dir}/src {dir}/tests {dir}/bin")
+    fs.write("{dir}/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap()
+    fs.write("{dir}/blink.lock", "[metadata]\nlockfile-version = 1\n").unwrap()
+    fs.write("{dir}/src/part.bl", "pub fn part() -> Int \{\n    1\n\}\n").unwrap()
+    fs.write("{dir}/src/main.bl", "import part.\{part\}\n\nfn main() \{\n    io.println(\"\{part()\}\")\n\}\n").unwrap()
+    fs.write("{dir}/tests/test_one.bl", "test \"one\" \{\n    assert_eq(1, 1)\n\}\n").unwrap()
+    compile_test_helpers.pin_fixture_package(dir)
+    dir
+}
+
+fn tool(dir: Str, name: Str, body: Str) ! FS.Write, Process.Spawn {
+    fs.write("{dir}/bin/{name}", "#!/bin/sh\n{body}").unwrap()
+    let _ = sh("chmod +x {dir}/bin/{name}")
+}
+
+// Runs the blink under test in dir. The corpus exports BLINK_COMPILER_ARCHIVE and module
+// filters, which make a build one unit, so the run drops them.
+fn blink_in(dir: Str, path: Str, args: Str) -> ProcessResult ! Process.Spawn {
+    sh("B=$(pwd)/build/blink; cd {dir} && env -u BLINK_PER_MODULE -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE -u BLINK_JOBS PATH={path} BLINK_CACHE_DIR={dir}/cache BLINK_BIN=$B $B {args}")
+}
+
+// Builds with the script `cc` before the host's tools on PATH.
+fn build_with(cc: Str, flags: Str) -> ProcessResult ! FS.Write, Process.Spawn {
+    let dir = project()
+    tool(dir, "cc", cc)
+    let r = blink_in(dir, "{dir}/bin:$PATH", "build src/main.bl {flags}")
+    let _ = sh("rm -rf {dir}")
+    r
+}
+
+// A PATH that is only bin/, with links to the host's tools and no C compiler.
+fn no_compiler(dir: Str) ! Process.Spawn {
+    let _ = sh("for t in sh env cat rm mkdir ls uname nproc getconf dirname head sha256sum ar; do ln -s $(command -v $t) {dir}/bin/$t; done")
+}
+
+fn shown(r: ProcessResult) -> Str {
+    "{r.end}\nstdout:\n{r.out}\nstderr:\n{r.err_out}"
+}
+
+fn count(text: Str, part: Str) -> Int {
+    text.split(part).len() - 1
+}
+
+// The one diagnostic of the stop, its help, and nothing that blames the compiler.
+fn expect_stop(r: ProcessResult, message: Str, help: Str) {
+    assert(r.err_out.contains(message), shown(r))
+    assert(r.err_out.contains(help), shown(r))
+    assert_eq(count(r.err_out, NAME), 1)
+    assert_eq(count(r.err_out, "error["), 1)
+    assert(!r.err_out.contains("compiler bug"), shown(r))
+    assert(!r.err_out.contains("passes `blink check`"), shown(r))
+    assert_eq(r.end, ChildEnd.Exited(1))
+}
+
+test "a build with no cc on PATH reports it once" {
+    for flags in [ONE_UNIT, UNITS] {
+        let dir = project()
+        no_compiler(dir)
+        let r = blink_in(dir, "{dir}/bin", "build src/main.bl {flags}")
+        let _ = sh("rm -rf {dir}")
+        expect_stop(r, "could not start the C compiler `cc`: not found on PATH", GET_CC)
+    }
+}
+
+test "a cc with no execute permission is not executable" {
+    let dir = project()
+    no_compiler(dir)
+    fs.write("{dir}/bin/cc", "#!/bin/sh\nexit 0\n")?
+    let r = blink_in(dir, "{dir}/bin", "build src/main.bl")
+    let _ = sh("rm -rf {dir}")
+    expect_stop(r, "could not start the C compiler `cc`: not executable", GET_CC)
+}
+
+test "a cc whose interpreter is missing is not executable" {
+    let dir = project()
+    no_compiler(dir)
+    fs.write("{dir}/bin/cc", "#!/no/such/interpreter\n")?
+    let _ = sh("chmod +x {dir}/bin/cc")
+    let r = blink_in(dir, "{dir}/bin", "build src/main.bl")
+    let _ = sh("rm -rf {dir}")
+    expect_stop(r, "could not start the C compiler `cc`: not executable", GET_CC)
+}
+
+test "a build for a target with no zig on PATH names zig cc" {
+    let dir = project()
+    no_compiler(dir)
+    tool(dir, "cc", "exit 0\n")
+    let r = blink_in(dir, "{dir}/bin", "build --target aarch64-linux-gnu src/main.bl")
+    let _ = sh("rm -rf {dir}")
+    expect_stop(r, "could not start the C compiler `zig cc`: not found on PATH", GET_ZIG)
+}
+
+test "a zig cc that a signal ends names zig cc" {
+    let dir = project()
+    tool(dir, "zig", "[ \"$1\" = version ] && \{ echo 0.0.0; exit 0; \}\nkill -SEGV $$\n")
+    let r = blink_in(dir, "{dir}/bin:$PATH", "build --target aarch64-linux-gnu src/main.bl")
+    let _ = sh("rm -rf {dir}")
+    expect_stop(r, "the C compiler `zig cc` ended on signal 11 (SIGSEGV)", FREE_MEMORY)
+}
+
+test "a cc that a signal ends at its version is stopped before any unit compiles" {
+    let dir = project()
+    tool(dir, "cc", "echo \"$*\" >> {dir}/calls\nkill -KILL $$\n")
+    let r = blink_in(dir, "{dir}/bin:$PATH", "build src/main.bl {UNITS}")
+    let calls = fs.read("{dir}/calls")?
+    let _ = sh("rm -rf {dir}")
+    expect_stop(r, "the C compiler `cc` ended on signal 9 (SIGKILL)", FREE_MEMORY)
+    assert_eq(calls, "--version\n")
+}
+
+test "a cc that a signal ends in a compile is not a compiler bug" {
+    for flags in [ONE_UNIT, UNITS] {
+        let r = build_with("case \" $* \" in *\" -c \"*) echo cc-said >&2; kill -KILL $$ ;; esac\n{REAL_CC}", flags)
+        expect_stop(r, "the C compiler `cc` ended on signal 9 (SIGKILL)", FREE_MEMORY)
+        assert_eq(count(r.err_out, "cc-said"), 1)
+    }
+}
+
+test "a cc that a signal ends in the link is not a link error" {
+    for flags in [ONE_UNIT, UNITS] {
+        let r = build_with("case \" $* \" in *\" -c \"*|*\" --version \"*|*\" -fsyntax-only \"*) ;; *) kill -TERM $$ ;; esac\n{REAL_CC}", flags)
+        expect_stop(r, "the C compiler `cc` ended on signal 15 (SIGTERM)", FREE_MEMORY)
+    }
+}
+
+// The build goes on without a probe that a signal ended. A cc that then refuses the generated
+// C gave a verdict on it, so the stop is I0017 whatever ended the probe.
+fn expect_refusal(r: ProcessResult) {
+    assert_eq(count(r.err_out, "GeneratedCDidNotCompile"), 1)
+    assert(!r.err_out.contains(NAME), shown(r))
+    assert_eq(r.end, ChildEnd.Exited(101))
+}
+
+test "generated C that cc refuses after a signal ended the constant probe is I0017" {
+    for flags in [ONE_UNIT, UNITS] {
+        let dir = project()
+        fs.write("{dir}/src/main.bl", "@ffi(\"NO_SUCH_CONSTANT\", header: \"errno.h\")\nlet NO_SUCH: Int\n\nfn main() \{\n    io.println(\"\{NO_SUCH\}\")\n\}\n")?
+        tool(dir, "cc", "case \" $* \" in *.fcprobe*) echo x >> {dir}/killed; kill -KILL $$ ;; esac\n{REAL_CC}")
+        let r = blink_in(dir, "{dir}/bin:$PATH", "build src/main.bl {flags}")
+        let killed = fs.read("{dir}/killed").is_ok()
+        let _ = sh("rm -rf {dir}")
+        assert(killed, shown(r))
+        expect_refusal(r)
+    }
+}
+
+// `part` declares a C function, so the build runs the canary, and its unit runs the probe of
+// the symbols its headers declare.
+fn refused_after_a_killed_probe(probe: Str, refused: Str, flags: Str) ! FS.Write, FS.Read, Process.Spawn {
+    let dir = project()
+    fs.write("{dir}/src/part.bl", "@ffi(\"ffs\")\n@trusted(audit: \"test\")\nfn c_ffs(x: I32) -> I32 ! ()\n\npub fn part() -> Int \{\n    c_ffs(1).to_int()\n\}\n").unwrap()
+    compile_test_helpers.pin_fixture_package(dir)
+    tool(dir, "cc", "case \" $* \" in *{probe}*) echo x >> {dir}/killed; kill -KILL $$ ;; *\" -c \"*{refused}\" \"*) echo refused >&2; exit 1 ;; esac\n{REAL_CC}")
+    let r = blink_in(dir, "{dir}/bin:$PATH", "build src/main.bl {flags}")
+    let killed = fs.read("{dir}/killed").is_ok()
+    let _ = sh("rm -rf {dir}")
+    assert(killed, shown(r))
+    expect_refusal(r)
+}
+
+test "generated C that cc refuses after a signal ended the canary is I0017" {
+    refused_after_a_killed_probe("/.canary.", "main.c", UNITS)
+}
+
+test "a unit that cc refuses after a signal ended the declaration probe of another is I0017" {
+    refused_after_a_killed_probe("part.c.declprobe", "main.c", UNITS)
+}
+
+test "a unit that cc refused is reported when a signal ended the compile of another" {
+    let r = build_with("case \" $* \" in *\" -c \"*part.c\" \"*) echo refused-part >&2; exit 1 ;; *\" -c \"*main.c\" \"*) kill -KILL $$ ;; esac\n{REAL_CC}", UNITS)
+    assert(r.err_out.contains("compiling the generated C of unit part failed"), shown(r))
+    assert(r.err_out.contains("refused-part"), shown(r))
+    assert_eq(count(r.err_out, "note: a signal ended the C compiler of unit main: SIGKILL"), 1)
+    assert(!r.err_out.contains(NAME), shown(r))
+    assert_eq(r.end, ChildEnd.Exited(101))
+}
+
+// The signal goes to cc only, so it is no interrupt of the build. A shell keeps a SIGINT it
+// was started with ignored, so the fake is one that cannot be. Only GNU env can do that.
+test "a SIGINT that ends only the cc names SIGINT" {
+    if !sh("env --default-signal=INT true").success() { return }
+    let r = build_with("case \" $* \" in *\" -c \"*) exec env --default-signal=INT sh -c 'kill -INT $$' ;; esac\n{REAL_CC}", UNITS)
+    expect_stop(r, "the C compiler `cc` ended on signal 2 (SIGINT)", FREE_MEMORY)
+}
+
+test "a cc that exits with a shell's number for a signal or a missing program gave a verdict" {
+    for code in [127, 126, 137] {
+        for flags in [ONE_UNIT, UNITS] {
+            let r = build_with("case \" $* \" in *\" -c \"*|*\".c \"*) echo refused >&2; exit {code} ;; esac\n{REAL_CC}", flags)
+            assert(r.err_out.contains("GeneratedCDidNotCompile"), shown(r))
+            assert(!r.err_out.contains(NAME), shown(r))
+            assert_eq(r.end, ChildEnd.Exited(101))
+        }
+    }
+}
+
+test "a cc that prints nothing for --version is asked once in a build" {
+    for flags in [ONE_UNIT, UNITS] {
+        let dir = project()
+        tool(dir, "cc", "[ \"$*\" = --version ] && \{ echo x >> {dir}/asked; exit 0; \}\n{REAL_CC}")
+        let r = blink_in(dir, "{dir}/bin:$PATH", "build src/main.bl {flags}")
+        let asked = fs.read("{dir}/asked")?
+        let _ = sh("rm -rf {dir}")
+        assert_eq(r.end, ChildEnd.Exited(0), shown(r))
+        assert_eq(asked, "x\n")
+    }
+}
+
+// The cache key and the compile flags both ask whether cc takes the map, so a build that lost
+// the answer to a signal keeps one: it compiles without the map and does not ask again.
+test "a build whose macro-prefix probe a signal ended asks once and compiles without the map" {
+    for flags in [ONE_UNIT, UNITS] {
+        let dir = project()
+        let _ = sh("mkdir -p {dir}/vendor/mylib")
+        fs.write("{dir}/vendor/mylib/mylib.h", "#ifndef MYLIB_H\n#define MYLIB_H\n#include <stdint.h>\nint64_t mylib_add(int64_t a, int64_t b);\n#endif\n")?
+        fs.write("{dir}/vendor/mylib/mylib.c", "#include \"mylib.h\"\nint64_t mylib_add(int64_t a, int64_t b) \{ return a + b; \}\n")?
+        fs.write("{dir}/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[native-dependencies]\nmylib = \{ type = \"vendored\", path = \"{dir}/vendor/mylib/mylib.c\", headers = [\"mylib.h\"] \}\n")?
+        fs.write("{dir}/blink.lock", "[metadata]\nlockfile-version = 1\n")?
+        fs.write("{dir}/src/part.bl", "@ffi(\"mylib\", \"mylib_add\", header: \"mylib.h\")\n@trusted(audit: \"test\")\nfn raw_add(a: Int, b: Int) -> Int ! ()\n\npub fn part() -> Int \{\n    raw_add(40, 2)\n\}\n")?
+        compile_test_helpers.pin_fixture_package(dir)
+        tool(dir, "cc", "echo \"$*\" >> {dir}/calls\ncase \" $* \" in *blink-probe*) kill -KILL $$ ;; esac\n{REAL_CC}")
+        let r = blink_in(dir, "{dir}/bin:$PATH", "build src/main.bl {flags}")
+        let calls = fs.read("{dir}/calls")?
+        let _ = sh("rm -rf {dir}")
+        assert_eq(r.end, ChildEnd.Exited(0), shown(r))
+        assert_eq(count(calls, "blink-probe"), 1)
+        let units = calls.split("\n").filter(fn(line) { line.contains("/vendor/mylib") && line.contains("main.c") })
+        assert(!units.is_empty(), calls)
+        assert_eq(count(units.join("\n"), "-fmacro-prefix-map="), 0)
+    }
+}
+
+test "blink check runs no C compiler" {
+    let dir = project()
+    no_compiler(dir)
+    let r = blink_in(dir, "{dir}/bin", "check src/main.bl")
+    let _ = sh("rm -rf {dir}")
+    assert_eq(r.end, ChildEnd.Exited(0))
+    assert(!r.err_out.contains(NAME), shown(r))
+}
+
+test "blink test reports the stop as the one diagnostic of a build that failed" {
+    let dir = project()
+    tool(dir, "cc", "case \" $* \" in *\" -c \"*) kill -KILL $$ ;; esac\n{REAL_CC}")
+    let r = blink_in(dir, "{dir}/bin:$PATH", "test tests/test_one.bl --json")
+    let _ = sh("rm -rf {dir}")
+    let mut rows = 0
+    for line in r.out.split("\n") {
+        if !line.contains("\"record\":\"file\"") { continue }
+        rows = rows + 1
+        let row = json.parse(line).unwrap()
+        assert_eq((row.get("outcome") ?? JsonValue.Null).as_str() ?? "", "build_failed")
+        let all = row.get("diagnostics") ?? JsonValue.Null
+        let d = all.at(0) ?? JsonValue.Null
+        assert(all.at(1).is_none(), line)
+        assert_eq((d.get("code") ?? JsonValue.Null).as_str() ?? "", "E0860")
+        assert_eq((d.get("severity") ?? JsonValue.Null).as_str() ?? "", "error")
+        assert_eq((d.get("message") ?? JsonValue.Null).as_str() ?? "", "the C compiler `cc` ended on signal 9 (SIGKILL)")
+        assert(d.get("span").is_none(), line)
+    }
+    assert_eq(rows, 1)
+}

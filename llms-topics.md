@@ -1580,6 +1580,8 @@ build/blink check src/main.bl --format json
 # blink build and blink run give the same diagnostics; I0017 and other I-codes exit 101, the others exit 1.
 # E0859 a header that an @ffi declaration names is not on the host: the build tests each header
 # before the unit compile, at the @ffi line, exit 1. blink check reads no header.
+# E0860 the C compiler (cc, or zig cc for --target) could not start, or a signal ended it: the host is
+# the cause, exit 1, no span. A cc that runs and exits non-zero, any status, is I0017.
 # E0861 a call that an @ffi declaration gives does not compile against the prototype in its header:
 # the build tests each call after the header test, before the unit compile, at the @ffi line, exit 1.
 # It names each failing slot, and gives a help only when a probe proves the fix.

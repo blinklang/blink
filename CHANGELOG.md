@@ -4,6 +4,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 ## Breaking Changes (unreleased)
 
+- **A C compiler that cannot start, or that a signal ends, is `CCompilerDidNotRun` (E0860) with exit 1 (section 6.7.3).** Before, `blink build`, `blink run` and `blink test` gave `GeneratedCDidNotCompile` (I0017) with exit 101 and called it a compiler bug, or `LinkFailed` (E0857) or `NativeDependencyBuildFailed` (E0858) when the link or a native dependency stopped so. A missing `cc`, or `zig` for `--target`, is now reported once, before any unit compiles. The help says to install the tool, or to check the memory of the host. A build of one C unit no longer passes after a signal ended its compile: before, the link compiled the C again. A C compiler that runs and exits non-zero, with any status, gives the same error as before. A script that reads exit 101 for a missing or killed C compiler must read the code E0860 and exit 1.
+
 - **The row of a slot in a parameter of a function type is checked (sections 4.15.1 and 4.15.5).** A function or closure that names `Hold`, the empty row, no longer fits `fn(Hold[! IO.Print]) -> ()`: the function type can give it a `Hold` with an effect that it did not name, and the effect ran undeclared. It is now `E0574`. A `_` there (`fn(Hold[! _]) -> ()`) takes only a function that takes any row, and inside a type argument (`fn(List[Hold[! IO.Print]]) -> ()`) the two rows must be equal. Where a type parameter gives the type, as in `fn w[T](x: T, k: fn(T) -> ())`, the row is that of the value of `x`, so `w(hold(quiet), fn(h: Hold) {})` fits. To fix it, name the row in the parameter and declare the effect:
 
   ```blink
