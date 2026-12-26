@@ -9311,6 +9311,17 @@ fn tc_fn_type_with_result(tid: Int, ret: Int) -> Int {
     make_fn_type_with_row(ret, params, ty_pool.get(t).unwrap().row)
 }
 
+fn tc_tid_mentions_typevar_key(tid0: Int, key: Str) -> Bool {
+    let tid = tc_resolve(tid0)
+    if tid < 0 || tid >= ty_pool.len() { return false }
+    let e = ty_pool.get(tid).unwrap()
+    if e.kind == TyKind.Typevar { return tc_binder_key(e.inner1, e.name) == key }
+    for i in 0..tc_tid_child_count(tid) {
+        if tc_tid_mentions_typevar_key(tc_tid_child(tid, i), key) { return true }
+    }
+    false
+}
+
 // The types that the value positions of a parameter give each type parameter. A callback's own
 // parameters take a value and give none.
 fn tc_collect_givers(ptid: Int, atid: Int, mut givers: Map[Str, List[Int]], mut names: Map[Str, Str]) {
@@ -9390,6 +9401,18 @@ fn tc_closure_given_keys(ptid: Int) -> List[Str] {
     keys
 }
 
+// The parameter positions of the formal that give an unwritten parameter of closure literal
+// `v` its type: they hold a type parameter, and the body does not widen it (§4.15.1).
+fn tc_fixed_closure_params(v: Int, formal: Int) -> List[Int] {
+    let mut out: List[Int] = []
+    if node_kind(v) != NodeKind.Closure || tc_tid_kind(formal) != TyKind.Fn { return out }
+    let ps = node_params(v)
+    for i in 0..sublist_length(ps) {
+        if i + 1 < tc_tid_child_count(formal) && tc_closure_param_unwritten(sublist_get(ps, i)) && tc_tid_holds_typevar(tc_tid_child(formal, i + 1)) { out.push(i) }
+    }
+    out
+}
+
 // The one place where all the givers of a call have joined: a type parameter that several
 // values give takes the union of the rows of their fn types (§4.15.1), in any argument order.
 fn tc_join_givers(sig: Int, args_sl: Int, arg_tids: List[Int], self_offset: Int, mut binds: Map[Str, Int]) -> List[Str] ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
@@ -9397,6 +9420,10 @@ fn tc_join_givers(sig: Int, args_sl: Int, arg_tids: List[Int], self_offset: Int,
     let mut unread: List[Str] = []
     let mut givers: Map[Str, List[Int]] = Map()
     let mut names: Map[Str, Str] = Map()
+    // The results held back from a type parameter that an unwritten closure parameter takes.
+    // They give it its type only when nothing else does.
+    let mut held: Map[Str, List[Int]] = Map()
+    let mut held_is_partial = false
     for i in 0..arg_tids.len() {
         let pidx = tc_arg_param_index(args_sl, i, fs.params_start, fs.params_count, self_offset)
         let arg_t = arg_tids.get(i).unwrap()
@@ -9414,11 +9441,18 @@ fn tc_join_givers(sig: Int, args_sl: Int, arg_tids: List[Int], self_offset: Int,
         // expected type that another argument gave, not from its body.
         let formal_fn = tc_tid_kind(ptid) == TyKind.Fn
         if !formal_fn { tc_collect_givers(ptid, arg_t, givers, names) }
+        let fixed = tc_fixed_closure_params(v, ptid)
+        let mut given: Map[Str, List[Int]] = Map()
         let mut leaves: List[Int] = []
         for r in results {
             // A join without one of the results can take away a row that the call already has.
+            // A result that must fit what its parameter takes gives none, so it takes none away.
             if !tc_push_typed_tails(v, r, leaves) {
-                for k in tc_closure_given_keys(ptid) { unread.push(k) }
+                if formal_fn && fixed.any(fn(p) { tc_tid_child(ptid, p + 1) == tc_tid_child(ptid, 0) }) {
+                    held_is_partial = true
+                } else {
+                    for k in tc_closure_given_keys(ptid) { unread.push(k) }
+                }
             }
         }
         for r in leaves {
@@ -9427,10 +9461,27 @@ fn tc_join_givers(sig: Int, args_sl: Int, arg_tids: List[Int], self_offset: Int,
             if t < 0 && tc_names_top_fn_in_closure(v, r) { t = tc_infer_unhinted(r) }
             if t < 0 { continue }
             if formal_fn {
-                tc_collect_givers(tc_tid_child(ptid, 0), t, givers, names)
+                tc_collect_givers(tc_tid_child(ptid, 0), t, given, names)
             } else {
-                tc_collect_givers(ptid, tc_fn_type_with_result(arg_t, t), givers, names)
+                tc_collect_givers(ptid, tc_fn_type_with_result(arg_t, t), given, names)
             }
+        }
+        for (key, ts) in given {
+            let taken = fixed.any(fn(p) { tc_tid_mentions_typevar_key(tc_tid_child(ptid, p + 1), key) })
+            let mut got = if taken { held.get(key) ?? [] } else { givers.get(key) ?? [] }
+            for t in ts { got.push(t) }
+            if taken { held.insert(key, got) } else { givers.insert(key, got) }
+        }
+        // The type such a parameter already has can come from the type the call is expected to be.
+        let hints = tc_fn_tid_param_hints(tc_lookup_node_tid(v))
+        for p in fixed {
+            let hint = hints.get(p) ?? -1
+            if hint >= 0 && tc_fr_unknown_rows(hint, 0) != hint { tc_collect_givers(tc_tid_child(ptid, p + 1), hint, givers, names) }
+        }
+    }
+    if !held_is_partial {
+        for (key, ts) in held {
+            if !givers.contains(key) { givers.insert(key, ts) }
         }
     }
     tc_bind_joined_givers(givers, names, unread, binds)
@@ -15571,11 +15622,54 @@ fn tc_note_joined_flows(fn_name: Str, sig: Int, args_sl: Int, tids: List[Int], s
         // join has no union, so a closure that gives it is held to the type the others give.
         let v = if node_kind(arg) == NodeKind.NamedArg { node_value(arg) } else { arg }
         if node_kind(v) == NodeKind.Closure && !tc_formal_takes_typevar(formal) && !tc_closure_given_keys(formal).any(fn(k) { unjoined.contains(k) }) { continue }
-        let ptid = substitute_typevar_tid(substitute_typevar_tid(formal, outer), all)
+        let fixed = tc_fixed_closure_params(v, formal)
+        let at = if fixed.len() == 0 { all } else { tc_fixed_closure_binds(v, formal, fixed, all) }
+        let mut ptid = substitute_typevar_tid(substitute_typevar_tid(formal, outer), at)
+        // The results are held to the type parameter below, one by one, so they are not
+        // held a second time as the result of the closure's own type.
+        let own = tc_lookup_node_tid(v)
+        if fixed.len() > 0 && tc_tid_kind(own) == TyKind.Fn { ptid = tc_fn_type_with_result(ptid, tc_tid_child(own, 0)) }
         if tc_tid_is_no_info(ptid) == 0 {
             tc_note_fn_row_flow(arg, ptid, tc_fr_arg_slot(fn_name, fs.decl, pidx))
         }
+        if fixed.len() > 0 { tc_note_closure_results(v, formal, at) }
     }
+}
+
+// The type parameters as closure literal `v` holds them: one that fixes a parameter is the type
+// the closure took there, and the other values are held to it.
+fn tc_fixed_closure_binds(v: Int, formal: Int, fixed: List[Int], all: Map[Str, Int]) -> Map[Str, Int] ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    // The parameter's own type is what the expected type of the call gave it, when it did. A
+    // type the arguments before the closure gave it has no known row yet.
+    let mut out: Map[Str, Int] = Map()
+    let takes = tc_fn_tid_param_hints(tc_lookup_node_tid(v))
+    for i in fixed {
+        let t = takes.get(i) ?? TYPE_UNKNOWN
+        if tc_tid_is_no_info(t) == 0 && tc_fr_unknown_rows(t, 0) != t { unify_value_typevar_binds(tc_tid_child(formal, i + 1), t, out) }
+    }
+    // What the join took from the other arguments stays: a parameter that is narrower than
+    // that is refused.
+    for (k, t) in all {
+        let own = out.get(k) ?? -1
+        out.insert(k, if own >= 0 && tc_fr_holds_fn(own, 0) && tc_fr_holds_fn(t, 0) { tc_fr_join([own, t]) } else { t })
+    }
+    out
+}
+
+// Each value a closure gives back fits what the type parameters hold: one that did not join them
+// cannot widen them.
+fn tc_note_closure_results(v: Int, formal: Int, at: Map[Str, Int]) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    let target = substitute_typevar_tid(tc_tid_child(formal, 0), at)
+    if tc_tid_is_no_info(target) != 0 || tc_tid_holds_typevar(target) || !tc_fr_holds_fn(target, 0) { return }
+    let mut results: List[Int] = []
+    tc_er_closure_results(v, results)
+    // A parameter that takes what the result gives is where a wider row is written.
+    let ps = node_params(v)
+    let mut slot = tc_fr_slot(FR_SLOT_RETURN, "closure", "", -1, 0)
+    for i in tc_fixed_closure_params(v, formal) {
+        if tc_tid_child(formal, i + 1) == tc_tid_child(formal, 0) { slot = tc_fr_slot(FR_SLOT_FIXED_RESULT, node_name(sublist_get(ps, i)), "", -1, 0) }
+    }
+    for r in results { tc_note_fn_row_flow(r, target, slot) }
 }
 
 // The `seen` maps of check_arg_shapes_with_binds, kept instead of a new map per call. An
@@ -17798,6 +17892,9 @@ const FR_SLOT_BIND = 2
 const FR_SLOT_RETURN = 3
 const FR_SLOT_FIELD = 4
 const FR_SLOT_ELEM = 5
+// A result of a closure literal, held to the type one of its unwritten parameters has. `owner`
+// is that parameter.
+const FR_SLOT_FIXED_RESULT = 6
 
 fn tc_fr_slot(kind: Int, owner: Str, part: Str, decl: Int, idx: Int) -> FnRowSlot {
     FnRowSlot { kind: kind, owner: owner, part: part, decl: decl, idx: idx }
@@ -17877,6 +17974,8 @@ fn tc_note_fn_row_flow(val: Int, expected: Int, slot: FnRowSlot) {
     } else if tc_calls.fn_row_stated.contains(v) {
         return
     }
+    // A row of "" is not compared, so it does not take the place of one that is.
+    if tc_fr_has_unknown_row(expected, 0) && tc_calls.fn_row_flows.contains(v) && !tc_fr_has_unknown_row(tc_calls.fn_row_flows.get(v) ?? -1, 0) { return }
     tc_calls.fn_row_flows.insert(v, expected)
     tc_calls.fn_row_slots.insert(v, slot)
     let at = tc_calls.infer_at
@@ -76091,6 +76190,7 @@ fn tc_fr_slot_subject(slot: FnRowSlot) -> Str {
     }
     if slot.kind == FR_SLOT_FIELD { return "field `{slot.part}` of `{slot.owner}`" }
     if slot.kind == FR_SLOT_ELEM { return "the element type" }
+    if slot.kind == FR_SLOT_FIXED_RESULT { return "parameter `{slot.owner}` of the closure" }
     "the expected type"
 }
 
@@ -76156,6 +76256,8 @@ fn tc_fr_report_top(v: Int, want: Int, got: Int, owner: ErOwner, missing0: List[
         notes.push("field `{slot.part}` of `{slot.owner}` is {pure}`{w_text}`")
     } else if slot.kind == FR_SLOT_ELEM {
         notes.push("the element type is {pure}`{w_text}`")
+    } else if slot.kind == FR_SLOT_FIXED_RESULT {
+        notes.push("parameter `{slot.owner}` has no written type, so it is {pure}`{w_text}` here, and the closure returns what `{slot.owner}` takes")
     }
     for c in cs {
         if node_kind(c) != NodeKind.Closure || node_effects(c) != -1 {
@@ -76177,6 +76279,10 @@ fn tc_fr_report_top(v: Int, want: Int, got: Int, owner: ErOwner, missing0: List[
     }
     let x = missing.join(", ")
     let wplus = tc_fr_text_with_row(want, plus.sort())
+    if slot.kind == FR_SLOT_FIXED_RESULT {
+        tc_fr_error(v, label, "write the type of the parameter: `fn({slot.owner}: {wplus})`", notes)
+        return
+    }
     let first = tc_fr_top_help(slot, x, wplus)
     // The value has no bound effect to remove, and a place with `! _` does not charge one.
     let help = if bound.is_empty() {
