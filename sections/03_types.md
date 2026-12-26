@@ -5012,7 +5012,7 @@ For a fn, the help says to take a recursive type in place of `T`, as in `type Ne
 
 The total weight of all instances of the program may not pass 2^20, which is 1,048,576. A program over the total is E0325. The rule has these parts:
 
-- One budget covers all generic functions, methods and types. There is no second limit for time, memory or depth.
+- One budget covers all generic functions, methods and types. There is no second limit on them for time, memory or depth. The proof of a bound has a limit of its own (§3.6 *The limit of a proof*).
 - No flag, annotation or configuration key changes the budget, and every host gives the same verdict. A later release can raise the number.
 - The compiler adds the size of a type to the total before it builds the text or the C name of the type. A program over the budget stops with E0325. It does not run out of memory.
 - The total is for the whole program. A change in one function can reach the limit through an instance that another function needs.
@@ -8900,10 +8900,122 @@ error[TraitBoundNotSatisfied]: cannot prove that `Box[Int]` implements `Show`: t
   |
   = note: `Box[Int]` needs `Box[Box[Int]]`, which needs `Box[Box[Box[Int]]]`, and so on
   = note: the impl at a.bl:3:1 asks for `Box[Box[T]]: Show`
+  = note: the proof weighs more than 1,048,576, the limit for one proof; no setting changes it
   = help: change the `where` item of the impl
 ```
 
 This is not E0325: the budget of §3.4 *Limit on Generic Instances* counts copies, and a proof makes no copy.
+
+**The limit of a proof.** The compiler proves a bound by asking questions. A question is "does this type implement this trait?". The weight of a question is 1, plus the size of its type, plus the size of each type argument of the trait. The size of a type is the one of §3.4 *Limit on Generic Instances*. So `Int: Tr` weighs 2, `Box[Int]: Tr` weighs 3 and `Cfg: Load[Int]` weighs 3. Each different question of one proof counts once. The total of one proof may not pass 2^20, which is 1,048,576. A proof over the limit fails as above, also when the proof is finite: the compiler did not find the end.
+
+There is no limit on the number of steps. In this table, `Int` implements `Tr`, and `Box` has `impl[T] Tr for Box[T] where T: Tr`:
+
+| Proof | Total | Result |
+|---|---|---|
+| a chain of 40 types, `impl[X] Tr for T0[X] where T1[X]: Tr` and so on | about 120 | the bound holds |
+| `Box` in `Box`, 33 deep | 629 | the bound holds |
+| `Box` in `Box`, 1,000 deep | 502,502 | the bound holds; the copies of a fn at this type still count for E0325 |
+| `impl[T] Tr for B[T] where B[List[T]]: Tr` | over the limit after about 1,445 steps | error |
+| `impl[T] Tr for B[T] where B[(T, T)]: Tr` | over the limit after about 20 steps | error |
+
+The rule has these parts:
+
+- One proof is one bound at one place in the program. A new call in another function never makes this bound fail.
+- No flag, annotation or configuration key changes the limit, and every host gives the same verdict. A later release can raise the number.
+- A question that needs its own answer stops the proof at once, with no count: `Box[Int]` needs `List[Box[Int]]`, which needs `Box[Int]`. Two `where` items that ask the same question are legal, and the question counts once. The check of a recursive type still assumes the instance that it makes (*Recursive types*, above).
+- The order of the calls and of the files never changes a verdict. When the compiler uses the answer of an earlier proof, the questions behind that answer count too. With `x900` for `Box` in `Box` 900 deep and `x1500` for 1,500 deep, `need(x1500)` is an error, with or without `need(x900)` on the line before.
+- The limit is the same for each place that needs a proof, such as a bound at a call, an operator, an interpolation, a method call or `@derive`. The code of the error is the one that an unmet bound has at that place. The notes about the proof and the help are the same. A bound at a call also has the note that names its declaration, and E1401 keeps its own header and its label for each field (*Error Reporting*, below):
+
+```
+trait Tr { fn t(self) -> Int }
+type B[T] { n: Int }
+impl[T] Tr for B[T] where B[List[T]]: Tr { fn t(self) -> Int { self.n } }
+impl[T] Eq for B[T] where B[List[T]]: Eq { fn eq(self, other: Self) -> Bool { self.n == other.n } }
+impl[T] Display for B[T] where B[List[T]]: Display {
+    fn fmt(self, mut sb: StringBuilder) { sb.write("b") }
+}
+fn need[X: Tr](x: X) -> Int { x.t() }
+
+fn bound(b: B[Int]) -> Int { need(b) }                 // error[TraitBoundNotSatisfied] (E0306)
+fn method(b: B[Int]) -> Int { b.t() }                  // error[TraitBoundNotSatisfied] (E0306)
+fn equal(a: B[Int], b: B[Int]) -> Bool { a == b }      // error[TypeError] (E0300)
+fn text(b: B[Int]) -> Str { "{b}" }                    // error[MissingDisplayImpl] (E0523)
+
+@derive(Eq)                                            // error[NonDerivableTrait] (E1401)
+type Holder { b: B[Int] }
+```
+
+The compiler does not say that the types grow without end. It cannot know that for each program: a proof can grow at one step and shrink at the next. So a finite proof over the limit gets the same error, and "did not find the end" is true for it too. When the limit stopped the proof, one more note says so, and `--json` has the field `proof_limit`. A proof that came back to its question has neither:
+
+```
+error[TraitBoundNotSatisfied]: cannot prove that `B[Int]` implements `Tr`: the compiler did not find the end of the proof
+  --> a.bl:10:30
+   |
+10 | fn bound(b: B[Int]) -> Int { need(b) }
+   |                              ^^^^^^^
+   |
+   = note: `need` declares `X: Tr` at a.bl:8:9
+   = note: `B[Int]` needs `B[List[Int]]`, which needs `B[List[List[Int]]]`, and so on
+   = note: the impl at a.bl:3:1 asks for `B[List[T]]: Tr`
+   = note: the proof weighs more than 1,048,576, the limit for one proof; no setting changes it
+   = help: change the `where` item of the impl
+```
+
+```json
+{"severity": "error", "name": "TraitBoundNotSatisfied", "code": "E0306", "proof_limit": 1048576}
+```
+
+The JSON line shows only the fields that matter here. The notes show the first steps, at most three. The help never says to pass another type or to write an impl, because `B` has one.
+
+**A proof that fails.** A proof that comes to a type with no impl is not a proof without end. The error names that type, at any depth that the limit permits, because it is the one to repair:
+
+```blink
+trait Tr { fn t(self) -> Int }
+type Box[T] { v: T }
+impl[T] Tr for Box[T] where T: Tr { fn t(self) -> Int { 1 + self.v.t() } }
+fn need[X: Tr](x: X) -> Int { x.t() }
+
+fn go(b: Box[Box[Int]]) -> Int { need(b) }    // error[TraitBoundNotSatisfied] (E0306): `Int` has no impl of `Tr`
+```
+
+```
+error[TraitBoundNotSatisfied]: `Box[Box[Int]]` does not satisfy the `Tr` bound
+  --> a.bl:6:34
+  |
+6 | fn go(b: Box[Box[Int]]) -> Int { need(b) }
+  |                                  ^^^^^^^
+  |
+  = note: `Int` does not implement `Tr`
+  = note: `need` declares `X: Tr` at a.bl:4:9
+```
+
+The compiler asks the `where` items of an impl in the order of the source, and it follows each one to its end before it asks the next. The first item that stops the proof gives the error. One proof gives one error:
+
+```blink
+trait Tr { fn t(self) -> Int }
+trait Name { fn name(self) -> Str }
+trait Size { fn size(self) -> Int }
+type B[T] { n: T }
+impl[T] Tr for B[T] where T: Name, T: Size { fn t(self) -> Int { 1 } }
+fn need[X: Tr](x: X) -> Int { x.t() }
+
+fn go(b: B[Int]) -> Int { need(b) }           // error[TraitBoundNotSatisfied] (E0306): `Int` has no impl of `Name`
+```
+
+The rule is the same when one item has no end and another really fails:
+
+```
+trait Tr { fn t(self) -> Int }
+trait Name { fn name(self) -> Str }
+type B[T] { n: T }
+type C[T] { n: T }
+impl[T] Tr for B[T] where B[List[T]]: Tr, T: Name { fn t(self) -> Int { 1 } }
+impl[T] Tr for C[T] where T: Name, C[List[T]]: Tr { fn t(self) -> Int { 1 } }
+fn need[X: Tr](x: X) -> Int { x.t() }
+
+fn grows(b: B[Int]) -> Int { need(b) }     // error[TraitBoundNotSatisfied] (E0306): did not find the end of the proof
+fn fails(c: C[Int]) -> Int { need(c) }     // error[TraitBoundNotSatisfied] (E0306): `Int` has no impl of `Name`
+```
 
 **Rules judged on each instance.** A bound cannot state every fact about the type that `T` stands for. Each rule on this list is judged on each instance of the function that exists in the program. The list has one entry:
 
@@ -11465,7 +11577,7 @@ type Bad { items: List[Plain] }    // E0520 — element type `Plain` does not de
 
 **Nested containers.** Container Debug is **fully recursive** by composition: a container whose
 element, key, or value type is itself a (renderable) container renders through the composed
-`debug()` of each level. There is no depth cap.
+`debug()` of each level. `Debug` has no depth cap of its own.
 
 ```blink
 @derive(Debug)
@@ -11481,7 +11593,8 @@ type Maybe { xs: Option[List[Int]] }     // Some([1, 2]) => "Maybe { xs: Some([1
 
 The rule is fully inductive. The typechecker recurses to prove every nested element / key / value
 type is `Debug` (rejecting non-Debug types and container map keys or set elements at any level).
-There is no depth cap, so an arbitrarily deep type renders, with no silent fallback at any level. See
+`Debug` has no depth cap of its own, and no silent fallback at any level. The limit that each proof has
+(§3.6 *The limit of a proof*) still applies. See
 [Container Debug rendering](../decisions/debug-container-rendering.md) for the full deliberation.
 
 **Enum-variant fields.** Container Debug applies to struct fields **and** enum-variant fields alike;
