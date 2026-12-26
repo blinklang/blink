@@ -24,6 +24,15 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **A value whose only use is a `??` with a default that never completes is `E0301 CannotInferType` (section 3.4).** With `let c = None` and only `c ?? panic("x")`, nothing gives the value of `c` a type; before, the compiler took `Never`. Write the type: `let c: Int? = None`. An empty list is the same: with `let mut xs = []` and only `xs.get(0) ?? panic("x")`, the error is at `xs`. Write `let mut xs: List[Int] = []`. The expression `None ?? panic("x")` needs a type from its place, as `let x: Int = None ?? panic("x")` gives.
 
+- **A conversion bound in a generic body needs the proof that a conversion call needs (sections 3.6 and 3c.2).** When a side of `From`, `Into`, `TryFrom` or `TryInto` holds a type parameter, an impl, the value itself or a bound in scope must give the conversion, at a call and in a written type alike. Else it is `E0306 TraitBoundNotSatisfied` at the definition. Before, some such programs passed `blink check` and then stopped with an internal compiler error, and a written type such as `S[List[T]]` was not checked. Add the bound that the help line gives:
+
+  ```blink fragment
+  fn head[T](xs: List[T]) -> T { convert(xs) }              // E0306
+  fn head[T: From[List[T]]](xs: List[T]) -> T { convert(xs) }
+  ```
+
+  A type parameter now also converts to itself at such a bound, where before it was refused.
+
 - **`Bytes.get` returns `Option[U8]`, not `Option[Int]` (section 3.2).** A byte that you read has the type that `for x in b` gives. Where an `Int` is needed, add `.to_int()`: `b.get(i).unwrap() * 256` becomes `b.get(i).unwrap().to_int() * 256`. Arithmetic on two bytes is `U8` arithmetic, so a sum above 255 or a difference below 0 panics at run time: write `.to_int()` before a sum or a difference that can leave 0 to 255. A default of `-1` is no longer a byte, and is `error[IntLiteralOutOfRange]`: match on `None`, or use `b.get(i).is_none()`. `b.get(i) == Some(10)` is now E0300, because the compiler does not yet give the `10` the type of the other side: write `b.get(i).unwrap() == 10`, or `(b.get(i) ?? 0) == 10`. `Bytes.push` and `Bytes.set` take an `Int`, as before.
 
 - **`Errno` is a one-field struct, `Errno { code: Int }`, and `FsError.code` is now `FsError.errno` (sections 4.4 and 3.3).** Write `Errno { code: 5 }` for `Errno.Errno(5)`, the pattern `Errno { code }` for `Errno(code)`, `e.code` to read the number, and `err.errno.code` for `err.code`. `debug()` gives `Errno { code: 2 }`, not `Errno(2)`. `ProcessError.code` and the `code` of `NetError.Os` keep their names.

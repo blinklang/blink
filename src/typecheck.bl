@@ -1894,7 +1894,7 @@ fn tc_super_impls_shown(im: Int, tr: Int, sup: Int, recv: Int, sname: Str) -> Su
             None => { continue }
         }
         if !tc_trait_judged_by_impls(at.trait_name, tc_trait_node_idx.get(at.trait_name) ?? -1) { continue }
-        match tc_bound_holds(at, recv, true) {
+        match tc_bound_holds(at, recv, true, []) {
             No(m) => {
                 let s = tc_trait_shown(sname)
                 let r = type_to_str(recv)
@@ -1928,13 +1928,15 @@ fn tc_super_impl_binder_miss(recv: Int, sname: Str) -> SuperShown ! TypeCheck.Re
             let tid = tc_resolve(c.arg)
             if tc_typevar_binds_here(tid) == 0 { continue }
             let mut held = tc_typevar_held_traits(tid)
-            let mut missed = tc_first_unheld_bound(tid, c.carrier, held, im, binds)
+            let mut passed: List[Int] = []
+            let mut missed = tc_first_unheld_bound(tid, c.carrier, held, im, binds, passed, [])
             while missed >= 0 {
                 let t = tc_bound_trait(missed)
                 shown.misses.push(SuperBinderMiss { tv: tid, tr: t, text: tc_missed_bound_text(missed, im, binds) })
                 shown.notes.push("the impl of {tc_trait_shown(sname)} for {type_to_str(recv)} needs `{type_to_str(tid)}: {tc_trait_shown(t)}`")
                 held = tc_pipe_add(held, t)
-                missed = tc_first_unheld_bound(tid, c.carrier, held, im, binds)
+                passed.push(missed)
+                missed = tc_first_unheld_bound(tid, c.carrier, held, im, binds, passed, [])
             }
         }
         if shown.misses.len() > 0 { return shown }
@@ -2206,11 +2208,15 @@ fn tc_method_resolvable_on_type(obj_k: TyKind, tname: Str, method: Str) -> Int {
     0
 }
 
+fn tc_type_id_has_display(tid: Int) -> Int ! TypeCheck.Resolve, Diag.Report {
+    tc_type_id_has_display_asked(tid, [])
+}
+
 // E0514 helper: does a type id have a usable Display impl?
 // Returns 1 for builtin-scalar Display (Int/Float/Bool/Char/Str) or a user
 // type with `impl Display`. Returns 0 for TyKind.Unknown / TyKind.Typevar so callers
 // SKIP the check (Display is unknowable for unresolved/generic types).
-fn tc_type_id_has_display(tid: Int) -> Int ! TypeCheck.Resolve, Diag.Report {
+fn tc_type_id_has_display_asked(tid: Int, asked: List[Str]) -> Int ! TypeCheck.Resolve, Diag.Report {
     let k = type_kind(tid)
     if k == TyKind.Unknown || k == TyKind.Typevar { return 0 }
     if k == TyKind.Int || k == TyKind.Float || k == TyKind.Bool || k == TyKind.Char || k == TyKind.Str { return 1 }
@@ -2227,7 +2233,7 @@ fn tc_type_id_has_display(tid: Int) -> Int ! TypeCheck.Resolve, Diag.Report {
             let et = ty_param_list.get(te.params_start + i).unwrap()
             let ek = type_kind(et)
             // Fail-open on unresolved/generic elements — unknowable, not absent.
-            if ek != TyKind.Unknown && ek != TyKind.Typevar && tc_type_id_has_display(et) == 0 {
+            if ek != TyKind.Unknown && ek != TyKind.Typevar && tc_type_id_has_display_asked(et, asked) == 0 {
                 return 0
             }
             i = i + 1
@@ -2264,7 +2270,7 @@ fn tc_type_id_has_display(tid: Int) -> Int ! TypeCheck.Resolve, Diag.Report {
             // bounds fail open (regen safety).
             if tc_impl_matches_instance(im, tid) != 0 {
                 let binds = tc_impl_binds_for_instance(im, tid)
-                if tc_impl_where_bounds_hold(im, binds) != -1 { return 1 }
+                if tc_impl_where_bounds_hold(im, binds, asked) != -1 { return 1 }
             }
             ci = ci + 1
         }
@@ -2309,14 +2315,23 @@ fn tc_display_fact(tid: Int) -> Int {
     tc_type_has_display_impl(type_to_str(tid))
 }
 
+fn tc_type_satisfies_bound(concrete_tid: Int, trait_name: Str) -> Int ! TypeCheck.Resolve, Diag.Report {
+    tc_type_satisfies_bound_asked(concrete_tid, trait_name, [])
+}
+
 // Tri-state: does the concrete type `concrete_tid` satisfy trait `trait_name`?
 //   1 = satisfies, 0 = not judged here (a type parameter, an unsolved type, or a bound that
 //   needs its trait arguments), -1 = definitely does not. A -1 is the only value that turns
 //   into E0523.
-fn tc_type_satisfies_bound(concrete_tid: Int, trait_name: Str) -> Int ! TypeCheck.Resolve, Diag.Report {
+fn tc_type_satisfies_bound_asked(concrete_tid: Int, trait_name: Str, asked: List[Str]) -> Int ! TypeCheck.Resolve, Diag.Report {
     let k = type_kind(concrete_tid)
+    // The proof of a conversion bound must hold in the body as it is written, so a type parameter
+    // inside the type has only the Display its binders give.
+    if trait_name == "Display" && asked.len() > 0 {
+        return if tc_display_missing_leaf_asked(concrete_tid, asked) >= 0 { -1 } else { 1 }
+    }
     if trait_name == "Display" && k != TyKind.Unknown && k != TyKind.Typevar {
-        if tc_type_id_has_display(concrete_tid) != 0 { return 1 }
+        if tc_type_id_has_display_asked(concrete_tid, asked) != 0 { return 1 }
         return -1
     }
     tc_bound_fact(concrete_tid, trait_name)
@@ -2738,13 +2753,14 @@ fn tc_where_subject_at(cons: Int, binds: Map[Str, Int]) -> Int {
 // combine: any definitely-unmet bound (-1) rejects the whole impl; an unbound
 // param or an unmodeled bound is skipped (fail open). Returns -1 (reject) or 1.
 // A bound on a program trait is judged at its arguments, as a binder's bound is at a call.
-fn tc_impl_where_bounds_hold(im: Int, binds: Map[Str, Int]) -> Int ! TypeCheck.Resolve, Diag.Report {
-    tc_impl_constraints_hold(node_impl_where_bounds(im), im, binds)
+fn tc_impl_where_bounds_hold(im: Int, binds: Map[Str, Int], asked: List[Str]) -> Int ! TypeCheck.Resolve, Diag.Report {
+    tc_impl_constraints_hold(node_impl_where_bounds(im), im, binds, "", asked)
 }
 
 // A binder's bounds and a `where` constraint have one node shape, and a binder's bound holds
-// as the same `where` constraint does, so `wb` is either list.
-fn tc_impl_constraints_hold(wb: Int, im: Int, binds: Map[Str, Int]) -> Int ! TypeCheck.Resolve, Diag.Report {
+// as the same `where` constraint does, so `wb` is either list. A bound on the trait `judged`
+// is not asked: the caller has judged it.
+fn tc_impl_constraints_hold(wb: Int, im: Int, binds: Map[Str, Int], judged: Str, asked: List[Str]) -> Int ! TypeCheck.Resolve, Diag.Report {
     if wb == -1 { return 1 }
     let mut i = 0
     while i < sublist_length(wb) {
@@ -2757,11 +2773,11 @@ fn tc_impl_constraints_hold(wb: Int, im: Int, binds: Map[Str, Int]) -> Int ! Typ
                 while j < sublist_length(bounds) {
                     let b = sublist_get(bounds, j)
                     let trait_name = tc_bound_trait(b)
-                    if tc_type_satisfies_bound(concrete, trait_name) == -1 && !tc_where_proves_bound(concrete, trait_name, tc_bound_args_at_instance(b, binds)) { return -1 }
+                    if trait_name != judged && tc_type_satisfies_bound_asked(concrete, trait_name, asked) == -1 && !tc_where_proves_bound(concrete, trait_name, tc_bound_args_at_instance(b, binds)) { return -1 }
                     j = j + 1
                 }
             }
-            if tc_unmet_user_bound(cons, im, tc_resolve(concrete), binds).trait_name != "" { return -1 }
+            if tc_unmet_user_bound_asked(cons, im, tc_resolve(concrete), binds, asked).trait_name != "" { return -1 }
         }
         i = i + 1
     }
@@ -2791,6 +2807,7 @@ type MethodBinderBound {
     trait_key: Str
     args: List[Int]
 }
+let CONVERSION_BOUND_DEPTH: Int = 16
 let mut tc_tmsig_pool: List[TraitMethodSigEntry] = []
 // Each trait method param's resolved tid, with Self/trait-tparams/Self.assoc
 // left as typevars for per-impl binding by subst_trait_type_tid.
@@ -6335,6 +6352,14 @@ type TcDeferredConversion {
     found: List[Int]
 }
 
+// The impls that could still convert `source` to `target`, CONVERSION_IS_IDENTITY first when
+// the value itself could.
+fn tc_conversion_found(trait_name: Str, source: Int, target: Int) -> List[Int] {
+    let mut found = tc_conversion_impls_matching_at(trait_name, source, target, true)
+    if trait_name == "From" && tc_tid_same_type_at(source, target, true, Map()) { found.insert(0, CONVERSION_IS_IDENTITY) }
+    found
+}
+
 // None when a side has no type or some report already blamed it: a blamed side is not
 // judged again.
 fn tc_deferred_conversion_at(call_node: Int) -> Option[TcDeferredConversion] ! State {
@@ -6342,8 +6367,7 @@ fn tc_deferred_conversion_at(call_node: Int) -> Option[TcDeferredConversion] ! S
     let (source, target) = tc_deferred_conversion_sides(call_node)
     if source < 0 || target < 0 { return None }
     if tc_ud_already_blamed(source) != 0 || tc_ud_already_blamed(target) != 0 { return None }
-    let mut found = tc_conversion_impls_matching_at(trait_name, source, target, true)
-    if trait_name == "From" && tc_tid_same_type_at(source, target, true, Map()) { found.insert(0, CONVERSION_IS_IDENTITY) }
+    let found = tc_conversion_found(trait_name, source, target)
     Some(TcDeferredConversion { into: into, trait_name: trait_name, source: source, target: target, found: found })
 }
 
@@ -6358,7 +6382,7 @@ fn tc_choose_deferred_conversion(call_node: Int) -> Bool ! TypeCheck.Resolve, Di
     // A later use settled a side to a type parameter of the body: the obligation is the body's
     // to prove now, at the definition, as for a conversion whose sides were known at once.
     if d.found.len() == 0 && tc_conversion_is_body_obligation(d.source, d.target) {
-        if tc_conversion_proved_by_bound(d.trait_name, d.source, d.target) {
+        if !tc_conversion_body_unproved(d.trait_name, d.source, d.target) {
             if d.into { return false }
             // Each instance picks the impl, as for a static conversion whose sides were open
             // at once, and the kind the walk wrote read no sides.
@@ -6775,18 +6799,18 @@ fn tc_check_active_typevar_meets_bounds(tid0: Int, carrier: Int, sig: Int, binds
     // A derived static's binders are its type's, so the type writes their bounds.
     let decl = tc_calls.derived_sig_decl.get(sig) ?? fnsig_pool.get(sig).unwrap().decl
     if carrier < 0 { return true }
-    let _ = tc_rigid_typevar_misses_bounds(tid0, carrier, decl, binds, node)
+    let _ = tc_rigid_typevar_misses_bounds(tid0, carrier, decl, binds, node, [])
     true
 }
 
 // Whether `tid0`, a type parameter the body being checked binds, misses a bound of `carrier`;
 // reports the first miss. `decl` wrote the bound: a fn, a method, a type or an impl. Its trait
 // arguments read in the scope of `decl` (tc_enter_bound_scope).
-fn tc_rigid_typevar_misses_bounds(tid0: Int, carrier: Int, decl: Int, binds: Map[Str, Int], node: Int) -> BoundWalk ! TypeCheck.Resolve, Diag.Report {
+fn tc_rigid_typevar_misses_bounds(tid0: Int, carrier: Int, decl: Int, binds: Map[Str, Int], node: Int, passed: List[Int]) -> BoundWalk ! TypeCheck.Resolve, Diag.Report {
     let tid = tc_resolve(tid0)
     let binder = ty_pool.get(tid).unwrap().inner1
     let held = tc_typevar_held_traits(tid)
-    let missed = tc_first_unheld_bound(tid, carrier, held, decl, binds)
+    let missed = tc_first_unheld_bound(tid, carrier, held, decl, binds, passed, [])
     if missed >= 0 {
         // The help gives the bound at the call's types, so it can be written as it stands.
         let args_sl = node_elements(missed)
@@ -6833,24 +6857,41 @@ fn tc_check_held_meets_bound_args(tid: Int, binder: Int, carrier: Int, decl: Int
     let mut i = 0
     while i < sublist_length(bounds) {
         let bnode = sublist_get(bounds, i)
-        let want_trait = tc_bound_trait(bnode)
-        let args_sl = node_elements(bnode)
-        let got = if args_sl == -1 { 0 } else { sublist_length(args_sl) }
-        let want = tc_bound_args_at_call(decl, args_sl, binds)
-        if got > 0 && want.len() == got {
-            let lists = tc_held_arg_lists_here(binder, want_trait)
-            if lists.len() > 0 && !tc_arg_lists_hold(lists, want) && !tc_conversion_bound_proved(tid, want_trait, want) {
-                let fix = if tc_bound_args_shadowed(args_sl, decl) { "" } else { tc_bound_fix_text(binder, want_trait, want, node) }
-                return tc_walk_hit(tc_report_held_misses_bound(tid, carrier, bnode, tc_trait_at_text(tc_trait_shown(want_trait), want), decl, node, true, fix))
-            }
+        if tc_held_args_miss(tid, binder, bnode, decl, binds) {
+            let want_trait = tc_bound_trait(bnode)
+            let args_sl = node_elements(bnode)
+            let want = tc_bound_args_at_call(decl, args_sl, binds)
+            let fix = if tc_bound_args_shadowed(args_sl, decl) { "" } else { tc_bound_fix_text(binder, want_trait, want, node) }
+            return tc_walk_hit(tc_report_held_misses_bound(tid, carrier, bnode, tc_trait_at_text(tc_trait_shown(want_trait), want), decl, node, true, fix))
         }
         i = i + 1
     }
     tc_no_walk()
 }
 
+// Whether the parameter's bounds give the trait of `bnode` at other arguments than it names.
+fn tc_held_args_miss(tid: Int, binder: Int, bnode: Int, decl: Int, binds: Map[Str, Int]) -> Bool ! TypeCheck.Resolve, Diag.Report {
+    let args_sl = node_elements(bnode)
+    let got = if args_sl == -1 { 0 } else { sublist_length(args_sl) }
+    if got == 0 || tc_is_conversion_bound_with_args(bnode) { return false }
+    let want = tc_bound_args_at_call(decl, args_sl, binds)
+    if want.len() != got { return false }
+    let want_trait = tc_bound_trait(bnode)
+    let lists = tc_held_arg_lists_here(binder, want_trait)
+    lists.len() > 0 && !tc_arg_lists_hold(lists, want) && !tc_conversion_bound_proved(tid, want_trait, want)
+}
+
+// Whether `bnode` names a std conversion trait at its type. Such a bound is judged by whether
+// the conversion exists or a bound proves it, never by the names of the traits a type
+// parameter has.
+fn tc_is_conversion_bound_with_args(bnode: Int) -> Bool {
+    let args_sl = node_elements(bnode)
+    if args_sl == -1 || sublist_length(args_sl) == 0 { return false }
+    tc_std_conversion_trait(tc_trait_node_idx.get(tc_bound_trait(bnode)) ?? -1).is_some()
+}
+
 // The first bound of `carrier` whose trait is not in `held`, or -1.
-fn tc_first_unheld_bound(tid: Int, carrier: Int, held: Str, writer: Int, binds: Map[Str, Int]) -> Int ! TypeCheck.Resolve, Diag.Report {
+fn tc_first_unheld_bound(tid: Int, carrier: Int, held: Str, writer: Int, binds: Map[Str, Int], passed: List[Int], asked: List[Str]) -> Int ! TypeCheck.Resolve, Diag.Report {
     if carrier < 0 { return -1 }
     let bounds = node_elements(carrier)
     let mut i = 0
@@ -6858,6 +6899,22 @@ fn tc_first_unheld_bound(tid: Int, carrier: Int, held: Str, writer: Int, binds: 
         let bnode = sublist_get(bounds, i)
         i = i + 1
         let tr = tc_bound_trait(bnode)
+        if passed.contains(bnode) { continue }
+        // Whether the parameter has the trait's name says nothing of a conversion: the judge of
+        // the bound answers, as at any other type.
+        // A bound whose arguments are not settled yet does not read here.
+        if tc_is_conversion_bound_with_args(bnode) {
+            match tc_bound_at_use(bnode, writer, binds) {
+                Some(at) => {
+                    match tc_bound_holds(at, tid, false, asked) {
+                        No(_) => { return bnode }
+                        _ => {}
+                    }
+                }
+                None => {}
+            }
+            continue
+        }
         if tc_pipe_has(held, tr) != 0 { continue }
         if (tr == "From" || tc_mirror_impl_trait(tr) != "") && tc_conversion_bound_proved(tid, tr, tc_bound_args_at_call(writer, node_elements(bnode), binds)) { continue }
         return bnode
@@ -9221,7 +9278,7 @@ fn tc_judge_impl_bounds(im: Int, ibinds: Map[Str, Int], node: Int, seen: List[St
         // A type parameter of the body being checked has only the bounds its binders give
         // (§3.6 Trait Bounds), for every trait, so the impl's bound must be among them.
         if tc_typevar_binds_here(concrete) != 0 {
-            let w = tc_rigid_typevar_misses_bounds(concrete, c, im, ibinds, node)
+            let w = tc_rigid_typevar_misses_bounds(concrete, c, im, ibinds, node, [])
             if w.hit { return w }
             continue
         }
@@ -9356,12 +9413,21 @@ fn tc_declared_miss_of(u: UnmetBound, concrete: Int) -> DeclaredMiss ! TypeCheck
     if trait_name != spelled && tc_trait_is_compiler_known(spelled) && tc_type_satisfies_bound(concrete, spelled) == 1 {
         notes.push("`{type_to_str(concrete)}` implements `{spelled} (blink.core)`, a different trait with the same name as `{shown}`")
     }
-    let help = if blocked {
+    let body = tc_conversion_body_bound_help(conv, concrete, want)
+    match body {
+        Some((_, body_notes)) => { for n in body_notes { notes.push(n) } }
+        None => {}
+    }
+    let plain = if blocked {
         "use a type that implements {bound_text}, or meet the bounds on its impl of {shown}"
     } else if surface {
         tc_sealed_help("use a type that implements", bound_text, shown, row)
     } else {
         "use a type that implements {bound_text}, or write `{tc_bound_impl_to_write(conv, spelled, want, concrete)}`"
+    }
+    let help = match body {
+        Some((body_help, _)) => body_help
+        None => plain
     }
     tc_declared_never_miss(DeclaredMiss { trait_key: trait_name, shown: bound_text, has: ": {has}", help: help, notes: notes, display_leaf: -1 }, concrete)
 }
@@ -9370,7 +9436,7 @@ fn tc_declared_miss_of(u: UnmetBound, concrete: Int) -> DeclaredMiss ! TypeCheck
 // provably does not meet. An impl whose own bound on a binder or in its `where` clause fails at
 // this type does not answer for it, and the help writes no impl that would overlap it.
 fn tc_declared_user_miss(carrier: Int, writer: Int, concrete: Int, binds: Map[Str, Int]) -> DeclaredMiss ! TypeCheck.Resolve, Diag.Report {
-    let u = tc_first_unmet_bound(carrier, writer, concrete, binds, true)
+    let u = tc_first_unmet_bound(carrier, writer, concrete, binds, true, [])
     if u.trait_name == "" { return tc_no_declared_miss() }
     tc_declared_miss_of(u, concrete)
 }
@@ -9566,25 +9632,23 @@ fn tc_check_rigid_declared_bounds_at(decl: Int, i: Int, args: List[Int], node: I
     if node_elements(carrier) == -1 { return }
     let binds = tc_decl_arg_binds(decl, args)
     let binder = tc_tid_binder(tid)
-    let mut last = -1
+    let mut passed: List[Int] = []
     loop {
-        let missed = tc_first_unheld_bound(tid, carrier, tc_typevar_held_traits(tid), decl, binds)
+        let missed = tc_first_unheld_bound(tid, carrier, tc_typevar_held_traits(tid), decl, binds, passed, [])
         if missed < 0 {
             let before = diag_entry_count()
             let _ = tc_check_held_meets_bound_args(tid, binder, carrier, decl, binds, node)
             tc_dress_rigid_report(tc_report_slot(before, -1, "", 0, 0), decl, i, args, node, inst)
             return
         }
-        // A miss that holds after its recovery is one this loop cannot clear.
-        if missed == last { return }
-        last = missed
         let at_call = tc_missed_bound_text(missed, decl, binds)
         let key = if at_call == "" { "" } else { tc_obligation_key(binder, at_call) }
         let spent = tc_obligation_spent(key, node)
         let old = if key == "" { -1 } else { tc_calls.body_obligations_reported.get(key) ?? -1 }
         let (old_file, old_line, old_col) = diag_entry_site(old)
         let before = diag_entry_count()
-        let _ = tc_rigid_typevar_misses_bounds(tid, carrier, decl, binds, node)
+        let _ = tc_rigid_typevar_misses_bounds(tid, carrier, decl, binds, node, passed)
+        passed.push(missed)
         let at = tc_report_slot(before, old, old_file, old_line, old_col)
         // A walk whose reports are dropped assumes nothing.
         if at < 0 && !spent { return }
@@ -10793,7 +10857,13 @@ fn tc_report_unmet_user_bound(u: UnmetBound, carrier: Int, concrete0: Int, node:
     // No impl can be written at a type parameter of the body being checked.
     let at_body = tc_args_name_a_body_tparam(u.want)
     let db_help = tc_db_bound_help(node, concrete)
-    let help = if db_help != "" {
+    // A blocked conversion has its impl: the fix is the impl's bound, not one that names it.
+    let body = if u.blocked { None } else { tc_conversion_body_bound_help(conv, concrete, u.want) }
+    match body {
+        Some((_, body_notes)) => { for n in body_notes { notes.push(n) } }
+        None => {}
+    }
+    let plain = if db_help != "" {
         db_help
     } else if tk_is_valueless_context(tc_tid_kind(tc_resolve(concrete))) {
         tc_context_bound_help(concrete, bound_text)
@@ -10805,6 +10875,10 @@ fn tc_report_unmet_user_bound(u: UnmetBound, carrier: Int, concrete0: Int, node:
         "pass an argument whose type implements {bound_text}"
     } else {
         "pass an argument whose type implements {bound_text}, or write `{tc_bound_impl_to_write(conv, spelled, u.want, concrete)}`"
+    }
+    let help = match body {
+        Some((body_help, _)) => body_help
+        None => plain
     }
     diag_error_at_notes("TraitBoundNotSatisfied", TRAIT_BOUND_NOT_SATISFIED,
         "`{type_to_str(concrete)}` does not satisfy the {bound_text} bound on {tc_bound_subject_words(carrier)}{tc_bound_writer_suffix(im)}: {why}", node, help, notes)
@@ -10823,15 +10897,19 @@ type UnmetBound {
     blocked: Bool
 }
 
+fn tc_unmet_user_bound(carrier: Int, writer: Int, concrete: Int, binds: Map[Str, Int]) -> UnmetBound ! TypeCheck.Resolve, Diag.Report {
+    tc_unmet_user_bound_asked(carrier, writer, concrete, binds, [])
+}
+
 // The first bound on `carrier` (a TypeParam, or an impl's `where` constraint, which has the
 // same shape) whose trait has a §3.2.2 row or is judged by its impls, and which `concrete`
 // provably does not meet at the bound's arguments. The arguments are read in the scope of
 // `writer`, the declaration that writes the bound (tc_enter_bound_scope), then `binds` replaces
 // its binders.
-fn tc_unmet_user_bound(carrier: Int, writer: Int, concrete: Int, binds: Map[Str, Int]) -> UnmetBound ! TypeCheck.Resolve, Diag.Report {
+fn tc_unmet_user_bound_asked(carrier: Int, writer: Int, concrete: Int, binds: Map[Str, Int], asked: List[Str]) -> UnmetBound ! TypeCheck.Resolve, Diag.Report {
     if carrier < 0 || node_kind(carrier) != NodeKind.TypeParam { return tc_no_unmet_bound() }
     if !tc_tid_is_judgeable_here(concrete) { return tc_no_unmet_bound() }
-    tc_first_unmet_bound(carrier, writer, concrete, binds, false)
+    tc_first_unmet_bound(carrier, writer, concrete, binds, false, asked)
 }
 
 fn tc_no_unmet_bound() -> UnmetBound {
@@ -10839,7 +10917,7 @@ fn tc_no_unmet_bound() -> UnmetBound {
 }
 
 // The walk of tc_unmet_user_bound, with `judge_binders` as tc_bound_holds takes it.
-fn tc_first_unmet_bound(carrier: Int, writer: Int, concrete: Int, binds: Map[Str, Int], judge_binders: Bool) -> UnmetBound ! TypeCheck.Resolve, Diag.Report {
+fn tc_first_unmet_bound(carrier: Int, writer: Int, concrete: Int, binds: Map[Str, Int], judge_binders: Bool, asked: List[Str]) -> UnmetBound ! TypeCheck.Resolve, Diag.Report {
     let bounds = node_elements(carrier)
     if bounds == -1 { return tc_no_unmet_bound() }
     let mut i = 0
@@ -10850,7 +10928,7 @@ fn tc_first_unmet_bound(carrier: Int, writer: Int, concrete: Int, binds: Map[Str
             Some(a) => a
             None => { continue }
         }
-        match tc_bound_holds(at, concrete, judge_binders) {
+        match tc_bound_holds(at, concrete, judge_binders, asked) {
             No(why) => {
                 if tc_hole_could_meet(at, concrete) { continue }
                 return UnmetBound { trait_name: at.trait_name, judge: at.judge, want: at.want, held: tc_bound_miss_held(why), blocked: tc_bound_miss_blocked(why) }
@@ -10970,8 +11048,8 @@ fn tc_bound_at_use(b: Int, writer: Int, binds: Map[Str, Int]) -> Option[BoundAtU
 // From, Into or TryFrom bound is judged by whether its conversion exists. `judge_binders` holds
 // a bound on an impl's binder as its `where` constraint is held (tc_impl_trait_args_split).
 // A `where` item of the impl around the use states the impl too (tc_where_proves_bound).
-fn tc_bound_holds(at: BoundAtUse, concrete: Int, judge_binders: Bool) -> BoundAnswer ! TypeCheck.Resolve, Diag.Report {
-    let answer = tc_bound_impls_answer(at, concrete, judge_binders)
+fn tc_bound_holds(at: BoundAtUse, concrete: Int, judge_binders: Bool, asked: List[Str]) -> BoundAnswer ! TypeCheck.Resolve, Diag.Report {
+    let answer = tc_bound_impls_answer(at, concrete, judge_binders, asked)
     match answer {
         Yes => answer
         _ => if tc_where_proves_bound(concrete, at.trait_name, at.want) { BoundAnswer.Yes } else { answer }
@@ -10986,11 +11064,11 @@ fn tc_where_proves_bound(concrete: Int, trait_name: Str, want: List[Int]) -> Boo
     tc_bound_holds_typevar(concrete, want) && tc_where_states_impl(concrete, trait_name, want)
 }
 
-fn tc_bound_impls_answer(at: BoundAtUse, concrete: Int, judge_binders: Bool) -> BoundAnswer ! TypeCheck.Resolve, Diag.Report {
+fn tc_bound_impls_answer(at: BoundAtUse, concrete: Int, judge_binders: Bool, asked: List[Str]) -> BoundAnswer ! TypeCheck.Resolve, Diag.Report {
     let split = match at.judge {
-        Conversion(conv) => { return tc_conversion_bound_answer(conv, concrete, at.want) }
+        Conversion(conv) => { return tc_conversion_bound_answer(conv, concrete, at.want, asked) }
         Surface(row) => ImplArgsSplit { held: tc_surface_held(concrete, row), blocked_impls: 0, blocked_args: [] }
-        _ => tc_impl_trait_args_split(concrete, at.trait_name, judge_binders)
+        _ => tc_impl_trait_args_split(concrete, at.trait_name, judge_binders, asked)
     }
     let held = split.held
     if held.verdict != 1 { return BoundAnswer.Open }
@@ -11032,18 +11110,116 @@ fn tc_std_conversion_trait(tr: Int) -> Option[ConversionTrait] {
 // metavariables become (sections/03c_protocols.md §3c.2): `From[S]` needs a From of S to it or
 // S itself, `Into[U]` needs a From of it to U or U itself, and `TryFrom[S]` needs a TryFrom of
 // S to it. This is the judge a conversion call uses, so a bound and the call it permits agree.
-fn tc_conversion_bound_answer(conv: ConversionTrait, concrete: Int, want: List[Int]) -> BoundAnswer {
+fn tc_conversion_bound_answer(conv: ConversionTrait, concrete: Int, want: List[Int], asked: List[Str]) -> BoundAnswer ! TypeCheck.Resolve, Diag.Report {
     if want.len() != 1 { return BoundAnswer.Open }
-    let arg = want.get(0).unwrap()
-    // An Into bound holds where the From of the other direction does, and a TryInto bound
-    // where the TryFrom does (§3c.2).
-    let into = conv == ConversionTrait.ConvInto || conv == ConversionTrait.ConvTryInto
-    let source = if into { concrete } else { arg }
-    let target = if into { arg } else { concrete }
-    let tr = if conv == ConversionTrait.ConvTryFrom || conv == ConversionTrait.ConvTryInto { "TryFrom" } else { "From" }
+    let (tr, source, target) = tc_conversion_bound_sides(conv, concrete, want.get(0).unwrap())
+    // In a generic body a bound needs the proof that a conversion call needs (§3.6 Trait Bounds).
+    if tc_conversion_is_body_obligation(source, target) {
+        let found = tc_conversion_found(tr, source, target)
+        if found.is_empty() {
+            return if tc_conversion_body_unproved(tr, source, target) { BoundAnswer.No(BoundMiss.NoConversion) } else { BoundAnswer.Yes }
+        }
+        for im in found {
+            if tc_conversion_impl_bounds_hold(im, source, target, asked) { return BoundAnswer.Yes }
+        }
+        // A bound of the caller proves the conversion where no impl here does.
+        if !tc_conversion_body_unproved(tr, source, target) { return BoundAnswer.Yes }
+        return BoundAnswer.No(BoundMiss.Blocked(ImplArgsHeld { verdict: 1, impls: 0, args: [] }))
+    }
+    tc_conversion_impls_bound_answer(conv, concrete, want)
+}
+
+// Whether the bounds of impl `im` hold where it converts `source` to `target`, as a call that
+// runs it needs them (tc_judge_impl_bounds).
+fn tc_conversion_impl_bounds_hold(im: Int, source: Int, target: Int, asked: List[Str]) -> Bool ! TypeCheck.Resolve, Diag.Report {
+    if im == CONVERSION_IS_IDENTITY { return true }
+    let mut binds: Map[Str, Int] = Map()
+    unify_typevar_binds(tc_impl_conv_source(im), source, binds)
+    unify_typevar_binds(tc_impl_recv_tids.get(im) ?? -1, target, binds)
+    let key = "{im}|{tc_type_str(source)}|{tc_type_str(target)}"
+    // A bound that needs itself has no proof, and one that grows its types at each step has no
+    // end to find.
+    if asked.contains(key) || asked.len() >= CONVERSION_BOUND_DEPTH { return false }
+    let deeper = asked.append([key])
+    let mut holds = true
+    for list in [node_impl_binders(im), node_impl_where_bounds(im)] {
+        let mut i = 0
+        while holds && list != -1 && i < sublist_length(list) {
+            holds = tc_impl_carrier_holds(im, sublist_get(list, i), binds, deeper)
+            i = i + 1
+        }
+    }
+    holds
+}
+
+// One binder or `where` item of impl `im` at `binds`, asked without a report. A type parameter
+// of the body has only the bounds it declares.
+fn tc_impl_carrier_holds(im: Int, carrier: Int, binds: Map[Str, Int], asked: List[Str]) -> Bool ! TypeCheck.Resolve, Diag.Report {
+    let concrete = tc_where_subject_at(carrier, binds)
+    if concrete == -1 || node_elements(carrier) == -1 { return true }
+    if tc_typevar_binds_here(concrete) != 0 {
+        let tid = tc_resolve(concrete)
+        if tc_first_unheld_bound(tid, carrier, tc_typevar_held_traits(tid), im, binds, [], asked) >= 0 { return false }
+        let binder = tc_tid_binder(tid)
+        let bounds = node_elements(carrier)
+        for j in 0..sublist_length(bounds) {
+            if tc_held_args_miss(tid, binder, sublist_get(bounds, j), im, binds) { return false }
+        }
+        return true
+    }
+    let bounds = node_elements(carrier)
+    for j in 0..sublist_length(bounds) {
+        let b = sublist_get(bounds, j)
+        let tr = tc_bound_trait(b)
+        if tc_type_satisfies_bound_asked(concrete, tr, asked) == -1 && !tc_where_proves_bound(concrete, tr, tc_bound_args_at_instance(b, binds)) { return false }
+    }
+    tc_unmet_user_bound_asked(carrier, im, tc_resolve(concrete), binds, asked).trait_name == ""
+}
+
+// What the impls alone say of a conversion bound, for a candidate that is only tried: a side
+// that holds a type parameter stays open.
+fn tc_conversion_impls_bound_answer(conv: ConversionTrait, concrete: Int, want: List[Int]) -> BoundAnswer {
+    if want.len() != 1 { return BoundAnswer.Open }
+    let (tr, source, target) = tc_conversion_bound_sides(conv, concrete, want.get(0).unwrap())
     if !tc_conversion_side_judgeable(source) || !tc_conversion_side_judgeable(target) { return BoundAnswer.Open }
     if tc_conversion_never_fits(tr, source, target) { return BoundAnswer.No(BoundMiss.NoConversion) }
     BoundAnswer.Yes
+}
+
+// The conversion the bound `conv[arg]` on `concrete` asks for, as the From or TryFrom impl
+// that gives it, its source and its target. An Into bound holds where the From of the other
+// direction does, and a TryInto bound where the TryFrom does (§3c.2).
+fn tc_conversion_bound_sides(conv: ConversionTrait, concrete: Int, arg: Int) -> (Str, Int, Int) {
+    let into = conv == ConversionTrait.ConvInto || conv == ConversionTrait.ConvTryInto
+    let tr = if conv == ConversionTrait.ConvTryFrom || conv == ConversionTrait.ConvTryInto { "TryFrom" } else { "From" }
+    (tr, if into { concrete } else { arg }, if into { arg } else { concrete })
+}
+
+// The help and notes for a conversion bound that a generic body misses, or None when the bound
+// is not the body's to prove. No impl written for one type proves it (§3.6 Trait Bounds).
+fn tc_conversion_body_bound_help(conv: Option[ConversionTrait], concrete: Int, want: List[Int]) -> Option[(Str, List[Str])] ! TypeCheck.Resolve {
+    let c = match conv {
+        Some(c) => c
+        None => { return None }
+    }
+    if want.len() != 1 { return None }
+    let (tr, source, target) = tc_conversion_bound_sides(c, concrete, want.get(0).unwrap())
+    if !tc_conversion_is_body_obligation(source, target) { return None }
+    if tc_holds_default_body_self(source, false) || tc_holds_default_body_self(target, false) {
+        return Some(("convert in each impl, where `Self` is its type", []))
+    }
+    // A bound goes on a bare type parameter: on the target as written, on the source mirrored.
+    let tgt = tc_resolve(target)
+    let src = tc_resolve(source)
+    let (subject, bound) = if type_kind(tgt) == TyKind.Typevar {
+        (tgt, "{tr}[{tc_type_str(source)}]")
+    } else {
+        (src, "{tc_conversion_mirror_of(tr)}[{tc_type_str(target)}]")
+    }
+    if type_kind(subject) == TyKind.Typevar && !tc_is_projection(subject) && !tc_binder_of_trait(tc_tid_binder(subject)) {
+        return Some((tc_add_to_binder_help(subject, bound), []))
+    }
+    Some(("", [NO_BOUND_FIXES_NOTE]))
 }
 
 // Why `concrete` misses the conversion bound `conv[want]`. It names the one impl the judge
@@ -11336,7 +11512,7 @@ type ImplArgsHeld {
 }
 
 fn tc_impl_trait_args_held(recv: Int, trait_name: Str) -> ImplArgsHeld ! TypeCheck.Resolve, Diag.Report {
-    tc_impl_trait_args_split(recv, trait_name, false).held
+    tc_impl_trait_args_split(recv, trait_name, false, []).held
 }
 
 // The impls in `held`, and apart from them each poly impl that applies to the type but whose own
@@ -11349,7 +11525,7 @@ type ImplArgsSplit {
 
 // `judge_binders` holds a bound on an impl's binder as its `where` constraint is held. A call
 // judges a binder's bound through the one impl it reaches (tc_report_user_bound_impl_bounds).
-fn tc_impl_trait_args_split(recv: Int, trait_name: Str, judge_binders: Bool) -> ImplArgsSplit ! TypeCheck.Resolve, Diag.Report {
+fn tc_impl_trait_args_split(recv: Int, trait_name: Str, judge_binders: Bool, asked: List[Str]) -> ImplArgsSplit ! TypeCheck.Resolve, Diag.Report {
     let mut args: List[Int] = []
     let mut verdict = 1
     let mut impls = 0
@@ -11379,7 +11555,7 @@ fn tc_impl_trait_args_split(recv: Int, trait_name: Str, judge_binders: Bool) -> 
             continue
         }
         if !tc_tid_same_type(at, recv) { continue }
-        let blocked = poly && ((judge_binders && tc_impl_constraints_hold(binders, im, binds) == -1) || tc_impl_where_bounds_hold(im, binds) == -1)
+        let blocked = poly && ((judge_binders && tc_impl_constraints_hold(binders, im, binds, "", asked) == -1) || tc_impl_where_bounds_hold(im, binds, asked) == -1)
         let mut heads: List[Int] = []
         for t in tc_impl_trait_arg_tids(im) { heads.push(tc_resolve(substitute_typevar_tid(t, binds))) }
         if blocked {
@@ -13957,6 +14133,10 @@ fn tc_comparison_is_deferred(node: Int) -> Bool {
 // judged here and not skipped; one that no active frame binds is not known yet. Never has
 // no values, so it holds vacuously.
 fn tc_display_missing_leaf(t0: Int) -> Int ! TypeCheck.Resolve, Diag.Report {
+    tc_display_missing_leaf_asked(t0, [])
+}
+
+fn tc_display_missing_leaf_asked(t0: Int, asked: List[Str]) -> Int ! TypeCheck.Resolve, Diag.Report {
     let t = resolve_alias_tid(tc_resolve(t0))
     let k = type_kind(t)
     if k == TyKind.Unknown || k == TyKind.Never { return -1 }
@@ -13967,16 +14147,20 @@ fn tc_display_missing_leaf(t0: Int) -> Int ! TypeCheck.Resolve, Diag.Report {
         if tc_typevar_holds(t, "Display") { return -1 }
         return t
     }
+    let mut miss = -1
     if k == TyKind.Tuple {
         for e in tc_tuple_elem_tids(t) {
-            let miss = tc_display_missing_leaf(e)
-            if miss >= 0 { return miss }
+            miss = tc_display_missing_leaf_asked(e, asked)
+            if miss >= 0 { break }
         }
-        return -1
+    } else if (k == TyKind.Struct || k == TyKind.Enum) && tc_tid_struct_arg_count(t) > 0 {
+        miss = tc_display_instance_missing_leaf(t, asked)
+    } else if tc_type_id_has_display_asked(t, asked) == 0 {
+        miss = t
     }
-    if (k == TyKind.Struct || k == TyKind.Enum) && tc_tid_struct_arg_count(t) > 0 { return tc_display_instance_missing_leaf(t) }
-    if tc_type_id_has_display(t) == 0 { return t }
-    -1
+    // In a conversion proof, a `where` item of the caller that names this type holds it.
+    if miss >= 0 && asked.len() > 0 && tc_where_proves_bound(t, "Display", []) { return -1 }
+    miss
 }
 
 // An instance of a generic type has Display when one of its Display impls matches it and
@@ -13986,7 +14170,7 @@ fn tc_display_missing_leaf(t0: Int) -> Int ! TypeCheck.Resolve, Diag.Report {
 // the instance: the repair goes on that argument, and an impl for the instance would overlap
 // the one that exists. Any other bound that fails leaves the instance itself as the part, and
 // tc_display_impl_miss names the bound for the report.
-fn tc_display_instance_missing_leaf(t: Int) -> Int ! TypeCheck.Resolve, Diag.Report {
+fn tc_display_instance_missing_leaf(t: Int, asked: List[Str]) -> Int ! TypeCheck.Resolve, Diag.Report {
     let base = strip_module_qualifier(ty_pool.get(t).unwrap().name)
     if tc_type_has_display_impl(base) == 0 { return t }
     let cands = tc_display_impls_for(t)
@@ -13995,12 +14179,14 @@ fn tc_display_instance_missing_leaf(t: Int) -> Int ! TypeCheck.Resolve, Diag.Rep
     for im in cands {
         if tc_impl_matches_instance(im, t) == 0 { continue }
         let binds = tc_impl_binds_for_instance(im, t)
-        let inner = tc_display_bound_missing_leaf(im, binds)
+        let inner = tc_display_bound_missing_leaf(im, binds, asked)
         if inner >= 0 {
             if miss == t { miss = inner }
             continue
         }
-        if tc_impl_where_bounds_hold(im, binds) == -1 { continue }
+        // In a proof the walk above holds the Display items; walking them again doubles the work per level.
+        let judged = if asked.len() > 0 { "Display" } else { "" }
+        if tc_impl_constraints_hold(node_impl_where_bounds(im), im, binds, judged, asked) == -1 { continue }
         if tc_display_impl_other_bound(im, t, binds).is_none() { return -1 }
     }
     miss
@@ -14026,7 +14212,7 @@ fn tc_display_impl_miss(t: Int) -> Option[TcDisplayImplMiss] ! TypeCheck.Resolve
     for im in tc_display_impls_for(t) {
         if tc_impl_matches_instance(im, t) == 0 { continue }
         let binds = tc_impl_binds_for_instance(im, t)
-        if tc_display_bound_missing_leaf(im, binds) >= 0 { continue }
+        if tc_display_bound_missing_leaf(im, binds, []) >= 0 { continue }
         match tc_impl_failed_bound_among(im, binds, [], "Display", tc_impl_bounds_where_proves(im, binds)) {
             Some(failed) => { return Some(TcDisplayImplMiss { im: im, failed: failed }) }
             None => { }
@@ -14037,7 +14223,7 @@ fn tc_display_impl_miss(t: Int) -> Option[TcDisplayImplMiss] ! TypeCheck.Resolve
 
 // The first argument of an impl that fails a Display bound its binders or its `where`
 // clause write, or -1.
-fn tc_display_bound_missing_leaf(im: Int, binds: Map[Str, Int]) -> Int ! TypeCheck.Resolve, Diag.Report {
+fn tc_display_bound_missing_leaf(im: Int, binds: Map[Str, Int], asked: List[Str]) -> Int ! TypeCheck.Resolve, Diag.Report {
     for list in [node_impl_binders(im), node_impl_where_bounds(im)] {
         if list == -1 { continue }
         let mut i = 0
@@ -14045,7 +14231,7 @@ fn tc_display_bound_missing_leaf(im: Int, binds: Map[Str, Int]) -> Int ! TypeChe
             let cons = sublist_get(list, i)
             let concrete = tc_where_subject_at(cons, binds)
             if concrete != -1 && tc_display_listed_bound(cons) {
-                let leaf = tc_display_missing_leaf(concrete)
+                let leaf = tc_display_missing_leaf_asked(concrete, asked)
                 if leaf >= 0 { return leaf }
             }
             i = i + 1
@@ -49614,7 +49800,7 @@ fn tc_args_name_a_body_tparam(args: List[Int]) -> Bool {
 // another trait the impls judge at the arguments of a written impl of `tr` that applies to it
 // and whose own bounds hold. An impl whose arguments are not fixed at `arg` is not judged, nor
 // is a trait whose impls the compiler supplies. A From, Into or TryFrom bound holds where its
-// conversion exists (tc_conversion_bound_answer).
+// conversion exists (tc_conversion_impls_bound_answer).
 fn tc_bound_args_missed(arg: Int, tr: Str, want: List[Int], visiting: List[Int]) -> Bool {
     let rigid = tc_resolve(arg)
     if tc_typevar_binds_here(rigid) != 0 {
@@ -49634,7 +49820,7 @@ fn tc_bound_args_missed(arg: Int, tr: Str, want: List[Int], visiting: List[Int])
             return held.verdict == 1 && tc_impl_args_held_has(held, want) == 0
         }
         Conversion(conv) => {
-            return match tc_conversion_bound_answer(conv, tid, want) {
+            return match tc_conversion_impls_bound_answer(conv, tid, want) {
                 No(_) => true
                 _ => false
             }
@@ -54359,7 +54545,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             // An unsettled side leaves the impl to each instance of the generic body, once the
             // bounds in the body prove there is one.
             if im == -1 && found != CONVERSION_IS_AMBIGUOUS && (!tc_conversion_side_settled(obj_t) || !tc_conversion_side_settled(target)) {
-                if tc_conversion_is_body_obligation(obj_t, target) && !tc_conversion_proved_by_bound(conv, obj_t, target) {
+                if tc_conversion_body_unproved(conv, obj_t, target) {
                     tc_report_unproved_conversion(node, call, conv, obj_t, target)
                     return answer
                 }
@@ -55796,7 +55982,7 @@ fn tc_static_conversion(node: Int, obj_name: Str, named: Int, method: Str, src_t
     // A generic body's `T` picks its impl per instance, so the call still answers the type
     // the qualifier names, and each instance matches its impl against the recorded sides.
     if im == -1 && (!tc_conversion_side_settled(src_t) || !tc_conversion_side_settled(target)) && tc_conversion_is_body_obligation(src_t, target) {
-        if !tc_conversion_proved_by_bound(trait_name, src_t, target) {
+        if tc_conversion_body_unproved(trait_name, src_t, target) {
             tc_report_unproved_conversion(node, "`{obj_name}.{method}`", trait_name, src_t, target)
             return tc_static_conversion_answer(trait_name, target)
         }
@@ -55830,6 +56016,12 @@ fn tc_conversion_is_body_obligation(source: Int, target: Int) -> Bool {
     let s = tc_conversion_side_class(source)
     let t = tc_conversion_side_class(target)
     s >= 0 && t >= 0 && (s == 1 || t == 1)
+}
+
+// A body obligation that no bound in scope proves. A caller asks this once it knows that no
+// impl and not the value itself converts, for a conversion call and a conversion bound alike.
+fn tc_conversion_body_unproved(trait_name: Str, source: Int, target: Int) -> Bool ! TypeCheck.Resolve, Diag.Report {
+    tc_conversion_is_body_obligation(source, target) && !tc_conversion_proved_by_bound(trait_name, source, target)
 }
 
 // 0 for a settled side, 1 for one that holds only the body's own type parameters, -1 else.
@@ -56020,6 +56212,9 @@ fn tc_binder_bound_insts(binder: Int, subject: Int) -> List[BoundInst] ! TypeChe
     for f in tc_tp_frames {
         if f.binder == binder && !nodes.contains(f.bounds_node) { nodes.push(f.bounds_node) }
     }
+    // The bound was checked where it was declared. This only reads it, so it reports nothing.
+    let saved_suppress = tc_suppress_ann_validation
+    tc_suppress_ann_validation = 1
     for bn in nodes {
         if bn < 0 || node_kind(bn) != NodeKind.TypeParam { continue }
         let bounds = node_elements(bn)
@@ -56033,6 +56228,7 @@ fn tc_binder_bound_insts(binder: Int, subject: Int) -> List[BoundInst] ! TypeChe
             i = i + 1
         }
     }
+    tc_suppress_ann_validation = saved_suppress
     out
 }
 
