@@ -1,0 +1,72 @@
+// The join of a scope can run a task on the thread of the test. When the test has already failed, a
+// failure or a skip() of that task does not replace the first failure (spec §4.7.2, §4.13). The
+// fixture runs under `blink test --json`, also with one CPU: then each such task runs on that thread.
+
+import std.process.{ProcessResult, ChildEnd}
+import compile_test_helpers
+
+fn run_fixture(one_cpu: Bool) -> ProcessResult ! Process.Spawn, FS.Write, Env.Read {
+    let tag = "first_failure_{env.pid()}"
+    let scratch = "{compile_test_helpers.scratch_root()}/_test_{tag}"
+    process.run("sh", ["-c", "rm -rf {scratch} && mkdir -p {scratch}"]).unwrap()
+    let fixture = "{scratch}/{tag}.bl"
+    fs.write(fixture, [
+        #"import std.testing"#,
+        #"type InTask { f: fn() ! IO }"#,
+        #"impl Closeable for InTask { fn close(self) ! Async, IO { let f = self.f"#,
+        #"    async.scope { async.spawn(fn() { f() }) } } }"#,
+        #"test "the body fails and a task of a close asserts" {"#,
+        #"    with InTask { f: fn() { assert(false, "in a task") } } as _c { assert(1 == 2, "body") }"#,
+        #"}"#,
+        #"test "the body fails and a task of a close skips" {"#,
+        #"    let f = fn() { testing.skip("x") }"#,
+        #"    with InTask { f: f } as _c { assert(1 == 2, "body") }"#,
+        #"}"#,
+        #"test "the body fails and a case in a task of a close fails" {"#,
+        #"    let f = fn() { testing.for_each([("one", 1)], fn(_n: Int) { assert(1 == 2, "in a case") }) }"#,
+        #"    with InTask { f: f } as _c { assert(1 == 2, "body") }"#,
+        #"}"#,
+        #"test "a case fails, then a task of the body asserts" {"#,
+        #"    testing.for_each([("one", 1)], fn(_n: Int) { assert(1 == 2, "in a case") })"#,
+        #"    async.scope { async.spawn(fn() { assert(false, "in a task") }) }"#,
+        #"}"#,
+        #"test "passes last" { assert(true) }"#,
+        #""#,
+    ].join("\n")).unwrap()
+    let cmd = "timeout 120 {if one_cpu { "taskset -c 0" } else { "" }} build/blink test --json {fixture}"
+    let r = process.run("sh", ["-c", cmd]).unwrap()
+    process.run("sh", ["-c", "rm -rf {scratch} build/{tag} build/{tag}.c"]).unwrap()
+    r
+}
+
+// The record of one test of the fixture.
+fn record(r: ProcessResult, name: Str) -> Str {
+    for line in r.out.split("\n") {
+        if line.contains("\"name\":\"{name}\",\"status\"") { return line }
+    }
+    "no record of {name}; {r.end}; captured:\n{r.out}{r.err_out}"
+}
+
+// One row: the status, the number of E0824 entries and the texts the record has.
+fn row(r: ProcessResult, name: Str, status: Str, warnings: Int, has: List[Str]) {
+    let rec = record(r, name)
+    assert(rec.contains("\"name\":\"{name}\",\"status\":\"{status}\""), "{name} is not {status}: {rec}")
+    assert_eq(rec.split("E0824").len() - 1, warnings, "E0824 entries of {rec}")
+    for text in has { assert(rec.contains(text), "{name} has no {text}: {rec}") }
+}
+
+fn check_rows(r: ProcessResult) {
+    row(r, "the body fails and a task of a close asserts", "failed", 1, ["\"user_message\":\"body\"", "in a task"])
+    row(r, "the body fails and a task of a close skips", "failed", 1, ["\"user_message\":\"body\"", "skip: x"])
+    row(r, "the body fails and a case in a task of a close fails", "failed", 1, ["\"user_message\":\"body\"", "in a case"])
+    row(r, "a case fails, then a task of the body asserts", "failed", 0, ["\"user_message\":\"in a case\""])
+    row(r, "passes last", "passed", 0, [])
+}
+
+test "a failure of a task on the thread of a failed test does not replace the first failure" {
+    check_rows(run_fixture(false))
+}
+
+test "a failure of a task does not replace the first failure of the test on one CPU" {
+    check_rows(run_fixture(true))
+}

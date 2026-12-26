@@ -366,6 +366,10 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **A cgroup v2 CPU quota sets the number of run slots.** The runtime made one run slot for each CPU in the affinity mask, which a quota does not change. A container with 2 CPUs on a 64-CPU host got 64 slots. The count is now the smaller of the affinity count and the quota, rounded up. The runtime reads `cpu.max` of each cgroup level above the process.
 
+- **A failure during the cleanup of a `skip()` is no longer lost (sections 4.7.2 and 4.13).** When `skip()` left a `with` block and its `close()` panicked, the cleanup stopped there: the exits after it did not run, and no record named the panic. Those exits now run, and the record of the skipped test has an E0824 entry for the panic. A failed assertion in such a `close()`, or a failure of another task while the cleanup runs, is now the result of the test, and the reason of the skip is dropped. Before, the test ended `skipped`.
+
+- **A failed test no longer reports `passed` when a task of its cleanup fails too (sections 4.7.2 and 4.13).** The body of a test failed, and a `close()` then opened an `async.scope` whose task failed an assertion. When that task ran on the thread of the test, its failure cleared the failure of the test, and the record said `passed` with an E0824 entry. The test is now `failed` with the failure of the body, and the E0824 entry names the failure of the task. A `skip()` in such a task is now an E0824 entry too.
+
 ## What's New (unreleased)
 
 - **`Bytes.from_list(xs)` and `b.to_list()` are built (section 3.2).** `Bytes.from_list([0, 255, 10])` makes a `Bytes` from a `List[U8]`, and `b.to_list()` gives the bytes back as a `List[U8]`. Each one copies: a later write to one value does not change the other. A literal element outside 0 to 255 is `E0318` at the element.

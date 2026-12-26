@@ -1,0 +1,594 @@
+// A panic in a cleanup that a skip() runs is a cleanup panic: the exits after it run, and the record
+// of the test keeps it as an E0824 entry. A skip() is not a failure, so the first failure during its
+// cleanup is the result and the reason of the skip is dropped (spec §4.7.2, §4.13). The fixture runs
+// under `blink test --json`. No row depends on a sleep: a sibling fails when a channel tells it that
+// close() runs, and close() goes on when the stop of the scope reached the task that waits. With one
+// CPU a task that nobody has started runs on the thread of the test.
+
+import std.process.{ProcessResult, ChildEnd}
+import compile_test_helpers
+
+fn run_fixture(one_cpu: Bool) -> ProcessResult ! Process.Spawn, FS.Write, Env.Read {
+    let tag = "skip_cleanup_{env.pid()}"
+    let scratch = "{compile_test_helpers.scratch_root()}/_test_{tag}"
+    process.run("sh", ["-c", "rm -rf {scratch} && mkdir -p {scratch}"]).unwrap()
+    let fixture = "{scratch}/{tag}.bl"
+    fs.write(fixture, [
+        #"import std.testing"#,
+        #"import std.time.{Duration}"#,
+        #""#,
+        #"// Its close tells that the cleanup began, then waits until the stop of the scope reached a sibling."#,
+        #"type Gate { name: Str, begun: Channel[Int], stopped: Channel[Int] }"#,
+        #"impl Closeable for Gate {"#,
+        #"    fn close(self) ! IO, Async {"#,
+        #"        self.begun.send(1)"#,
+        #"        let _ = self.stopped.recv()"#,
+        #"        io.eprintln("RAN {self.name}")"#,
+        #"    }"#,
+        #"}"#,
+        #"type Tell { ch: Channel[Int] }"#,
+        #"impl Closeable for Tell { fn close(self) ! Async { self.ch.send(1) } }"#,
+        #"type Note { name: Str }"#,
+        #"impl Closeable for Note { fn close(self) ! IO { io.eprintln("RAN {self.name}") } }"#,
+        #"type Bad { x: Int }"#,
+        #"impl Closeable for Bad { fn close(self) { panic("close failed") } }"#,
+        #"type Lease { held: Bool }"#,
+        #"impl Closeable for Lease { fn close(self) { assert(!self.held, "lease still held") } }"#,
+        #"test "sibling panics" {"#,
+        #"    let begun = channel.new[Int](buffer: 4)"#,
+        #"    let stopped = channel.new[Int](buffer: 4)"#,
+        #"    async.scope {"#,
+        #"        let ready = channel.new[Int](buffer: 1)"#,
+        #"        async.spawn(fn() { hold(stopped, ready) })"#,
+        #"        let _ = ready.recv()"#,
+        #"        async.spawn(fn() { let _ = begun.recv()"#,
+        #"            panic("sibling") })"#,
+        #"        with Gate { name: "sibling panics", begun: begun, stopped: stopped } as _g { testing.skip("x") }"#,
+        #"    }"#,
+        #"}"#,
+        #"test "sibling asserts" {"#,
+        #"    let begun = channel.new[Int](buffer: 4)"#,
+        #"    let stopped = channel.new[Int](buffer: 4)"#,
+        #"    async.scope {"#,
+        #"        let ready = channel.new[Int](buffer: 1)"#,
+        #"        async.spawn(fn() { hold(stopped, ready) })"#,
+        #"        let _ = ready.recv()"#,
+        #"        async.spawn(fn() { let _ = begun.recv()"#,
+        #"            assert(1 == 2, "sibling assertion") })"#,
+        #"        with Gate { name: "sibling asserts", begun: begun, stopped: stopped } as _g { testing.skip("x") }"#,
+        #"    }"#,
+        #"}"#,
+        #"test "sibling panics in the outer scope" {"#,
+        #"    let begun = channel.new[Int](buffer: 4)"#,
+        #"    let stopped = channel.new[Int](buffer: 4)"#,
+        #"    async.scope {"#,
+        #"        let ready = channel.new[Int](buffer: 1)"#,
+        #"        async.spawn(fn() { hold(stopped, ready) })"#,
+        #"        let _ = ready.recv()"#,
+        #"        async.spawn(fn() { let _ = begun.recv()"#,
+        #"            panic("outer sibling") })"#,
+        #"        async.scope {"#,
+        #"            with Gate { name: "outer", begun: begun, stopped: stopped } as _g { testing.skip("x") }"#,
+        #"        }"#,
+        #"    }"#,
+        #"}"#,
+        #"test "close panics" {"#,
+        #"    with Note { name: "close panics" } as _n { with Bad { x: 1 } as _b { testing.skip("x") } }"#,
+        #"}"#,
+        #"test "close panics in a scope" {"#,
+        #"    async.scope { with Note { name: "close panics in a scope" } as _n {"#,
+        #"        with Bad { x: 1 } as _b { testing.skip("x") } } }"#,
+        #"}"#,
+        #"test "close panics in nested scopes" {"#,
+        #"    async.scope { async.scope { with Note { name: "close panics in nested scopes" } as _n {"#,
+        #"        with Bad { x: 1 } as _b { testing.skip("x") } } } }"#,
+        #"}"#,
+        #"test "two closes panic" {"#,
+        #"    with Bad { x: 1 } as _a { with Bad { x: 2 } as _b { testing.skip("x") } }"#,
+        #"}"#,
+        #"test "close asserts" {"#,
+        #"    with Note { name: "close asserts" } as _n { with Lease { held: true } as _l { testing.skip("x") } }"#,
+        #"}"#,
+        #"test "close asserts then close panics" {"#,
+        #"    with Bad { x: 1 } as _b { with Lease { held: true } as _l { testing.skip("x") } }"#,
+        #"}"#,
+        #"test "close panics then close asserts" {"#,
+        #"    with Lease { held: true } as _l { with Bad { x: 1 } as _b { testing.skip("x") } }"#,
+        #"}"#,
+        #"test "sibling panics and close panics" {"#,
+        #"    let begun = channel.new[Int](buffer: 4)"#,
+        #"    let stopped = channel.new[Int](buffer: 4)"#,
+        #"    async.scope {"#,
+        #"        let ready = channel.new[Int](buffer: 1)"#,
+        #"        async.spawn(fn() { hold(stopped, ready) })"#,
+        #"        let _ = ready.recv()"#,
+        #"        async.spawn(fn() { let _ = begun.recv()"#,
+        #"            panic("sibling") })"#,
+        #"        with Bad { x: 1 } as _b {"#,
+        #"            with Gate { name: "both", begun: begun, stopped: stopped } as _g { testing.skip("x") } }"#,
+        #"    }"#,
+        #"}"#,
+        #"test "for_each" {"#,
+        #"    testing.for_each([("one", 1)], fn(_n) { with Bad { x: 1 } as _b { testing.skip("x") } })"#,
+        #"}"#,
+        #"test "passes after" { assert(true) }"#,
+        #"type Waits { ch: Channel[Int] }"#,
+        #"impl Closeable for Waits { fn close(self) ! Async { let _ = self.ch.recv() } }"#,
+        #"type Awaits { h: Handle[()] }"#,
+        #"impl Closeable for Awaits { fn close(self) ! Async { self.h.await } }"#,
+        #"type Runs { f: fn() ! IO }"#,
+        #"impl Closeable for Runs { fn close(self) ! IO { let f = self.f"#,
+        #"    f() } }"#,
+        #"fn boom() { panic("awaited") }"#,
+        #"type Nests { x: Int }"#,
+        #"impl Closeable for Nests {"#,
+        #"    fn close(self) ! IO {"#,
+        #"        with Note { name: "nested" } as _n { io.eprintln("RAN nested body") }"#,
+        #"        io.eprintln("RAN nested end")"#,
+        #"    }"#,
+        #"}"#,
+        #"type NestsBad { x: Int }"#,
+        #"impl Closeable for NestsBad {"#,
+        #"    fn close(self) ! IO {"#,
+        #"        with Bad { x: 1 } as _b { io.eprintln("RAN bad body") }"#,
+        #"        io.eprintln("WRONG")"#,
+        #"    }"#,
+        #"}"#,
+        #"fn hold(stopped: Channel[Int], ready: Channel[Int]) ! Async, Time.Sleep {"#,
+        #"    with Tell { ch: stopped } as _t { ready.send(1)"#,
+        #"        time.sleep(Duration.seconds(10)) }"#,
+        #"}"#,
+        #"test "skip after a sibling panicked" {"#,
+        #"    let stopped = channel.new[Int](buffer: 4)"#,
+        #"    let begun = channel.new[Int](buffer: 4)"#,
+        #"    async.scope {"#,
+        #"        let ready = channel.new[Int](buffer: 1)"#,
+        #"        async.spawn(fn() { hold(stopped, ready) })"#,
+        #"        let _ = ready.recv()"#,
+        #"        async.spawn(fn() { let _ = begun.recv()"#,
+        #"            panic("early") })"#,
+        #"        with Gate { name: "after", begun: begun, stopped: stopped } as _g { }"#,
+        #"        testing.skip("x")"#,
+        #"    }"#,
+        #"}"#,
+        #"test "a sibling panics, then the body skips, in assert_panics" {"#,
+        #"    assert_panics(matching: "came first") { async.scope {"#,
+        #"        let stopped = channel.new[Int](buffer: 1)"#,
+        #"        let ready = channel.new[Int](buffer: 1)"#,
+        #"        async.spawn(fn() { hold(stopped, ready) })"#,
+        #"        let _ = ready.recv()"#,
+        #"        async.spawn(fn() { panic("came first") })"#,
+        #"        with Waits { ch: stopped } as _w { let _ = 1 }"#,
+        #"        with Note { name: "body after a panic" } as _n { testing.skip("x") }"#,
+        #"    } }"#,
+        #"}"#,
+        #"test "a scope in a close, its task panics" {"#,
+        #"    with Note { name: "scope panics" } as _n { with ScopePanics { x: 1 } as _s { testing.skip("x") } }"#,
+        #"}"#,
+        #"test "sibling panics, then close asserts" {"#,
+        #"    let begun = channel.new[Int](buffer: 4)"#,
+        #"    let stopped = channel.new[Int](buffer: 4)"#,
+        #"    async.scope {"#,
+        #"        let ready = channel.new[Int](buffer: 1)"#,
+        #"        async.spawn(fn() { hold(stopped, ready) })"#,
+        #"        let _ = ready.recv()"#,
+        #"        async.spawn(fn() { let _ = begun.recv()"#,
+        #"            panic("sibling") })"#,
+        #"        with Lease { held: true } as _l {"#,
+        #"            with Gate { name: "panic first", begun: begun, stopped: stopped } as _g { testing.skip("x") } }"#,
+        #"    }"#,
+        #"}"#,
+        #"test "close asserts, then a sibling panics" {"#,
+        #"    let begun = channel.new[Int](buffer: 4)"#,
+        #"    let stopped = channel.new[Int](buffer: 4)"#,
+        #"    async.scope {"#,
+        #"        let ready = channel.new[Int](buffer: 1)"#,
+        #"        async.spawn(fn() { hold(stopped, ready) })"#,
+        #"        let _ = ready.recv()"#,
+        #"        async.spawn(fn() { let _ = begun.recv()"#,
+        #"            panic("sibling") })"#,
+        #"        with Gate { name: "assert first", begun: begun, stopped: stopped } as _g {"#,
+        #"            with Lease { held: true } as _l { testing.skip("x") } }"#,
+        #"    }"#,
+        #"}"#,
+        #"test "close waits for good" {"#,
+        #"    let never = channel.new[Int](buffer: 1)"#,
+        #"    with Note { name: "waits" } as _n { with Waits { ch: never } as _w { testing.skip("x") } }"#,
+        #"}"#,
+        #"test "close waits for good in a task" {"#,
+        #"    let never = channel.new[Int](buffer: 1)"#,
+        #"    async.scope { async.spawn(fn() {"#,
+        #"        with Note { name: "waits in a task" } as _n { with Waits { ch: never } as _w { testing.skip("x") } } }) }"#,
+        #"}"#,
+        #"test "close waits for good in a case" {"#,
+        #"    let never = channel.new[Int](buffer: 1)"#,
+        #"    testing.for_each([("one", 1)], fn(_n) { with Waits { ch: never } as _w { testing.skip("x") } })"#,
+        #"}"#,
+        #"test "assert_panics in a close" {"#,
+        #"    let check = fn() {"#,
+        #"        assert_panics(matching: "inner") { with Bad { x: 1 } as _b { panic("inner") } }"#,
+        #"        io.eprintln("RAN after assert_panics")"#,
+        #"    }"#,
+        #"    with Note { name: "around checks" } as _n { with Runs { f: check } as _c { testing.skip("x") } }"#,
+        #"}"#,
+        #"test "with in a close" { with Nests { x: 1 } as _c { testing.skip("x") } }"#,
+        #"test "with that panics in a close" { with NestsBad { x: 1 } as _c { testing.skip("x") } }"#,
+        #"test "close awaits a task that asserts" {"#,
+        #"    async.scope {"#,
+        #"        let h = async.spawn(fn() { assert(1 == 2, "awaited") })"#,
+        #"        with Awaits { h: h } as _a { testing.skip("x") }"#,
+        #"    }"#,
+        #"}"#,
+        #"test "close in a task awaits a task that asserts" {"#,
+        #"    async.scope { async.spawn(fn() { async.scope {"#,
+        #"        let h = async.spawn(fn() { assert(1 == 2, "awaited") })"#,
+        #"        with Awaits { h: h } as _a { testing.skip("x") } } }) }"#,
+        #"}"#,
+        #"test "close in a task awaits a task that panics" {"#,
+        #"    async.scope { async.spawn(fn() { async.scope {"#,
+        #"        let h = async.spawn(fn() { boom() })"#,
+        #"        with Awaits { h: h } as _a { testing.skip("x") } } }) }"#,
+        #"}"#,
+        #"test "close in a task awaits a task that ends" {"#,
+        #"    async.scope { async.spawn(fn() { async.scope {"#,
+        #"        let h = async.spawn(fn() { let _x = 1 })"#,
+        #"        with Awaits { h: h } as _a { testing.skip("x") } } }) }"#,
+        #"}"#,
+        #"test "two closes panic in a task" {"#,
+        #"    async.scope { async.spawn(fn() { with Note { name: "task" } as _n {"#,
+        #"        with Bad { x: 1 } as _a { with Bad { x: 2 } as _b { testing.skip("x") } } } }) }"#,
+        #"}"#,
+        #"test "a scope in a close, its task asserts" {"#,
+        #"    with ScopeAsserts { x: 1 } as _s { testing.skip("x") }"#,
+        #"}"#,
+        #"test "an await names the skip" {"#,
+        #"    let ch: Channel[Handle[()]] = channel.new[Handle[()]](buffer: 1)"#,
+        #"    testing.for_each([("one", 1)], fn(_n) { async.scope {"#,
+        #"        ch.send(async.spawn(fn() { time.sleep(Duration.seconds(10)) }))"#,
+        #"        testing.skip("no db") } })"#,
+        #"    assert_panics(matching: "its scope ended by a skip: no db") { ch.recv().unwrap().await }"#,
+        #"}"#,
+        #"test "passes last" { assert(true) }"#,
+        #"type ScopeAsserts { x: Int }"#,
+        #"impl Closeable for ScopeAsserts {"#,
+        #"    fn close(self) ! Async { async.scope { async.spawn(fn() { assert(1 == 2, "in scope of close") }) } }"#,
+        #"}"#,
+        #"type ScopePanics { x: Int }"#,
+        #"impl Closeable for ScopePanics {"#,
+        #"    fn close(self) ! Async { async.scope { async.spawn(fn() { panic("in scope of close") }) } }"#,
+        #"}"#,
+        #"test "an assertion after a skip in a closure" {"#,
+        #"    [1].into_iter().for_each(fn(_i: Int) { testing.skip("in a closure") })"#,
+        #"    assert_eq(1, 2)"#,
+        #"}"#,
+        #"test "a panic after a skip in a closure" {"#,
+        #"    [1].into_iter().for_each(fn(_i: Int) { testing.skip("in a closure") })"#,
+        #"    panic("after")"#,
+        #"}"#,
+        #"fn leaves_early(n: Int) -> Int {"#,
+        #"    with Bad { x: n } as _b { if n == 1 { return 5 } }"#,
+        #"    6"#,
+        #"}"#,
+        #"type Inner { x: Int }"#,
+        #"impl Closeable for Inner { fn close(self) { with Lease { held: true } as _l { let _ = self.x } } }"#,
+        #"test "a skip in a closure, then a close panics" {"#,
+        #"    [1].into_iter().for_each(fn(_i: Int) { testing.skip("in a closure") })"#,
+        #"    with Bad { x: 1 } as _b { let _ = 1 }"#,
+        #"    io.eprintln("WRONG after a close")"#,
+        #"}"#,
+        #"test "a skip in a closure, then a function that returns early" {"#,
+        #"    [1].into_iter().for_each(fn(_i: Int) { testing.skip("in a closure") })"#,
+        #"    let _ = leaves_early(1)"#,
+        #"    io.eprintln("WRONG after a function")"#,
+        #"}"#,
+        #"test "a skip in a closure in a block, then a function that returns early" {"#,
+        #"    with Note { name: "block of the closure" } as _n {"#,
+        #"        async.scope { [1].into_iter().for_each(fn(_i: Int) { testing.skip("in a closure") }) }"#,
+        #"    }"#,
+        #"    let _ = leaves_early(1)"#,
+        #"    io.eprintln("WRONG after a block")"#,
+        #"}"#,
+        #"test "a skip in a closure, then a close asserts" {"#,
+        #"    [1].into_iter().for_each(fn(_i: Int) { testing.skip("in a closure") })"#,
+        #"    with Lease { held: true } as _l { let _ = 1 }"#,
+        #"    io.eprintln("WRONG after an assertion")"#,
+        #"}"#,
+        #"test "a skip in a closure, then a block in a close asserts" {"#,
+        #"    [1].into_iter().for_each(fn(_i: Int) { testing.skip("in a closure") })"#,
+        #"    with Inner { x: 1 } as _i { assert(1 == 2, "body") }"#,
+        #"}"#,
+        #"test "a skip in a closure, then an expected panic of a sibling" {"#,
+        #"    assert_panics(matching: "expected") { async.scope {"#,
+        #"        [1].into_iter().for_each(fn(_i: Int) { testing.skip("in a closure") })"#,
+        #"        let h = async.spawn(fn() { panic("expected") })"#,
+        #"        h.await } }"#,
+        #"}"#,
+        #"test "a case fails in a close" {"#,
+        #"    let cases = fn() { testing.for_each([("one", 1)], fn(_n: Int) { assert(1 == 2, "in a case") }) }"#,
+        #"    with Runs { f: cases } as _c { testing.skip("x") }"#,
+        #"}"#,
+        #"type RunsScope { f: fn() -> () ! Async }"#,
+        #"impl Closeable for RunsScope { fn close(self) ! Async { (self.f)() } }"#,
+        #"test "a second skip in a scope of a close" {"#,
+        #"    let again = fn() { async.scope { let _ = async.spawn(fn() { testing.skip("y") }) } }"#,
+        #"    with RunsScope { f: again } as _c { testing.skip("x") }"#,
+        #"}"#,
+        #"test "the first failure after a second skip" {"#,
+        #"    async.scope {"#,
+        #"        let stopped = channel.new[Int](buffer: 1)"#,
+        #"        let ready = channel.new[Int](buffer: 1)"#,
+        #"        async.spawn(fn() { hold(stopped, ready) })"#,
+        #"        let _ = ready.recv()"#,
+        #"        async.spawn(fn() { panic("began first") })"#,
+        #"        with Waits { ch: stopped } as _w { let _ = 1 }"#,
+        #"        assert(1 == 2, "began second")"#,
+        #"    }"#,
+        #"}"#,
+        #"type Early { x: Int }"#,
+        #"impl Closeable for Early { fn close(self) { with Lease { held: true } as _l { if self.x == 1 { return } } } }"#,
+        #"test "a skip in a closure, then a direct skip" {"#,
+        #"    with Note { name: "outer of a direct skip" } as _n {"#,
+        #"        [1].into_iter().for_each(fn(_i: Int) { testing.skip("in a closure") })"#,
+        #"        with Bad { x: 1 } as _b { testing.skip("direct") }"#,
+        #"    }"#,
+        #"}"#,
+        #"test "a closure that skips twice" {"#,
+        #"    with Note { name: "outer of two skips" } as _n {"#,
+        #"        [1, 2].into_iter().for_each(fn(_i: Int) { with Bad { x: 1 } as _b { testing.skip("in a closure") } })"#,
+        #"    }"#,
+        #"}"#,
+        #"test "an outer panic, a middle skip and a direct skip" {"#,
+        #"    async.scope {"#,
+        #"        let so = channel.new[Int](buffer: 1)"#,
+        #"        let sm = channel.new[Int](buffer: 1)"#,
+        #"        let ro = channel.new[Int](buffer: 1)"#,
+        #"        let rm = channel.new[Int](buffer: 1)"#,
+        #"        let go = channel.new[Int](buffer: 1)"#,
+        #"        async.spawn(fn() { hold(so, ro) })"#,
+        #"        let _ = ro.recv()"#,
+        #"        async.spawn(fn() { let _ = go.recv()"#,
+        #"            panic("outer") })"#,
+        #"        async.scope {"#,
+        #"            async.spawn(fn() { hold(sm, rm) })"#,
+        #"            let _ = rm.recv()"#,
+        #"            async.spawn(fn() { testing.skip("middle") })"#,
+        #"            async.scope {"#,
+        #"                with Waits { ch: so } as _w {"#,
+        #"                    with Tell { ch: go } as _t {"#,
+        #"                        with Waits { ch: sm } as _v { testing.skip("body") }"#,
+        #"                    }"#,
+        #"                }"#,
+        #"            }"#,
+        #"        }"#,
+        #"    }"#,
+        #"}"#,
+        #"test "a panic after the skip of a sibling and a direct skip" {"#,
+        #"    async.scope {"#,
+        #"        let sm = channel.new[Int](buffer: 1)"#,
+        #"        let rm = channel.new[Int](buffer: 1)"#,
+        #"        let rl = channel.new[Int](buffer: 1)"#,
+        #"        let end = channel.new[Int](buffer: 1)"#,
+        #"        async.spawn(fn() { hold(sm, rm) })"#,
+        #"        let _ = rm.recv()"#,
+        #"        async.spawn(fn() {"#,
+        #"            with Waits { ch: end } as _w { rl.send(1) }"#,
+        #"            panic("late")"#,
+        #"        })"#,
+        #"        let _ = rl.recv()"#,
+        #"        async.spawn(fn() { testing.skip("middle") })"#,
+        #"        with Tell { ch: end } as _t {"#,
+        #"            async.scope { with Waits { ch: sm } as _v { testing.skip("body") } }"#,
+        #"        }"#,
+        #"    }"#,
+        #"}"#,
+        #"test "a skip in a closure in a handler block, then a function that returns early" {"#,
+        #"    with handler IO.Print { fn print(_msg: Str) { } } {"#,
+        #"        [1].into_iter().for_each(fn(_i: Int) { testing.skip("in a closure") })"#,
+        #"    }"#,
+        #"    let _ = leaves_early(1)"#,
+        #"    io.eprintln("WRONG after a handler")"#,
+        #"}"#,
+        #"test "a skip in a closure in an arena, then a function that returns early" {"#,
+        #"    with arena { [1].into_iter().for_each(fn(_i: Int) { testing.skip("in a closure") }) }"#,
+        #"    let _ = leaves_early(1)"#,
+        #"    io.eprintln("WRONG after an arena")"#,
+        #"}"#,
+        #"test "a skip in a closure, a failure, then a close that returns early from a block" {"#,
+        #"    with Early { x: 1 } as _e {"#,
+        #"        [1].into_iter().for_each(fn(_i: Int) { testing.skip("in a closure") })"#,
+        #"        assert(1 == 2, "body")"#,
+        #"    }"#,
+        #"}"#,
+        #"test "a case fails in a close, then an outer close panics" {"#,
+        #"    let cases = fn() { testing.for_each([("one", 1)], fn(_n: Int) { assert(1 == 2, "in a case") }) }"#,
+        #"    with Note { name: "outer of a failed case" } as _n {"#,
+        #"        with Bad { x: 1 } as _b { with Runs { f: cases } as _c { testing.skip("x") } }"#,
+        #"    }"#,
+        #"}"#,
+        #"test "a case fails in a close, then a task of an outer close skips" {"#,
+        #"    let cases = fn() { testing.for_each([("one", 1)], fn(_n: Int) { assert(1 == 2, "in a case") }) }"#,
+        #"    let nested = fn() { async.scope {"#,
+        #"        let h = async.spawn(fn() { async.scope {"#,
+        #"            let c = async.spawn(fn() { boom() })"#,
+        #"            with Awaits { h: c } as _a { testing.skip("in a task") }"#,
+        #"        } })"#,
+        #"        h.await"#,
+        #"    } }"#,
+        #"    with RunsScope { f: nested } as _j { with Runs { f: cases } as _c { testing.skip("x") } }"#,
+        #"}"#,
+        #"type InTask { f: fn() ! IO }"#,
+        #"impl Closeable for InTask { fn close(self) ! Async, IO { let f = self.f"#,
+        #"    async.scope { async.spawn(fn() { f() }) } } }"#,
+        #"test "a case fails in a close, then an outer close asserts" {"#,
+        #"    let cases = fn() { testing.for_each([("one", 1)], fn(_n: Int) { assert(1 == 2, "in a case") }) }"#,
+        #"    with Note { name: "outer of an assertion after a case" } as _n {"#,
+        #"        with Lease { held: true } as _l { with Runs { f: cases } as _c { testing.skip("x") } }"#,
+        #"    }"#,
+        #"}"#,
+        #"test "a case fails in a close, then the same close asserts" {"#,
+        #"    let both = fn() {"#,
+        #"        testing.for_each([("one", 1)], fn(_n: Int) { assert(1 == 2, "in a case") })"#,
+        #"        assert(2 < 1, "after the case")"#,
+        #"    }"#,
+        #"    with Runs { f: both } as _c { testing.skip("x") }"#,
+        #"}"#,
+        #"test "a case fails in a close, then a task of an outer close asserts" {"#,
+        #"    let cases = fn() { testing.for_each([("one", 1)], fn(_n: Int) { assert(1 == 2, "in a case") }) }"#,
+        #"    with InTask { f: fn() { assert(false, "in a task") } } as _t { with Runs { f: cases } as _c { testing.skip("x") } }"#,
+        #"}"#,
+        #"test "a case fails in a close, then a task of an outer close only skips" {"#,
+        #"    let cases = fn() { testing.for_each([("one", 1)], fn(_n: Int) { assert(1 == 2, "in a case") }) }"#,
+        #"    let again = fn() { testing.skip("in a task") }"#,
+        #"    with InTask { f: again } as _t { with Runs { f: cases } as _c { testing.skip("x") } }"#,
+        #"}"#,
+        #"test "a case fails in a close, then a task of an outer close panics and its block asserts" {"#,
+        #"    let cases = fn() { testing.for_each([("one", 1)], fn(_n: Int) { assert(1 == 2, "in a case") }) }"#,
+        #"    let two = fn() { with Lease { held: true } as _l { panic("in a task") } }"#,
+        #"    with InTask { f: two } as _t { with Runs { f: cases } as _c { testing.skip("x") } }"#,
+        #"}"#,
+        #""#,
+    ].join("\n")).unwrap()
+    let cmd = "timeout 120 {if one_cpu { "taskset -c 0" } else { "" }} build/blink test --json {fixture}"
+    let r = process.run("sh", ["-c", cmd]).unwrap()
+    process.run("sh", ["-c", "rm -rf {scratch} build/{tag} build/{tag}.c"]).unwrap()
+    r
+}
+
+// The record of one test of the fixture.
+fn record(r: ProcessResult, name: Str) -> Str {
+    for line in r.out.split("\n") {
+        if line.contains("\"name\":\"{name}\",\"status\"") { return line }
+    }
+    "no record of {name}; {r.end}; captured:\n{r.out}{r.err_out}"
+}
+
+// One row: the status, the number of E0824 entries, the texts the record has and those it lacks.
+fn row(r: ProcessResult, name: Str, status: Str, warnings: Int, has: List[Str], lacks: List[Str]) {
+    let rec = record(r, name)
+    assert(rec.contains("\"name\":\"{name}\",\"status\":\"{status}\""), "{name} is not {status}: {rec}")
+    assert_eq(rec.split("E0824").len() - 1, warnings, "E0824 entries of {rec}")
+    for text in has { assert(rec.contains(text), "{name} has no {text}: {rec}") }
+    for text in lacks { assert(!rec.contains(text), "{name} has {text}: {rec}") }
+}
+
+fn ran(r: ProcessResult, mark: Str) {
+    assert(r.err_out.contains("RAN {mark}\n"), "{mark} did not run; captured:\n{r.err_out}")
+}
+
+fn check_rows(r: ProcessResult) {
+    let bad = "close failed"
+    let lease = "lease still held"
+
+    // A task of the scope fails while close() waits. It is no part of the cleanup.
+    row(r, "sibling panics", "panicked", 0, ["panic: sibling"], ["reason"])
+    row(r, "sibling asserts", "failed", 0, ["sibling assertion"], ["reason"])
+    row(r, "sibling panics in the outer scope", "panicked", 0, ["panic: outer sibling"], ["reason"])
+    for mark in ["sibling panics", "sibling asserts"] { ran(r, mark) }
+    row(r, "skip after a sibling panicked", "panicked", 0, ["panic: early"], ["reason"])
+
+    // assert_panics around the scope sees the panic and not the skip.
+    row(r, "a sibling panics, then the body skips, in assert_panics", "passed", 0, [], ["reason"])
+    ran(r, "body after a panic")
+
+    // close() panics: the test stays skipped, and the exits after it run.
+    row(r, "close panics", "skipped", 1, ["\"reason\":\"x\"", bad], [])
+    row(r, "close panics in a scope", "skipped", 1, ["\"reason\":\"x\"", bad], [])
+    row(r, "close panics in nested scopes", "skipped", 1, ["\"reason\":\"x\"", bad], [])
+    row(r, "two closes panic", "skipped", 2, ["\"reason\":\"x\"", bad], [])
+    row(r, "two closes panic in a task", "skipped", 2, ["\"reason\":\"x\"", bad], [])
+    for mark in ["close panics", "close panics in a scope", "close panics in nested scopes", "task"] { ran(r, mark) }
+
+    // An assertion in close() is the first failure, and the reason of the skip is dropped.
+    row(r, "close asserts", "failed", 0, [lease], ["reason"])
+    ran(r, "close asserts")
+    row(r, "close asserts then close panics", "failed", 1, [lease, bad], ["reason"])
+    row(r, "close panics then close asserts", "failed", 1, [lease, bad], ["reason"])
+
+    // Of two failures the first is the result.
+    row(r, "sibling panics and close panics", "panicked", 1, ["panic: sibling", bad], ["reason"])
+    row(r, "a scope in a close, its task panics", "skipped", 1, ["\"reason\":\"x\"", "in scope of close"], [])
+    ran(r, "scope panics")
+    row(r, "sibling panics, then close asserts", "panicked", 0, ["panic: sibling"], ["reason"])
+    row(r, "close asserts, then a sibling panics", "failed", 0, [lease, "other_panics"], ["reason"])
+
+    // The case of a for_each has the same rule.
+    row(r, "for_each", "skipped", 1, [bad], [])
+
+    // A close() that waits for good ends with a deadlock panic, in the body, a task and a case.
+    row(r, "close waits for good", "skipped", 1, ["\"reason\":\"x\"", "deadlock"], [])
+    row(r, "close waits for good in a task", "skipped", 1, ["\"reason\":\"x\"", "deadlock"], [])
+    row(r, "close waits for good in a case", "skipped", 1, ["deadlock"], [])
+    ran(r, "waits")
+    ran(r, "waits in a task")
+
+    // A close() that opens a block of its own.
+    row(r, "assert_panics in a close", "skipped", 1, ["\"reason\":\"x\"", bad], [])
+    ran(r, "after assert_panics")
+    ran(r, "around checks")
+    row(r, "with in a close", "skipped", 0, ["\"reason\":\"x\""], [])
+    ran(r, "nested")
+    ran(r, "nested end")
+    row(r, "with that panics in a close", "skipped", 1, ["\"reason\":\"x\"", bad], [])
+    row(r, "a scope in a close, its task asserts", "failed", 0, ["in scope of close"], ["reason"])
+
+    // A close() that awaits a task takes the outcome of that task, and the await itself panics.
+    row(r, "close awaits a task that asserts", "failed", 1, ["awaited"], ["reason"])
+    row(r, "close in a task awaits a task that asserts", "failed", 1, ["awaited"], ["reason"])
+    row(r, "close in a task awaits a task that panics", "panicked", 1, ["awaited"], ["reason"])
+    row(r, "close in a task awaits a task that ends", "skipped", 0, ["\"reason\":\"x\""], [])
+
+    // A later await of a task that the skip stopped names the skip. Its only case skipped, so the
+    // test is skipped; an await with another text would make it failed.
+    row(r, "an await names the skip", "skipped", 0, ["\"reason\":\"no db\""], [])
+    // A skip in a closure ends only the closure, and no later failure of the body replaces it.
+    row(r, "an assertion after a skip in a closure", "skipped", 0, ["\"reason\":\"in a closure\""], [])
+    row(r, "a panic after a skip in a closure", "skipped", 0, ["\"reason\":\"in a closure\""], [])
+    // Nor is a block that opens after it left by the skip: a panic in its close() leaves the body.
+    let closure = "\"reason\":\"in a closure\""
+    row(r, "a skip in a closure, then a close panics", "skipped", 0, [closure], [])
+    row(r, "a skip in a closure, then a function that returns early", "skipped", 0, [closure], [])
+    row(r, "a skip in a closure in a block, then a function that returns early", "skipped", 0, [closure], [])
+    row(r, "a skip in a closure, then a close asserts", "skipped", 0, [closure], [])
+    row(r, "a skip in a closure, then a block in a close asserts", "skipped", 1, [closure, "!self.held"], [])
+    row(r, "a skip in a closure, then an expected panic of a sibling", "skipped", 0, [closure], [])
+    row(r, "a skip in a closure in a handler block, then a function that returns early", "skipped", 0, [closure], [])
+    row(r, "a skip in a closure in an arena, then a function that returns early", "skipped", 0, [closure], [])
+    row(r, "a skip in a closure, a failure, then a close that returns early from a block", "skipped", 1, [closure, "!self.held"], [])
+    // A block that is open at the next skip is left by that one.
+    row(r, "a skip in a closure, then a direct skip", "skipped", 1, [closure, bad], [])
+    row(r, "a closure that skips twice", "skipped", 2, [closure, bad], [])
+    ran(r, "outer of a direct skip")
+    ran(r, "outer of two skips")
+    assert(!r.err_out.contains("WRONG"), "a body ran on after a failure:\n{r.err_out}")
+
+    // A case that fails in a close() is a failure of the test.
+    row(r, "a case fails in a close", "failed", 0, ["in a case"], ["reason"])
+    row(r, "a case fails in a close, then an outer close panics", "failed", 1, ["in a case", bad], ["reason"])
+    ran(r, "outer of a failed case")
+    row(r, "a case fails in a close, then a task of an outer close skips", "failed", 2, ["in a case", "awaited"], ["reason"])
+    // After the failure of the case, a failure or a skip() in the rest of the cleanup is a warning.
+    let in_case = "\"user_message\":\"in a case\""
+    row(r, "a case fails in a close, then an outer close asserts", "failed", 1, [in_case, "!self.held"], ["reason"])
+    ran(r, "outer of an assertion after a case")
+    row(r, "a case fails in a close, then the same close asserts", "failed", 1, [in_case, "assert(2 < 1)"], ["reason"])
+    row(r, "a case fails in a close, then a task of an outer close asserts", "failed", 1, [in_case, "in a task"], ["reason"])
+    row(r, "a case fails in a close, then a task of an outer close only skips", "failed", 1, [in_case, "skip: in a task"], ["reason"])
+    let nested = "a case fails in a close, then a task of an outer close panics and its block asserts"
+    row(r, nested, "failed", 2, [in_case, "in a task", "!self.held"], ["reason"])
+    // A panic of a task wins over the skips of two scopes, before and after they stop.
+    row(r, "an outer panic, a middle skip and a direct skip", "panicked", 0, ["panic: outer"], ["reason"])
+    row(r, "a panic after the skip of a sibling and a direct skip", "panicked", 0, ["panic: late"], ["reason"])
+    // A second skip in a cleanup changes nothing, and leaves no failure time to the next test.
+    row(r, "a second skip in a scope of a close", "skipped", 0, ["\"reason\":\"x\""], [])
+    row(r, "the first failure after a second skip", "panicked", 0, ["panic: began first", "began second"], [])
+    row(r, "passes after", "passed", 0, [], [])
+    row(r, "passes last", "passed", 0, [], [])
+}
+
+test "a failure during the cleanup of a skip is the result, and a panic of the cleanup is a warning" {
+    check_rows(run_fixture(false))
+}
+
+test "the results of a cleanup of a skip are the same on one CPU" {
+    check_rows(run_fixture(true))
+}

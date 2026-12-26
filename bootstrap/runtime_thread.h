@@ -868,7 +868,7 @@ BLINK_RT_FN void blink_slot_take_locked(blink_threadpool* pool) {
 /* 1 while an unwind or a skip() of the task this thread runs is on its way out: only cleanups run
    then. A frame that a cleanup opens clears the drain flag, but the unwind around it goes on. */
 static int blink_task_unwinds(void) {
-    return __blink_in_cleanup_drain || __blink_unwinding + __blink_test_skip_state() > __blink_task_leave_unwinding;
+    return __blink_in_cleanup_drain || __blink_unwinding + (__blink_test_skip_state() != 0) > __blink_task_leave_unwinding;
 }
 
 /* The floor of the innermost cleanup around the wait of this thread, or NULL. */
@@ -1704,6 +1704,7 @@ BLINK_RT_FN void blink_task_body(blink_task* task) {
     __blink_cleanup_floor = NULL;
     blink_skip_state outer_skip;
     __blink_test_skip_save(&outer_skip);
+    void* outer_failure = __blink_test_failure_set_aside();
     __blink_test_task_state_reset();
     void** outer_ev_slot = __blink_task_ev_slot;
     void* outer_ev_saved = __blink_task_ev_saved;
@@ -1724,6 +1725,7 @@ BLINK_RT_FN void blink_task_body(blink_task* task) {
     __blink_task_ev_saved = outer_ev_saved;
     __blink_test_task_state_reset();
     __blink_test_skip_restore(&outer_skip);
+    __blink_test_failure_put_back(outer_failure);
     __blink_request_cur = outer_request;
     __blink_cleanup_floor = outer_floor;
     __blink_task_site_file = outer_file;
@@ -1951,7 +1953,7 @@ BLINK_RT_FN blink_list* blink_async_scope_open_framed(const char* file, int64_t 
     s->owner_task = __blink_task_id;
     s->framed = __blink_panic_armed > 0 || __blink_panic_test_hook != NULL || __blink_task_framed;
     s->unwind_at_open = __blink_unwinding;
-    s->skip_at_open = __blink_test_skip_state();
+    s->skip_at_open = __blink_test_skip_state() != 0;
     pthread_mutex_init(&s->mu, NULL);
     __blink_scope_cur = s;
     __blink_scope_own = s;
@@ -2221,6 +2223,7 @@ BLINK_RT_FN void blink_async_scope_exit_framed(blink_list* l) {
         }
         return;
     }
+    __blink_test_skip_passed(__blink_panic_cleanup_top);
     int unwinding = __blink_unwinding > s->unwind_at_open;
     /* A skip() that leaves the scope stops its tasks as an unwind does. A scope that a cleanup
        opens after a skip() is not left by that skip: a stop does not stop a cleanup. The skip is the cause
@@ -2260,6 +2263,9 @@ BLINK_RT_FN void blink_async_scope_exit_framed(blink_list* l) {
         return;
     }
     if (stopped_above && (__blink_scope_own || __blink_task_stop)) {
+        /* The stop takes over from the skip() that left this scope. What the scope above raises is
+           the result: a failure, or the skip that came first. */
+        if (skip_outcome) __blink_test_skip_clear();
         /* The scope above raises what began first. */
         blink_scope_forward_cause(s, stopped_scope);
         blink_stop_unwind();

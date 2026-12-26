@@ -123,6 +123,7 @@ BLINK_RT_FN blink_list* blink_request_frame_run(blink_closure* body) {
     __blink_panic_frame_leave(&frame);
     __blink_panic_armed = outer_armed;
     __blink_panic_cleanup_top = outer_top;
+    __blink_test_skip_passed(outer_top);
     blink_request_outer_restore(&outer, 0);
     if (how == 0) return out;
 

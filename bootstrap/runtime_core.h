@@ -100,15 +100,26 @@ BLINK_RT_FN int blink_foreign_wait_enter(void);
 BLINK_RT_FN void blink_foreign_wait_exit(int entered);
 BLINK_RT_FN void blink_stop_unwind(void);
 BLINK_RT_FN void blink_stop_point(void);
-typedef struct { int skipped; char reason[256]; } blink_skip_state;
+typedef struct { int skipped; int lost; size_t mark; char reason[256]; } blink_skip_state;
 BLINK_RT_FN void __blink_test_task_state_reset(void);
 BLINK_RT_FN void __blink_test_skip_save(blink_skip_state* st);
 BLINK_RT_FN void __blink_test_skip_restore(const blink_skip_state* st);
+BLINK_RT_FN void* __blink_test_failure_set_aside(void);
+BLINK_RT_FN void __blink_test_failure_put_back(void* failure);
 BLINK_RT_FN void* __blink_test_skip_pending_outcome(void);
 BLINK_RT_FN void __blink_test_skip_clear(void);
 BLINK_RT_FN int __blink_test_skip_state(void);
+BLINK_RT_FN void __blink_test_skip_passed(size_t top);
+BLINK_RT_FN void __blink_cleanup_leave_skip(void* state, void (*run)(void*, int), int ok);
 BLINK_RT_FN int blink_foreign_wait_enter_held(void);
 BLINK_RT_FN int blink_scope_active(void);
+/* The states of a skip(): called, and with a cleanup that it caused running. A `with` that such a cleanup opens is left as any other block. */
+#define BLINK_SKIP_LEAVES 1
+#define BLINK_SKIP_IN_CLEANUP 2
+/* The values of __blink_in_cleanup_drain. A skip() is not a failure (spec 4.7.2), so a failed
+   assertion in a cleanup of a skip is the first failure; a panic there is a cleanup panic in both. */
+#define BLINK_DRAIN_UNWIND 1
+#define BLINK_DRAIN_SKIP 2
 struct pollfd;
 BLINK_RT_FN int blink_stoppable_poll(struct pollfd* fds, unsigned long n, int timeout_ms);
 #define BLINK_STOP_SLICE_MS 25
@@ -321,6 +332,9 @@ typedef struct {
     /* A deadlock panic leaves a scope from its join, before the scope puts these back. */
     struct blink_scope* prev_scope_cur;
     struct blink_scope* prev_scope_own;
+    /* A failed assertion in a cleanup of a skip leaves __blink_cleanup_leave_skip by a jump. */
+    jmp_buf prev_thunk_jmp;
+    size_t prev_thunk_mark;
     char prev_msg[BLINK_PANIC_MSG_SIZE];
 } __blink_panic_frame;
 
@@ -332,6 +346,8 @@ BLINK_RT_FN void __blink_panic_frame_enter(__blink_panic_frame* f);
 BLINK_RT_FN void __blink_panic_frame_enter(__blink_panic_frame* f) {
     memcpy(f->prev_jmp, __blink_panic_jmp, sizeof(jmp_buf));
     f->prev_mark = __blink_panic_cleanup_mark;
+    memcpy(f->prev_thunk_jmp, __blink_cleanup_thunk_jmp, sizeof(jmp_buf));
+    f->prev_thunk_mark = __blink_cleanup_thunk_mark;
     f->prev_drain = __blink_in_cleanup_drain;
     f->prev_floor = __blink_cleanup_floor;
     f->prev_frame_floor = __blink_panic_frame_floor;
@@ -353,6 +369,8 @@ BLINK_RT_FN void __blink_panic_frame_leave(__blink_panic_frame* f) {
     __blink_panic_armed--;
     memcpy(__blink_panic_jmp, f->prev_jmp, sizeof(jmp_buf));
     __blink_panic_cleanup_mark = f->prev_mark;
+    memcpy(__blink_cleanup_thunk_jmp, f->prev_thunk_jmp, sizeof(jmp_buf));
+    __blink_cleanup_thunk_mark = f->prev_thunk_mark;
     __blink_in_cleanup_drain = f->prev_drain;
     __blink_cleanup_floor = f->prev_floor;
     __blink_panic_frame_floor = f->prev_frame_floor;
@@ -410,6 +428,8 @@ BLINK_RT_FN void __blink_cleanup_pop(void* state) {
     if (__blink_panic_cleanup_top > 0 &&
         __blink_panic_cleanup_stack[__blink_panic_cleanup_top - 1].state == state) {
         __blink_panic_cleanup_top--;
+        /* The exit of a guard asks __blink_cleanup_of_skip() after this; a restore does not. */
+        if (__blink_panic_cleanup_stack[__blink_panic_cleanup_top].restore) __blink_test_skip_passed(__blink_panic_cleanup_top);
     }
 }
 #endif
@@ -428,12 +448,14 @@ BLINK_RT_FN void __blink_cleanup_run_to(size_t mark) {
     int __prev_in_drain = __blink_in_cleanup_drain;
     jmp_buf __prev_thunk_jmp;
     memcpy(__prev_thunk_jmp, __blink_cleanup_thunk_jmp, sizeof(jmp_buf));
-    __blink_in_cleanup_drain = 1;
+    __blink_in_cleanup_drain = BLINK_DRAIN_UNWIND;
     size_t __prev_thunk_mark = __blink_cleanup_thunk_mark;
     struct blink_scope* __prev_floor = __blink_cleanup_floor;
     __blink_unwinding++;
     while (__blink_panic_cleanup_top > mark) {
         __blink_panic_cleanup_top--;
+        /* A block that this entry opens takes the index of the entry: no skip() leaves it. */
+        __blink_test_skip_passed(__blink_panic_cleanup_top);
         __blink_panic_cleanup_entry* e = &__blink_panic_cleanup_stack[__blink_panic_cleanup_top];
         if (e->done && *e->done) { continue; }
         /* The per-type thunk owns the `done` flag: it sets done=1 then runs
@@ -461,6 +483,7 @@ BLINK_RT_FN void __blink_cleanup_run_to(size_t mark) {
     __blink_in_cleanup_drain = __prev_in_drain;
     __blink_cleanup_thunk_mark = __prev_thunk_mark;
     memcpy(__blink_cleanup_thunk_jmp, __prev_thunk_jmp, sizeof(jmp_buf));
+    __blink_test_skip_passed(mark);
 }
 #endif
 
@@ -569,6 +592,8 @@ BLINK_RT_FN void __blink_panic_dispatch(const char* msg) {
     __blink_panic_reraise_next = 0;
     if (__builtin_expect(__blink_in_cleanup_drain, 0)) {
         __blink_cleanup_warn_push(msg);
+        /* A scope that raised here gave the time of a failure that is no result of the test. */
+        __blink_test_hint_fail_time(0);
         /* What the thunk pushed leaves now, while its frames are alive: after the longjmp
            those entries would point into dead stack. */
         __blink_cleanup_run_to(__blink_cleanup_thunk_mark);
@@ -6187,6 +6212,7 @@ BLINK_RT_FN void* blink_ffi_scope_take(blink_list* scope, void* ptr) {
 BLINK_RT_FN void blink_ffi_scope_cleanup(blink_list* scope);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN void blink_ffi_scope_cleanup(blink_list* scope) {
+    __blink_test_skip_passed(__blink_panic_cleanup_top);
     /* Tracked items are libc-allocated FFI memory (calloc via scope.alloc/
        alloc_n, malloc via blink_ffi_scope_cstr) — free them with libc free().
        GC_FREE here would be UB on non-GC pointers and segfaults. The list
