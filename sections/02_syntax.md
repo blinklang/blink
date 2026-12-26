@@ -749,7 +749,7 @@ fn main() {
 **Shared cells in a spawned task.** An immutable capture can still reach a shared cell (§3.6 *Shared cells*), at any depth. Another name can change that cell: a `let mut` alias, a `mut` parameter, or a struct field. So `async.spawn` freezes it:
 
 - From `async.spawn` until the spawner joins the task, each shared cell that the closure's captures reach is read-only. The spawner joins the task with `h.await`, or when the `async.scope` that owns the task exits (§4.13 *The owner of a task*).
-- A write to a frozen cell, through any name and from any task, panics. A cell that more than one task reaches stays frozen until each of those tasks is joined.
+- A write to a frozen cell, through any name and from any task, panics. A cell that more than one task reaches stays frozen until each of those tasks is joined. A cell that a module-level `let` reaches stays read-only after the join too (§2.12.1).
 - Reads do not change.
 
 The freeze ends in the spawner's program order, so a write panics or succeeds at the same line on every run. It never depends on thread timing. To change a cell that a task reads, await the task first:
@@ -1367,6 +1367,77 @@ let mut connection_count = 0
 pub let mut shared_counter = 0  // error[PubLetMutForbidden]: `pub let mut` is forbidden
                                 // help: expose mutable state through functions that declare `! State` (§4.16)
 ```
+
+**A module-level `let` never changes.** Each shared cell (§3.6 *Shared cells*) that a module-level `let` reaches, at any depth, is read-only for the whole run. A write to it, through any name and from any function or module, panics. Reads do not change, and a function that only reads the `let` has no `State` in its row (§4.16.2).
+
+```blink
+let words = ["if", "for"]
+
+fn is_word(s: Str) -> Bool { words.contains(s) }    // empty row
+
+fn id(xs: List[Str]) -> List[Str] { xs }
+
+fn add_word(s: Str) {
+    let mut w = id(words)      // `w` and `words` share one list (§3.6)
+    w.push(s)                  // PANIC: `words` is a module-level `let`
+}
+
+fn main() {
+    io.println("{is_word("if")}")    // true
+    add_word("while")
+}
+```
+
+```
+panic: write to a List that the module-level `let` `words` holds
+ --> src/lex.bl:9:7
+  |
+9 |     w.push(s)
+  |       ^^^^ `words` is a module-level `let`, so its List never changes
+  |
+  = help: declare it `let mut words`, or change a new list: `words.slice(0, words.len())`
+```
+
+The panic message names the write site and the binding. For a `pub let`, the help gives only the new list, because `pub let mut` is not allowed. Other wording is not specified.
+
+The rule is about the list, not about the name. A `let mut` name that starts with the list of a module-level `let` can take another value, and `words.slice(0, words.len())` makes a new list that can change. A clone is a second name for the same list (§3.6.1 *Clone Semantics*), so a write through it panics:
+
+```blink
+let words = ["if", "for"]
+let table = [["a"], ["b"]]
+
+fn pick(user: List[Str]) -> Int {
+    let mut w = words                       // warning[MutAliasOfImmutable] (§3.6)
+    if user.len() > 0 { w = user }          // OK: changes the name `w`, not the list
+    w.len()
+}
+
+fn main() {
+    io.println("{pick(["x"])}")             // 1
+
+    let mut more = words.slice(0, words.len())
+    more.push("while")                      // OK: a new list
+    io.println("{more.len()} {words.len()}")    // 3 2
+
+    let mut rows = table.slice(0, table.len())
+    rows.push(["c"])                        // OK: the outer list is new
+    let mut first = rows.get(0).unwrap()
+    first.push("z")                         // PANIC: this inner list is still the one in `table`
+}
+```
+
+```blink
+let words = ["if", "for"]
+
+fn main() {
+    let mut c = words.clone()               // the same list
+    c.push("while")                         // PANIC
+}
+```
+
+To keep a list that changes in a module, declare it `let mut`. Each function that uses it then has `State` in its row (§4.16).
+
+The cost is one test at each write to a shared cell. §2.8 *Shared cells in a spawned task* needs a test at each write too. A read has no test. An alias that the warning does not see, such as `id(words)` above, fails only when the program runs.
 
 **A module-level initializer is static.** The initializer of a module-level `let` or `let mut` must be a *static expression*. No user code runs before `main` or a test block starts, and an initializer has no effects. A static expression is one of these:
 

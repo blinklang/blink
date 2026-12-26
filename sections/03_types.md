@@ -6941,7 +6941,7 @@ A method cannot change its caller's value through `self`. State that must persis
 
 This list is the only one; other sections refer to it. `Bytes` is not on it: a `Bytes` is a value (§3.2.3 *Bytes*).
 
-Across tasks, `async.spawn` freezes each shared cell its captures reach until the task is joined (§2.8 *Shared cells in a spawned task*), and `ch.send` copies each shared cell the sent value reaches (§4.13 *Channel operations*).
+Across tasks, `async.spawn` freezes each shared cell its captures reach until the task is joined (§2.8 *Shared cells in a spawned task*), and `ch.send` copies each shared cell the sent value reaches (§4.13 *Channel operations*). A shared cell that a module-level `let` reaches is read-only for the whole run (§2.12.1).
 
 **Synchronized objects.** A synchronized object is a value whose state any task may use at the same time, with no freeze and no copy. The runtime makes each of its operations safe from any task. A copy of a synchronized object refers to the same state. The synchronized objects are:
 
@@ -7112,7 +7112,19 @@ impl Display for Marker {
 | `MutAliasOfImmutable` | An argument to a `mut` parameter, or the right side of `let mut b = a`, when it is a place with a non-`mut` root | "`b` shares `a`'s collections; a change through `b` is visible through `a`" |
 | `UnusedMut` | A `let mut` binding, `mut` pattern binder or `mut` parameter whose body never uses the mutability. It fires on each binder alone | Remove `mut` from that name. Does not fire on a `mut` an impl keeps from its trait, or on `@ffi` parameters |
 
-`MutAliasOfImmutable` checks direct aliases only. An alias made through a call result (`id(a)`) or a struct literal (`W { xs: a }`) passes it. An immutable `let` is not a promise that the value behind it never changes (§3.2.2).
+`MutAliasOfImmutable` checks direct aliases only. An alias made through a call result (`id(a)`) or a struct literal (`W { xs: a }`) passes it. A local immutable `let` is not a promise that the value behind it never changes (§3.2.2). A module-level `let` is (§2.12.1).
+
+When the root is a module-level `let`, a change through the alias panics, and the warning says so. Its help says to declare the binding `let mut`, or to change a new list. For a `pub let` it gives only the new list. It never names `.clone()`, because a clone shares the list:
+
+```blink
+let groups: List[Str] = []
+
+fn keep(s: Str) {
+    let mut g = groups     // warning[MutAliasOfImmutable]: a change through `g` panics
+                           // help: declare `let mut groups`, or change a new list
+    g.push(s)              // PANIC
+}
+```
 
 **Rollout.** Each new error in this subsection follows the rule of §8.16.1 *Rollout of a new error*. That rule also says when a fix is machine-applicable and when the error carries help only. Before 1.0, `ParamAssign` (E0612) is an error in the first release that has it, with the fix of *A parameter is never assigned*; a program that assigns to a parameter gets the error, not a warning:
 

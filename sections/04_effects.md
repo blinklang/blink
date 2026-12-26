@@ -11154,7 +11154,7 @@ trait Tick {
 | Read module-level `let mut` (`return pos`) | **Yes** | No | The result depends on state that a call can change |
 | Call a function whose row contains `State` | **Yes** | The callee's write set, if the callee is in this module | `State` propagates like any effect; write sets do not cross modules (§4.16.4) |
 | Call an `@ffi` decl whose declared row names `State` | **Yes** | No | The author claims hidden foreign state; write sets cover module bindings only (§4.16.4) |
-| Read module-level `let` (immutable) or `const` | No | No | Immutable — equal to a constant |
+| Read module-level `let` (immutable) or `const` | No | No | Equal to a constant: no program can change it, nor a list, map or set that it reaches (§2.12.1) |
 | Read/write function-local `let mut` | No | No | Contained within function scope |
 | Mutate collection received as parameter | No | No | The parameter must be declared `mut`, so the signature shows it (§3.6 *Mutable Parameters*) |
 | Mutate captured function-local `let mut` in closure | No | No | Lexically scoped — visible within enclosing function body |
