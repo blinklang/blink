@@ -10,8 +10,8 @@
 /* TcpSocket, TcpListener and the std.net Unix sockets hold a pointer to one of these boxes,
  * never the bare fd. Close takes the fd out and leaves the GC-owned box alive, so every copy
  * of a handle sees the closed state and a second close cannot reach an fd number the OS has
- * given to a new socket. The box is never in an arena: promotion copies the handle out of a
- * `with arena` block but cannot copy an opaque box, so an arena box would die at the `}`. */
+ * given to a new socket. The box is never in an arena, because a handle can leave the
+ * `with arena` block that opened it, and a box in the arena would die at the `}`. */
 typedef struct {
     int64_t fd;            /* -1 once closed, -2 once upgraded to TLS, -3 while an upgrade stores its site */
     int64_t timeout_ms;    /* the last set_timeout value, 0 when none */

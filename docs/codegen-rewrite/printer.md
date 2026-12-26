@@ -104,7 +104,7 @@ row names the helper in `cg_emit.bl` or the kind in `cg_print.bl` that writes it
 | Resource guard support | `typedef struct { T resource; int ok; int done; } __blink_rs_state_<exit>;`, a run-once `static void __blink_rs_run_<exit>(void* p, int ok)` that calls `<exit>(st->resource[, ok])`, and `static void __blink_rs_cleanup_<exit>(state*)` that pops the cleanup stack and runs it with the recorded ok; once per TU per exit symbol | `em_resource_guard_support` via `print_resource_guard_support` |
 | Restore typedefs | both `__blink_*_restore_t` typedefs and their cleanup functions, once per TU | `em_scope_restore_support` |
 | Closure thunk | `static RET __closure_N(const blink_closure* __self, params)` | `closure_thunk_params` |
-| Closure new | `blink_closure_new_typed((void*)sym, caps, NULL, n, NULL)` | `ClosureNew` |
+| Closure new | `blink_closure_new_typed((void*)sym, caps, n)` | `ClosureNew` |
 | Closure call | `((fn_type)cl->fn_ptr)(cl, args)`; a non-name closure binds first | `CallClosure` |
 | Call that lends | `(_l = lend(place), _r = f(_l, args), take_back(_l), _r)`, with `_l` and `_r` declared before the statement; no `_r` when the call answers `void` | `Lend` under `CallDirect` |
 | Virtual call | `(recv)->slot(args)` | `CallVirtual` |
@@ -130,7 +130,7 @@ reports it as an `I0003` and writes a marker instead of a call that does not com
 The gap has a ticket against `ir.bl`.
 
 `PromoteCtx` at a boundary prints `BLINK_PROMOTE_CTX(target)`, a stack context for one
-promotion; in a walker it prints the parameter it names.
+copy; in a walker it prints the parameter it names.
 
 `StructNew` prints a positional compound literal, because the IR carries no field
 names. The driver must pass the kids in declaration order.

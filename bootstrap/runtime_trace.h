@@ -638,48 +638,6 @@ BLINK_RT_FN void blink_trace_effect(const char* fn, const char* module, int dept
 }
 #endif
 
-/* `arena.promote` and `arena.promote.capture` are not trace events (§8.15.2 lists the event
-   types), so these write nothing. They stay because the runtime and the code of an older
-   compiler call them. */
-BLINK_RT_FN void blink_trace_arena_capture(const char* op, int64_t slot, const char* name);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN void blink_trace_arena_capture(const char* op, int64_t slot, const char* name) {
-    (void)op; (void)slot; (void)name;
-}
-#endif
-
-BLINK_RT_FN void blink_trace_arena_promote(const char* fn, const char* module, int depth,
-    const char* phase, const char* target, const char* desc,
-    const char* file, int line, int col);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN void blink_trace_arena_promote(const char* fn, const char* module, int depth,
-    const char* phase, const char* target, const char* desc,
-    const char* file, int line, int col) {
-    (void)fn; (void)module; (void)depth; (void)phase; (void)target; (void)desc;
-    (void)file; (void)line; (void)col;
-}
-#endif
-
-/* The two ends of one promotion, as the code of an older compiler calls them. "begin" runs inside the block,
-   where `target` is the arena it was entered from. "end" runs after the block closed,
-   where that arena is current again. */
-BLINK_RT_FN void blink_trace_arena_promote_begin(const char* fn, const char* module,
-    blink_arena_t* target, const char* file, int64_t line, int64_t col);
-BLINK_RT_FN void blink_trace_arena_promote_end(const char* fn, const char* module,
-    const char* desc, const char* file, int64_t line, int64_t col);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN void blink_trace_arena_promote_begin(const char* fn, const char* module,
-    blink_arena_t* target, const char* file, int64_t line, int64_t col) {
-    blink_trace_arena_promote(fn, module, __blink_trace.depth, "begin",
-        target ? "outer arena" : "GC heap", "", file, (int)line, (int)col);
-}
-BLINK_RT_FN void blink_trace_arena_promote_end(const char* fn, const char* module,
-    const char* desc, const char* file, int64_t line, int64_t col) {
-    blink_trace_arena_promote(fn, module, __blink_trace.depth, "end",
-        __blink_current_arena ? "outer arena" : "GC heap", desc, file, (int)line, (int)col);
-}
-#endif
-
 /* The events of a traced function. Codegen calls blink_trace_fn_enter first in the body, and
    a cleanup local of the body calls blink_trace_fn_close as the body returns, so the stack
    moves for each traced call, whether or not its events print. Each gate answers whether its event prints, and codegen renders the

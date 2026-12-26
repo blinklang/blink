@@ -113,7 +113,7 @@ state below again, starting from node 0.
   - `analyze_save_restore` (`:881`) warns at each call, using the callee's closed write set
     (`sr_check_call`, `:683`).
   - `analyze_escapes` (`src/escape.bl:2293`) runs once for each top-level fn and reads
-    callee facts from the typecheck tables. It keeps `ea_promote_nodes` for codegen.
+    callee facts from the typecheck tables.
   - `run_mono` (`src/mono.bl:192`) finds generic instances from all roots, transitively.
 
   When the front end reports errors, only escape analysis runs.

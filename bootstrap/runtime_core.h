@@ -158,9 +158,8 @@ typedef struct blink_arena_t {
    heap. An open arena is not an allocation target: only a site whose value is proved to end
    with the block names the arena, so a value of any other site can leave the block as it is. */
 
-/* blink_arenas_open counts the open arenas of all threads (blink_rehome_keeps). A panic past
-   BLINK_PANIC_CLEANUP_MAX cleanups leaves it too high, which is safe: a store then only makes
-   copies that it does not need. */
+/* blink_arenas_open counts the open arenas of all threads, so a --debug build finds an arena
+   that ends twice. A panic past BLINK_PANIC_CLEANUP_MAX cleanups leaves it too high. */
 
 #ifdef BLINK_USE_EXTERN_RUNTIME_STORAGE
   #ifdef BLINK_RUNTIME_STORAGE_DEFINE
@@ -723,8 +722,8 @@ BLINK_RT_FN int64_t blink_arena_open_count(void) {
 
 /* Each way out of an arena's block calls this once: after blink_arena_destroy, or in place of
    it when a panic jumps out. A panic leaves the memory to the collector, because a task may
-   still read it, and from then on a box there lives as long as a box on the heap. A count
-   that is too low lets a store keep a box that ends before its container, so it is fatal.
+   still read it. A count below zero means that generated code ended one arena twice, and the
+   second end can free memory that another arena now has, so it is fatal.
    Inline in every TU, so a --debug build has the check. */
 static inline void blink_arena_ended(void) {
     int64_t before = __atomic_fetch_sub(&blink_arenas_open, 1, __ATOMIC_RELAXED);
@@ -1317,16 +1316,8 @@ BLINK_RT_FN const char* blink_str_from_foreign(const char* p, const char* symbol
 BLINK_STR_STATIC(blink_str_empty_lit, "");
 #define BLINK_STR_EMPTY (blink_str_empty_lit.d)
 
-/* Promotion allocation: target==NULL means GC heap; else allocate in target
-   arena. Bypasses __blink_current_arena because during promotion the TLS may
-   still reference the inner (dying) arena. */
-BLINK_RT_FN void* blink_promote_alloc(blink_arena_t* target, int64_t size);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN void* blink_promote_alloc(blink_arena_t* target, int64_t size) {
-    return blink_alloc_in(target, size);
-}
-#endif
-
+/* The memory for a text copied out of an arena. target==NULL means the GC heap. It never
+   reads __blink_current_arena, which can still name the arena that ends. */
 BLINK_RT_FN void* blink_promote_alloc_atomic(blink_arena_t* target, int64_t size);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN void* blink_promote_alloc_atomic(blink_arena_t* target, int64_t size) {
@@ -1334,119 +1325,14 @@ BLINK_RT_FN void* blink_promote_alloc_atomic(blink_arena_t* target, int64_t size
 }
 #endif
 
-/* One store that moves a value's boxes to where the store keeps them. The compiler writes
-   one fixer per type: it reads the copy at `place`, gives each box in it a fresh copy in
-   `home`, and hands that copy to blink_rehome_later instead of fixing it in a nested call,
-   so the C stack does not grow with the depth of the value. A waiting box needs no GC root:
-   its parent, reached from the value being stored, already points at it. */
-typedef struct blink_rehome_work blink_rehome_work;
-typedef void (*blink_rehome_fixer)(void* place, blink_rehome_work* work);
-typedef struct { blink_rehome_fixer fix; void* place; } blink_rehome_item;
-#define BLINK_REHOME_INLINE_ITEMS 16
-struct blink_rehome_work {
-    blink_arena_t* home;
-    blink_rehome_item* items;
-    int64_t len;
-    int64_t cap;
-    blink_rehome_item first[BLINK_REHOME_INLINE_ITEMS];
-};
-
-/* Whether a value this thread stores can keep its boxes when the store's home is `home`. A
-   live box is on the GC heap or in an open arena. When this thread opened every open arena,
-   each one outlives `home`, the innermost. Another thread's arena can end first, and a
-   captured or received value can have boxes there, so one such arena makes each store copy
-   the boxes that blink_rehome_home_has does not find.
-   A relaxed load is enough, because the operation that passes the value orders the two
-   threads: the mutex of the channel (send, then recv), of the pool queue (spawn, then the
-   start of the task) or of the handle (the end of the task, then await). The maker counted
-   its arena before that operation and lowers the count only when the arena ends, so the
-   load sees the arena. An await that runs the task inline is one thread: the waiter's
-   arenas stay counted while the task runs with none of its own. */
-static inline int blink_rehome_keeps(blink_arena_t* home) {
-    return home == __blink_open_arena
-        && __atomic_load_n(&blink_arenas_open, __ATOMIC_RELAXED) == (home ? home->depth : 0);
-}
-
-/* Whether a box that holds no box of its own is in the used part of the newest chunk of the
-   store's home. Such a box lives as long as the home, so the store keeps it. A box in an
-   older chunk is not found, and the store copies it. Only the thread that owns the home may
-   ask, because an arena has no lock and that thread moves `head` and `used`. A home that is
-   not the calling thread's arrives here as NULL (blink_arena_here). */
-static inline int blink_rehome_home_has(const blink_arena_t* home, const void* box) {
-    const blink_arena_chunk* c = home ? home->head : NULL;
-    return c && (uintptr_t)box - (uintptr_t)c->data < (uintptr_t)c->used;
-}
-
-/* The same question for a store that did not ask blink_rehome_keeps first. The address comes
-   first: it reads only memory of this thread, and all threads write the count. */
-static inline int blink_rehome_stays(blink_arena_t* home, const void* box) {
-    return blink_rehome_home_has(home, box) || blink_rehome_keeps(home);
-}
-
-BLINK_RT_FN void blink_rehome_later(blink_rehome_work* work, blink_rehome_fixer fix, void* place);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN void blink_rehome_later(blink_rehome_work* work, blink_rehome_fixer fix, void* place) {
-    if (work->len == work->cap) {
-        int64_t cap = work->cap * 2;
-        size_t bytes = (size_t)cap * sizeof(blink_rehome_item);
-        int on_stack = work->items == work->first;
-        blink_rehome_item* grown = (blink_rehome_item*)realloc(on_stack ? NULL : work->items, bytes);
-        if (!grown) {
-            fprintf(stderr, "blink: out of memory\n");
-            exit(1);
-        }
-        if (on_stack) memcpy(grown, work->first, sizeof(work->first));
-        work->items = grown;
-        work->cap = cap;
-    }
-    work->items[work->len].fix = fix;
-    work->items[work->len].place = place;
-    work->len++;
-}
-#endif
-
-/* The last box added is fixed first, so a chain keeps one box waiting, not all of them. */
-BLINK_RT_FN void blink_rehome_run(blink_arena_t* home, blink_rehome_fixer fix, void* place);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN void blink_rehome_run(blink_arena_t* home, blink_rehome_fixer fix, void* place) {
-    blink_rehome_work work;
-    work.home = home;
-    work.items = work.first;
-    work.len = 0;
-    work.cap = BLINK_REHOME_INLINE_ITEMS;
-    fix(place, &work);
-    while (work.len > 0) {
-        blink_rehome_item next = work.items[--work.len];
-        next.fix(next.place, &work);
-    }
-    if (work.items != work.first) free(work.items);
-}
-#endif
-
-/* One promotion: the value crossing one boundary and everything it reaches.
-   target is where copies go (NULL: the GC heap). dying is the innermost arena
-   open at the boundary; it and its parents up to target all close there, so a
-   pointer into any of them must be copied and a pointer anywhere else is kept.
-   fwd maps each closure record and mutable cell already copied to its copy, so
-   two closures sharing a cell share the copy, and a closure that reaches
-   itself through a cell ends. It lives on the stack of the boundary, never in
+/* The copy of the texts that one value holds, for a value that crosses one boundary. target is
+   where the copies go (NULL: the GC heap). It lives on the stack of the boundary, never in
    thread state. */
 typedef struct blink_promote_ctx {
     blink_arena_t* target;
-    blink_arena_t* dying;
-    void** fwd;
-    int64_t fwd_len;
-    int64_t fwd_cap;
 } blink_promote_ctx;
 
-#define BLINK_PROMOTE_CTX(target) (&(blink_promote_ctx){ (target), __blink_open_arena, NULL, 0, 0 })
-
-BLINK_RT_FN void* blink_promote_ctx_alloc(blink_promote_ctx* ctx, int64_t size);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN void* blink_promote_ctx_alloc(blink_promote_ctx* ctx, int64_t size) {
-    return blink_promote_alloc(ctx->target, size);
-}
-#endif
+#define BLINK_PROMOTE_CTX(target) (&(blink_promote_ctx){ (target) })
 
 BLINK_RT_FN void* blink_promote_ctx_alloc_atomic(blink_promote_ctx* ctx, int64_t size);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
@@ -1464,89 +1350,6 @@ BLINK_RT_FN const char* blink_promote_str(blink_promote_ctx* ctx, const char* s)
     char* base = (char*)blink_promote_ctx_alloc_atomic(ctx, BLINK_STR_HDR_SIZE + len + 1);
     memcpy(base, s - BLINK_STR_HDR_SIZE, (size_t)(BLINK_STR_HDR_SIZE + len + 1));
     return base + BLINK_STR_HDR_SIZE;
-}
-#endif
-
-BLINK_RT_FN int blink_promote_is_dying(const blink_promote_ctx* ctx, const void* p);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN int blink_promote_is_dying(const blink_promote_ctx* ctx, const void* p) {
-    const char* q = (const char*)p;
-    for (blink_arena_t* a = ctx->dying; a != NULL && a != ctx->target; a = a->parent) {
-        for (blink_arena_chunk* c = a->head; c != NULL; c = c->next) {
-            if (q >= c->data && q < c->data + c->capacity) return 1;
-        }
-    }
-    return 0;
-}
-#endif
-
-/* fwd is an open-addressed table of (original, copy) pairs, kept at most half
-   full. It is scratch for one promotion, so it lives on the GC heap and is
-   dropped with the ctx. */
-static inline size_t blink_promote_fwd_slot(const void* p, int64_t cap) {
-    uintptr_t h = (uintptr_t)p;
-    h ^= h >> 33;
-    h *= (uintptr_t)0xff51afd7ed558ccdULL;
-    h ^= h >> 33;
-    return (size_t)(h & (uintptr_t)(cap - 1));
-}
-
-BLINK_RT_FN void* blink_promote_fwd_find(const blink_promote_ctx* ctx, const void* p);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN void* blink_promote_fwd_find(const blink_promote_ctx* ctx, const void* p) {
-    if (ctx->fwd_cap == 0) return NULL;
-    size_t i = blink_promote_fwd_slot(p, ctx->fwd_cap);
-    while (ctx->fwd[2 * i] != NULL) {
-        if (ctx->fwd[2 * i] == p) return ctx->fwd[2 * i + 1];
-        i = (i + 1) & (size_t)(ctx->fwd_cap - 1);
-    }
-    return NULL;
-}
-#endif
-
-BLINK_RT_FN void blink_promote_fwd_add(blink_promote_ctx* ctx, void* p, void* copy);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN void blink_promote_fwd_add(blink_promote_ctx* ctx, void* p, void* copy) {
-    if (2 * (ctx->fwd_len + 1) > ctx->fwd_cap) {
-        void** old = ctx->fwd;
-        int64_t old_cap = ctx->fwd_cap;
-        ctx->fwd_cap = old_cap == 0 ? 16 : old_cap * 2;
-        ctx->fwd = (void**)GC_MALLOC(sizeof(void*) * 2 * (size_t)ctx->fwd_cap);
-        if (!ctx->fwd) { fprintf(stderr, "blink: out of memory\n"); exit(1); }
-        for (int64_t j = 0; j < old_cap; j++) {
-            if (old[2 * j] == NULL) continue;
-            size_t k = blink_promote_fwd_slot(old[2 * j], ctx->fwd_cap);
-            while (ctx->fwd[2 * k] != NULL) k = (k + 1) & (size_t)(ctx->fwd_cap - 1);
-            ctx->fwd[2 * k] = old[2 * j];
-            ctx->fwd[2 * k + 1] = old[2 * j + 1];
-        }
-    }
-    size_t i = blink_promote_fwd_slot(p, ctx->fwd_cap);
-    while (ctx->fwd[2 * i] != NULL) i = (i + 1) & (size_t)(ctx->fwd_cap - 1);
-    ctx->fwd[2 * i] = p;
-    ctx->fwd[2 * i + 1] = copy;
-    ctx->fwd_len++;
-}
-#endif
-
-/* The cell a `let mut` capture rides. A cell outside the closing arenas is
-   shared with the frame that declared it and stays; one inside is copied once,
-   registered before its contents are walked so a walk that comes back to it
-   finds the copy. fill writes the promoted contents; NULL copies the bytes,
-   for a type that holds no arena memory. */
-typedef void (*blink_capture_fill_fn)(void* dst, const void* src, blink_promote_ctx* ctx);
-
-BLINK_RT_FN void* blink_promote_cell(blink_promote_ctx* ctx, void* cell, int64_t size, blink_capture_fill_fn fill);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN void* blink_promote_cell(blink_promote_ctx* ctx, void* cell, int64_t size, blink_capture_fill_fn fill) {
-    if (cell == NULL || !blink_promote_is_dying(ctx, cell)) return cell;
-    void* done = blink_promote_fwd_find(ctx, cell);
-    if (done != NULL) return done;
-    void* out = blink_promote_ctx_alloc(ctx, size);
-    blink_promote_fwd_add(ctx, cell, out);
-    if (fill != NULL) fill(out, cell, ctx);
-    else memcpy(out, cell, (size_t)size);
-    return out;
 }
 #endif
 
@@ -4819,40 +4622,19 @@ typedef struct {
 
 struct blink_closure_;
 typedef struct blink_closure_ blink_closure;
-struct blink_promote_ctx;
-typedef blink_closure* (*blink_closure_promoter_fn)(struct blink_promote_ctx*, blink_closure*);
-
-/* How arena promotion moves one capture word. cell_size > 0: the word is the
-   address of a `let mut` cell of that size, and fill (or a byte copy when
-   NULL) writes its promoted contents. cell_size == 0: the word is the value
-   or its box, and walk answers the promoted word (the word itself when NULL,
-   for a kind that holds no arena memory). BLINK_CAPTURE_REFUSED: no walker
-   exists for the capture's type, and promoting it is a panic that names it. */
-#define BLINK_CAPTURE_REFUSED ((int64_t)-1)
-typedef struct {
-    const char* name;
-    int64_t cell_size;
-    void* (*walk)(void* word, struct blink_promote_ctx* ctx);
-    void (*fill)(void* dst, const void* src, struct blink_promote_ctx* ctx);
-} blink_capture_desc;
-
 struct blink_closure_ {
     void* fn_ptr;
     void** captures;
     int64_t capture_count;
-    const blink_capture_desc* capture_descs;
-    blink_closure_promoter_fn promoter;
 };
 
-BLINK_RT_FN blink_closure* blink_closure_new_typed(void* fn_ptr, void** captures, const blink_capture_desc* capture_descs, int64_t capture_count, blink_closure_promoter_fn promoter);
+BLINK_RT_FN blink_closure* blink_closure_new_typed(void* fn_ptr, void** captures, int64_t capture_count);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN blink_closure* blink_closure_new_typed(void* fn_ptr, void** captures, const blink_capture_desc* capture_descs, int64_t capture_count, blink_closure_promoter_fn promoter) {
+BLINK_RT_FN blink_closure* blink_closure_new_typed(void* fn_ptr, void** captures, int64_t capture_count) {
     blink_closure* c = (blink_closure*)blink_alloc(sizeof(blink_closure));
     c->fn_ptr = fn_ptr;
     c->captures = captures;
     c->capture_count = capture_count;
-    c->capture_descs = capture_descs;
-    c->promoter = promoter;
     return c;
 }
 #endif
@@ -4872,66 +4654,6 @@ BLINK_RT_FN void* blink_closure_get_capture(const blink_closure* c, int64_t inde
         exit(1);
     }
     return c->captures[index];
-}
-#endif
-
-/* ── Arena promotion (§5.2.1) ────────────────────────────────────────
- *
- * A generated walker blink_promote_<Type>(value, ctx) copies a value out
- * of a dying arena. Every allocation it makes names ctx->target: the outer
- * arena, or the GC heap when the target is NULL. It never touches
- * __blink_current_arena, so a walk that panics leaves no state behind.
- * Shell copies keep cap, slot order and kops, so a map or set needs no rehash.
- */
-
-BLINK_RT_FN blink_list* blink_list_copy_shell(blink_promote_ctx* ctx, const blink_list* l);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN blink_list* blink_list_copy_shell(blink_promote_ctx* ctx, const blink_list* l) {
-    if (!l) return NULL;
-    blink_list* out = (blink_list*)blink_promote_ctx_alloc(ctx, sizeof(blink_list));
-    out->owner = ctx->target;
-    out->len = l->len;
-    out->cap = l->cap;
-    out->items = (void**)blink_promote_ctx_alloc(ctx, (int64_t)(sizeof(void*) * (size_t)(l->cap > 0 ? l->cap : 1)));
-    if (l->len > 0) memcpy(out->items, l->items, sizeof(void*) * (size_t)l->len);
-    return out;
-}
-#endif
-
-/* The shell copy of a list built by blink_list_new_atomic: its slots hold no
-   pointer, so the copy's storage stays unscanned too. */
-BLINK_RT_FN blink_list* blink_list_copy_shell_atomic(blink_promote_ctx* ctx, const blink_list* l);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN blink_list* blink_list_copy_shell_atomic(blink_promote_ctx* ctx, const blink_list* l) {
-    if (!l) return NULL;
-    blink_list* out = (blink_list*)blink_promote_ctx_alloc(ctx, sizeof(blink_list));
-    out->owner = ctx->target;
-    out->len = l->len;
-    out->cap = l->cap;
-    out->items = (void**)blink_promote_ctx_alloc_atomic(ctx, (int64_t)(sizeof(void*) * (size_t)(l->cap > 0 ? l->cap : 1)));
-    if (l->len > 0) memcpy(out->items, l->items, sizeof(void*) * (size_t)l->len);
-    return out;
-}
-#endif
-
-BLINK_RT_FN blink_map* blink_map_copy_shell(blink_promote_ctx* ctx, const blink_map* m);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN blink_map* blink_map_copy_shell(blink_promote_ctx* ctx, const blink_map* m) {
-    if (!m) return NULL;
-    blink_map* out = (blink_map*)blink_promote_ctx_alloc(ctx, sizeof(blink_map));
-    out->owner = ctx->target;
-    size_t stride = blink_kops_stride(m->kops);
-    out->len = m->len;
-    out->used = m->used;
-    out->cap = m->cap;
-    out->kops = m->kops;
-    out->keys = blink_promote_ctx_alloc(ctx, (int64_t)(stride * (size_t)m->cap));
-    out->values = (void**)blink_promote_ctx_alloc(ctx, (int64_t)(sizeof(void*) * (size_t)m->cap));
-    out->states = (uint8_t*)blink_promote_ctx_alloc_atomic(ctx, (int64_t)(sizeof(uint8_t) * (size_t)m->cap));
-    memcpy(out->keys, m->keys, stride * (size_t)m->cap);
-    memcpy(out->values, m->values, sizeof(void*) * (size_t)m->cap);
-    memcpy(out->states, m->states, (size_t)m->cap);
-    return out;
 }
 #endif
 
@@ -4956,13 +4678,6 @@ BLINK_RT_FN void* blink_map_slot_value(const blink_map* m, int64_t i) {
 }
 #endif
 
-BLINK_RT_FN void blink_map_slot_set_value(blink_map* m, int64_t i, void* v);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN void blink_map_slot_set_value(blink_map* m, int64_t i, void* v) {
-    m->values[i] = v;
-}
-#endif
-
 /* A pointer-slot key: the word stored in the slot (a Str, or a boxed K). */
 BLINK_RT_FN void* blink_map_slot_key_word(const blink_map* m, int64_t i);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
@@ -4971,37 +4686,11 @@ BLINK_RT_FN void* blink_map_slot_key_word(const blink_map* m, int64_t i) {
 }
 #endif
 
-BLINK_RT_FN void blink_map_slot_set_key_word(blink_map* m, int64_t i, void* w);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN void blink_map_slot_set_key_word(blink_map* m, int64_t i, void* w) {
-    ((void**)m->keys)[i] = w;
-}
-#endif
-
 /* An inline key: the address of the key bytes in the slot. */
 BLINK_RT_FN void* blink_map_slot_key_addr(blink_map* m, int64_t i);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN void* blink_map_slot_key_addr(blink_map* m, int64_t i) {
     return (void*)((char*)m->keys + (size_t)i * m->kops->key_size);
-}
-#endif
-
-BLINK_RT_FN blink_set* blink_set_copy_shell(blink_promote_ctx* ctx, const blink_set* s);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN blink_set* blink_set_copy_shell(blink_promote_ctx* ctx, const blink_set* s) {
-    if (!s) return NULL;
-    blink_set* out = (blink_set*)blink_promote_ctx_alloc(ctx, sizeof(blink_set));
-    out->owner = ctx->target;
-    size_t stride = blink_kops_stride(s->kops);
-    out->len = s->len;
-    out->used = s->used;
-    out->cap = s->cap;
-    out->kops = s->kops;
-    out->items = blink_promote_ctx_alloc(ctx, (int64_t)(stride * (size_t)s->cap));
-    out->states = (uint8_t*)blink_promote_ctx_alloc_atomic(ctx, (int64_t)(sizeof(uint8_t) * (size_t)s->cap));
-    memcpy(out->items, s->items, stride * (size_t)s->cap);
-    memcpy(out->states, s->states, (size_t)s->cap);
-    return out;
 }
 #endif
 
@@ -5026,50 +4715,10 @@ BLINK_RT_FN void* blink_set_slot_item_word(const blink_set* s, int64_t i) {
 }
 #endif
 
-BLINK_RT_FN void blink_set_slot_set_item_word(blink_set* s, int64_t i, void* w);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN void blink_set_slot_set_item_word(blink_set* s, int64_t i, void* w) {
-    ((void**)s->items)[i] = w;
-}
-#endif
-
 BLINK_RT_FN void* blink_set_slot_item_addr(blink_set* s, int64_t i);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN void* blink_set_slot_item_addr(blink_set* s, int64_t i) {
     return (void*)((char*)s->items + (size_t)i * s->kops->key_size);
-}
-#endif
-
-BLINK_RT_FN blink_bytes* blink_bytes_copy_shell(blink_promote_ctx* ctx, const blink_bytes* b);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN blink_bytes* blink_bytes_copy_shell(blink_promote_ctx* ctx, const blink_bytes* b) {
-    if (!b) return NULL;
-    blink_bytes* out = (blink_bytes*)blink_promote_ctx_alloc(ctx, sizeof(blink_bytes));
-    out->owner = ctx->target;
-    /* The names that shared the source share the promoted header. A caller that lent the
-       source gives back that one, so the copy must not count on it. */
-    out->shared = b->shared || b->lent > 0;
-    out->pins = 0;
-    out->lent = 0;
-    out->len = b->len;
-    out->cap = b->cap;
-    out->data = (uint8_t*)blink_promote_ctx_alloc_atomic(ctx, (int64_t)(b->cap > 0 ? b->cap : 1));
-    if (b->len > 0) memcpy(out->data, b->data, (size_t)b->len);
-    return out;
-}
-#endif
-
-BLINK_RT_FN blink_sb* blink_sb_copy_shell(blink_promote_ctx* ctx, const blink_sb* sb);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN blink_sb* blink_sb_copy_shell(blink_promote_ctx* ctx, const blink_sb* sb) {
-    if (!sb) return NULL;
-    blink_sb* out = (blink_sb*)blink_promote_ctx_alloc(ctx, sizeof(blink_sb));
-    out->owner = ctx->target;
-    out->len = sb->len;
-    out->cap = sb->cap;
-    out->data = (char*)blink_promote_ctx_alloc_atomic(ctx, (int64_t)(sb->cap > 0 ? sb->cap : 1));
-    memcpy(out->data, sb->data, (size_t)sb->len + 1);
-    return out;
 }
 #endif
 
@@ -5137,68 +4786,6 @@ BLINK_RT_FN blink_list* blink_template_values(const blink_template* t) {
         default: break;
         }
         blink_list_push(out, v);
-    }
-    return out;
-}
-#endif
-
-/* A template's parts and its Str values are strings that may have been built in
-   the dying arena: Raw() folds a runtime Str into a part. The tag list says which
-   value words are strings; the others are the value itself. */
-BLINK_RT_FN blink_template* blink_template_promote(blink_promote_ctx* ctx, const blink_template* t);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN blink_template* blink_template_promote(blink_promote_ctx* ctx, const blink_template* t) {
-    if (!t) return NULL;
-    blink_template* out = (blink_template*)blink_promote_ctx_alloc(ctx, sizeof(blink_template));
-    out->count = t->count;
-    out->parts = blink_list_copy_shell(ctx, t->parts);
-    for (int64_t i = 0; out->parts && i < out->parts->len; i++) {
-        out->parts->items[i] = (void*)blink_promote_str(ctx, (const char*)out->parts->items[i]);
-    }
-    out->values = blink_list_copy_shell(ctx, t->values);
-    out->types = blink_list_copy_shell(ctx, t->types);
-    for (int64_t i = 0; out->values && i < out->values->len; i++) {
-        int64_t tag = (int64_t)(intptr_t)out->types->items[i];
-        if (tag == BLINK_TPL_STR) {
-            out->values->items[i] = (void*)blink_promote_str(ctx, (const char*)out->values->items[i]);
-        } else if (tag == BLINK_TPL_BYTES) {
-            out->values->items[i] = (void*)blink_bytes_copy_shell(ctx, (const blink_bytes*)out->values->items[i]);
-        }
-    }
-    return out;
-}
-#endif
-
-/* A closure record made outside the closing arenas is kept, with whatever it
-   captured: those captures were made where it was. One made inside is copied
-   once, with its capture array, and each capture moves as its descriptor
-   says. The record is registered before its captures are walked, so a closure
-   that reaches itself through a cell gets its own copy back. */
-BLINK_RT_FN void blink_trace_arena_capture(const char* op, int64_t slot, const char* name);
-BLINK_RT_FN blink_closure* blink_closure_promote(blink_promote_ctx* ctx, blink_closure* c);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN blink_closure* blink_closure_promote(blink_promote_ctx* ctx, blink_closure* c) {
-    if (c == NULL || !blink_promote_is_dying(ctx, c)) return c;
-    blink_closure* done = (blink_closure*)blink_promote_fwd_find(ctx, c);
-    if (done != NULL) return done;
-    blink_closure* out = (blink_closure*)blink_promote_ctx_alloc(ctx, sizeof(blink_closure));
-    *out = *c;
-    blink_promote_fwd_add(ctx, c, out);
-    if (c->capture_count == 0) return out;
-    if (c->capture_descs == NULL) {
-        __blink_panic_dispatch("internal error: arena promotion reached a capturing closure with no capture descriptors");
-    }
-    out->captures = (void**)blink_promote_ctx_alloc(ctx, (int64_t)(sizeof(void*) * (size_t)c->capture_count));
-    for (int64_t i = 0; i < c->capture_count; i++) {
-        const blink_capture_desc* d = &c->capture_descs[i];
-        void* w = c->captures[i];
-        if (d->cell_size == BLINK_CAPTURE_REFUSED) {
-            blink_trace_arena_capture("refused", i, d->name);
-            __blink_panic_dispatchf("arena promotion cannot copy capture `%s` of a closure leaving `with arena`: no promotion exists for its type", d->name);
-        }
-        blink_trace_arena_capture(d->cell_size > 0 ? "cell" : d->walk != NULL ? "walk" : "word", i, d->name);
-        if (d->cell_size > 0) out->captures[i] = blink_promote_cell(ctx, w, d->cell_size, d->fill);
-        else out->captures[i] = d->walk != NULL ? d->walk(w, ctx) : w;
     }
     return out;
 }
@@ -5295,32 +4882,6 @@ typedef struct {
     void* __userdata_print_raw_bytes;
     void* __userdata_eprint_raw;
 } blink_io_vtable;
-
-/* A handler value is a heap vtable, and so is each copy an install fills, so a closure tail of
-   `with arena` that captures one carries it out. The struct is copied once
-   and each operation's closure is promoted in place. A vtable outside the
-   closing arenas comes back as itself, and may be a static default other
-   threads read, so it is left unwritten. A new op added to one of these
-   structs must be added to its promoter too, or its captures stay behind. */
-BLINK_RT_FN blink_io_vtable* blink_io_vtable_promote(blink_promote_ctx* ctx, blink_io_vtable* v);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN blink_io_vtable* blink_io_vtable_promote(blink_promote_ctx* ctx, blink_io_vtable* v) {
-    blink_io_vtable* out = (blink_io_vtable*)blink_promote_cell(ctx, v, sizeof(*v), NULL);
-    if (out == v) return out;
-    out->__userdata_print = blink_closure_promote(ctx, (blink_closure*)out->__userdata_print);
-    out->__userdata_print_no_nl = blink_closure_promote(ctx, (blink_closure*)out->__userdata_print_no_nl);
-    out->__userdata_log = blink_closure_promote(ctx, (blink_closure*)out->__userdata_log);
-    out->__userdata_eprint = blink_closure_promote(ctx, (blink_closure*)out->__userdata_eprint);
-    out->__userdata_eprint_no_nl = blink_closure_promote(ctx, (blink_closure*)out->__userdata_eprint_no_nl);
-    out->__userdata_read_bytes = blink_closure_promote(ctx, (blink_closure*)out->__userdata_read_bytes);
-    out->__userdata_read_line = blink_closure_promote(ctx, (blink_closure*)out->__userdata_read_line);
-    out->__userdata_read_all = blink_closure_promote(ctx, (blink_closure*)out->__userdata_read_all);
-    out->__userdata_print_raw = blink_closure_promote(ctx, (blink_closure*)out->__userdata_print_raw);
-    out->__userdata_print_raw_bytes = blink_closure_promote(ctx, (blink_closure*)out->__userdata_print_raw_bytes);
-    out->__userdata_eprint_raw = blink_closure_promote(ctx, (blink_closure*)out->__userdata_eprint_raw);
-    return out;
-}
-#endif
 
 BLINK_RT_FN void blink_io_default_print(void* __self, const char* msg);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
@@ -5505,19 +5066,6 @@ typedef struct {
     void* __userdata_watch;
 } blink_fs_vtable;
 
-BLINK_RT_FN blink_fs_vtable* blink_fs_vtable_promote(blink_promote_ctx* ctx, blink_fs_vtable* v);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN blink_fs_vtable* blink_fs_vtable_promote(blink_promote_ctx* ctx, blink_fs_vtable* v) {
-    blink_fs_vtable* out = (blink_fs_vtable*)blink_promote_cell(ctx, v, sizeof(*v), NULL);
-    if (out == v) return out;
-    out->__userdata_read = blink_closure_promote(ctx, (blink_closure*)out->__userdata_read);
-    out->__userdata_write = blink_closure_promote(ctx, (blink_closure*)out->__userdata_write);
-    out->__userdata_delete_file = blink_closure_promote(ctx, (blink_closure*)out->__userdata_delete_file);
-    out->__userdata_watch = blink_closure_promote(ctx, (blink_closure*)out->__userdata_watch);
-    return out;
-}
-#endif
-
 BLINK_RT_FN const char* blink_fs_default_read(void* __self, const char* path);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN const char* blink_fs_default_read(void* __self, const char* path) {
@@ -5581,18 +5129,6 @@ typedef struct {
     void* __userdata_dns;
 } blink_net_vtable;
 
-BLINK_RT_FN blink_net_vtable* blink_net_vtable_promote(blink_promote_ctx* ctx, blink_net_vtable* v);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN blink_net_vtable* blink_net_vtable_promote(blink_promote_ctx* ctx, blink_net_vtable* v) {
-    blink_net_vtable* out = (blink_net_vtable*)blink_promote_cell(ctx, v, sizeof(*v), NULL);
-    if (out == v) return out;
-    out->__userdata_connect = blink_closure_promote(ctx, (blink_closure*)out->__userdata_connect);
-    out->__userdata_listen = blink_closure_promote(ctx, (blink_closure*)out->__userdata_listen);
-    out->__userdata_dns = blink_closure_promote(ctx, (blink_closure*)out->__userdata_dns);
-    return out;
-}
-#endif
-
 BLINK_RT_FN int blink_net_default_connect(void* __self, const char* url);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN int blink_net_default_connect(void* __self, const char* url) {
@@ -5637,16 +5173,6 @@ typedef struct {
     void* __userdata_random_bytes;
 } blink_crypto_vtable;
 
-BLINK_RT_FN blink_crypto_vtable* blink_crypto_vtable_promote(blink_promote_ctx* ctx, blink_crypto_vtable* v);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN blink_crypto_vtable* blink_crypto_vtable_promote(blink_promote_ctx* ctx, blink_crypto_vtable* v) {
-    blink_crypto_vtable* out = (blink_crypto_vtable*)blink_promote_cell(ctx, v, sizeof(*v), NULL);
-    if (out == v) return out;
-    out->__userdata_random_bytes = blink_closure_promote(ctx, (blink_closure*)out->__userdata_random_bytes);
-    return out;
-}
-#endif
-
 BLINK_RT_FN blink_bytes* blink_crypto_random_bytes(int64_t n);
 BLINK_RT_FN blink_bytes* blink_crypto_default_random_bytes(void* __self, int64_t n);
 BLINK_UNUSED static blink_crypto_vtable blink_crypto_vtable_default = {
@@ -5664,18 +5190,6 @@ typedef struct {
     void* __userdata_rand_float;
     void* __userdata_rand_bytes;
 } blink_rand_vtable;
-
-BLINK_RT_FN blink_rand_vtable* blink_rand_vtable_promote(blink_promote_ctx* ctx, blink_rand_vtable* v);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN blink_rand_vtable* blink_rand_vtable_promote(blink_promote_ctx* ctx, blink_rand_vtable* v) {
-    blink_rand_vtable* out = (blink_rand_vtable*)blink_promote_cell(ctx, v, sizeof(*v), NULL);
-    if (out == v) return out;
-    out->__userdata_rand_int = blink_closure_promote(ctx, (blink_closure*)out->__userdata_rand_int);
-    out->__userdata_rand_float = blink_closure_promote(ctx, (blink_closure*)out->__userdata_rand_float);
-    out->__userdata_rand_bytes = blink_closure_promote(ctx, (blink_closure*)out->__userdata_rand_bytes);
-    return out;
-}
-#endif
 
 /* The default Rand handler: a ChaCha20 keystream per thread, keyed from OS entropy, with
  * fast key erasure (each 512-byte refill makes the next key from its first 32 bytes, and
@@ -5990,18 +5504,6 @@ typedef struct {
     void* __userdata_monotonic;
 } blink_time_vtable;
 
-BLINK_RT_FN blink_time_vtable* blink_time_vtable_promote(blink_promote_ctx* ctx, blink_time_vtable* v);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN blink_time_vtable* blink_time_vtable_promote(blink_promote_ctx* ctx, blink_time_vtable* v) {
-    blink_time_vtable* out = (blink_time_vtable*)blink_promote_cell(ctx, v, sizeof(*v), NULL);
-    if (out == v) return out;
-    out->__userdata_read = blink_closure_promote(ctx, (blink_closure*)out->__userdata_read);
-    out->__userdata_sleep = blink_closure_promote(ctx, (blink_closure*)out->__userdata_sleep);
-    out->__userdata_monotonic = blink_closure_promote(ctx, (blink_closure*)out->__userdata_monotonic);
-    return out;
-}
-#endif
-
 BLINK_RT_FN blink_Instant blink_time_default_read(void* __self);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN blink_Instant blink_time_default_read(void* __self) {
@@ -6067,23 +5569,6 @@ typedef struct {
     void* __userdata_remove_var;
     void* __userdata_exit;
 } blink_env_vtable;
-
-BLINK_RT_FN blink_env_vtable* blink_env_vtable_promote(blink_promote_ctx* ctx, blink_env_vtable* v);
-#ifndef BLINK_RUNTIME_DECLS_ONLY
-BLINK_RT_FN blink_env_vtable* blink_env_vtable_promote(blink_promote_ctx* ctx, blink_env_vtable* v) {
-    blink_env_vtable* out = (blink_env_vtable*)blink_promote_cell(ctx, v, sizeof(*v), NULL);
-    if (out == v) return out;
-    out->__userdata_args = blink_closure_promote(ctx, (blink_closure*)out->__userdata_args);
-    out->__userdata_var = blink_closure_promote(ctx, (blink_closure*)out->__userdata_var);
-    out->__userdata_vars = blink_closure_promote(ctx, (blink_closure*)out->__userdata_vars);
-    out->__userdata_cwd = blink_closure_promote(ctx, (blink_closure*)out->__userdata_cwd);
-    out->__userdata_pid = blink_closure_promote(ctx, (blink_closure*)out->__userdata_pid);
-    out->__userdata_set_var = blink_closure_promote(ctx, (blink_closure*)out->__userdata_set_var);
-    out->__userdata_remove_var = blink_closure_promote(ctx, (blink_closure*)out->__userdata_remove_var);
-    out->__userdata_exit = blink_closure_promote(ctx, (blink_closure*)out->__userdata_exit);
-    return out;
-}
-#endif
 
 BLINK_RT_FN blink_list* blink_env_default_args(void* __self);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
