@@ -1,0 +1,105 @@
+// A `for` or match binder that holds a `! _` fn charges, at each call, the rows of the
+// callbacks that the call gives it (sections/04_effects.md §4.15.2).
+
+import std.process.{ProcessResult, ChildEnd}
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/a_binder_read_charges_the_rows_of_its_args"
+
+// The corpus variables would point the child at the corpus's own archive and module set.
+fn blink_check(name: Str, src: Str) -> ProcessResult ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let cmd = "B=$(pwd)/build/blink; cd {DIR} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE timeout 120 $B check {name}.bl"
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+// Inside a closure the note names the binder and the closure that calls it.
+fn refused_in_closure(name: Str, src: Str) -> Str ! FS.Write, Process.Spawn {
+    let r = blink_check(name, src)
+    let out = "{r.out}{r.err_out}"
+    if r.end != ChildEnd.Exited(1) || !out.contains("error[UndeclaredEffect]") || !out.contains("may not perform `IO") || !out.contains("`IO` comes from `f`") || !out.contains("in the closure `c`") {
+        return "{name}: want E0500 for IO from `f` in the closure `c`, got {r.end}\n{out}"
+    }
+    ""
+}
+
+// The call that runs the callback is charged `IO`, and the note names the argument that has it.
+fn refused(name: Str, src: Str) -> Str ! FS.Write, Process.Spawn {
+    let r = blink_check(name, src)
+    let out = "{r.out}{r.err_out}"
+    if r.end != ChildEnd.Exited(1) || !out.contains("error[UndeclaredEffect]") || !out.contains("may not perform `IO") || !out.contains("the argument `iof`") {
+        return "{name}: want E0500 for IO that names the argument `iof`, got {r.end}\n{out}"
+    }
+    ""
+}
+
+fn accepted(name: Str, src: Str) -> Str ! FS.Write, Process.Spawn {
+    let r = blink_check(name, src)
+    if r.end != ChildEnd.Exited(0) { return "{name}: want no error, got {r.end}\n{r.out}{r.err_out}" }
+    ""
+}
+
+// The program runs and its callback does the effect.
+fn runs_loud(name: Str, src: Str) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let cmd = "B=$(pwd)/build/blink; cd {DIR} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE timeout 300 $B run {name}.bl"
+    let r = process.run("sh", ["-c", cmd]).unwrap()
+    if r.end != ChildEnd.Exited(0) || !r.out.contains("LEAK") { return "{name}: want a run that prints LEAK, got {r.end}\n{r.out}{r.err_out}" }
+    ""
+}
+
+fn report(problems: List[Str]) ! IO.Eprint {
+    let mut bad = false
+    for p in problems {
+        if p != "" {
+            io.eprintln(p)
+            bad = true
+        }
+    }
+    assert(!bad)
+}
+
+test "a call through a for or match binder charges the rows of the callbacks it is given" {
+    let _ = process.run("mkdir", ["-p", DIR]).unwrap()
+    report([
+        refused("match_some_say", "import std.io\nfn iof(x: Int) -> Int ! IO \{\n    io.println(\"LEAK\")\n    x\n\}\nfn pf(x: Int) -> Int \{ x \}\nfn runs(f: fn(Int) -> Int ! _) -> Int ! _ \{ f(1) \}\nfn go() -> Int \{\n    let e = Some(runs)\n    match e \{\n        Some(f) => f(iof)\n        None => 0\n    \}\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n"),
+        accepted("match_some_pure", "import std.io\nfn iof(x: Int) -> Int ! IO \{\n    io.println(\"LEAK\")\n    x\n\}\nfn pf(x: Int) -> Int \{ x \}\nfn runs(f: fn(Int) -> Int ! _) -> Int ! _ \{ f(1) \}\nfn go() -> Int \{\n    let e = Some(runs)\n    match e \{\n        Some(f) => f(pf)\n        None => 0\n    \}\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n"),
+        refused("for_list_say", "import std.io\nfn iof(x: Int) -> Int ! IO \{\n    io.println(\"LEAK\")\n    x\n\}\nfn pf(x: Int) -> Int \{ x \}\nfn runs(f: fn(Int) -> Int ! _) -> Int ! _ \{ f(1) \}\nfn go() -> Int \{\n    let mut n = 0\n    for f in [runs] \{ n = n + f(iof) \}\n    n\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n"),
+        accepted("for_list_pure", "import std.io\nfn iof(x: Int) -> Int ! IO \{\n    io.println(\"LEAK\")\n    x\n\}\nfn pf(x: Int) -> Int \{ x \}\nfn runs(f: fn(Int) -> Int ! _) -> Int ! _ \{ f(1) \}\nfn go() -> Int \{\n    let mut n = 0\n    for f in [runs] \{ n = n + f(pf) \}\n    n\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n"),
+        refused("match_map_get_say", "import std.io\nfn iof(x: Int) -> Int ! IO \{\n    io.println(\"LEAK\")\n    x\n\}\nfn pf(x: Int) -> Int \{ x \}\nfn runs(f: fn(Int) -> Int ! _) -> Int ! _ \{ f(1) \}\nfn go() -> Int \{\n    let mut m = Map()\n    m.insert(\"a\", runs)\n    match m.get(\"a\") \{\n        Some(f) => f(iof)\n        None => 0\n    \}\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n"),
+        accepted("match_map_get_pure", "import std.io\nfn iof(x: Int) -> Int ! IO \{\n    io.println(\"LEAK\")\n    x\n\}\nfn pf(x: Int) -> Int \{ x \}\nfn runs(f: fn(Int) -> Int ! _) -> Int ! _ \{ f(1) \}\nfn go() -> Int \{\n    let mut m = Map()\n    m.insert(\"a\", runs)\n    match m.get(\"a\") \{\n        Some(f) => f(pf)\n        None => 0\n    \}\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n"),
+        refused("nested_pattern_say", "import std.io\nfn iof(x: Int) -> Int ! IO \{\n    io.println(\"LEAK\")\n    x\n\}\nfn pf(x: Int) -> Int \{ x \}\nfn runs(f: fn(Int) -> Int ! _) -> Int ! _ \{ f(1) \}\nfn go() -> Int \{\n    let e = Some((runs, 1))\n    match e \{\n        Some((f, _)) => f(iof)\n        None => 0\n    \}\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n"),
+        accepted("nested_pattern_pure", "import std.io\nfn iof(x: Int) -> Int ! IO \{\n    io.println(\"LEAK\")\n    x\n\}\nfn pf(x: Int) -> Int \{ x \}\nfn runs(f: fn(Int) -> Int ! _) -> Int ! _ \{ f(1) \}\nfn go() -> Int \{\n    let e = Some((runs, 1))\n    match e \{\n        Some((f, _)) => f(pf)\n        None => 0\n    \}\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n"),
+        refused("or_pattern_say", "import std.io\nfn iof(x: Int) -> Int ! IO \{\n    io.println(\"LEAK\")\n    x\n\}\nfn pf(x: Int) -> Int \{ x \}\nfn runs(f: fn(Int) -> Int ! _) -> Int ! _ \{ f(1) \}\ntype Two[T] \{\n    A(x: T)\n    B(y: T)\n\}\nfn go() -> Int \{\n    let e = Two.A(runs)\n    match e \{\n        Two.A(f) | Two.B(f) => f(iof)\n    \}\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n"),
+        accepted("or_pattern_pure", "import std.io\nfn iof(x: Int) -> Int ! IO \{\n    io.println(\"LEAK\")\n    x\n\}\nfn pf(x: Int) -> Int \{ x \}\nfn runs(f: fn(Int) -> Int ! _) -> Int ! _ \{ f(1) \}\ntype Two[T] \{\n    A(x: T)\n    B(y: T)\n\}\nfn go() -> Int \{\n    let e = Two.A(runs)\n    match e \{\n        Two.A(f) | Two.B(f) => f(pf)\n    \}\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n"),
+        refused("guard_say", "import std.io\nfn iof(x: Int) -> Int ! IO \{\n    io.println(\"LEAK\")\n    x\n\}\nfn pf(x: Int) -> Int \{ x \}\nfn runs(f: fn(Int) -> Int ! _) -> Int ! _ \{ f(1) \}\nfn go() -> Int \{\n    let e = Some(runs)\n    match e \{\n        Some(f) if f(iof) > 0 => 1\n        _ => 0\n    \}\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n"),
+        accepted("guard_pure", "import std.io\nfn iof(x: Int) -> Int ! IO \{\n    io.println(\"LEAK\")\n    x\n\}\nfn pf(x: Int) -> Int \{ x \}\nfn runs(f: fn(Int) -> Int ! _) -> Int ! _ \{ f(1) \}\nfn go() -> Int \{\n    let e = Some(runs)\n    match e \{\n        Some(f) if f(pf) > 0 => 1\n        _ => 0\n    \}\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n"),
+        refused("copied_binder_say", "import std.io\nfn iof(x: Int) -> Int ! IO \{\n    io.println(\"LEAK\")\n    x\n\}\nfn pf(x: Int) -> Int \{ x \}\nfn runs(f: fn(Int) -> Int ! _) -> Int ! _ \{ f(1) \}\nfn go() -> Int \{\n    let e = Some(runs)\n    match e \{\n        Some(f) => \{\n            let g = f\n            g(iof)\n        \}\n        None => 0\n    \}\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n"),
+        accepted("copied_binder_pure", "import std.io\nfn iof(x: Int) -> Int ! IO \{\n    io.println(\"LEAK\")\n    x\n\}\nfn pf(x: Int) -> Int \{ x \}\nfn runs(f: fn(Int) -> Int ! _) -> Int ! _ \{ f(1) \}\nfn go() -> Int \{\n    let e = Some(runs)\n    match e \{\n        Some(f) => \{\n            let g = f\n            g(pf)\n        \}\n        None => 0\n    \}\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n"),
+        refused_in_closure("in_a_closure_say", "import std.io\nfn iof(x: Int) -> Int ! IO \{\n    io.println(\"LEAK\")\n    x\n\}\nfn pf(x: Int) -> Int \{ x \}\nfn runs(f: fn(Int) -> Int ! _) -> Int ! _ \{ f(1) \}\nfn go() -> Int \{\n    let mut n = 0\n    for f in [runs] \{\n        let c = fn() \{ f(iof) \}\n        n = n + c()\n    \}\n    n\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n"),
+        accepted("in_a_closure_pure", "import std.io\nfn iof(x: Int) -> Int ! IO \{\n    io.println(\"LEAK\")\n    x\n\}\nfn pf(x: Int) -> Int \{ x \}\nfn runs(f: fn(Int) -> Int ! _) -> Int ! _ \{ f(1) \}\nfn go() -> Int \{\n    let mut n = 0\n    for f in [runs] \{\n        let c = fn() \{ f(pf) \}\n        n = n + c()\n    \}\n    n\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n"),
+        refused("one_loud_of_two_say", "import std.io\nfn iof(x: Int) -> Int ! IO \{\n    io.println(\"LEAK\")\n    x\n\}\nfn pf(x: Int) -> Int \{ x \}\nfn runs(f: fn(Int) -> Int ! _) -> Int ! _ \{ f(1) \}\nfn both(a: fn(Int) -> Int ! _, b: fn(Int) -> Int ! _) -> Int ! _ \{ a(1) + b(2) \}\nfn go() -> Int \{\n    let mut n = 0\n    for f in [both] \{ n = n + f(pf, iof) \}\n    n\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n"),
+        accepted("one_loud_of_two_pure", "import std.io\nfn iof(x: Int) -> Int ! IO \{\n    io.println(\"LEAK\")\n    x\n\}\nfn pf(x: Int) -> Int \{ x \}\nfn runs(f: fn(Int) -> Int ! _) -> Int ! _ \{ f(1) \}\nfn both(a: fn(Int) -> Int ! _, b: fn(Int) -> Int ! _) -> Int ! _ \{ a(1) + b(2) \}\nfn go() -> Int \{\n    let mut n = 0\n    for f in [both] \{ n = n + f(pf, pf) \}\n    n\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n"),
+        refused("method_value_say", "import std.io\nfn iof(x: Int) -> Int ! IO \{\n    io.println(\"LEAK\")\n    x\n\}\nfn pf(x: Int) -> Int \{ x \}\nfn runs(f: fn(Int) -> Int ! _) -> Int ! _ \{ f(1) \}\ntype Box \{\n    n: Int\n\}\ntrait Apply \{\n    fn apply(self, f: fn(Int) -> Int ! _) -> Int ! _\n\}\nimpl Apply for Box \{\n    fn apply(self, f: fn(Int) -> Int ! _) -> Int ! _ \{ f(self.n) \}\n\}\nfn go() -> Int \{\n    let b = Box \{ n: 1 \}\n    match Some(Apply.apply) \{\n        Some(f) => f(b, iof)\n        None => 0\n    \}\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n"),
+        accepted("method_value_pure", "import std.io\nfn iof(x: Int) -> Int ! IO \{\n    io.println(\"LEAK\")\n    x\n\}\nfn pf(x: Int) -> Int \{ x \}\nfn runs(f: fn(Int) -> Int ! _) -> Int ! _ \{ f(1) \}\ntype Box \{\n    n: Int\n\}\ntrait Apply \{\n    fn apply(self, f: fn(Int) -> Int ! _) -> Int ! _\n\}\nimpl Apply for Box \{\n    fn apply(self, f: fn(Int) -> Int ! _) -> Int ! _ \{ f(self.n) \}\n\}\nfn go() -> Int \{\n    let b = Box \{ n: 1 \}\n    match Some(Apply.apply) \{\n        Some(f) => f(b, pf)\n        None => 0\n    \}\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n"),
+        refused("mixed_list_say", "import std.io\nfn iof(x: Int) -> Int ! IO \{\n    io.println(\"LEAK\")\n    x\n\}\nfn pf(x: Int) -> Int \{ x \}\nfn runs(f: fn(Int) -> Int ! _) -> Int ! _ \{ f(1) \}\nfn skips(_f: fn(Int) -> Int ! _) -> Int \{ 7 \}\nfn go() -> Int \{\n    let mut n = 0\n    for f in [runs, skips] \{ n = n + f(iof) \}\n    n\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n"),
+        accepted("mixed_list_pure", "import std.io\nfn iof(x: Int) -> Int ! IO \{\n    io.println(\"LEAK\")\n    x\n\}\nfn pf(x: Int) -> Int \{ x \}\nfn runs(f: fn(Int) -> Int ! _) -> Int ! _ \{ f(1) \}\nfn skips(_f: fn(Int) -> Int ! _) -> Int \{ 7 \}\nfn go() -> Int \{\n    let mut n = 0\n    for f in [runs, skips] \{ n = n + f(pf) \}\n    n\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n"),
+    ])
+}
+
+test "a caller that declares the effect of the callback runs it" {
+    let _ = process.run("mkdir", ["-p", DIR]).unwrap()
+    report([
+        runs_loud("match_some_declared", "import std.io\nfn iof(x: Int) -> Int ! IO \{\n    io.println(\"LEAK\")\n    x\n\}\nfn pf(x: Int) -> Int \{ x \}\nfn runs(f: fn(Int) -> Int ! _) -> Int ! _ \{ f(1) \}\nfn go() -> Int ! IO \{\n    let e = Some(runs)\n    match e \{\n        Some(f) => f(iof)\n        None => 0\n    \}\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n"),
+        runs_loud("for_list_declared", "import std.io\nfn iof(x: Int) -> Int ! IO \{\n    io.println(\"LEAK\")\n    x\n\}\nfn pf(x: Int) -> Int \{ x \}\nfn runs(f: fn(Int) -> Int ! _) -> Int ! _ \{ f(1) \}\nfn go() -> Int ! IO \{\n    let mut n = 0\n    for f in [runs] \{ n = n + f(iof) \}\n    n\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n"),
+        runs_loud("match_map_get_declared", "import std.io\nfn iof(x: Int) -> Int ! IO \{\n    io.println(\"LEAK\")\n    x\n\}\nfn pf(x: Int) -> Int \{ x \}\nfn runs(f: fn(Int) -> Int ! _) -> Int ! _ \{ f(1) \}\nfn go() -> Int ! IO \{\n    let mut m = Map()\n    m.insert(\"a\", runs)\n    match m.get(\"a\") \{\n        Some(f) => f(iof)\n        None => 0\n    \}\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n"),
+        runs_loud("nested_pattern_declared", "import std.io\nfn iof(x: Int) -> Int ! IO \{\n    io.println(\"LEAK\")\n    x\n\}\nfn pf(x: Int) -> Int \{ x \}\nfn runs(f: fn(Int) -> Int ! _) -> Int ! _ \{ f(1) \}\nfn go() -> Int ! IO \{\n    let e = Some((runs, 1))\n    match e \{\n        Some((f, _)) => f(iof)\n        None => 0\n    \}\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n"),
+        runs_loud("or_pattern_declared", "import std.io\nfn iof(x: Int) -> Int ! IO \{\n    io.println(\"LEAK\")\n    x\n\}\nfn pf(x: Int) -> Int \{ x \}\nfn runs(f: fn(Int) -> Int ! _) -> Int ! _ \{ f(1) \}\ntype Two[T] \{\n    A(x: T)\n    B(y: T)\n\}\nfn go() -> Int ! IO \{\n    let e = Two.A(runs)\n    match e \{\n        Two.A(f) | Two.B(f) => f(iof)\n    \}\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n"),
+        runs_loud("guard_declared", "import std.io\nfn iof(x: Int) -> Int ! IO \{\n    io.println(\"LEAK\")\n    x\n\}\nfn pf(x: Int) -> Int \{ x \}\nfn runs(f: fn(Int) -> Int ! _) -> Int ! _ \{ f(1) \}\nfn go() -> Int ! IO \{\n    let e = Some(runs)\n    match e \{\n        Some(f) if f(iof) > 0 => 1\n        _ => 0\n    \}\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n"),
+        runs_loud("copied_binder_declared", "import std.io\nfn iof(x: Int) -> Int ! IO \{\n    io.println(\"LEAK\")\n    x\n\}\nfn pf(x: Int) -> Int \{ x \}\nfn runs(f: fn(Int) -> Int ! _) -> Int ! _ \{ f(1) \}\nfn go() -> Int ! IO \{\n    let e = Some(runs)\n    match e \{\n        Some(f) => \{\n            let g = f\n            g(iof)\n        \}\n        None => 0\n    \}\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n"),
+        runs_loud("in_a_closure_declared", "import std.io\nfn iof(x: Int) -> Int ! IO \{\n    io.println(\"LEAK\")\n    x\n\}\nfn pf(x: Int) -> Int \{ x \}\nfn runs(f: fn(Int) -> Int ! _) -> Int ! _ \{ f(1) \}\nfn go() -> Int ! IO \{\n    let mut n = 0\n    for f in [runs] \{\n        let c = fn() \{ f(iof) \}\n        n = n + c()\n    \}\n    n\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n"),
+        runs_loud("one_loud_of_two_declared", "import std.io\nfn iof(x: Int) -> Int ! IO \{\n    io.println(\"LEAK\")\n    x\n\}\nfn pf(x: Int) -> Int \{ x \}\nfn runs(f: fn(Int) -> Int ! _) -> Int ! _ \{ f(1) \}\nfn both(a: fn(Int) -> Int ! _, b: fn(Int) -> Int ! _) -> Int ! _ \{ a(1) + b(2) \}\nfn go() -> Int ! IO \{\n    let mut n = 0\n    for f in [both] \{ n = n + f(pf, iof) \}\n    n\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n"),
+        runs_loud("method_value_declared", "import std.io\nfn iof(x: Int) -> Int ! IO \{\n    io.println(\"LEAK\")\n    x\n\}\nfn pf(x: Int) -> Int \{ x \}\nfn runs(f: fn(Int) -> Int ! _) -> Int ! _ \{ f(1) \}\ntype Box \{\n    n: Int\n\}\ntrait Apply \{\n    fn apply(self, f: fn(Int) -> Int ! _) -> Int ! _\n\}\nimpl Apply for Box \{\n    fn apply(self, f: fn(Int) -> Int ! _) -> Int ! _ \{ f(self.n) \}\n\}\nfn go() -> Int ! IO \{\n    let b = Box \{ n: 1 \}\n    match Some(Apply.apply) \{\n        Some(f) => f(b, iof)\n        None => 0\n    \}\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n"),
+        runs_loud("mixed_list_declared", "import std.io\nfn iof(x: Int) -> Int ! IO \{\n    io.println(\"LEAK\")\n    x\n\}\nfn pf(x: Int) -> Int \{ x \}\nfn runs(f: fn(Int) -> Int ! _) -> Int ! _ \{ f(1) \}\nfn skips(_f: fn(Int) -> Int ! _) -> Int \{ 7 \}\nfn go() -> Int ! IO \{\n    let mut n = 0\n    for f in [runs, skips] \{ n = n + f(iof) \}\n    n\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n"),
+    ])
+}
