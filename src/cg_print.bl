@@ -29,7 +29,7 @@ import cg_emit.{
 import ir.{
     IrKind, ir_kind, ir_kind_is_name, ir_kind_name, ir_span, ir_c_spelling, ir_c_name, RETYPE, ir_held_by_pointer,
     ir_must_materialize,
-    ir_kid_count, ir_kid, ir_kids, ir_tag_member, ir_payload_member, ir_userdata_member, ir_kops_table, ir_capture_descs, ir_promoter,
+    ir_kid_count, ir_kid, ir_kids, ir_tag_member, ir_payload_member, ir_userdata_member, ir_kops_table, ir_capture_descs, ir_in_open_arena, ir_promoter,
     ir_gc_layout, ir_end_symbol,
 }
 import diagnostics.{Diag, diag_ice, diag_ice_at, diag_ice_count, MISPLACED_IR_KIND_AT_PRINT, POISONED_IR_AT_SEAM}
@@ -136,7 +136,7 @@ fn expr_text(id: Int) -> Str ! Diag.Report {
         IrKind.CallIndirect => call_indirect_text(id)
         IrKind.CallClosure => call_closure_text(id)
         IrKind.CallVirtual => call_virtual_text(id)
-        IrKind.CallRuntime => "{ir_c_name(id)}({args_text(id, 0)})"
+        IrKind.CallRuntime => if ir_in_open_arena(id) { open_arena_call_text(id) } else { "{ir_c_name(id)}({args_text(id, 0)})" }
         IrKind.ClosureNew => closure_new_text(id)
         IrKind.EvidenceVector => ir_c_name(id)
         IrKind.EvidenceAddress => "(&{print_expr(ir_kid(id, 0))})"
@@ -255,10 +255,52 @@ fn args_text(id: Int, first: Int) -> Str ! Diag.Report {
     parts.join(", ")
 }
 
+// The runtime calls that allocate in the target and run no code of the program. A site that
+// lowers to anything else stays on the heap.
+pub fn print_takes_open_arena(id: Int) -> Bool ! State {
+    match ir_kind(id) {
+        IrKind.ContainerNew => true
+        IrKind.CallRuntime | IrKind.CallDirect => match ir_c_name(id) {
+            "blink_str_format" | "blink_str_concat" | "blink_str_cp_substring" | "blink_str_byte_slice" => true
+            "blink_char_to_str" | "blink_sb_to_str" | "blink_sb_new" | "blink_sb_with_capacity" => true
+            "blink_bytes_new" | "blink_bytes_zeroed" | "blink_bytes_from_str" | "blink_bytes_from_list" => true
+            "blink_list_with_capacity" | "blink_list_with_capacity_atomic" => true
+            _ => false
+        }
+        _ => false
+    }
+}
+
+// The target is set for the one call alone, so no other allocation can take the arena.
+fn in_open_arena(call: Str) -> Str {
+    let made = em_temp("_a")
+    "(\{ __blink_current_arena = __blink_open_arena; __auto_type {made} = {call}; __blink_current_arena = NULL; {made}; \})"
+}
+
+// An argument can allocate too, so each one runs before the target is set.
+fn open_arena_call_text(id: Int) -> Str ! Diag.Report {
+    let mut steps: List[Str] = []
+    let mut args: List[Str] = []
+    for kid in ir_kids(id) {
+        let text = print_expr(kid)
+        if is_name(kid) || ir_kind(kid) == IrKind.Const {
+            args.push(text)
+            continue
+        }
+        let held = em_temp("_a")
+        steps.push("__auto_type {held} = {text}; ")
+        args.push(held)
+    }
+    let call = in_open_arena("{ir_c_name(id)}({args.join(", ")})")
+    if steps.is_empty() { return call }
+    "(\{ {steps.join("")}{call}; \})"
+}
+
 // A call that lends keeps each lent argument in a temporary, because the callee can give the
 // caller's name another value before the call ends:
 // `(_l0 = lend(b), _r1 = f(_l0), take_back(_l0), _r1)`.
 fn call_direct_text(id: Int) -> Str ! Diag.Report {
+    if ir_in_open_arena(id) { return open_arena_call_text(id) }
     let mut steps: List[Str] = []
     let mut ends: List[Str] = []
     let mut args: List[Str] = []
@@ -389,8 +431,9 @@ fn container_new_text(id: Int) -> Str ! Diag.Report {
             "run ir_verify on the tree before printing it")
         return "BLINK_I0003_odd_kids_{ctor}"
     }
-    if n == 0 { return "{ctor}({ctor_arg})" }
-    let tmp = bind_temp(id, "_c", "{ctor}({ctor_arg})")
+    let made = if ir_in_open_arena(id) { in_open_arena("{ctor}({ctor_arg})") } else { "{ctor}({ctor_arg})" }
+    if n == 0 { return made }
+    let tmp = bind_temp(id, "_c", made)
     let mut i = 0
     while i < n {
         let kid = ir_kid(id, i)

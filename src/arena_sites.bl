@@ -1,0 +1,807 @@
+// Which allocations of a `with arena` block go to its arena. A site is a call of the runtime
+// that makes one value: a text with a hole, a list, map or set literal, and a few built-in
+// methods. It uses the arena only when no path takes its value out of the block. Every other
+// value is on the heap, so a site that this pass does not know costs time and is never wrong.
+//
+// One class stands for a value, for all that it holds and for each name of it. A value that is
+// read from a class, and that nothing can change, gets a class of its own with a one-way edge:
+// when the read value gets out, what it came from does too, but not the reverse.
+
+import arena_flow.{
+    builtin_method_of, call_builds_variant, is_container_ctor, items, kind_of, memory_walk, place_root,
+    with_opens_arena,
+}
+import ast.{NodeKind, node_kind_name}
+import builtin_methods.{BuiltinMethod, ReceiverReach, ResultArgs, ResultMemory, builtin_result, builtin_runs_literal_now}
+import layout.{tid_holds_box}
+import parser.{
+    is_literal_string_part,
+    node_args, node_arms, node_body, node_condition, node_elements, node_else_body,
+    node_for_binder, node_guard, node_handlers, node_iterable, node_kind, node_left, node_line, node_method, node_obj, node_op, node_params, node_pattern, node_right,
+    node_scrutinee, node_stmts, node_target, node_then_body, node_value, node_value_child_ids,
+}
+import typecheck.{
+    BuiltinFn, Decl, TyKind, tc_call_performs_op, tc_call_row_has, tc_decl_of, tc_declared_field_tids, tc_ident_binder_node, tc_is_builtin_head_call,
+    tc_lookup_node_tid, tc_member_tid_at_instance, tc_resolve, tc_tid_child, tc_tid_child_count,
+    tc_tid_decl_grows, tc_tid_has_bare_typevar, tc_tid_kind,
+}
+
+// The class of every value that can get out of the block.
+let OUT = 0
+
+type Read { value: Int, from: Int }
+
+// `placed` is false for memory that a function of std makes, which no target reaches yet.
+type Site { node: Int, class: Int, placed: Bool }
+
+// The node at which a class gets out.
+// An older place keeps its own copy of a value that nothing can change.
+type Exit { class: Int, at: Int, copied: Bool }
+
+type Walk {
+    parent: List[Int]
+    reads: List[Read]
+    binders: Map[Int, Int]
+    sites: List[Site]
+    exits: List[Exit]
+    // The classes of single reads whose value nothing can change.
+    fixed: Set[Int]
+    // Last, the class of what `return` and `?` give, which a function literal has of its own.
+    returned: List[Int]
+    // Last, the node that is under the visit now.
+    at: List[Int]
+    // Whether a literal that a built-in method runs during its call is part of the block.
+    literals: Bool
+    inside: Set[Int]
+    // Not empty when the pass met a name that it did not see declared.
+    unknown: List[Int]
+}
+
+// With false, every value of the block goes to the heap.
+let PLACES_SITES = true
+
+// The sites of the block that `with_node` opens.
+pub fn find_arena_sites(with_node: Int) -> Set[Int] ! State {
+    let mut sites: Set[Int] = Set()
+    let _ = judge(with_node, false)
+    let stay = judge(with_node, true)
+    if PLACES_SITES { for node in stay { sites.insert(node) } }
+    sites
+}
+
+fn judge(with_node: Int, literals: Bool) -> List[Int] {
+    let mut w = Walk { parent: [OUT], reads: [], binders: Map(), sites: [], exits: [], fixed: Set(), returned: [OUT], at: [with_node], literals: literals, inside: Set(), unknown: [] }
+    let line = node_line(with_node)
+    let body = node_body(with_node)
+    note_inside(body, w)
+    for item in items(node_handlers(with_node)) {
+        note_inside(item, w)
+        leak_item(item, w)
+    }
+    let result = visit(body, true, w)
+    unite(result, OUT, w)
+    if !w.unknown.is_empty() {
+        trace.log("blink.arena-sites", "literals={literals} line={line} UNKNOWN NAME")
+        return []
+    }
+    let mut out: Set[Int] = Set()
+    let mut due: Set[Int] = Set()
+    let value = value_nodes(body)
+    let mut copied: Set[Int] = Set()
+    for e in w.exits {
+        let reached = reach(e.class, w)
+        for s in w.sites {
+            if !reached.contains(class_of(s.class, w)) { continue }
+            out.insert(s.node)
+            // The result of the block is the same value as with no arena, so it needs no word.
+            if e.at == with_node || value.contains(s.node) { continue }
+            if e.copied { copied.insert(e.at) } else { due.insert(e.at) }
+        }
+    }
+    let mut stays: List[Int] = []
+    let mut heap = 0
+    for s in w.sites {
+        if out.contains(s.node) { continue }
+        if s.placed { stays.push(s.node) } else { heap = heap + 1 }
+    }
+    trace.log("blink.arena-sites", "literals={literals} line={line} sites={w.sites.len()} placed={stays.len()} proved-on-heap={heap} warnings={due.len()} own-copy={copied.len()}")
+    for at in due {
+        let name = exit_name(at)
+        let at_line = node_line(at)
+        trace.log("blink.arena-sites", "literals={literals} line={line} warn {name} at line {at_line}")
+    }
+    stays
+}
+
+// The nodes that make a part of the block's value each time they run. A node that this does not
+// find only costs a warning, so each doubt is a no.
+fn value_nodes(body: Int) -> Set[Int] {
+    let mut parts: Set[Int] = Set()
+    if !leaves_early(body) { add_value(body, true, body, parts) }
+    parts
+}
+
+fn leaves_early(node: Int) -> Bool {
+    if node == -1 { return false }
+    match node_kind(node) {
+        NodeKind.Closure | NodeKind.HandlerExpr | NodeKind.FnDef => { return false }
+        NodeKind.Return | NodeKind.Break | NodeKind.Continue => { return true }
+        NodeKind.UnaryOp => if node_op(node) == "?" { return true }
+        _ => {}
+    }
+    for child in node_value_child_ids(node) {
+        if leaves_early(child) { return true }
+    }
+    false
+}
+
+// `always` is false in a branch or a loop, where a name can stand for a value that was made on
+// a run that does not come here.
+fn add_value(node: Int, always: Bool, body: Int, mut parts: Set[Int]) {
+    if node == -1 || parts.contains(node) { return }
+    match node_kind(node) {
+        NodeKind.Block => {
+            let stmts = items(node_stmts(node))
+            if !stmts.is_empty() { add_value(stmts.last().unwrap(), always, body, parts) }
+        }
+        NodeKind.ExprStmt | NodeKind.StructLitField | NodeKind.NamedArg => add_value(node_value(node), always, body, parts)
+        NodeKind.IfExpr => {
+            add_value(node_then_body(node), false, body, parts)
+            add_value(node_else_body(node), false, body, parts)
+        }
+        NodeKind.MatchExpr => {
+            for arm in items(node_arms(node)) { add_value(node_body(arm), false, body, parts) }
+        }
+        NodeKind.TupleLit | NodeKind.StructLit | NodeKind.ListLit => {
+            parts.insert(node)
+            for child in node_value_child_ids(node) { add_value(child, always, body, parts) }
+        }
+        NodeKind.InterpString => { parts.insert(node) }
+        NodeKind.Closure | NodeKind.HandlerExpr => {
+            parts.insert(node)
+            if always { add_captured(node, body, parts) }
+        }
+        NodeKind.Ident => if always { add_named(tc_ident_binder_node(node), body, parts) }
+        NodeKind.Call | NodeKind.MethodCall => {
+            if call_builds_variant(node) {
+                for arg in items(node_args(node)) { add_value(arg, always, body, parts) }
+            } else if !tc_call_row_has(node, "Arena") && allocates(node) {
+                parts.insert(node)
+            }
+        }
+        _ => {}
+    }
+}
+
+fn add_captured(node: Int, body: Int, mut parts: Set[Int]) {
+    if node == -1 { return }
+    if node_kind(node) == NodeKind.Ident { add_named(tc_ident_binder_node(node), body, parts) }
+    for child in node_value_child_ids(node) { add_captured(child, body, parts) }
+}
+
+// The value of a `let` that no store replaces, and what the block puts in it.
+fn add_named(binder: Int, body: Int, mut parts: Set[Int]) {
+    if binder < 0 || parts.contains(binder) || node_kind(binder) != NodeKind.LetBinding { return }
+    if !items(node_elements(binder)).is_empty() || kind_of(node_value(binder)) == TyKind.Bytes { return }
+    if !runs_once(binder, body) || is_replaced(binder, body) { return }
+    parts.insert(binder)
+    add_value(node_value(binder), true, body, parts)
+    let mut puts: List[Int] = []
+    if !only_grows(body, binder, puts) { return }
+    let k = kind_of(node_value(binder))
+    // A second insert can take the place of the first one.
+    if k == TyKind.Map && (puts.len() != 1 || !runs_once(puts.get(0).unwrap(), body)) { return }
+    for call in puts {
+        for arg in items(node_args(call)) { add_value(arg, false, body, parts) }
+    }
+}
+
+// Whether `node` is a statement of the block itself, not of a branch, a loop or a literal.
+fn runs_once(node: Int, body: Int) -> Bool {
+    if body == node { return true }
+    match node_kind(body) {
+        NodeKind.Block => {
+            for stmt in items(node_stmts(body)) {
+                if runs_once(node, stmt) { return true }
+            }
+            false
+        }
+        NodeKind.ExprStmt => runs_once(node, node_value(body))
+        _ => false
+    }
+}
+
+fn is_replaced(binder: Int, node: Int) -> Bool {
+    if node == -1 { return false }
+    if node_kind(node) == NodeKind.Assignment || node_kind(node) == NodeKind.CompoundAssign {
+        let root = place_root(node_target(node))
+        if node_kind(root) == NodeKind.Ident && tc_ident_binder_node(root) == binder { return true }
+    }
+    for child in node_value_child_ids(node) {
+        if is_replaced(binder, child) { return true }
+    }
+    false
+}
+
+// Whether each use of the name, but its use as the value of the block, reads it or puts in it.
+fn only_grows(body: Int, binder: Int, mut puts: List[Int]) -> Bool {
+    let stmts = if node_kind(body) == NodeKind.Block { items(node_stmts(body)) } else { [body] }
+    for (i, stmt) in stmts.enumerate() {
+        let value = if node_kind(stmt) == NodeKind.ExprStmt { node_value(stmt) } else { stmt }
+        if i == stmts.len() - 1 && node_kind(value) == NodeKind.Ident { continue }
+        if !uses_only_grow(stmt, binder, puts) { return false }
+    }
+    true
+}
+
+fn uses_only_grow(node: Int, binder: Int, mut puts: List[Int]) -> Bool {
+    if node == -1 { return true }
+    if node_kind(node) == NodeKind.Ident { return tc_ident_binder_node(node) != binder }
+    let mut receiver = -1
+    match builtin_method_of(node) {
+        Some(id) => {
+            let obj = node_obj(node)
+            if obj != -1 && node_kind(obj) == NodeKind.Ident && tc_ident_binder_node(obj) == binder {
+                match id {
+                    BuiltinMethod.ListPush | BuiltinMethod.MapInsert => {
+                        receiver = obj
+                        puts.push(node)
+                    }
+                    BuiltinMethod.ListGet | BuiltinMethod.ListLen | BuiltinMethod.MapGet | BuiltinMethod.MapLen => { receiver = obj }
+                    _ => {}
+                }
+            }
+        }
+        None => {}
+    }
+    for child in node_value_child_ids(node) {
+        if child != receiver && !uses_only_grow(child, binder, puts) { return false }
+    }
+    true
+}
+
+fn exit_name(at: Int) -> Str {
+    let kind = node_kind_name(node_kind(at))
+    if node_kind(at) != NodeKind.Call && node_kind(at) != NodeKind.MethodCall { return kind }
+    if tc_call_row_has(at, "Arena") { return "{kind} arena-row" }
+    if tc_call_performs_op(at) { return "{kind} op {node_method(at)}" }
+    match builtin_method_of(at) {
+        Some(_) => if kind_of(node_obj(at)) == TyKind.Iterator { "{kind} iterator {node_method(at)}" } else { "{kind} built-in {node_method(at)}" }
+        None => "{kind} fn"
+    }
+}
+
+// Every class that a value of `from` can hold a part of.
+fn reach(from: Int, mut w: Walk) -> Set[Int] {
+    let mut seen: Set[Int] = Set()
+    seen.insert(class_of(from, w))
+    let mut changed = true
+    while changed {
+        changed = false
+        for r in w.reads {
+            if seen.contains(class_of(r.value, w)) && !seen.contains(class_of(r.from, w)) {
+                seen.insert(class_of(r.from, w))
+                changed = true
+            }
+        }
+    }
+    seen
+}
+
+fn note_inside(node: Int, mut w: Walk) {
+    note_nodes(node, w.inside)
+}
+
+fn fresh(mut w: Walk) -> Int {
+    w.parent.push(w.parent.len())
+    w.parent.len() - 1
+}
+
+fn class_of(c: Int, mut w: Walk) -> Int {
+    let mut root = c
+    while w.parent.get(root).unwrap() != root { root = w.parent.get(root).unwrap() }
+    w.parent.set(c, root)
+    root
+}
+
+// A class that meets OUT stays apart, so that each exit keeps its own node.
+fn unite(a: Int, b: Int, mut w: Walk) {
+    let ra = class_of(a, w)
+    let rb = class_of(b, w)
+    if ra == rb { return }
+    if ra == OUT || rb == OUT {
+        w.exits.push(Exit { class: ra + rb, at: w.at.last().unwrap(), copied: w.fixed.contains(a) || w.fixed.contains(b) })
+        return
+    }
+    if ra < rb { w.parent.set(rb, ra) } else if rb < ra { w.parent.set(ra, rb) }
+}
+
+// Every name of the block that `node` reads can get out, and so can all that `node` makes.
+fn leak(node: Int, counts: Bool, mut w: Walk) -> Int {
+    if node == -1 { return OUT }
+    if counts && (allocates(node) || tc_call_row_has(node, "Arena")) {
+        let made = fresh(w)
+        w.sites.push(Site { node: node, class: made, placed: false })
+        unite(made, OUT, w)
+    }
+    if node_kind(node) == NodeKind.Ident {
+        match w.binders.get(tc_ident_binder_node(node)) {
+            Some(c) => {
+                let tid = tc_lookup_node_tid(node)
+                let read = fresh(w)
+                if tid >= 0 && never_changes(tc_resolve(tid)) { w.fixed.insert(read) }
+                w.reads.push(Read { value: read, from: c })
+                unite(read, OUT, w)
+            }
+            None => {}
+        }
+    }
+    // What the body of a handler operation makes is not the block's.
+    let inner = counts && node_kind(node) != NodeKind.HandlerExpr
+    for child in node_value_child_ids(node) { let _ = leak(child, inner, w) }
+    OUT
+}
+
+fn leak_item(item: Int, mut w: Walk) {
+    let _ = leak(item, false, w)
+    if node_kind(item) == NodeKind.WithResource { w.binders.insert(item, OUT) }
+}
+
+// Gives each name that a pattern can declare the class of what it takes apart.
+fn declare(node: Int, class: Int, mut w: Walk) {
+    if node == -1 { return }
+    w.binders.insert(node, class)
+    for child in node_value_child_ids(node) { declare(child, class, w) }
+}
+
+fn visit(node: Int, counts: Bool, mut w: Walk) -> Int {
+    if node == -1 { return fresh(w) }
+    w.at.push(node)
+    let class = visit_kind(node, counts, w)
+    let _ = w.at.pop()
+    let tid = tc_lookup_node_tid(node)
+    let mut seen: Map[Int, Bool] = Map()
+    if tid >= 0 && !memory_walk(tc_resolve(tid), seen) { return fresh(w) }
+    if tid < 0 || !never_changes(tc_resolve(tid)) { return class }
+    let value = fresh(w)
+    w.fixed.insert(value)
+    w.reads.push(Read { value: value, from: class })
+    value
+}
+
+fn visit_all(nodes: List[Int], into: Int, counts: Bool, mut w: Walk) {
+    for n in nodes { unite(visit(n, counts, w), into, w) }
+}
+
+fn made_from(nodes: List[Int], counts: Bool, mut w: Walk) -> Int {
+    let class = fresh(w)
+    visit_all(nodes, class, counts, w)
+    class
+}
+
+fn site(node: Int, class: Int, counts: Bool, mut w: Walk) -> Int {
+    if counts { w.sites.push(Site { node: node, class: class, placed: true }) }
+    class
+}
+
+// No arm is a wildcard, so a new node kind does not compile until it has an answer here.
+fn visit_kind(node: Int, counts: Bool, mut w: Walk) -> Int {
+    let k = node_kind(node)
+    match k {
+        NodeKind.IntLit | NodeKind.FloatLit | NodeKind.BoolLit | NodeKind.CharLit | NodeKind.EmbedExpr | NodeKind.Continue => fresh(w)
+        NodeKind.Ident => {
+            let binder = tc_ident_binder_node(node)
+            match w.binders.get(binder) {
+                Some(c) => c
+                None => {
+                    if w.inside.contains(binder) { w.unknown.push(node) }
+                    OUT
+                }
+            }
+        }
+        NodeKind.InterpString => visit_text(node, counts, w)
+        NodeKind.RangeLit | NodeKind.WhileLoop => {
+            for child in node_value_child_ids(node) { let _ = visit(child, counts, w) }
+            fresh(w)
+        }
+        NodeKind.TupleLit | NodeKind.StructLit => made_from(node_value_child_ids(node), counts, w)
+        NodeKind.ListLit => {
+            let elements = node_value_child_ids(node)
+            let class = made_from(elements, counts, w)
+            if kind_of(node) != TyKind.List && !all_builtin(elements) { unite(class, OUT, w) }
+            site(node, class, counts, w)
+        }
+        NodeKind.StructLitField | NodeKind.SpreadExpr | NodeKind.NamedArg | NodeKind.ExprStmt => visit(node_value(node), counts, w)
+        NodeKind.FieldAccess => visit(node_obj(node), counts, w)
+        NodeKind.BinOp => {
+            let sides = [node_left(node), node_right(node)]
+            let class = made_from(sides, counts, w)
+            if node_op(node) == "??" { return class }
+            if !all_builtin(sides) { unite(class, OUT, w) }
+            // A comparison gives nothing of its sides, and typecheck gives it a plain type.
+            class
+        }
+        NodeKind.UnaryOp => {
+            let class = visit(node_left(node), counts, w)
+            if node_op(node) == "?" { unite(class, w.returned.last().unwrap(), w) } else if !all_builtin([node_left(node)]) { unite(class, OUT, w) }
+            class
+        }
+        NodeKind.IfExpr => {
+            let _ = visit(node_condition(node), counts, w)
+            made_from([node_then_body(node), node_else_body(node)], counts, w)
+        }
+        NodeKind.MatchExpr => {
+            let subject = visit(node_scrutinee(node), counts, w)
+            let class = fresh(w)
+            for arm in items(node_arms(node)) {
+                declare(node_pattern(arm), subject, w)
+                let _ = visit(node_guard(arm), counts, w)
+                unite(visit(node_body(arm), counts, w), class, w)
+            }
+            class
+        }
+        NodeKind.Block => {
+            let mut last = fresh(w)
+            for stmt in items(node_stmts(node)) { last = visit(stmt, counts, w) }
+            last
+        }
+        NodeKind.LetBinding => {
+            let class = fresh(w)
+            unite(visit(node_value(node), counts, w), class, w)
+            w.binders.insert(node, class)
+            for part in items(node_elements(node)) { declare(part, class, w) }
+            fresh(w)
+        }
+        NodeKind.Assignment | NodeKind.CompoundAssign => {
+            let value = visit(node_value(node), counts, w)
+            unite(value, place_class(node_target(node), w), w)
+            fresh(w)
+        }
+        NodeKind.ForIn => {
+            let from = visit(node_iterable(node), counts, w)
+            let over = kind_of(node_iterable(node))
+            let known = over == TyKind.List || over == TyKind.Set || over == TyKind.Map || over == TyKind.Range || over == TyKind.Str || over == TyKind.Iterator
+            if !known { unite(from, OUT, w) }
+            w.binders.insert(node, from)
+            declare(node_for_binder(node), from, w)
+            for child in node_value_child_ids(node) {
+                if child != node_iterable(node) && child != node_body(node) { declare(child, from, w) }
+            }
+            for part in items(node_elements(node)) { declare(part, from, w) }
+            let _ = visit(node_body(node), counts, w)
+            fresh(w)
+        }
+        NodeKind.LoopExpr => {
+            let _ = visit(node_body(node), counts, w)
+            OUT
+        }
+        NodeKind.Return => {
+            unite(visit(node_value(node), counts, w), w.returned.last().unwrap(), w)
+            fresh(w)
+        }
+        NodeKind.Break => {
+            unite(visit(node_value(node), counts, w), OUT, w)
+            fresh(w)
+        }
+        NodeKind.WithBlock => {
+            for item in items(node_handlers(node)) { leak_item(item, w) }
+            // The sites of an inner block belong to its own arena.
+            visit(node_body(node), counts && !with_opens_arena(node), w)
+        }
+        NodeKind.Call | NodeKind.MethodCall => visit_call(node, counts, w)
+        NodeKind.Closure | NodeKind.HandlerExpr | NodeKind.FnDef | NodeKind.AsyncScope | NodeKind.AsyncSpawn => leak(node, counts, w)
+        NodeKind.AwaitExpr | NodeKind.ChannelNew | NodeKind.IndexExpr | NodeKind.AssertPanics | NodeKind.AssertMatches => leak(node, counts, w)
+        NodeKind.WithResource | NodeKind.MatchArm | NodeKind.Param | NodeKind.Program | NodeKind.TypeDef | NodeKind.TypeField => leak(node, counts, w)
+        NodeKind.TypeVariant | NodeKind.TraitDef | NodeKind.ImplBlock | NodeKind.TestBlock | NodeKind.Annotation => leak(node, counts, w)
+        NodeKind.ModBlock | NodeKind.ImportStmt | NodeKind.TypeAnn | NodeKind.TypeParam | NodeKind.EffectDecl => leak(node, counts, w)
+        NodeKind.AssocType | NodeKind.KindCount | NodeKind.IntPattern | NodeKind.WildcardPattern | NodeKind.IdentPattern => leak(node, counts, w)
+        NodeKind.TuplePattern | NodeKind.StringPattern | NodeKind.OrPattern | NodeKind.RangePattern => leak(node, counts, w)
+        NodeKind.StructPattern | NodeKind.EnumPattern | NodeKind.AsPattern | NodeKind.ListPattern => leak(node, counts, w)
+    }
+}
+
+// The class of the variable that a store changes. A place that is no field path of a name of
+// this block is outside.
+fn place_class(target: Int, mut w: Walk) -> Int {
+    let mut at = target
+    while node_kind(at) == NodeKind.FieldAccess { at = node_obj(at) }
+    if at != place_root(target) || node_kind(at) != NodeKind.Ident { return leak(target, false, w) }
+    let binder = tc_ident_binder_node(at)
+    match w.binders.get(binder) {
+        Some(c) => c
+        None => {
+            if w.inside.contains(binder) { w.unknown.push(at) }
+            OUT
+        }
+    }
+}
+
+// The text copies a hole of a built-in type. Any other hole runs a `fmt` of the program.
+fn visit_text(node: Int, counts: Bool, mut w: Walk) -> Int {
+    let copies = kind_of(node) == TyKind.Str
+    let mut holes = 0
+    for part in items(node_elements(node)) {
+        if is_literal_string_part(part) != 0 { continue }
+        holes = holes + 1
+        let class = visit(part, counts, w)
+        if !copies || !is_text_or_plain(part) { unite(class, OUT, w) }
+    }
+    if holes == 0 || !copies { return if copies { fresh(w) } else { OUT } }
+    site(node, fresh(w), counts, w)
+}
+
+fn visit_call(node: Int, counts: Bool, mut w: Walk) -> Int {
+    if call_builds_variant(node) { return made_from(items(node_args(node)), counts, w) }
+    if tc_call_performs_op(node) { return visit_unknown_call(node, counts, w) }
+    if is_container_ctor(node) {
+        let args = items(node_args(node))
+        let class = made_from(args, counts, w)
+        if !all_builtin(args) { unite(class, OUT, w) }
+        return site(node, class, counts, w)
+    }
+    match builtin_method_of(node) {
+        Some(id) => {
+            let before = w.sites.len()
+            let class = visit_builtin(node, id, counts, w)
+            let known = !w.sites.is_empty() && w.sites.len() > before && w.sites.last().unwrap().node == node
+            if !counts || known || !method_allocates(id) { return class }
+            // A method of std makes this value on the heap.
+            let made = fresh(w)
+            unite(made, class, w)
+            w.sites.push(Site { node: node, class: made, placed: false })
+            return made
+        }
+        None => {}
+    }
+    match tc_decl_of(node) {
+        Some(Decl.BuiltinFn(BuiltinFn.Assert)) => {
+            for (i, arg) in items(node_args(node)).enumerate() {
+                let class = visit(arg, counts, w)
+                if i > 0 { unite(class, OUT, w) }
+            }
+            return fresh(w)
+        }
+        _ => {}
+    }
+    visit_unknown_call(node, counts, w)
+}
+
+// The body of the function, or the handler that runs, can keep each argument.
+fn visit_unknown_call(node: Int, counts: Bool, mut w: Walk) -> Int {
+    // The block covers what the body of an `! Arena` call makes, and no target reaches it yet.
+    if counts && tc_call_row_has(node, "Arena") {
+        let made = fresh(w)
+        w.sites.push(Site { node: node, class: made, placed: false })
+        unite(made, OUT, w)
+    }
+    for child in node_value_child_ids(node) { unite(visit(child, counts, w), OUT, w) }
+    OUT
+}
+
+fn visit_builtin(node: Int, id: BuiltinMethod, counts: Bool, mut w: Walk) -> Int {
+    let args = items(node_args(node))
+    if w.literals && !args.is_empty() && builtin_runs_literal_now(id) {
+        let last = args.get(args.len() - 1).unwrap()
+        let k = kind_of(node_obj(node))
+        // A map hashes its keys, which can run code of the program.
+        let known = k == TyKind.List || k == TyKind.Option || k == TyKind.Result || k == TyKind.Iterator || (k == TyKind.Map && all_builtin([node_obj(node)]))
+        if known && node_kind(last) == NodeKind.Closure { return visit_with_literal(node, id, last, counts, w) }
+    }
+    visit_method(node, id, counts, w)
+}
+
+// The method runs the literal during the call and keeps neither it nor what it is given, so the
+// literal is a part of the block. The table of results says what the answer holds.
+fn visit_with_literal(node: Int, id: BuiltinMethod, literal: Int, counts: Bool, mut w: Walk) -> Int {
+    let obj = node_obj(node)
+    let source = visit(obj, counts, w)
+    let answer = fresh(w)
+    let shape = builtin_result(id)
+    let folds = match shape.args {
+        ResultArgs.SeedAndStep => true
+        _ => false
+    }
+    if folds { unite(visit(items(node_args(node)).get(0).unwrap(), counts, w), answer, w) }
+    for (i, param) in items(node_params(literal)).enumerate() {
+        declare(param, if folds && i == 0 { answer } else { source }, w)
+    }
+    let given = fresh(w)
+    w.returned.push(given)
+    unite(visit(node_body(literal), counts, w), given, w)
+    let _ = w.returned.pop()
+    if counts && captures(literal) { w.sites.push(Site { node: literal, class: fresh(w), placed: false }) }
+    match shape.args {
+        ResultArgs.NoArgs => {}
+        _ => unite(given, answer, w)
+    }
+    match shape.receiver {
+        ReceiverReach.Untaken => {}
+        _ => if parts_never_change(obj) { w.reads.push(Read { value: answer, from: source }) } else { unite(source, answer, w) }
+    }
+    answer
+}
+
+fn parts_never_change(node: Int) -> Bool {
+    let tid = tc_resolve(tc_lookup_node_tid(node))
+    for i in 0..tc_tid_child_count(tid) {
+        if !never_changes(tc_resolve(tc_tid_child(tid, i))) { return false }
+    }
+    tc_tid_child_count(tid) > 0
+}
+
+// Whether a node makes a value of its own.
+fn allocates(node: Int) -> Bool {
+    match node_kind(node) {
+        NodeKind.InterpString => {
+            for part in items(node_elements(node)) {
+                if is_literal_string_part(part) == 0 { return true }
+            }
+            false
+        }
+        NodeKind.ListLit => true
+        NodeKind.Closure | NodeKind.HandlerExpr => captures(node)
+        _ => {
+            if is_container_ctor(node) { return true }
+            match builtin_method_of(node) {
+                Some(id) => method_allocates(id)
+                None => false
+            }
+        }
+    }
+}
+
+// Whether a literal reads a local of the text around it. A name of a module is no capture.
+fn captures(literal: Int) -> Bool {
+    let mut own: Set[Int] = Set()
+    note_nodes(literal, own)
+    reads_other_local(literal, own)
+}
+
+fn note_nodes(node: Int, mut into: Set[Int]) {
+    if node == -1 { return }
+    into.insert(node)
+    for child in node_value_child_ids(node) { note_nodes(child, into) }
+}
+
+fn reads_other_local(node: Int, own: Set[Int]) -> Bool {
+    if node == -1 { return false }
+    if node_kind(node) == NodeKind.Ident {
+        let binder = tc_ident_binder_node(node)
+        if binder >= 0 && !own.contains(binder) { return true }
+    }
+    for child in node_value_child_ids(node) {
+        if reads_other_local(child, own) { return true }
+    }
+    false
+}
+
+fn method_allocates(id: BuiltinMethod) -> Bool {
+    match builtin_result(id).memory {
+        ResultMemory.OnHeap | ResultMemory.Built | ResultMemory.BuiltOfBuilt | ResultMemory.BuiltOfUnknown | ResultMemory.HoldsBuilt => true
+        ResultMemory.NoMemory | ResultMemory.Given | ResultMemory.HeapOrReceiver | ResultMemory.Unknown => false
+    }
+}
+
+fn visit_method(node: Int, id: BuiltinMethod, counts: Bool, mut w: Walk) -> Int {
+    let args = items(node_args(node))
+    let head = tc_is_builtin_head_call(node)
+    let obj = node_obj(node)
+    if !head && !keeps_to_itself(id, obj) { return visit_unknown_call(node, counts, w) }
+    for arg in args {
+        if !may_go_in(kind_of(arg)) { return visit_unknown_call(node, counts, w) }
+    }
+    let new_text = match id {
+        BuiltinMethod.StrConcat | BuiltinMethod.StrSubstring | BuiltinMethod.StrByteSlice | BuiltinMethod.CharToStr => true
+        BuiltinMethod.StringBuilderNew | BuiltinMethod.StringBuilderWithCapacity => true
+        BuiltinMethod.StringBuilderToStr | BuiltinMethod.BytesFromList => true
+        BuiltinMethod.BytesNew | BuiltinMethod.BytesZeroed | BuiltinMethod.BytesFromStr => true
+        _ => false
+    }
+    if new_text {
+        if !head { let _ = visit(obj, counts, w) }
+        for arg in args { let _ = visit(arg, counts, w) }
+        return site(node, fresh(w), counts, w)
+    }
+    if id == BuiltinMethod.ListJoin {
+        let _ = visit(obj, counts, w)
+        for arg in args { let _ = visit(arg, counts, w) }
+        return fresh(w)
+    }
+    let class = if head { fresh(w) } else { visit(obj, counts, w) }
+    if class_is_read_only(id) {
+        for arg in args { let _ = visit(arg, counts, w) }
+        return class
+    }
+    visit_all(args, class, counts, w)
+    class
+}
+
+// Methods that keep nothing of an argument, on receivers that `keeps_to_itself` lets in.
+fn class_is_read_only(id: BuiltinMethod) -> Bool {
+    match id {
+        BuiltinMethod.StringBuilderWrite | BuiltinMethod.StringBuilderWriteChar => true
+        BuiltinMethod.ListContains | BuiltinMethod.ListIndexOf | BuiltinMethod.SetContains | BuiltinMethod.MapContains => true
+        BuiltinMethod.MapGet | BuiltinMethod.StrContains | BuiltinMethod.StrStartsWith | BuiltinMethod.StrEndsWith => true
+        _ => false
+    }
+}
+
+// Whether a method of `obj` runs no code of the program and puts nothing outside `obj`.
+fn keeps_to_itself(id: BuiltinMethod, obj: Int) -> Bool {
+    let tid = tc_lookup_node_tid(obj)
+    if tid < 0 { return false }
+    // A chain runs its literals here, and each of them was judged where it was written.
+    if tc_tid_kind(tc_resolve(tid)) == TyKind.Iterator { return id == BuiltinMethod.IteratorCollect || id == BuiltinMethod.IteratorCount }
+    if !may_go_in(tc_tid_kind(tc_resolve(tid))) { return false }
+    if only_builtin(tc_resolve(tid)) { return true }
+    // These move an item and compare or copy none.
+    match id {
+        BuiltinMethod.ListPush | BuiltinMethod.ListGet | BuiltinMethod.ListLen | BuiltinMethod.ListIsEmpty | BuiltinMethod.ListLast => true
+        BuiltinMethod.ListSet | BuiltinMethod.ListPop | BuiltinMethod.ListClear | BuiltinMethod.ListInsert => true
+        BuiltinMethod.OptionUnwrap | BuiltinMethod.OptionIsSome | BuiltinMethod.OptionIsNone => true
+        BuiltinMethod.ResultUnwrap | BuiltinMethod.ResultUnwrapErr | BuiltinMethod.ResultIsOk | BuiltinMethod.ResultIsErr => true
+        _ => false
+    }
+}
+
+// ── Types ───────────────────────────────────────────────────────────
+
+fn is_plain_kind(k: TyKind) -> Bool {
+    match k {
+        TyKind.Int | TyKind.Float | TyKind.Bool | TyKind.Char | TyKind.F32 | TyKind.Range => true
+        TyKind.I8 | TyKind.I16 | TyKind.I32 | TyKind.U8 | TyKind.U16 | TyKind.U32 | TyKind.U64 => true
+        _ => false
+    }
+}
+
+fn is_text_or_plain(node: Int) -> Bool {
+    let k = kind_of(node)
+    k == TyKind.Str || is_plain_kind(k)
+}
+
+fn is_builtin_holder(k: TyKind) -> Bool {
+    k == TyKind.List || k == TyKind.Set || k == TyKind.Map || k == TyKind.Option || k == TyKind.Result || k == TyKind.Tuple
+}
+
+// Kinds that a method can take or run on with no code of the program. Not a function, a channel,
+// a pointer or a type that is not known.
+fn may_go_in(k: TyKind) -> Bool {
+    is_plain_kind(k) || is_builtin_holder(k) || k == TyKind.Str || k == TyKind.Bytes || k == TyKind.StringBuilder || k == TyKind.Struct || k == TyKind.Enum
+}
+
+fn only_builtin(tid: Int) -> Bool {
+    let k = tc_tid_kind(tid)
+    if is_plain_kind(k) || k == TyKind.Str || k == TyKind.Bytes || k == TyKind.StringBuilder { return true }
+    if !is_builtin_holder(k) { return false }
+    for i in 0..tc_tid_child_count(tid) {
+        if !only_builtin(tc_resolve(tc_tid_child(tid, i))) { return false }
+    }
+    true
+}
+
+fn all_builtin(nodes: List[Int]) -> Bool {
+    for n in nodes {
+        let tid = tc_lookup_node_tid(n)
+        if tid < 0 || !only_builtin(tc_resolve(tid)) { return false }
+    }
+    true
+}
+
+// Whether no store can change what a value of this type points to, so that a read of it from
+// outside the block takes nothing of the block with it.
+fn never_changes(tid: Int) -> Bool {
+    let k = tc_tid_kind(tid)
+    if is_plain_kind(k) || k == TyKind.Str { return true }
+    if tc_tid_has_bare_typevar(tid) != 0 || tid_holds_box(tid) { return false }
+    if k == TyKind.Option || k == TyKind.Result || k == TyKind.Tuple {
+        for i in 0..tc_tid_child_count(tid) {
+            if !never_changes(tc_resolve(tc_tid_child(tid, i))) { return false }
+        }
+        return true
+    }
+    if (k != TyKind.Struct && k != TyKind.Enum) || tc_tid_decl_grows(tid) { return false }
+    for f in tc_declared_field_tids(tid) {
+        if !never_changes(tc_resolve(tc_member_tid_at_instance(f, tid))) { return false }
+    }
+    true
+}
