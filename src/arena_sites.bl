@@ -14,20 +14,21 @@ import arena_flow.{
     builtin_method_of, call_builds_variant, is_async_spawn, is_container_ctor, items, kind_of, memory_walk, opens_arena, place_root,
     with_opens_arena,
 }
+import arena_value.{args_by_param, has_body, impl_of, is_foreign, is_plain_kind, is_text_or_struct_of_it, is_replaced, left_behind_in, never_changes, node_type_at, takes_a_place}
 import ast.{NodeKind, node_kind_name}
 import builtin_methods.{BuiltinMethod, ReceiverReach, ResultArgs, ResultMemory, builtin_result, builtin_runs_literal_now}
-import layout.{current_inst, tid_holds_box, tid_is_opaque_handle}
-import mono.{instance_for_call, instance_of_poly_method, instances, recorded_node_tid}
+import layout.{Slot, SlotForm, current_inst, field_layout_of, record_makes_box, variant_makes_box}
+import mono.{instance_for_call, instance_of_poly_method, instances}
 import parser.{
     get_annotation, is_literal_string_part, node_is_mut,
     node_args, node_arms, node_body, node_condition, node_elements, node_else_body,
-    node_for_binder, node_guard, node_handlers, node_iterable, node_kind, node_left, node_line, node_method, node_methods, node_name, node_obj, node_op, node_params, node_pattern, node_right,
+    node_col, node_for_binder, node_guard, node_handlers, node_iterable, node_kind, node_left, node_line, node_method, node_methods, node_name, node_obj, node_op, node_params, node_pattern, node_right,
     node_scrutinee, node_stmts, node_target, node_then_body, node_value, node_value_child_ids,
 }
 import typecheck.{
-    BuiltinFn, Decl, TyKind, tc_call_decl_node, tc_call_performs_op, tc_call_row_has, tc_decl_is_trait_method, tc_decl_of, tc_decl_param_tid, tc_decl_ret_tid, tc_decl_row_has, tc_declared_field_tids, tc_ident_binder_node, tc_is_builtin_head_call, tc_is_panic_hook_item,
-    tc_lookup_node_tid, tc_member_tid_at_instance, tc_resolve, tc_tid_child, tc_tid_child_count, tc_tid_self_reach,
-    tc_tid_decl_grows, tc_tid_has_bare_typevar, tc_tid_kind, tc_with_item_methods,
+    BuiltinFn, Decl, TyKind, tc_call_decl_node, tc_call_performs_op, tc_call_row_has, tc_decl_is_trait_method, tc_decl_of, tc_decl_param_tid, tc_decl_ret_tid, tc_decl_row_has, tc_ident_binder_node, tc_is_builtin_head_call, tc_is_panic_hook_item,
+    tc_resolve, tc_tid_child, tc_tid_child_count, tc_tid_self_reach,
+    tc_tid_kind, tc_with_item_methods,
 }
 
 // The class of every value that can get out of the block.
@@ -39,7 +40,7 @@ type Read { value: Int, from: Int, taken: Bool, node: Int }
 
 // `placed` is false for memory that no target reaches: what a function of std makes, and what a
 // task makes on its own thread. `literal` is true in the body of a function literal.
-type Site { node: Int, class: Int, placed: Bool, literal: Bool }
+type Site { node: Int, class: Int, placed: Bool, literal: Bool, hidden: Bool }
 
 // The node at which a class gets out.
 // An older place keeps its own copy of a value that nothing can change. `read` is the node that
@@ -89,21 +90,22 @@ type Walk {
 // place can hold a part of each one of `kept`, and the result a part of each one of `given`.
 // `older` is true when the result can be or hold an older value. `stirred` are the arguments
 // that have a store in them or in a part of them of something that came from an argument.
-// `aged` are the arguments that can hold an older value after the call.
-type Uses { kept: Set[Int], given: Set[Int], stirred: Set[Int], aged: Set[Int], shares: List[Share], older: Bool }
+// `aged` are the arguments that can hold an older value after the call. `loose` is true when the
+// result can hold only a part of what the body makes in the arena of the caller.
+pub type Uses { kept: Set[Int], given: Set[Int], stirred: Set[Int], aged: Set[Int], shares: List[Share], older: Bool, loose: Bool }
 
 // The argument `holder` can hold a part of the argument `part` after the call.
-type Share { holder: Int, part: Int }
+pub type Share { holder: Int, part: Int }
 
-fn no_uses() -> Uses { Uses { kept: Set(), given: Set(), stirred: Set(), aged: Set(), shares: [], older: false } }
+fn no_uses() -> Uses { Uses { kept: Set(), given: Set(), stirred: Set(), aged: Set(), shares: [], older: false, loose: false } }
 
-fn size_of(u: Uses) -> Int { u.kept.len() + u.given.len() + u.stirred.len() + u.aged.len() + u.shares.len() + (if u.older { 1 } else { 0 }) }
+fn size_of(u: Uses) -> Int { u.kept.len() + u.given.len() + u.stirred.len() + u.aged.len() + u.shares.len() + (if u.older { 1 } else { 0 }) + (if u.loose { 1 } else { 0 }) }
 
 // The uses of each function that a walk calls. `asked` holds the answers of the round in work,
 // `seen` the functions that this round did, and `rounds` is not empty while one is in work.
-type Summaries { settled: Map[Int, Uses], asked: Map[Int, Uses], seen: Map[Int, Bool], rounds: List[Int] }
+pub type Summaries { settled: Map[Int, Uses], asked: Map[Int, Uses], seen: Map[Int, Bool], rounds: List[Int] }
 
-fn no_summaries() -> Summaries { Summaries { settled: Map(), asked: Map(), seen: Map(), rounds: [] } }
+pub fn no_summaries() -> Summaries { Summaries { settled: Map(), asked: Map(), seen: Map(), rounds: [] } }
 
 // `open` are the sites that use the innermost open arena, and `given` those that use the arena
 // that the caller of the function gives. `copies` are the nodes whose value leaves as a copy.
@@ -121,6 +123,13 @@ fn new_walk(node: Int, parent: List[Int], returned: Int, literals: Bool, inst: I
 // With false, every value of the block goes to the heap.
 let PLACES_SITES = true
 
+// Values that the `}` is not shown to free. `at` is the node that can keep them.
+// `left_behind` is true when `at` is a way out of the block that does not take them along.
+pub type Kept { at: Int, made: List[Made], left_behind: Bool }
+
+// The node that makes a value, and a node with the name that holds it, or -1.
+pub type Made { site: Int, name: Int }
+
 // The sites of the block that `with_node` opens.
 pub fn find_arena_sites(with_node: Int) -> ArenaSites ! State {
     let _ = judge(with_node, false)
@@ -128,21 +137,107 @@ pub fn find_arena_sites(with_node: Int) -> ArenaSites ! State {
     if PLACES_SITES { sites } else { no_arena_sites() }
 }
 
-fn judge(with_node: Int, literals: Bool) -> ArenaSites {
-    let mut sites = no_arena_sites()
-    let mut w = new_walk(with_node, [OUT], OUT, literals, current_inst(), no_summaries())
-    let line = node_line(with_node)
+// The values of a block that need a warning, each place once. `summaries` serves many blocks.
+pub fn block_kept(with_node: Int, summaries: Summaries) -> List[Kept] ! State {
+    let mut w = walk_arena_block(with_node, true, summaries)
+    kept_of(judge_exits(with_node, w), w)
+}
+
+// The same for a function whose row has `Arena`.
+pub fn fn_kept(fn_node: Int, summaries: Summaries) -> List[Kept] ! State {
+    let mut w = walk_fn(fn_node, current_inst(), summaries)
+    note_store_exits(w)
+    kept_of(judge_exits(-1, w), w)
+}
+
+fn kept_of(left: Leaving, mut w: Walk) -> List[Kept] {
+    let mut found: List[Kept] = []
+    for at in left.due.keys() {
+        let sites = left.due.get(at).unwrap()
+        found.push(Kept { at: at, made: [Made { site: sites.sort().get(0) ?? -1, name: name_in(at, sites, w) }], left_behind: false })
+    }
+    for at in left.behind.keys() {
+        found.push(Kept { at: at, made: each_made(left.behind.get(at).unwrap(), w), left_behind: true })
+    }
+    found
+}
+
+// The values of `sites` to name, without those that are a part of another: a value put in a list
+// with a name, or a literal in the text of another literal.
+fn each_made(sites: List[Int], mut w: Walk) -> List[Made] {
+    let mut found: List[Made] = []
+    let mut held: Set[Int] = Set()
+    let in_order = sites.sort_by(fn(a, b) { if node_line(a) != node_line(b) { node_line(a).cmp(node_line(b)) } else { node_col(a).cmp(node_col(b)) } })
+    for made in in_order {
+        let name = name_of_site(made, w)
+        if name < 0 { continue }
+        found.push(Made { site: made, name: name })
+        for s in w.sites { if s.node == made { for c in reach(s.class, w) { held.insert(c) } } }
+    }
+    for made in in_order {
+        if name_of_site(made, w) >= 0 || found.any(fn(m) { is_in_text_of(made, m.site) }) { continue }
+        if w.sites.any(fn(s) { s.node == made && held.contains(class_of(s.class, w)) }) { continue }
+        found.push(Made { site: made, name: -1 })
+    }
+    found
+}
+
+fn is_in_text_of(node: Int, other: Int) -> Bool {
+    if node == other { return true }
+    for child in node_value_child_ids(other) { if is_in_text_of(node, child) { return true } }
+    false
+}
+
+// The `let` that gives a name to the value of `made`, or -1.
+fn name_of_site(made: Int, w: Walk) -> Int {
+    for binder in w.binders.keys() {
+        if node_kind(binder) == NodeKind.LetBinding && node_value(binder) == made && node_elements(binder) == -1 { return binder }
+    }
+    -1
+}
+
+// The first name in `node` that holds a value of one of `sites`. An argument comes before the
+// receiver, which can be the place that keeps it.
+fn name_in(node: Int, sites: List[Int], mut w: Walk) -> Int {
+    if node_kind(node) == NodeKind.Ident {
+        match w.binders.get(tc_ident_binder_node(node)) {
+            Some(c) => {
+                for s in sites_in(reach(c, w), w) { if sites.contains(s.node) { return node } }
+            }
+            None => {}
+        }
+        return -1
+    }
+    let receiver = if node_kind(node) == NodeKind.MethodCall { node_obj(node) } else { -1 }
+    for child in node_value_child_ids(node) {
+        if child == receiver { continue }
+        let found = name_in(child, sites, w)
+        if found >= 0 { return found }
+    }
+    if receiver >= 0 { name_in(receiver, sites, w) } else { -1 }
+}
+
+fn walk_arena_block(with_node: Int, literals: Bool, summaries: Summaries) -> Walk {
+    let mut w = new_walk(with_node, [OUT], OUT, literals, current_inst(), summaries)
     let body = node_body(with_node)
     note_inside(body, w)
+    let mut open = false
     for item in items(node_handlers(with_node)) {
         note_inside(item, w)
-        leak_item(item, w)
+        if opens_arena(item) { open = true } else if open { visit_item(item, true, false, w) } else { leak_item(item, w) }
     }
     let result = visit(body, true, w)
     unite(result, OUT, w)
-    if !w.unknown.is_empty() { trace.log("blink.arena-sites", "literals={literals} line={line} UNKNOWN NAME") }
     note_store_exits(w)
-    let left = judge_exits(with_node, value_nodes(body), w)
+    w
+}
+
+fn judge(with_node: Int, literals: Bool) -> ArenaSites {
+    let mut sites = no_arena_sites()
+    let mut w = walk_arena_block(with_node, literals, no_summaries())
+    let line = node_line(with_node)
+    if !w.unknown.is_empty() { trace.log("blink.arena-sites", "literals={literals} line={line} UNKNOWN NAME") }
+    let left = judge_exits(with_node, w)
     let mut heap = 0
     for s in w.sites {
         if left.out.contains(s.node) { continue }
@@ -152,45 +247,75 @@ fn judge(with_node: Int, literals: Bool) -> ArenaSites {
         trace.log("blink.arena-sites", "copy due node {node}")
         sites.copies.insert(node)
     }
-    trace.log("blink.arena-sites", "literals={literals} line={line} sites={w.sites.len()} placed={sites.open.len()} proved-on-heap={heap} warnings={left.due.len()} own-copy={left.own.len()} copies={left.copies.len()}")
-    for at in left.due {
+    trace.log("blink.arena-sites", "literals={literals} line={line} sites={w.sites.len()} placed={sites.open.len()} proved-on-heap={heap} warnings={left.due.len() + left.behind.len()} own-copy={left.own.len()} copies={left.copies.len()}")
+    for at in left.due.keys() {
         let name = exit_name(at)
         let at_line = node_line(at)
         trace.log("blink.arena-sites", "literals={literals} line={line} warn {name} at line {at_line}")
     }
+    for at in left.behind.keys() {
+        let at_line = node_line(at)
+        trace.log("blink.arena-sites", "literals={literals} line={line} warn left behind at line {at_line}")
+    }
     sites
 }
 
-// `out` are the sites that go to the heap, `due` the nodes that need a warning, `own` those where
-// an older place keeps a copy, and `copies` the nodes that make such a copy.
-type Leaving { out: Set[Int], due: Set[Int], own: Set[Int], copies: Set[Int] }
+// `out` are the sites that go to the heap, `due` the nodes that need a warning with the sites
+// that each one keeps, `behind` the ways out of the block with the sites that each one leaves
+// behind, `own` the nodes where an older place keeps a copy, and `copies` the nodes that make
+// such a copy.
+type Leaving { out: Set[Int], due: Map[Int, List[Int]], behind: Map[Int, List[Int]], own: Set[Int], copies: Set[Int] }
 
-// `block` is the block whose value is `value`, or -1 for a function.
-fn judge_exits(block: Int, value: Set[Int], mut w: Walk) -> Leaving {
-    let mut left = Leaving { out: Set(), due: Set(), own: Set(), copies: Set() }
+// `block` is the `with` that opens the arena, or -1 for a function.
+fn judge_exits(block: Int, mut w: Walk) -> Leaving {
+    let mut left = Leaving { out: Set(), due: Map(), behind: Map(), own: Set(), copies: Set() }
     // With a name that has no class, no value is shown to stay.
     if !w.unknown.is_empty() {
         for s in w.sites {
             left.out.insert(s.node)
-            left.due.insert(s.node)
+            note_at(s.node, s.node, left.due)
         }
         return left
     }
     note_taken_exits(w)
+    let lost = if block >= 0 { left_behind(node_body(block), w) } else { Map() }
+    let mut said: Set[Int] = Set()
     for e in w.exits {
-        if e.copied { continue }
+        if e.copied || (block >= 0 && is_way_out(e.at, block)) { continue }
         for s in sites_in(reach_untaken(e.class, w), w) {
             left.out.insert(s.node)
-            // The result of the block is the same value as with no arena, so it needs no word.
-            if e.at != block && !value.contains(s.node) { left.due.insert(e.at) }
+            if needs_no_word(s, w) {
+                left.own.insert(e.at)
+                continue
+            }
+            // The value of the block needs no word, also when an older place has it too.
+            if block < 0 || lost.contains(s.node) {
+                note_at(e.at, s.node, left.due)
+                said.insert(s.node)
+            }
+        }
+    }
+    if block >= 0 {
+        for e in w.exits {
+            if e.copied || !is_way_out(e.at, block) { continue }
+            for s in sites_in(reach_untaken(e.class, w), w) {
+                left.out.insert(s.node)
+                if said.contains(s.node) || needs_no_word(s, w) { continue }
+                match lost.get(s.node) {
+                    Some(at) => note_at(at, s.node, left.behind)
+                    None => {}
+                }
+            }
         }
     }
     // One text must not take the list that holds it to the heap. Where no copy can be made, the
     // list does go there, and that needs a word.
     for e in w.exits {
         if !e.copied || copy_points(e.read, Set(), w) || !leaves_a_holder(e, left.out, w) { continue }
-        for s in sites_of(e, w) { left.out.insert(s.node) }
-        left.due.insert(e.at)
+        for s in sites_of(e, w) {
+            left.out.insert(s.node)
+            note_at(e.at, s.node, left.due)
+        }
     }
     for e in w.exits {
         if !e.copied { continue }
@@ -203,6 +328,47 @@ fn judge_exits(block: Int, value: Set[Int], mut w: Walk) -> Leaving {
         }
     }
     left
+}
+
+fn note_at(at: Int, made: Int, mut into: Map[Int, List[Int]]) {
+    let mut sites = into.get(at) ?? []
+    if !sites.contains(made) { sites.push(made) }
+    into.insert(at, sites)
+}
+
+// Whether a value that gets out at `at` is the value of the block. A `return` in a literal gives
+// its value to the literal, so it is no exit.
+fn is_way_out(at: Int, block: Int) -> Bool {
+    at == block || node_kind(at) == NodeKind.Return || (node_kind(at) == NodeKind.UnaryOp && node_op(at) == "?")
+}
+
+// A `Str`, a number or a struct of these gives no warning, but one that a literal or a task
+// makes can come after the `}` (§5.2.1).
+fn needs_no_word(s: Site, w: Walk) -> Bool { !s.literal && makes_text(s, w) }
+
+fn makes_text(s: Site, w: Walk) -> Bool {
+    let tid = node_type(s.node, w)
+    !s.hidden && tid >= 0 && node_kind(s.node) != NodeKind.WithBlock && is_text_or_struct_of_it(tc_resolve(tid))
+}
+
+// The sites that a way out of `body` leaves behind, with the node of that way out.
+fn left_behind(body: Int, mut w: Walk) -> Map[Int, Int] {
+    let mut inside: Set[Int] = Set()
+    note_nodes(body, inside)
+    let mut before: Set[Int] = Set()
+    let mut nodes: Set[Int] = Set()
+    let mut loose: Set[Int] = Set()
+    let mut texts: Set[Int] = Set()
+    for s in w.sites {
+        nodes.insert(s.node)
+        if makes_text(s, w) { texts.insert(s.node) }
+        if !inside.contains(s.node) { before.insert(s.node) }
+        let k = node_kind(s.node)
+        if k != NodeKind.Call && k != NodeKind.MethodCall { continue }
+        let decl = tc_call_decl_node(s.node)
+        if takes_arena_target(decl) && uses_of(s.node, decl, w).loose { loose.insert(s.node) }
+    }
+    left_behind_in(body, w.inst, before, nodes, loose, texts)
 }
 
 // A store in a value that can be older takes what it puts there out of the block.
@@ -296,7 +462,6 @@ pub fn takes_arena_target(decl: Int) -> Bool ! State {
     !tc_decl_is_trait_method(decl) && tc_decl_row_has(decl, "Arena")
 }
 
-fn is_foreign(decl: Int) -> Bool { get_annotation(decl, "ffi") != -1 || get_annotation(decl, "runtime") != -1 }
 
 // The class of the value that a function returns.
 let RESULT = 1
@@ -310,7 +475,7 @@ pub fn find_fn_arena_sites(fn_node: Int) -> ArenaSites ! State {
     let line = node_line(fn_node)
     if !w.unknown.is_empty() { trace.log("blink.arena-sites", "literals=true fn line={line} UNKNOWN NAME") }
     note_store_exits(w)
-    let left = judge_exits(-1, Set(), w)
+    let left = judge_exits(-1, w)
     for node in left.copies {
         trace.log("blink.arena-sites", "copy due node {node}")
         sites.copies.insert(node)
@@ -330,7 +495,7 @@ pub fn find_fn_arena_sites(fn_node: Int) -> ArenaSites ! State {
         }
     }
     trace.log("blink.arena-sites", "literals=true fn line={line} sites={w.sites.len()} open={sites.open.len()} given={sites.given.len()} proved-on-heap={heap} warnings={left.due.len()} own-copy={left.own.len()} copies={left.copies.len()}")
-    for at in left.due {
+    for at in left.due.keys() {
         let name = exit_name(at)
         let at_line = node_line(at)
         trace.log("blink.arena-sites", "literals=true fn line={line} warn {name} at line {at_line}")
@@ -393,8 +558,10 @@ fn ask_uses(key: Int, decl: Int, row: Int, mut known: Summaries) -> Uses {
         classes.push(class)
         declare(param, class, inner)
     }
-    walk_body(decl, false, inner)
-    let uses = read_uses(classes, inner)
+    let targeted = takes_arena_target(decl)
+    walk_body(decl, targeted, inner)
+    let mut uses = read_uses(classes, inner)
+    if targeted { uses.loose = result_is_loose(decl, inner) }
     known.asked.insert(key, uses)
     uses
 }
@@ -429,6 +596,15 @@ fn read_uses(params: List[Int], mut w: Walk) -> Uses {
     uses
 }
 
+fn result_is_loose(decl: Int, mut w: Walk) -> Bool {
+    let result = reach(RESULT, w)
+    let lost = left_behind(node_body(decl), w)
+    for s in w.sites {
+        if lost.contains(s.node) && result.contains(class_of(s.class, w)) && !needs_no_word(s, w) { return true }
+    }
+    false
+}
+
 fn reaches_one_of(params: List[Int], class: Int, mut w: Walk) -> Bool {
     let reached = reach(class, w)
     for p in params { if reached.contains(class_of(p, w)) { return true } }
@@ -450,153 +626,6 @@ fn can_hold_memory(node: Int, w: Walk) -> Bool {
     let tid = node_type(node, w)
     let mut seen: Map[Int, Bool] = Map()
     tid < 0 || memory_walk(tc_resolve(tid), seen)
-}
-
-// The nodes that make a part of the block's value each time they run. A node that this does not
-// find only costs a warning, so each doubt is a no.
-fn value_nodes(body: Int) -> Set[Int] {
-    let mut parts: Set[Int] = Set()
-    if !leaves_early(body) { add_value(body, true, body, parts) }
-    parts
-}
-
-fn leaves_early(node: Int) -> Bool {
-    if node == -1 { return false }
-    match node_kind(node) {
-        NodeKind.Closure | NodeKind.HandlerExpr | NodeKind.FnDef => { return false }
-        NodeKind.Return | NodeKind.Break | NodeKind.Continue => { return true }
-        NodeKind.UnaryOp => if node_op(node) == "?" { return true }
-        _ => {}
-    }
-    for child in node_value_child_ids(node) {
-        if leaves_early(child) { return true }
-    }
-    false
-}
-
-// `always` is false in a branch or a loop, where a name can stand for a value that was made on
-// a run that does not come here.
-fn add_value(node: Int, always: Bool, body: Int, mut parts: Set[Int]) {
-    if node == -1 || parts.contains(node) { return }
-    match node_kind(node) {
-        NodeKind.Block => {
-            let stmts = items(node_stmts(node))
-            if !stmts.is_empty() { add_value(stmts.last().unwrap(), always, body, parts) }
-        }
-        NodeKind.ExprStmt | NodeKind.StructLitField | NodeKind.NamedArg => add_value(node_value(node), always, body, parts)
-        NodeKind.IfExpr => {
-            add_value(node_then_body(node), false, body, parts)
-            add_value(node_else_body(node), false, body, parts)
-        }
-        NodeKind.MatchExpr => {
-            for arm in items(node_arms(node)) { add_value(node_body(arm), false, body, parts) }
-        }
-        NodeKind.TupleLit | NodeKind.StructLit | NodeKind.ListLit => {
-            parts.insert(node)
-            for child in node_value_child_ids(node) { add_value(child, always, body, parts) }
-        }
-        NodeKind.InterpString => { parts.insert(node) }
-        NodeKind.Closure | NodeKind.HandlerExpr => {
-            parts.insert(node)
-            if always { add_captured(node, body, parts) }
-        }
-        NodeKind.Ident => if always { add_named(tc_ident_binder_node(node), body, parts) }
-        NodeKind.Call | NodeKind.MethodCall => {
-            if call_builds_variant(node) {
-                for arg in items(node_args(node)) { add_value(arg, always, body, parts) }
-            } else if !tc_call_row_has(node, "Arena") && allocates(node) {
-                parts.insert(node)
-            }
-        }
-        _ => {}
-    }
-}
-
-fn add_captured(node: Int, body: Int, mut parts: Set[Int]) {
-    if node == -1 { return }
-    if node_kind(node) == NodeKind.Ident { add_named(tc_ident_binder_node(node), body, parts) }
-    for child in node_value_child_ids(node) { add_captured(child, body, parts) }
-}
-
-// The value of a `let` that no store replaces, and what the block puts in it.
-fn add_named(binder: Int, body: Int, mut parts: Set[Int]) {
-    if binder < 0 || parts.contains(binder) || node_kind(binder) != NodeKind.LetBinding { return }
-    if node_elements(binder) != -1 || kind_of(node_value(binder)) == TyKind.Bytes { return }
-    if !runs_once(binder, body) || is_replaced(binder, body) { return }
-    parts.insert(binder)
-    add_value(node_value(binder), true, body, parts)
-    let mut puts: List[Int] = []
-    if !only_grows(body, binder, puts) { return }
-    let k = kind_of(node_value(binder))
-    // A second insert can take the place of the first one.
-    if k == TyKind.Map && (puts.len() != 1 || !runs_once(puts.get(0).unwrap(), body)) { return }
-    for call in puts {
-        for arg in items(node_args(call)) { add_value(arg, false, body, parts) }
-    }
-}
-
-// Whether `node` is a statement of the block itself, not of a branch, a loop or a literal.
-fn runs_once(node: Int, body: Int) -> Bool {
-    if body == node { return true }
-    match node_kind(body) {
-        NodeKind.Block => {
-            for stmt in items(node_stmts(body)) {
-                if runs_once(node, stmt) { return true }
-            }
-            false
-        }
-        NodeKind.ExprStmt => runs_once(node, node_value(body))
-        _ => false
-    }
-}
-
-fn is_replaced(binder: Int, node: Int) -> Bool {
-    if node == -1 { return false }
-    if node_kind(node) == NodeKind.Assignment || node_kind(node) == NodeKind.CompoundAssign {
-        let root = place_root(node_target(node))
-        if node_kind(root) == NodeKind.Ident && tc_ident_binder_node(root) == binder { return true }
-    }
-    for child in node_value_child_ids(node) {
-        if is_replaced(binder, child) { return true }
-    }
-    false
-}
-
-// Whether each use of the name, but its use as the value of the block, reads it or puts in it.
-fn only_grows(body: Int, binder: Int, mut puts: List[Int]) -> Bool {
-    let stmts = if node_kind(body) == NodeKind.Block { items(node_stmts(body)) } else { [body] }
-    for (i, stmt) in stmts.enumerate() {
-        let value = if node_kind(stmt) == NodeKind.ExprStmt { node_value(stmt) } else { stmt }
-        if i == stmts.len() - 1 && node_kind(value) == NodeKind.Ident { continue }
-        if !uses_only_grow(stmt, binder, puts) { return false }
-    }
-    true
-}
-
-fn uses_only_grow(node: Int, binder: Int, mut puts: List[Int]) -> Bool {
-    if node == -1 { return true }
-    if node_kind(node) == NodeKind.Ident { return tc_ident_binder_node(node) != binder }
-    let mut receiver = -1
-    match builtin_method_of(node) {
-        Some(id) => {
-            let obj = node_obj(node)
-            if obj != -1 && node_kind(obj) == NodeKind.Ident && tc_ident_binder_node(obj) == binder {
-                match id {
-                    BuiltinMethod.ListPush | BuiltinMethod.MapInsert => {
-                        receiver = obj
-                        puts.push(node)
-                    }
-                    BuiltinMethod.ListGet | BuiltinMethod.ListLen | BuiltinMethod.MapGet | BuiltinMethod.MapLen => { receiver = obj }
-                    _ => {}
-                }
-            }
-        }
-        None => {}
-    }
-    for child in node_value_child_ids(node) {
-        if child != receiver && !uses_only_grow(child, binder, puts) { return false }
-    }
-    true
 }
 
 fn exit_name(at: Int) -> Str {
@@ -683,7 +712,7 @@ fn leak(node: Int, counts: Bool, mut w: Walk) -> Int {
     if node == -1 { return OUT }
     if counts && (allocates(node) || tc_call_row_has(node, "Arena")) {
         let made = fresh(w)
-        push_site(node, made, false, w)
+        if tc_call_row_has(node, "Arena") { push_hidden_site(node, made, w) } else { push_site(node, made, false, w) }
         unite(made, OUT, w)
     }
     if node_kind(node) == NodeKind.Ident {
@@ -754,7 +783,13 @@ fn site(node: Int, class: Int, counts: Bool, mut w: Walk) -> Int {
 }
 
 fn push_site(node: Int, class: Int, placed: Bool, mut w: Walk) {
-    w.sites.push(Site { node: node, class: class, placed: placed && w.tasks.is_empty() && w.later.is_empty(), literal: w.returned.len() > 1 })
+    w.sites.push(Site { node: node, class: class, placed: placed && w.tasks.is_empty() && w.later.is_empty(), literal: w.returned.len() > 1, hidden: false })
+}
+
+// A site for every value that the body of the callee makes. The type of the call does not tell
+// what these are.
+fn push_hidden_site(node: Int, class: Int, mut w: Walk) {
+    w.sites.push(Site { node: node, class: class, placed: false, literal: w.returned.len() > 1, hidden: true })
 }
 
 // No arm is a wildcard, so a new node kind does not compile until it has an answer here.
@@ -777,7 +812,12 @@ fn visit_kind(node: Int, counts: Bool, mut w: Walk) -> Int {
             for child in node_value_child_ids(node) { let _ = visit(child, counts, w) }
             fresh(w)
         }
-        NodeKind.TupleLit | NodeKind.StructLit => made_from(node_value_child_ids(node), counts, w)
+        NodeKind.TupleLit => made_from(node_value_child_ids(node), counts, w)
+        NodeKind.StructLit => {
+            let class = made_from(node_value_child_ids(node), counts, w)
+            let tid = node_type(node, w)
+            if tid >= 0 && record_makes_box(tid) { site(node, class, counts, w) } else { class }
+        }
         NodeKind.ListLit => {
             let elements = node_value_child_ids(node)
             let class = made_from(elements, counts, w)
@@ -834,6 +874,7 @@ fn visit_kind(node: Int, counts: Bool, mut w: Walk) -> Int {
             let place = place_class(node_target(node), w)
             if node_kind(node_target(node)) != NodeKind.Ident && can_hold_memory(node_value(node), w) { note_store_of(value, place, w) }
             unite(value, place, w)
+            if place_makes_box(node_target(node), w) { let _ = site(node_target(node), place, counts, w) }
             fresh(w)
         }
         NodeKind.ForIn => {
@@ -1143,8 +1184,30 @@ fn visit_text(node: Int, counts: Bool, mut w: Walk) -> Int {
     site(node, all, counts, w)
 }
 
+fn call_makes_box(node: Int, w: Walk) -> Bool {
+    let tid = node_type(node, w)
+    if tid < 0 { return false }
+    let mut parts: List[Int] = []
+    for arg in items(node_args(node)) { parts.push(node_type(arg, w)) }
+    let slot = if node_kind(node) == NodeKind.Call && node_name(node_left(node)) == "Err" { Slot.Inner2 } else { Slot.Inner1 }
+    variant_makes_box(tid, parts, slot)
+}
+
+// A write under a box changes a copy of it, so each box around the place is made again.
+fn place_makes_box(place: Int, w: Walk) -> Bool {
+    if node_kind(place) != NodeKind.FieldAccess { return false }
+    let owner = node_type(node_obj(place), w)
+    let field = node_type(place, w)
+    if owner < 0 || field < 0 { return false }
+    if tc_tid_kind(tc_resolve(owner)) == TyKind.Struct && field_layout_of(owner, field).slot_form == SlotForm.PointerBoxed { return true }
+    place_makes_box(node_obj(place), w)
+}
+
 fn visit_call(node: Int, counts: Bool, mut w: Walk) -> Int {
-    if call_builds_variant(node) { return made_from(items(node_args(node)), counts, w) }
+    if call_builds_variant(node) {
+        let class = made_from(items(node_args(node)), counts, w)
+        return if call_makes_box(node, w) { site(node, class, counts, w) } else { class }
+    }
     if (w.scopes.last() ?? -1) >= 0 && node_kind(node) == NodeKind.MethodCall && is_async_spawn(node) {
         let args = items(node_args(node))
         if args.len() == 1 {
@@ -1216,21 +1279,14 @@ fn visit_unknown_call(node: Int, counts: Bool, mut w: Walk) -> Int {
     // The block covers what the body of an `! Arena` call makes, and no target reaches it here.
     if counts && tc_call_row_has(node, "Arena") && !foreign_keeps_nothing(node, decl, w) {
         let made = fresh(w)
-        push_site(node, made, false, w)
+        push_hidden_site(node, made, w)
         unite(made, OUT, w)
     }
     let result = fresh(w)
-    if give_to_call(node, impl_of(node, decl, w), result, counts, w) {
+    if give_to_call(node, impl_of(node, decl, w.inst), result, counts, w) {
         w.older.push(result)
     }
     result
-}
-
-// The function that a call of a trait method runs, where the pass over the instances found one.
-fn impl_of(node: Int, decl: Int, w: Walk) -> Int {
-    if decl < 0 || !tc_decl_is_trait_method(decl) { return decl }
-    let row = instance_for_call(w.inst, node)
-    if row < 0 { decl } else { instances().get(row).unwrap().base_decl_node }
 }
 
 // Gives each argument to the places that the body of the function puts it in. True when the
@@ -1288,36 +1344,6 @@ fn give_to_all(node: Int, decl: Int, counts: Bool, mut w: Walk) {
         if by_place && w.fixed.contains(value) { w.fixed.insert(value, -1) }
         unite(value, OUT, w)
     }
-}
-
-fn takes_a_place(decl: Int) -> Bool {
-    if decl < 0 || node_kind(decl) != NodeKind.FnDef { return false }
-    for (i, param) in items(node_params(decl)).enumerate() {
-        let tid = tc_decl_param_tid(decl, i)
-        if node_is_mut(param) != 0 && (tid < 0 || never_changes(tc_resolve(tid))) { return true }
-    }
-    false
-}
-
-// Whether a call of `decl` runs the body that the text shows.
-fn has_body(decl: Int) -> Bool {
-    decl >= 0 && node_kind(decl) == NodeKind.FnDef && node_body(decl) >= 0 && !is_foreign(decl) && !tc_decl_is_trait_method(decl)
-}
-
-// The argument for each parameter in order, or nothing when the call does not show them so.
-fn args_by_param(node: Int, decl: Int) -> List[Int] {
-    if !has_body(decl) || takes_a_place(decl) { return [] }
-    let params = items(node_params(decl))
-    let mut args: List[Int] = []
-    if params.is_empty() { return args }
-    if node_kind(node) == NodeKind.MethodCall && (node_name(params.get(0).unwrap()) == "self" || node_name(params.get(0).unwrap()) == "_self") && items(node_args(node)).len() + 1 == params.len() {
-        args.push(node_obj(node))
-    }
-    for arg in items(node_args(node)) {
-        if node_kind(arg) == NodeKind.NamedArg || node_kind(arg) == NodeKind.SpreadExpr { return [] }
-        args.push(arg)
-    }
-    if args.len() == params.len() { args } else { [] }
 }
 
 // The body has its own warnings, so the call answers for its result and its arguments.
@@ -1521,20 +1547,12 @@ fn keeps_to_itself(id: BuiltinMethod, obj: Int, w: Walk) -> Bool {
 
 // The type that `node` has in the body in work, where a type parameter stands for one type.
 fn node_type(node: Int, w: Walk) -> Int {
-    recorded_node_tid(w.inst, node) ?? tc_lookup_node_tid(node)
+    node_type_at(node, w.inst)
 }
 
 fn kind_here(node: Int, w: Walk) -> TyKind {
     let tid = node_type(node, w)
     if tid < 0 { TyKind.Unknown } else { tc_tid_kind(tc_resolve(tid)) }
-}
-
-fn is_plain_kind(k: TyKind) -> Bool {
-    match k {
-        TyKind.Int | TyKind.Float | TyKind.Bool | TyKind.Char | TyKind.F32 | TyKind.Range => true
-        TyKind.I8 | TyKind.I16 | TyKind.I32 | TyKind.U8 | TyKind.U16 | TyKind.U32 | TyKind.U64 => true
-        _ => false
-    }
 }
 
 fn is_text_or_plain(node: Int, w: Walk) -> Bool {
@@ -1566,25 +1584,6 @@ fn all_builtin(nodes: List[Int], w: Walk) -> Bool {
     for n in nodes {
         let tid = node_type(n, w)
         if tid < 0 || !only_builtin(tc_resolve(tid)) { return false }
-    }
-    true
-}
-
-// Whether no store can change what a value of this type points to, so that a read of it from
-// outside the block takes nothing of the block with it.
-fn never_changes(tid: Int) -> Bool {
-    let k = tc_tid_kind(tid)
-    if is_plain_kind(k) || k == TyKind.Str { return true }
-    if tc_tid_has_bare_typevar(tid) != 0 || tid_holds_box(tid) { return false }
-    if k == TyKind.Option || k == TyKind.Result || k == TyKind.Tuple {
-        for i in 0..tc_tid_child_count(tid) {
-            if !never_changes(tc_resolve(tc_tid_child(tid, i))) { return false }
-        }
-        return true
-    }
-    if (k != TyKind.Struct && k != TyKind.Enum) || tc_tid_decl_grows(tid) || tid_is_opaque_handle(tid) { return false }
-    for f in tc_declared_field_tids(tid) {
-        if !never_changes(tc_resolve(tc_member_tid_at_instance(f, tid))) { return false }
     }
     true
 }

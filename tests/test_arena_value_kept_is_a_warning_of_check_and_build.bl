@@ -1,0 +1,459 @@
+// W0711 ArenaValueKept (sections/05_memory_compile_errors.md §5.2.1): the compiler warns about a
+// value of a `with arena { }` block that it cannot show the `}` frees. `check` and `build` give
+// the same warnings, and a warning changes nothing in what the program does.
+
+import std.process.{ProcessResult, ChildEnd}
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn { process.run("sh", ["-c", cmd]).unwrap() }
+
+// Runs `blink <args> src/main.bl` in a new project whose blink.toml ends with `toml`.
+fn blink_in(toml: Str, args: Str, body: Str) -> ProcessResult ! FS.Write, Process.Spawn {
+    let dir = sh("mktemp -d /tmp/blink_arena_value_kept.XXXXXX").out.trim()
+    let _ = sh("mkdir -p {dir}/src")
+    fs.write("{dir}/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n{toml}").unwrap()
+    fs.write("{dir}/blink.lock", "[metadata]\nlockfile-version = 1\n").unwrap()
+    fs.write("{dir}/src/main.bl", body).unwrap()
+    let r = sh("B=$(pwd)/build/blink; cd {dir} && $B {args} src/main.bl")
+    let _ = sh("rm -rf {dir}")
+    r
+}
+
+// The lines of the source that get W0711, in the order of the output.
+fn kept_lines(r: ProcessResult) -> List[Int] {
+    let mut found: List[Int] = []
+    let mut mine = false
+    for l in r.err_out.lines() {
+        if l.contains("[ArenaValueKept]") {
+            mine = true
+        } else if mine && l.trim().starts_with("--> ") {
+            let parts = l.trim().split(":")
+            found.push(parts.get(parts.len() - 2).unwrap().parse_int().unwrap())
+            mine = false
+        }
+    }
+    found
+}
+
+fn checked(body: Str) -> List[Int] ! FS.Write, Process.Spawn {
+    let r = blink_in("", "check", body)
+    assert_eq(r.end, ChildEnd.Exited(0), r.err_out)
+    kept_lines(r)
+}
+
+let KEEPS = #"
+let mut groups: List[List[Str]] = []
+
+fn keep(xs: List[Str]) { groups.push(xs) }
+
+fn main() {
+    let n = 7
+    let mut names: List[Str] = []
+    let k = with arena {
+        let xs = ["a_{n}"]
+        keep(xs)
+        groups.push(xs)
+        names.push("b_{n}")
+        io.println("c_{n}")
+        xs.len()
+    }
+    io.println("{k} {groups.len()} {names.len()}")
+}
+"#
+
+test "check names the value and the place that can keep it" {
+    let r = blink_in("", "check", KEEPS)
+    assert_eq(r.end, ChildEnd.Exited(0), r.err_out)
+    assert_eq(kept_lines(r), [11, 12], r.err_out)
+    assert(r.err_out.contains("warning[ArenaValueKept]: `xs` is not freed at the end of the arena"), r.err_out)
+    assert(r.err_out.contains("^^^^^^^^ `keep` can keep `xs` in module state"), r.err_out)
+    assert(r.err_out.contains("`xs` stays valid; the garbage collector frees it later"), r.err_out)
+    assert(r.err_out.contains("call `keep` after the block, with the value of the block"), r.err_out)
+    assert(r.err_out.contains("`groups` keeps `xs`"), r.err_out)
+}
+
+test "the warning names the assignment, the call or the task that can keep the value" {
+    let body = #"
+type Hold { xs: List[Int] }
+fn put(xs: List[Int], mut into: List[List[Int]]) { into.push(xs) }
+fn main() {
+    let n = 7
+    let mut older: List[Int] = []
+    let mut hold = Hold { xs: [] }
+    let mut outer: List[List[Int]] = []
+    async.scope {
+        with arena {
+            let xs = [n]
+            older = xs
+            hold.xs = [n, 2]
+            put([n, 3], outer)
+            let _ = async.spawn(fn() { xs.len() })
+        }
+    }
+    io.println("{older.len()} {hold.xs.len()} {outer.len()}")
+}
+"#
+    let r = blink_in("", "check", body)
+    assert_eq(kept_lines(r), [12, 13, 14, 15], r.err_out)
+    for part in [
+        "^^^^^^^^^^ `older` keeps `xs`"
+        "`[n, 2]` is not freed at the end of the arena"
+        "`hold.xs` keeps `[n, 2]`"
+        "assign `hold.xs` after the block, from the value of the block"
+        "^^^^^^^^^^^^^^^^^^ `put` can keep `[n, 3]` after the block"
+        "the task can use `xs` after the block"
+        "put a `with arena \{ }` block in the body of the task"
+    ] {
+        assert(r.err_out.contains(part), "{part}\n{r.err_out}")
+    }
+}
+
+test "build gives the warnings that check gives, and the program runs" {
+    let r = blink_in("", "build", KEEPS)
+    assert_eq(r.end, ChildEnd.Exited(0), r.err_out)
+    assert_eq(kept_lines(r), [11, 12], r.err_out)
+    let ran = blink_in("", "run", KEEPS)
+    assert_eq(ran.end, ChildEnd.Exited(0), ran.err_out)
+    assert(ran.out.contains("1 2 1"), ran.out)
+}
+
+test "--strict makes the warning fail the check and the build" {
+    for command in ["check", "build"] {
+        let r = blink_in("", "{command} --strict", KEEPS)
+        assert_eq(r.end, ChildEnd.Exited(1), "{command}: {r.err_out}")
+        assert_eq(kept_lines(r), [11, 12], r.err_out)
+    }
+}
+
+test "@allow and [lints] silence the warning, and [lints] makes it an error" {
+    let allowed = KEEPS.replace("fn main()", "@allow(ArenaValueKept)\nfn main()")
+    assert_eq(blink_in("", "check --strict", allowed).end, ChildEnd.Exited(0))
+    for name in ["ArenaValueKept", "W0711"] {
+        assert_eq(blink_in("[lints]\n{name} = \"off\"\n", "check --strict", KEEPS).end, ChildEnd.Exited(0), name)
+        let r = blink_in("[lints]\n{name} = \"error\"\n", "check", KEEPS)
+        assert_eq(r.end, ChildEnd.Exited(1), r.err_out)
+        assert(r.err_out.contains("error[ArenaValueKept]"), r.err_out)
+    }
+}
+
+test "@allow on one function does not hide the warning of another" {
+    let body = #"
+let mut groups: List[List[Int]] = []
+@allow(ArenaValueKept)
+fn quiet(n: Int) { with arena { groups.push([n]) } }
+fn loud(n: Int) { with arena { groups.push([n]) } }
+fn main() {
+    quiet(1)
+    loud(2)
+    io.println("{groups.len()}")
+}
+"#
+    assert_eq(checked(body), [5])
+}
+
+test "a generic function gives one warning for all its instances" {
+    let body = #"
+fn put[T](v: T, into: List[List[T]]) {
+    let mut out = into
+    with arena {
+        out.push([v])
+    }
+}
+fn main() {
+    let words: List[List[Str]] = []
+    let counts: List[List[Int]] = []
+    put("a", words)
+    put(7, counts)
+    io.println("{words.len()} {counts.len()}")
+}
+"#
+    assert_eq(checked(body), [5])
+}
+
+test "a generic function warns when only one of its instances keeps a value" {
+    let body = #"
+fn put[T](v: T, into: List[T]) {
+    let mut out = into
+    out.push(v)
+}
+fn main() {
+    let n = 7
+    let words: List[Str] = []
+    let lists: List[List[Int]] = []
+    with arena {
+        put("a_{n}", words)
+        put([n], lists)
+    }
+    io.println("{words.len()} {lists.len()}")
+}
+"#
+    assert_eq(checked(body), [12])
+}
+
+test "the body of a function whose row has Arena gives the warning" {
+    let body = #"
+let mut groups: List[List[Str]] = []
+fn build(n: Int) -> List[Str] ! Arena {
+    let extra = ["e_{n}"]
+    groups.push(extra)
+    ["r_{n}"]
+}
+fn main() {
+    let k = with arena { build(7).len() }
+    io.println("{k} {groups.len()}")
+}
+"#
+    assert_eq(checked(body), [5])
+}
+
+test "a block in a method, a trait default, a closure and a test gives the warning" {
+    let body = #"
+let mut groups: List[List[Int]] = []
+trait Fill {
+    fn one(self) -> Int
+    fn fill(self) ! State {
+        with arena { groups.push([self.one()]) }
+    }
+}
+type Box { n: Int }
+impl Fill for Box { fn one(self) -> Int { self.n } }
+trait Put { fn put(self) ! State }
+impl Put for Box {
+    fn put(self) ! State {
+        with arena { groups.push([self.n]) }
+    }
+}
+fn main() {
+    let b = Box { n: 7 }
+    b.fill()
+    b.put()
+    let f = fn(n: Int) {
+        with arena { groups.push([n]) }
+    }
+    f(1)
+    io.println("{groups.len()}")
+}
+test "t" {
+    let n = 7
+    with arena { groups.push([n]) }
+    assert(groups.len() > 0)
+}
+"#
+    assert_eq(checked(body).sort(), [6, 14, 22, 29])
+}
+
+test "the value of the block and a value that stays give no warning" {
+    let body = #"
+fn made(n: Int) -> List[Str] {
+    with arena {
+        let part = ["p_{n}"]
+        ["r_{n}_{part.len()}"]
+    }
+}
+fn main() { io.println("{made(7).len()}") }
+"#
+    assert_eq(checked(body), [])
+}
+
+// A library has functions that no code in it calls, and its author checks it on its own.
+test "a function that nothing calls gives the warning" {
+    let body = #"
+let mut groups: List[List[Int]] = []
+pub fn put(n: Int) ! State { with arena { groups.push([n]) } }
+fn main() {}
+"#
+    assert_eq(checked(body), [3])
+}
+
+test "a generic function that nothing calls gives the warning" {
+    let body = #"
+pub fn put[T](v: T, into: List[List[T]]) {
+    let mut out = into
+    with arena { out.push([v]) }
+}
+pub fn count[T](v: T) -> Int {
+    with arena { [v].len() }
+}
+fn main() {}
+"#
+    assert_eq(checked(body), [4])
+}
+
+test "a value of the block that is one part of a list warns about the rest" {
+    let body = #"
+fn pick(a: List[Str], b: List[Str], c: Bool) -> List[Str] { if c { a } else { b } }
+fn main() {
+    let n = 7
+    let one = with arena {
+        let mut rows: List[List[Str]] = []
+        for i in 0..100 { rows.push(["row-{i}-{n}"]) }
+        rows.get(0).unwrap()
+    }
+    let two = with arena { pick(["a-{n}"], ["b-{n}"], n == 7) }
+    let all = with arena { [["x-{n}"], ["y-{n}"]] }
+    io.println("{one.len()}{two.len()}{all.len()}")
+}
+"#
+    let r = blink_in("", "check", body)
+    assert_eq(kept_lines(r), [8, 10], r.err_out)
+    assert(r.err_out.contains("the value of the block can leave out"), r.err_out)
+}
+
+test "a list taken out of the value of the block and kept outside gives the warning" {
+    let body = #"
+fn main() {
+    let n = 7
+    let mut o: List[List[Str]] = []
+    let a = with arena {
+        let mut l = [["l-{n}"]]
+        o.push(l.get(0).unwrap())
+        l.clear()
+        l
+    }
+    let b = with arena {
+        let mut l = [["p-{n}"]]
+        o.push(l.pop().unwrap())
+        l
+    }
+    let c = with arena {
+        let mut l = [["q-{n}"]]
+        l.set(0, ["r-{n}"])
+        l
+    }
+    io.println("{a.len()}{b.len()}{c.len()}{o.len()}")
+}
+"#
+    let r = blink_in("", "check", body)
+    let lines = kept_lines(r)
+    assert_eq(lines.len(), 3, r.err_out)
+    assert(lines.get(0).unwrap() == 7 || lines.get(0).unwrap() == 9, r.err_out)
+    assert(lines.get(1).unwrap() == 13 || lines.get(1).unwrap() == 14, r.err_out)
+    assert_eq(lines.get(2), Some(19), r.err_out)
+}
+
+test "the value of the block that is in an older place too gives no warning" {
+    let body = #"
+fn main() {
+    let n = 7
+    let mut o: List[List[Str]] = []
+    let a = with arena {
+        let l = ["l-{n}"]
+        o.push(l)
+        l
+    }
+    io.println("{a.len()}{o.len()}")
+}
+"#
+    assert_eq(checked(body), [])
+}
+
+test "a value that leaves with return gives no warning, and one that `?` leaves behind does" {
+    let body = #"
+fn first(n: Int) -> List[Str] {
+    with arena {
+        let xs = ["a_{n}"]
+        return xs
+    }
+}
+fn parse(n: Int) -> Result[Int, Str] { if n > 5 { Err("big {n}") } else { Ok(n) } }
+fn nums(n: Int) -> Result[List[Int], Str] {
+    with arena {
+        let mut xs: List[Int] = []
+        for i in 0..n { xs.push(parse(i)?) }
+        Ok(xs)
+    }
+}
+fn late(n: Int) -> Result[List[Int], Str] {
+    with arena {
+        let m = parse(n)?
+        Ok([m, m])
+    }
+}
+fn main() { io.println("{first(1).len()} {nums(3).is_ok()} {late(2).is_ok()}") }
+"#
+    let r = blink_in("", "check", body)
+    assert_eq(kept_lines(r), [12], r.err_out)
+    assert(r.err_out.contains("`?` can leave the block without `xs`"), r.err_out)
+}
+
+test "a resource after arena in the same with is in the text of the block" {
+    let one = #"
+type R { v: List[Str] }
+impl Closeable for R { fn close(self) { } }
+fn main() {
+    let n = 7
+    let mut ol: List[List[Str]] = []
+    with arena, R { v: ["res-{n}"] } as q { ol.push(q.v) }
+    io.println("{ol.len()}")
+}
+"#
+    let two = one.replace("with arena, R \{ v: [\"res-\{n}\"] } as q \{ ol.push(q.v) }", "with arena \{ with R \{ v: [\"res-\{n}\"] } as q \{ ol.push(q.v) } }")
+    assert(one != two, "the nested form")
+    assert_eq(checked(one), [7])
+    assert_eq(checked(two), [7])
+}
+
+test "the boxes of a recursive type give the warning, and a struct of plain values gives none" {
+    let body = #"
+type E { Leaf(v: Int)
+  Br(l: E, r: E) }
+type Tr { id: Int, next: Option[Tr] }
+type P { name: Str, id: Int }
+fn main() {
+    let n = 7
+    let mut oe: List[E] = []
+    let mut ot: List[Option[Tr]] = []
+    let mut r: Option[P] = None
+    with arena {
+        oe.push(E.Br(E.Leaf(n), E.Leaf(2)))
+        ot.push(Some(Tr { id: 1, next: Some(Tr { id: n, next: None }) }))
+        r = Some(P { name: "a{n}", id: 4 })
+    }
+    io.println("{oe.len()}{ot.len()}{r.unwrap().name}")
+}
+"#
+    assert_eq(checked(body), [12, 13])
+}
+
+test "a list that several `?` leave behind gives one warning, at the first" {
+    let body = #"
+fn parse(n: Int) -> Result[Int, Str] { if n > 5 { Err("big") } else { Ok(n) } }
+fn sums(n: Int) -> Result[List[Int], Str] {
+    with arena {
+        let mut xs = [n]
+        xs.push(parse(1)?)
+        xs.push(parse(2)?)
+        xs.push(parse(3)?)
+        Ok(xs)
+    }
+}
+fn main() { io.println("{sums(2).is_ok()}") }
+"#
+    let r = blink_in("", "check", body)
+    assert_eq(kept_lines(r), [6], r.err_out)
+    assert(r.err_out.contains("`xs` belongs to the value of the block, but this `?` can leave without it"), r.err_out)
+}
+
+test "one warning names each list that the same `?` leaves behind first" {
+    let body = #"
+fn parse(n: Int) -> Result[Int, Str] { if n > 5 { Err("big") } else { Ok(n) } }
+fn both(n: Int) -> Result[(List[Int], List[List[Int]]), Str] {
+    with arena {
+        let mut xs = [n]
+        let mut ys = [[n, 1]]
+        xs.push(parse(n)?)
+        ys.push([parse(2)?])
+        Ok((xs, ys))
+    }
+}
+fn main() { io.println("{both(2).is_ok()}") }
+"#
+    let r = blink_in("", "check", body)
+    assert_eq(kept_lines(r), [7], r.err_out)
+    for part in [
+        "`xs` and `ys` are not freed at the end of the arena"
+        "`?` can leave the block without `xs` and `ys`"
+        "`xs` and `ys` belong to the value of the block, but this `?` can leave without them"
+    ] {
+        assert(r.err_out.contains(part), "{part}\n{r.err_out}")
+    }
+}

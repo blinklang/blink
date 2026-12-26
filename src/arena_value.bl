@@ -1,0 +1,572 @@
+// Which allocations of an arena block are a part of its value on each way out of it. A way out is
+// the last expression, a `return` and a `?`. An allocation that is no part of the value on one of
+// them is left behind there, and on the heap the `}` does not free it (§5.2.1).
+//
+// The walk goes through the body in the order in which it runs, with the allocations that can
+// have run so far. Each doubt says "left behind", which only costs a warning.
+
+import arena_flow.{builtin_method_of, call_builds_variant, is_container_ctor, items, place_root, with_opens_arena}
+import ast.{NodeKind}
+import builtin_methods.{BuiltinMethod}
+import layout.{tid_holds_box, tid_is_opaque_handle}
+import mono.{instance_for_call, instances, recorded_node_tid}
+import parser.{
+    get_annotation, node_is_mut, node_name, node_params,
+    node_args, node_arms, node_body, node_condition, node_elements, node_else_body, node_guard, node_kind, node_left, node_obj, node_op,
+    node_scrutinee, node_stmts, node_target, node_then_body, node_value, node_value_child_ids,
+}
+import typecheck.{
+    TyKind, tc_call_decl_node, tc_decl_is_trait_method, tc_decl_param_tid, tc_declared_field_tids, tc_ident_binder_node, tc_lookup_node_tid, tc_member_tid_at_instance, tc_resolve, tc_tid_child,
+    tc_tid_child_count, tc_tid_decl_grows, tc_tid_has_bare_typevar, tc_tid_kind,
+}
+
+type Ways {
+    body: Int
+    inst: Int
+    // The nodes that make a value, and those calls among them that can give only a part of it.
+    sites: Set[Int]
+    loose: Set[Int]
+    // Those that make a `Str`, a number or a struct of these.
+    texts: Set[Int]
+    // Each allocation that a way out leaves behind, with the node of that way out.
+    left_behind: Map[Int, Int]
+}
+
+// `before` are the allocations that ran before the body.
+pub fn left_behind_in(body: Int, inst: Int, before: Set[Int], sites: Set[Int], loose: Set[Int], texts: Set[Int]) -> Map[Int, Int] ! State {
+    let mut ways = Ways { body: body, inst: inst, sites: sites, loose: loose, texts: texts, left_behind: Map() }
+    let mut made = copy(before)
+    run_to_end(body, made, ways)
+    ways.left_behind
+}
+
+// Runs `node`, whose value is the value of the body.
+fn run_to_end(node: Int, mut made: Set[Int], mut ways: Ways) {
+    if node == -1 { return }
+    match node_kind(node) {
+        NodeKind.Block => {
+            let stmts = items(node_stmts(node))
+            for (i, stmt) in stmts.enumerate() {
+                if i == stmts.len() - 1 { run_to_end(stmt, made, ways) } else { run(stmt, false, made, ways) }
+            }
+            if stmts.is_empty() { leave(node, -1, made, ways) }
+        }
+        NodeKind.ExprStmt => run_to_end(node_value(node), made, ways)
+        NodeKind.IfExpr => {
+            run(node_condition(node), false, made, ways)
+            let mut other = copy(made)
+            run_to_end(node_then_body(node), made, ways)
+            if node_else_body(node) == -1 { leave(node, -1, other, ways) } else { run_to_end(node_else_body(node), other, ways) }
+        }
+        NodeKind.MatchExpr => {
+            run(node_scrutinee(node), false, made, ways)
+            for arm in items(node_arms(node)) {
+                let mut path = copy(made)
+                run(node_guard(arm), false, path, ways)
+                run_to_end(node_body(arm), path, ways)
+            }
+        }
+        _ => {
+            run(node, false, made, ways)
+            leave(node, node, made, ways)
+        }
+    }
+}
+
+// `looped` says that a loop of the body is around `node`.
+fn run(node: Int, looped: Bool, mut made: Set[Int], mut ways: Ways) {
+    if node == -1 { return }
+    match node_kind(node) {
+        NodeKind.Closure | NodeKind.HandlerExpr | NodeKind.FnDef | NodeKind.AsyncSpawn => {
+            add_sites(node, made, ways)
+            return
+        }
+        NodeKind.IfExpr => {
+            run(node_condition(node), looped, made, ways)
+            let mut other = copy(made)
+            run(node_then_body(node), looped, made, ways)
+            run(node_else_body(node), looped, other, ways)
+            for s in other { made.insert(s) }
+            return
+        }
+        NodeKind.MatchExpr => {
+            run(node_scrutinee(node), looped, made, ways)
+            let start = copy(made)
+            forget(made)
+            for arm in items(node_arms(node)) {
+                let mut path = copy(start)
+                run(node_guard(arm), looped, path, ways)
+                run(node_body(arm), looped, path, ways)
+                for s in path { made.insert(s) }
+            }
+            return
+        }
+        NodeKind.WhileLoop | NodeKind.ForIn | NodeKind.LoopExpr => {
+            // An earlier turn can have run every part of the loop.
+            add_sites(node, made, ways)
+            let every = copy(made)
+            for child in node_value_child_ids(node) { run(child, true, made, ways) }
+            for s in every { made.insert(s) }
+            return
+        }
+        NodeKind.Return => {
+            run(node_value(node), looped, made, ways)
+            leave(node, node_value(node), made, ways)
+            forget(made)
+            return
+        }
+        NodeKind.Break | NodeKind.Continue => {
+            for child in node_value_child_ids(node) { run(child, looped, made, ways) }
+            if !looped { leave(node, -1, made, ways) }
+            forget(made)
+            return
+        }
+        NodeKind.UnaryOp => {
+            run(node_left(node), looped, made, ways)
+            if node_op(node) == "?" { leave(node, node_left(node), made, ways) }
+        }
+        _ => for child in node_value_child_ids(node) { run(child, looped, made, ways) }
+    }
+    if ways.sites.contains(node) { made.insert(node) }
+}
+
+fn leave(at: Int, value: Int, made: Set[Int], mut ways: Ways) {
+    let parts = whole_parts(value, ways)
+    for s in made {
+        if !parts.contains(s) && !ways.left_behind.contains(s) { ways.left_behind.insert(s, at) }
+    }
+}
+
+fn forget(mut made: Set[Int]) {
+    for x in copy(made) { made.remove(x) }
+}
+
+fn copy(from: Set[Int]) -> Set[Int] {
+    let mut to: Set[Int] = Set()
+    for x in from { to.insert(x) }
+    to
+}
+
+fn add_sites(node: Int, mut made: Set[Int], ways: Ways) {
+    if node == -1 { return }
+    if ways.sites.contains(node) { made.insert(node) }
+    for child in node_value_child_ids(node) { add_sites(child, made, ways) }
+}
+
+// ── The parts of one value ──────────────────────────────────────────
+
+// `seen` are the nodes that make a part of the value, and `names` the uses of a name that give
+// one. `trusted` are the names of the round before: any other use of a name can take from it.
+type Parts { seen: Set[Int], names: Set[Int], trusted: Set[Int], any_name: Bool }
+
+// Every part that the value holds as a whole. A name that a use outside the value can change
+// drops out, and with it the names that only it led to, so each round has fewer names.
+fn whole_parts(value: Int, ways: Ways) -> Set[Int] {
+    let mut parts = Parts { seen: Set(), names: Set(), trusted: Set(), any_name: true }
+    add_part(value, true, ways, parts)
+    loop {
+        let before = parts.names
+        parts = Parts { seen: Set(), names: Set(), trusted: before, any_name: false }
+        add_part(value, true, ways, parts)
+        if parts.names.len() == before.len() { break }
+    }
+    parts.seen
+}
+
+// `by_name` is false in a branch, where a name can stand for a value that was made on a run that
+// does not come here.
+fn add_part(node: Int, by_name: Bool, ways: Ways, mut parts: Parts) {
+    if node == -1 || parts.seen.contains(node) { return }
+    match node_kind(node) {
+        NodeKind.Block => {
+            let stmts = items(node_stmts(node))
+            if !stmts.is_empty() { add_part(stmts.last().unwrap(), by_name, ways, parts) }
+        }
+        NodeKind.ExprStmt | NodeKind.StructLitField | NodeKind.NamedArg => add_part(node_value(node), by_name, ways, parts)
+        NodeKind.IfExpr => {
+            add_part(node_then_body(node), false, ways, parts)
+            add_part(node_else_body(node), false, ways, parts)
+        }
+        NodeKind.MatchExpr => {
+            for arm in items(node_arms(node)) { add_part(node_body(arm), false, ways, parts) }
+        }
+        NodeKind.TupleLit | NodeKind.StructLit | NodeKind.ListLit => {
+            parts.seen.insert(node)
+            for child in node_value_child_ids(node) { add_part(child, by_name, ways, parts) }
+        }
+        NodeKind.Closure | NodeKind.HandlerExpr => {
+            // What the body makes when it runs belongs to the value.
+            add_all_nodes(node, parts.seen)
+            if by_name { add_captured(node, ways, parts) }
+        }
+        NodeKind.Ident => if by_name {
+            parts.names.insert(node)
+            add_named(tc_ident_binder_node(node), ways, parts)
+        }
+        NodeKind.UnaryOp => if node_op(node) == "?" { add_part(node_left(node), by_name, ways, parts) }
+        NodeKind.BinOp => if node_op(node) == "??" {
+            for child in node_value_child_ids(node) { add_part(child, by_name && child == node_left(node), ways, parts) }
+        }
+        NodeKind.WithBlock => {
+            parts.seen.insert(node)
+            if !with_opens_arena(node) { add_part(node_body(node), by_name, ways, parts) }
+        }
+        NodeKind.AsyncScope => add_part(node_body(node), by_name, ways, parts)
+        NodeKind.Call | NodeKind.MethodCall => add_call(node, by_name, ways, parts)
+        _ => { parts.seen.insert(node) }
+    }
+}
+
+fn add_call(node: Int, by_name: Bool, ways: Ways, mut parts: Parts) {
+    if call_builds_variant(node) {
+        parts.seen.insert(node)
+        for arg in items(node_args(node)) { add_part(arg, by_name, ways, parts) }
+        return
+    }
+    if !ways.loose.contains(node) { parts.seen.insert(node) }
+    let back = given_back(node, ways)
+    if back != -1 {
+        add_part(back, by_name, ways, parts)
+        return
+    }
+    match builtin_method_of(node) {
+        Some(BuiltinMethod.OptionUnwrap) | Some(BuiltinMethod.ResultUnwrap) => add_part(node_obj(node), by_name, ways, parts)
+        // The new list holds each answer of the literal.
+        Some(BuiltinMethod.ListMap) => {
+            for arg in items(node_args(node)) {
+                if node_kind(arg) == NodeKind.Closure { add_part(node_body(arg), false, ways, parts) }
+            }
+        }
+        _ => {}
+    }
+}
+
+// The argument that the call gives back as it is, or -1.
+fn given_back(node: Int, ways: Ways) -> Int {
+    let decl = impl_of(node, tc_call_decl_node(node), ways.inst)
+    let args = args_by_param(node, decl)
+    if args.is_empty() { return -1 }
+    let stmts = items(node_stmts(node_body(decl)))
+    if stmts.len() != 1 { return -1 }
+    let stmt = stmts.get(0).unwrap()
+    let last = if node_kind(stmt) == NodeKind.ExprStmt { node_value(stmt) } else { stmt }
+    if node_kind(last) != NodeKind.Ident { return -1 }
+    for (i, param) in items(node_params(decl)).enumerate() {
+        if tc_ident_binder_node(last) == param { return args.get(i).unwrap() }
+    }
+    -1
+}
+
+fn add_all_nodes(node: Int, mut into: Set[Int]) {
+    if node == -1 { return }
+    into.insert(node)
+    for child in node_value_child_ids(node) { add_all_nodes(child, into) }
+}
+
+fn add_captured(node: Int, ways: Ways, mut parts: Parts) {
+    if node == -1 { return }
+    if node_kind(node) == NodeKind.Ident { add_named(tc_ident_binder_node(node), ways, parts) }
+    for child in node_value_child_ids(node) { add_captured(child, ways, parts) }
+}
+
+// The value of a `let` that no store replaces, and what the block puts in it.
+fn add_named(binder: Int, ways: Ways, mut parts: Parts) {
+    let literal = literal_of(binder, ways)
+    if literal != -1 && !in_a_loop(binder, ways.body) {
+        parts.seen.insert(binder)
+        add_part(literal, true, ways, parts)
+        return
+    }
+    if !names_one_value(binder, ways) || in_a_loop(binder, ways.body) { return }
+    add_binding(binder, ways, parts)
+}
+
+// The function literal or the handler that the name stands for at the end of its block, or -1. No
+// use can take a part from one of these. A run of a function literal in the block can make a list
+// that is no part of the value, so its body makes only texts.
+fn literal_of(binder: Int, ways: Ways) -> Int {
+    if binder < 0 || node_kind(binder) != NodeKind.LetBinding || node_elements(binder) != -1 { return -1 }
+    let mut value = node_value(binder)
+    let mut stores: List[Int] = []
+    note_stores_in(binder, ways.body, stores)
+    if !stores.is_empty() {
+        let store = stores.get(0).unwrap()
+        if stores.len() != 1 || node_kind(store) != NodeKind.Assignment || node_kind(node_target(store)) != NodeKind.Ident { return -1 }
+        if !put_follows(binder, store, ways.body) { return -1 }
+        value = node_value(store)
+    }
+    match node_kind(value) {
+        // What an operation of a handler makes is not of the block (§5.2).
+        NodeKind.HandlerExpr => value
+        NodeKind.Closure => if makes_only_texts(node_body(value), ways) { value } else { -1 }
+        _ => -1
+    }
+}
+
+fn makes_only_texts(node: Int, ways: Ways) -> Bool {
+    if node == -1 { return true }
+    if ways.sites.contains(node) && !ways.texts.contains(node) { return false }
+    for child in node_value_child_ids(node) { if !makes_only_texts(child, ways) { return false } }
+    true
+}
+
+fn names_one_value(binder: Int, ways: Ways) -> Bool {
+    if binder < 0 || node_kind(binder) != NodeKind.LetBinding || node_elements(binder) != -1 { return false }
+    !is_replaced(binder, ways.body)
+}
+
+fn add_binding(binder: Int, ways: Ways, mut parts: Parts) {
+    if parts.seen.contains(binder) { return }
+    parts.seen.insert(binder)
+    let value = node_value(binder)
+    let mut puts: List[Int] = []
+    if !only_grows(ways.body, binder, ways, parts, puts) {
+        // The list itself stays, but its items can be anywhere.
+        let k = kind_at(value, ways.inst)
+        let whole = is_container_ctor(value) || node_kind(value) == NodeKind.ListLit || k == TyKind.Bytes || k == TyKind.StringBuilder
+        if whole || (items_never_change(value, ways.inst) && node_kind(value) != NodeKind.Ident) { parts.seen.insert(value) }
+        return
+    }
+    add_part(value, true, ways, parts)
+    // A second insert can take the place of the first one.
+    if kind_at(value, ways.inst) == TyKind.Map && (puts.len() != 1 || !runs_once(puts.get(0).unwrap(), ways.body)) { return }
+    for put in puts {
+        for arg in items(node_args(put)) {
+            if node_kind(arg) != NodeKind.Ident {
+                add_part(arg, false, ways, parts)
+                continue
+            }
+            let row = tc_ident_binder_node(arg)
+            if !names_one_value(row, ways) || !put_follows(row, put, ways.body) { continue }
+            parts.names.insert(arg)
+            add_binding(row, ways, parts)
+        }
+    }
+}
+
+// Whether each run of the `let` comes to `put`, a later statement of the same block.
+fn put_follows(binder: Int, put: Int, node: Int) -> Bool {
+    if node == -1 { return false }
+    if node_kind(node) == NodeKind.Block {
+        let mut bound = false
+        for stmt in items(node_stmts(node)) {
+            if stmt == binder {
+                bound = true
+                continue
+            }
+            if !bound { continue }
+            if stmt == put || (node_kind(stmt) == NodeKind.ExprStmt && node_value(stmt) == put) { return true }
+            if jumps(stmt) { return false }
+        }
+        if bound { return false }
+    }
+    for child in node_value_child_ids(node) {
+        if put_follows(binder, put, child) { return true }
+    }
+    false
+}
+
+fn jumps(node: Int) -> Bool {
+    if node == -1 { return false }
+    match node_kind(node) {
+        NodeKind.Closure | NodeKind.HandlerExpr | NodeKind.FnDef => { return false }
+        NodeKind.Return | NodeKind.Break | NodeKind.Continue => { return true }
+        _ => {}
+    }
+    for child in node_value_child_ids(node) { if jumps(child) { return true } }
+    false
+}
+
+fn in_a_loop(binder: Int, node: Int) -> Bool {
+    if node == -1 { return false }
+    match node_kind(node) {
+        NodeKind.WhileLoop | NodeKind.ForIn | NodeKind.LoopExpr | NodeKind.Closure | NodeKind.HandlerExpr => {
+            let mut inner: Set[Int] = Set()
+            add_all_nodes(node, inner)
+            return inner.contains(binder)
+        }
+        _ => {}
+    }
+    for child in node_value_child_ids(node) { if in_a_loop(binder, child) { return true } }
+    false
+}
+
+// Whether `node` is a statement of the body itself, not of a branch, a loop or a literal.
+fn runs_once(node: Int, body: Int) -> Bool {
+    if body == node { return true }
+    match node_kind(body) {
+        NodeKind.Block => {
+            for stmt in items(node_stmts(body)) {
+                if runs_once(node, stmt) { return true }
+            }
+            false
+        }
+        NodeKind.ExprStmt => runs_once(node, node_value(body))
+        _ => false
+    }
+}
+
+pub fn is_replaced(binder: Int, node: Int) -> Bool ! State {
+    let mut stores: List[Int] = []
+    note_stores_in(binder, node, stores)
+    !stores.is_empty()
+}
+
+fn note_stores_in(binder: Int, node: Int, mut stores: List[Int]) {
+    if node == -1 { return }
+    if node_kind(node) == NodeKind.Assignment || node_kind(node) == NodeKind.CompoundAssign {
+        let root = place_root(node_target(node))
+        if node_kind(root) == NodeKind.Ident && tc_ident_binder_node(root) == binder { stores.push(node) }
+    }
+    for child in node_value_child_ids(node) { note_stores_in(binder, child, stores) }
+}
+
+// Whether each use of the name reads it, puts in it or gives it to the value.
+fn only_grows(node: Int, binder: Int, ways: Ways, parts: Parts, mut puts: List[Int]) -> Bool {
+    if node == -1 { return true }
+    if node_kind(node) == NodeKind.Ident {
+        return tc_ident_binder_node(node) != binder || parts.any_name || parts.trusted.contains(node)
+    }
+    let mut receiver = -1
+    match builtin_method_of(node) {
+        Some(BuiltinMethod.ListPush) | Some(BuiltinMethod.MapInsert) => {
+            let obj = node_obj(node)
+            if node_kind(obj) == NodeKind.Ident && tc_ident_binder_node(obj) == binder {
+                receiver = obj
+                puts.push(node)
+            }
+        }
+        Some(BuiltinMethod.ListLen) | Some(BuiltinMethod.MapLen) | Some(BuiltinMethod.ListIsEmpty) | Some(BuiltinMethod.MapContains) => { receiver = read_root(node_obj(node)) }
+        // An item that can change gives a way to take from the list.
+        Some(BuiltinMethod.ListGet) | Some(BuiltinMethod.ListLast) | Some(BuiltinMethod.MapGet) => if gives_plain(node, ways.inst) { receiver = read_root(node_obj(node)) }
+        _ => {}
+    }
+    if node_kind(node) == NodeKind.FieldAccess && gives_plain(node, ways.inst) { receiver = read_root(node_obj(node)) }
+    if receiver == -1 || node_kind(receiver) != NodeKind.Ident {
+        for child in node_value_child_ids(node) {
+            if !only_grows(child, binder, ways, parts, puts) { return false }
+        }
+        return true
+    }
+    let mut at = node
+    while at != receiver {
+        let obj = node_obj(at)
+        for child in node_value_child_ids(at) {
+            if child != obj && !only_grows(child, binder, ways, parts, puts) { return false }
+        }
+        at = obj
+    }
+    true
+}
+
+// Where a chain of reads starts: `xs` in `xs.get(0).unwrap().rows`. Its caller only reads the end
+// of the chain, so nothing on the way can change.
+fn read_root(node: Int) -> Int {
+    match builtin_method_of(node) {
+        Some(BuiltinMethod.ListGet) | Some(BuiltinMethod.ListLast) | Some(BuiltinMethod.MapGet) | Some(BuiltinMethod.OptionUnwrap) | Some(BuiltinMethod.ResultUnwrap) | Some(BuiltinMethod.TemplateParts) => read_root(node_obj(node))
+        _ => if node_kind(node) == NodeKind.FieldAccess { read_root(node_obj(node)) } else { node }
+    }
+}
+
+// ── Calls ───────────────────────────────────────────────────────────
+
+// The function that a call of a trait method runs, where the pass over the instances found one.
+pub fn impl_of(node: Int, decl: Int, inst: Int) -> Int ! State {
+    if decl < 0 || !tc_decl_is_trait_method(decl) { return decl }
+    let row = instance_for_call(inst, node)
+    if row < 0 { decl } else { instances().get(row).unwrap().base_decl_node }
+}
+
+pub fn is_foreign(decl: Int) -> Bool ! State { get_annotation(decl, "ffi") != -1 || get_annotation(decl, "runtime") != -1 }
+
+pub fn takes_a_place(decl: Int) -> Bool ! State {
+    if decl < 0 || node_kind(decl) != NodeKind.FnDef { return false }
+    for (i, param) in items(node_params(decl)).enumerate() {
+        let tid = tc_decl_param_tid(decl, i)
+        if node_is_mut(param) != 0 && (tid < 0 || never_changes(tc_resolve(tid))) { return true }
+    }
+    false
+}
+
+// Whether a call of `decl` runs the body that the text shows.
+pub fn has_body(decl: Int) -> Bool ! State {
+    decl >= 0 && node_kind(decl) == NodeKind.FnDef && node_body(decl) >= 0 && !is_foreign(decl) && !tc_decl_is_trait_method(decl)
+}
+
+// The argument for each parameter in order, or nothing when the call does not show them so.
+pub fn args_by_param(node: Int, decl: Int) -> List[Int] ! State {
+    if !has_body(decl) || takes_a_place(decl) { return [] }
+    let params = items(node_params(decl))
+    let mut args: List[Int] = []
+    if params.is_empty() { return args }
+    if node_kind(node) == NodeKind.MethodCall && (node_name(params.get(0).unwrap()) == "self" || node_name(params.get(0).unwrap()) == "_self") && items(node_args(node)).len() + 1 == params.len() {
+        args.push(node_obj(node))
+    }
+    for arg in items(node_args(node)) {
+        if node_kind(arg) == NodeKind.NamedArg || node_kind(arg) == NodeKind.SpreadExpr { return [] }
+        args.push(arg)
+    }
+    if args.len() == params.len() { args } else { [] }
+}
+
+// ── Types ───────────────────────────────────────────────────────────
+
+// The type that `node` has in the instance `inst`, where a type parameter stands for one type.
+pub fn node_type_at(node: Int, inst: Int) -> Int ! State { recorded_node_tid(inst, node) ?? tc_lookup_node_tid(node) }
+
+fn kind_at(node: Int, inst: Int) -> TyKind {
+    let tid = node_type_at(node, inst)
+    if tid < 0 { TyKind.Unknown } else { tc_tid_kind(tc_resolve(tid)) }
+}
+
+fn gives_plain(node: Int, inst: Int) -> Bool {
+    let tid = node_type_at(node, inst)
+    tid >= 0 && never_changes(tc_resolve(tid))
+}
+
+fn items_never_change(node: Int, inst: Int) -> Bool {
+    let tid = node_type_at(node, inst)
+    if tid < 0 || tc_tid_child_count(tc_resolve(tid)) == 0 { return false }
+    let k = tc_tid_kind(tc_resolve(tid))
+    if k != TyKind.List && k != TyKind.Set && k != TyKind.Map { return false }
+    for i in 0..tc_tid_child_count(tc_resolve(tid)) {
+        if !never_changes(tc_resolve(tc_tid_child(tc_resolve(tid), i))) { return false }
+    }
+    true
+}
+
+pub fn is_plain_kind(k: TyKind) -> Bool {
+    match k {
+        TyKind.Int | TyKind.Float | TyKind.Bool | TyKind.Char | TyKind.F32 | TyKind.Range => true
+        TyKind.I8 | TyKind.I16 | TyKind.I32 | TyKind.U8 | TyKind.U16 | TyKind.U32 | TyKind.U64 => true
+        _ => false
+    }
+}
+
+// Whether no store can change what a value of this type points to, so that a read of it from
+// outside the block takes nothing of the block with it.
+pub fn never_changes(tid: Int) -> Bool ! State { !tid_holds_box(tid) && is_text_or_struct_of_it(tid) }
+
+// Whether the type is a `Str`, a number or a struct of these, for which §5.2.1 gives no warning.
+pub fn is_text_or_struct_of_it(tid: Int) -> Bool ! State { is_text_struct(tid, []) }
+
+// `around` lists the types that hold this one. A type that holds itself is a tree or a chain,
+// not a struct of texts.
+fn is_text_struct(tid: Int, around: List[Int]) -> Bool ! State {
+    let k = tc_tid_kind(tid)
+    if is_plain_kind(k) || k == TyKind.Str { return true }
+    if tc_tid_has_bare_typevar(tid) != 0 || around.contains(tid) { return false }
+    let mut inner: List[Int] = [tid]
+    for t in around { inner.push(t) }
+    if k == TyKind.Option || k == TyKind.Result || k == TyKind.Tuple {
+        for i in 0..tc_tid_child_count(tid) {
+            if !is_text_struct(tc_resolve(tc_tid_child(tid, i)), inner) { return false }
+        }
+        return true
+    }
+    if (k != TyKind.Struct && k != TyKind.Enum) || tc_tid_decl_grows(tid) || tid_is_opaque_handle(tid) { return false }
+    for f in tc_declared_field_tids(tid) {
+        if !is_text_struct(tc_resolve(tc_member_tid_at_instance(f, tid)), inner) { return false }
+    }
+    true
+}

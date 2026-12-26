@@ -1,0 +1,221 @@
+// W0711 ArenaValueKept (sections/05_memory_compile_errors.md §5.2.1): a word about each value
+// of an arena that the compiler does not show to be freed at the `}`.
+//
+// This runs after mono, because the types of a generic body are known only at its instances.
+// `check` and `build` both run it, so both give the same warnings.
+
+import arena_flow.{is_async_spawn, with_opens_arena}
+import arena_sites.{Kept, Made, Summaries, block_kept, fn_kept, no_summaries, takes_arena_target}
+import ast.{NodeKind}
+import diagnostics.{Diag, ARENA_VALUE_KEPT, diag_clear_allows, diag_push_allows, diag_warn_label_at_notes, diag_warn_span_label_at_notes}
+import layout.{current_inst, set_current_inst}
+import mono.{instances}
+import parser.{
+    effect_derived_ops, node_args, node_arms, node_body, node_captures, node_count, node_end_col, node_end_line, node_is_mut, node_kind, node_left, node_line, node_method,
+    node_methods, node_module, node_name, node_obj, node_params, node_stmts, node_target, node_value, node_value_child_ids,
+    sublist_get, sublist_length,
+}
+import typecheck.{tc_body_module, tc_call_decl_node, tc_decl_row_has, tc_ident_binder_node}
+import unparse.{unparse_covers, unparse_expr}
+
+type Pass {
+    // The instances of each generic body, by the node of its declaration.
+    instances_of: Map[Int, List[Int]]
+    // The nodes that have the warning, so that many instances give one.
+    said: Set[Int]
+    summaries: Summaries
+    state: Map[Str, Int]
+}
+
+pub fn warn_kept_arena_values(program: Int) ! State, Diag.Report {
+    let owners = bodies_of(program)
+    // Most programs open no arena, and a look at each node costs less than a walk of each body.
+    if !opens_an_arena() && !owners.any(fn(o) { takes_arena_target(o) }) { return }
+    let mut found: List[(Int, List[Int])] = []
+    for owner in owners {
+        let mut blocks: List[Int] = []
+        find_blocks(node_body(owner), blocks)
+        if node_kind(owner) == NodeKind.LetBinding { find_blocks(node_value(owner), blocks) }
+        if takes_arena_target(owner) { blocks.push(owner) }
+        if !blocks.is_empty() { found.push((owner, blocks)) }
+    }
+    if found.is_empty() { return }
+    let mut pass = Pass { instances_of: Map(), said: Set(), summaries: no_summaries(), state: state_names(owners) }
+    for (row, inst) in instances().enumerate() {
+        let mut rows = pass.instances_of.get(inst.base_decl_node) ?? []
+        rows.push(row)
+        pass.instances_of.insert(inst.base_decl_node, rows)
+    }
+    let saved = current_inst()
+    for (owner, blocks) in found {
+        diag_push_allows(owner)
+        // A generic body that nothing calls is read as it is written, where a type parameter can
+        // be any type.
+        for row in pass.instances_of.get(owner) ?? [-1] {
+            set_current_inst(row)
+            for block in blocks { warn_block(block, pass) }
+        }
+        diag_clear_allows()
+    }
+    set_current_inst(saved)
+}
+
+fn opens_an_arena() -> Bool {
+    for n in 0..node_count() { if node_kind(n) == NodeKind.WithBlock && with_opens_arena(n) { return true } }
+    false
+}
+
+fn warn_block(block: Int, mut pass: Pass) ! Diag.Report {
+    let kept = if node_kind(block) == NodeKind.FnDef { fn_kept(block, pass.summaries) } else { block_kept(block, pass.summaries) }
+    // A Map gives its keys in no fixed order.
+    for k in kept.sort_by(fn(a, b) { a.at.cmp(b.at) }) {
+        if pass.said.contains(k.at) { continue }
+        pass.said.insert(k.at)
+        warn_kept(k, pass.state)
+    }
+}
+
+// What the warning says of the place that can keep the value, and what to do.
+type Words { label: Str, help: Str }
+
+fn warn_kept(k: Kept, state: Map[Str, Int]) ! Diag.Report {
+    let value = all_of(k.made)
+    let one = k.made.len() == 1
+    let it = if one { "it" } else { "them" }
+    let words = if k.left_behind { words_for_way_out(k.at, value, it) } else { words_for(k.at, value, state) }
+    let message = if one { "{value} is not freed at the end of the arena" } else { "{value} are not freed at the end of the arena" }
+    let stay = if one { "stays" } else { "stay" }
+    let mut notes = ["{value} {stay} valid; the garbage collector frees {it} later"]
+    if k.left_behind && node_kind(k.at) == NodeKind.UnaryOp {
+        let belong = if one { "belongs" } else { "belong" }
+        notes.push("{value} {belong} to the value of the block, but this `?` can leave without {it}")
+    }
+    if node_end_line(k.at) == node_line(k.at) && node_end_col(k.at) > 0 {
+        diag_warn_span_label_at_notes("ArenaValueKept", ARENA_VALUE_KEPT, message, k.at, node_end_col(k.at), words.label, words.help, notes)
+    } else {
+        diag_warn_label_at_notes("ArenaValueKept", ARENA_VALUE_KEPT, message, k.at, words.label, words.help, notes)
+    }
+}
+
+// Each value by its name or by what makes it: "`a`, `b` and `c`".
+fn all_of(made: List[Made]) -> Str ! Diag.Report {
+    let mut text = ""
+    for (i, m) in made.enumerate() {
+        let one = if m.name >= 0 { "`{node_name(m.name)}`" } else { made_by(m.site) }
+        text = if i == 0 { one } else if i == made.len() - 1 { "{text} and {one}" } else { "{text}, {one}" }
+    }
+    text
+}
+
+// The longest text of a value that the message shows in place of the line that makes it.
+const SHOWN_VALUE = 30
+
+fn made_by(site: Int) -> Str ! Diag.Report {
+    if site < 0 { return "a value of the block" }
+    let k = node_kind(site)
+    if k == NodeKind.Closure { return "the closure of line {node_line(site)}" }
+    // The `with` item calls it, so no call in the text makes the value.
+    if k == NodeKind.FnDef { return "the result of `{node_name(site)}`" }
+    let text = if unparse_covers(site) { unparse_expr(site) } else { "\n" }
+    if text.byte_len() <= SHOWN_VALUE && !text.contains("\n") && !text.contains("`") { return "`{text}`" }
+    if k == NodeKind.ListLit { "the list of line {node_line(site)}" } else { "the value of line {node_line(site)}" }
+}
+
+fn shown(node: Int) -> Str ! Diag.Report {
+    if unparse_covers(node) { "`{unparse_expr(node)}`" } else { "the value of line {node_line(node)}" }
+}
+
+fn words_for_way_out(at: Int, value: Str, it: Str) -> Words {
+    if node_kind(at) == NodeKind.UnaryOp {
+        return Words { label: "`?` can leave the block without {value}", help: "do the work that can fail before the block, or put {value} in the block that uses {it}" }
+    }
+    Words { label: "the value of the block can leave out {value}, or a part of {it}", help: "give a copy of the part that you need as the value of the block" }
+}
+
+fn words_for(at: Int, value: Str, state: Map[Str, Int]) -> Words ! Diag.Report {
+    let k = node_kind(at)
+    if k == NodeKind.AsyncSpawn || is_async_spawn(at) {
+        return Words { label: "the task can use {value} after the block", help: "put a `with arena \{ }` block in the body of the task" }
+    }
+    if k == NodeKind.Assignment || k == NodeKind.CompoundAssign {
+        let place = shown(node_target(at))
+        return Words { label: "{place} keeps {value}", help: "assign {place} after the block, from the value of the block" }
+    }
+    if k == NodeKind.WithResource {
+        return Words { label: "this can keep {value} after the block", help: "put this `with` around the `with arena \{ }` block" }
+    }
+    if k != NodeKind.Call && k != NodeKind.MethodCall {
+        return Words { label: "this can keep {value} after the block", help: "make {value} the value of the block, and store it after the block" }
+    }
+    let name = if k == NodeKind.MethodCall { node_method(at) } else { called_name(at) }
+    let decl = tc_call_decl_node(at)
+    if decl < 0 && k == NodeKind.MethodCall {
+        let place = shown(node_obj(at))
+        return Words { label: "{place} keeps {value}", help: "call `{name}` after the block, with the value of the block" }
+    }
+    let place = if touches_state(decl, state, Set()) { "in module state" } else { "after the block" }
+    Words { label: "`{name}` can keep {value} {place}", help: "call `{name}` after the block, with the value of the block" }
+}
+
+// Whether the body of `decl` names a module-level `let mut`, or calls a function that does. A
+// private function need not have `State` in its row.
+fn touches_state(decl: Int, state: Map[Str, Int], mut seen: Set[Int]) -> Bool {
+    if decl < 0 || seen.contains(decl) { return false }
+    seen.insert(decl)
+    tc_decl_row_has(decl, "State") || names_state(node_body(decl), tc_body_module(decl), state, seen)
+}
+
+fn names_state(node: Int, module: Str, state: Map[Str, Int], mut seen: Set[Int]) -> Bool {
+    if node < 0 { return false }
+    let k = node_kind(node)
+    if k == NodeKind.Ident {
+        let local = tc_ident_binder_node(node)
+        match state.get("{module}.{node_name(node)}") {
+            Some(binder) => if local < 0 || local == binder { return true }
+            None => {}
+        }
+    }
+    if (k == NodeKind.Call || k == NodeKind.MethodCall) && touches_state(tc_call_decl_node(node), state, seen) { return true }
+    for child in node_value_child_ids(node) { if names_state(child, module, state, seen) { return true } }
+    false
+}
+
+// The module-level names that a function can change, by module and name.
+fn state_names(owners: List[Int]) -> Map[Str, Int] {
+    let mut state: Map[Str, Int] = Map()
+    for o in owners {
+        if node_kind(o) == NodeKind.LetBinding && node_is_mut(o) != 0 { state.insert("{node_module(o)}.{node_name(o)}", o) }
+    }
+    state
+}
+
+fn called_name(call: Int) -> Str ! Diag.Report { unparse_expr(node_left(call)) }
+
+// Every declaration with a body: the functions, the methods, the trait defaults, the tests, the
+// operations that an effect derives and the module-level names.
+fn bodies_of(program: Int) -> List[Int] {
+    let mut owners: List[Int] = []
+    add_all(node_params(program), owners)
+    for holders in [node_methods(program), node_arms(program)] {
+        for holder in nodes(holders) { add_all(node_methods(holder), owners) }
+    }
+    add_all(node_captures(program), owners)
+    for op in effect_derived_ops(program) { owners.push(op) }
+    for decl in nodes(node_stmts(program)) { if node_kind(decl) == NodeKind.LetBinding { owners.push(decl) } }
+    owners
+}
+
+fn add_all(list: Int, mut into: List[Int]) { for n in nodes(list) { into.push(n) } }
+
+fn nodes(list: Int) -> List[Int] {
+    let mut found: List[Int] = []
+    if list == -1 { return found }
+    for i in 0..sublist_length(list) { found.push(sublist_get(list, i)) }
+    found
+}
+
+fn find_blocks(node: Int, mut into: List[Int]) {
+    if node == -1 { return }
+    if node_kind(node) == NodeKind.WithBlock && with_opens_arena(node) { into.push(node) }
+    for child in node_value_child_ids(node) { find_blocks(child, into) }
+}
