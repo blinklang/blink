@@ -159,12 +159,13 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   - A closure whose parameter names fewer effects than the type of its place, as `fn(h: Hold) { … }` for a parameter `k: fn(Hold[! IO.Print]) -> ()`.
   - A closure whose parameter has no written type, when the closure gets to its place through a `let`, a field, a list or a result, as `let k = fn(h) { look(h) }` and then `apply(k)`.
   - A closure that returns a list which another name also holds, for a parameter `fn() -> List[Hold[! IO.Print]]`.
-  - A struct literal inside the default of a keyword parameter, as `fn go(*, i: Inner = Inner { h: Hold { f: loud } })`.
   - A list that starts empty and gets its row only from a `push`, when names are assigned to each other in a cycle, as `a = b` and `b = a`.
   - An empty list that goes to a place whose type has a type parameter, as `Box { v: xs }`, or that gets a new value later, and then gets a `push` through its first name.
   - An empty list that goes inside another value or is a side of a `??`, as `PO { o: Some(xs) }`, `PT { t: (xs, 1) }`, `[xs]`, `m.insert("a", xs)` with a map `m` that has no type, or `P { xs: n ?? xs }`, and then gets a `push` through its first name.
   - A place whose type is not written, as `let mut xs = [hold(quiet)]` and then `xs = ys`.
   - A value whose row the compiler cannot tell; the entry for arguments below lists them.
+
+- **A keyword default is checked against the rows of the places in it (section 4.15.5).** `fn go(*, i: Inner = Inner { h: Hold { f: loud } })`, where `Hold` states no row for `f` and `loud` performs `IO.Print`, is now `E0574 EffectMismatchInFnType`, also inside `Some`, a variant, a tuple, two struct literals or `..base`, and on a method of a trait or an impl. Before, `blink check` passed it and the effect ran undeclared. In some programs, such as one with no trait, a field default that holds a variant written as `E.A(..)` was not checked either, and can now be E0574. Write the row in the type of the field, or use a default with fewer effects.
 
 - **A field that a struct literal leaves out has the row of its default (section 4.15.5).** With `type Btn[! _] { cb: fn() -> Int ! _ = loud }`, where `loud` performs `IO.Print`, the call `(Btn {}.cb)()` needs `IO.Print`: `E0500 UndeclaredEffect` if the fn does not declare it, and `E0574` where the value goes to a place that does not name the row. The same is true of a default that makes a value, as `h: Hold[! _] = Hold { f: loud }`, also inside a generic type, as `g: Box[Hold[! _]] = Box { v: Hold { f: loud } }`. Before, `blink check` passed these programs and the effect ran undeclared. Declare the effect, or use a default with fewer effects.
 
