@@ -28,7 +28,7 @@ import ir.{
 import cname.{
     c_impl_method_name, cname_reset, c_local_name, c_local_name_nth, c_param_name, c_str_const,
     c_ev_field_name, c_effect_vtable_slot_name, c_vtable_type_name, c_vtable_userdata_member,
-    c_vtable_promoter_name, c_ev_type_name, c_ev_current,
+    c_ev_type_name, c_ev_current,
 }
 import cg_reg.{cg_reg_build}
 import cg_print.{print_reset, print_take, print_expr, print_effect_vtable_typedef}
@@ -50,6 +50,7 @@ import mono.{run_mono}
 import cg.{CgConfig, generate, Codegen}
 import std.fs
 import std.io
+import compile_test_helpers
 
 // What a Closeable item runs on the way out of a `with` block.
 //
@@ -1194,19 +1195,79 @@ test "an operation's capture word is named from its slot" {
     assert_eq_str("builtin print", c_vtable_userdata_member("print"), "__userdata_print")
 }
 
-// The runtime declares a builtin root's vtable and promotes it with a function under the
-// struct. A user root's vtable, and a builtin one this compiler lays out (FS, Rand, Process), is
-// emitted here with its own walker, so it names none.
-test "only a builtin root names a runtime vtable promoter" {
-    let _ = setup_slot_names()
-    assert_eq_str("IO", c_vtable_promoter_name(make_handler_type("IO")), "blink_io_vtable_promote")
-    assert_eq_str("IO.Print", c_vtable_promoter_name(make_handler_type("IO.Print")), "blink_io_vtable_promote")
-    assert_eq_str("Env", c_vtable_promoter_name(make_handler_type("Env")), "blink_env_vtable_promote")
-    assert(diag_is_ice_seg(c_vtable_promoter_name(make_handler_type("FS"))))
-    assert(diag_is_ice_seg(c_vtable_promoter_name(make_handler_type("Rand"))))
-    assert(diag_is_ice_seg(c_vtable_promoter_name(make_handler_type("Process"))))
-    assert(diag_is_ice_seg(c_vtable_promoter_name(make_handler_type("Metrics"))))
-    assert(diag_is_ice_seg(c_vtable_promoter_name(make_handler_type("Arena"))))
+// Each of these handlers is made in an arena, given out of it and used after it ended. A record
+// of the runtime (IO, Env) and one that this compiler lays out (FS, Rand, a user effect) must
+// both still hold what they captured, with no function that copies a vtable.
+fn probe_src_handlers_out_of_an_arena() -> Str {
+    #"import std.fs.{FsError}
+
+effect Count {
+    effect Step {
+        fn next(by: Int) -> Str
+    }
+}
+
+fn io_handler(tag: Str) -> Handler[IO ! IO] {
+    handler IO { fn print(msg: Str) { io.println("[{tag}] {msg}") } }
+}
+fn env_handler(tag: Str) -> Handler[Env ! (Env.Exit, Env.Read, Env.Write)] {
+    handler Env { fn var(name: Str) -> Option[Str] { Some("{tag}:{name}") } }
+}
+fn fs_handler(tag: Str) -> Handler[FS ! (FS.Delete, FS.Read, FS.Write)] {
+    handler FS { fn read(path: Str) -> Result[Str, FsError] { Ok("{tag}:{path}") } }
+}
+fn rand_handler(low: List[Int]) -> Handler[Rand ! Rand] {
+    handler Rand {
+        fn int(lo: Int, hi: Int) -> Int { low.get(0).unwrap() + lo }
+        fn float() -> Float { 0.5 }
+        fn bytes(n: Int) -> Bytes { default.bytes(n) }
+    }
+}
+fn count_handler(tag: Str) -> Handler[Count.Step] {
+    let mut n = 0
+    handler Count.Step {
+        fn next(by: Int) -> Str {
+            n = n + by
+            "{tag}{n}"
+        }
+    }
+}
+
+fn main() ! IO, Env, FS, Rand {
+    let word = "k{1 + 1}"
+    let printer = with arena { io_handler("{word}-io") }
+    let vars = with arena { env_handler("{word}-env") }
+    let files = with arena { fs_handler("{word}-fs") }
+    let dice = with arena { rand_handler([40]) }
+    let counter = with arena { count_handler("{word}-count") }
+    let used = with arena {
+        let mut fill: List[Str] = []
+        for i in 0..200 { fill.push("fill {i}") }
+        fill.len()
+    }
+    io.println("{used}")
+    with printer { io.println("printed") }
+    with vars { io.println(env.var("HOME") ?? "none") }
+    with files { io.println(fs.read("a.txt").unwrap()) }
+    with dice { io.println("{rand.int(0..=50)}") }
+    with counter { io.println("{count.next(3)} {count.next(4)}") }
+}
+"#
+}
+
+test "a builtin or user handler made in an arena answers after it, and no vtable is copied" {
+    let src = probe_src_handlers_out_of_an_arena()
+    let c = compile_test_helpers.emit_c_via_cli(src, "handlers_out_of_an_arena", "")
+    for vtable in ["blink_io_vtable", "blink_env_vtable", "blink_fs_ops_vtable", "blink_rand_ops_vtable",
+        "blink_9ue_Count_vtable"] {
+        assert(c.contains("{vtable}* __h = ({vtable}*)blink_alloc("), "no record of {vtable} is made")
+    }
+    assert(!c.contains("vtable_promote"))
+    // A debug build overwrites the memory of an arena that ended, so a handler that kept a
+    // pointer into it gives other text.
+    let r = compile_test_helpers.compile_and_run_debug(src, "handlers_out_of_an_arena")
+    assert_eq(r.exit_code, 0, r.err_out)
+    assert_eq(r.out, "200\n[k2-io] printed\nk2-env:HOME\nk2-fs:a.txt\n40\nk2-count3 k2-count7\n")
 }
 
 test "a root with no vtable names no member" {

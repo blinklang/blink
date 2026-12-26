@@ -29,7 +29,7 @@ import cg_emit.{
 import ir.{
     IrKind, ir_kind, ir_kind_is_name, ir_kind_name, ir_span, ir_c_spelling, ir_c_name, RETYPE, ir_held_by_pointer,
     ir_must_materialize,
-    ir_kid_count, ir_kid, ir_kids, ir_tag_member, ir_payload_member, ir_userdata_member, ir_kops_table, ir_capture_descs, ir_answers_nothing, ir_call_arena, ir_arena_target, IN_OPEN_ARENA, ir_promoter,
+    ir_kid_count, ir_kid, ir_kids, ir_tag_member, ir_payload_member, ir_userdata_member, ir_kops_table, ir_answers_nothing, ir_call_arena, ir_arena_target, IN_OPEN_ARENA,
     ir_gc_layout, ir_end_symbol,
 }
 import diagnostics.{Diag, diag_ice, diag_ice_at, diag_ice_count, MISPLACED_IR_KIND_AT_PRINT, POISONED_IR_AT_SEAM}
@@ -142,7 +142,6 @@ fn expr_text(id: Int) -> Str ! Diag.Report {
         IrKind.EvidenceAddress => "(&{print_expr(ir_kid(id, 0))})"
         IrKind.ArenaTarget => arena_target_text(id)
         IrKind.PromoteCtx => if ir_kid_count(id) == 1 { "BLINK_PROMOTE_CTX({print_expr(ir_kid(id, 0))})" } else { ir_c_name(id) }
-        IrKind.RehomeWork => ir_c_name(id)
         IrKind.EffectPerform => perform_text(id)
         IrKind.FieldSet => misplaced(id, "value")
         IrKind.HandlerInstall => misplaced(id, "value")
@@ -382,11 +381,9 @@ fn enum_new_text(id: Int) -> Str ! Diag.Report {
 fn box_text(id: Int) -> Str ! Diag.Report {
     let value = print_expr(ir_kid(id, 0))
     let size = "sizeof({ir_c_name(id)})"
-    let alloc = if ir_kid_count(id) == 2 && ir_kind(ir_kid(id, 1)) == IrKind.ArenaTarget {
+    let alloc = if ir_kid_count(id) == 2 {
         let target = print_expr(ir_kid(id, 1))
         if ir_gc_layout(id) != "" { "blink_alloc_typed_in({target}, {size}, {ir_gc_layout(id)}())" } else { "blink_alloc_in({target}, {size})" }
-    } else if ir_kid_count(id) == 2 {
-        "blink_promote_ctx_alloc({print_expr(ir_kid(id, 1))}, {size})"
     } else if ir_gc_layout(id) != "" {
         "blink_alloc_typed({size}, {ir_gc_layout(id)}())"
     } else {
@@ -489,18 +486,12 @@ fn call_closure_text(id: Int) -> Str ! Diag.Report {
 
 fn is_name(id: Int) -> Bool { ir_kind_is_name(ir_kind(id)) }
 
-fn or_null(symbol: Str) -> Str { if symbol == "" { "NULL" } else { symbol } }
-
-// Captures arrive already boxed to pointers by lowering. The descriptor table and the
-// promoter are the symbols the node names, and a slot that names nothing is NULL: a
-// closure with no captures describes none, and one that is never promoted has no promoter.
+// Captures arrive already boxed to pointers by lowering.
 fn closure_new_text(id: Int) -> Str ! Diag.Report {
     let arena = ir_call_arena(id)
     let n = ir_kid_count(id)
     let sym = "(void*){ir_c_name(id)}"
-    let descs = or_null(ir_capture_descs(id))
-    let promoter = or_null(ir_promoter(id))
-    if n == 0 { return made_in(arena, "blink_closure_new_typed({sym}, NULL, {descs}, 0, {promoter})") }
+    if n == 0 { return made_in(arena, "blink_closure_new_typed({sym}, NULL, NULL, 0, NULL)") }
     let caps = em_temp("_caps")
     em_line("void** {caps} = (void**){alloc_text(arena, "sizeof(void*) * {n}")};")
     let mut i = 0
@@ -508,7 +499,7 @@ fn closure_new_text(id: Int) -> Str ! Diag.Report {
         em_line("{caps}[{i}] = (void*){print_expr(ir_kid(id, i))};")
         i += 1
     }
-    bind_temp(id, "_cl", made_in(arena, "blink_closure_new_typed({sym}, {caps}, {descs}, {n}, {promoter})"))
+    bind_temp(id, "_cl", made_in(arena, "blink_closure_new_typed({sym}, {caps}, NULL, {n}, NULL)"))
 }
 
 // ── Statements ───────────────────────────────────────────────────────────────
@@ -568,18 +559,15 @@ pub fn print_stmt(id: Int) ! State, Diag.Report {
         IrKind.EvidenceAddress => stmt_misplaced(id)
         IrKind.ArenaTarget => stmt_misplaced(id)
         IrKind.PromoteCtx => stmt_misplaced(id)
-        IrKind.RehomeWork => stmt_misplaced(id)
         IrKind.EffectPerform => stmt_misplaced(id)
     }
 }
 
 // A task can store into a container that the arena of another task holds, so a container's
-// owner goes through the check that this thread may allocate there. The home of a work list
-// already did.
+// owner goes through the check that this thread may allocate there.
 fn arena_target_text(id: Int) -> Str ! State, Diag.Report {
     if ir_kid_count(id) == 0 { return ir_c_name(id) }
-    let member = "{print_expr(ir_kid(id, 0))}->{ir_c_name(id)}"
-    if ir_kind(ir_kid(id, 0)) == IrKind.RehomeWork { member } else { "blink_arena_here({member})" }
+    "blink_arena_here({print_expr(ir_kid(id, 0))}->{ir_c_name(id)})"
 }
 
 fn stmt_misplaced(id: Int) ! Diag.Report {
@@ -697,8 +685,7 @@ fn print_switch(id: Int) ! Diag.Report {
 
 // With a resource: the value is copied into a guard whose attribute cleanup runs the exit
 // symbol the node names (see em_resource_guard_support) on every exit. Without one: a
-// fresh arena for the block, and when the node names a target local, that local holds the
-// arena the block was entered from, which is where a promotion out of the block copies to.
+// fresh arena for the block.
 //
 // The ok mark sits after the body, so the body must fall off its end on normal completion:
 // a tail value the scope yields is assigned to a destination inside the body and returned
@@ -713,7 +700,6 @@ fn print_with_scope(id: Int) ! Diag.Report {
         em_line("__blink_cleanup_push_restore((void*)&{ar}_st, __blink_arena_restore_run);")
         em_line("__blink_open_arena = {ar};")
         em_line("__blink_current_arena = NULL;")
-        if ir_c_name(id) != "" { em_line("blink_arena_t* {ir_c_name(id)} = {ar}_st.prev;") }
         print_block_body(ir_kid(id, 0))
     } else {
         let res = ir_kid(id, 0)

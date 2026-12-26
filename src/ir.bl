@@ -38,7 +38,7 @@ pub type IrKind {
     FieldGet, FieldSet, StructNew, TupleNew, EnumNew, ContainerNew, ContainerSpread,
     Box, Unbox, SizedAlloc, HeapAlloc, CarrierWrap, CarrierUnwrap, CarrierTag, CellRef, Lend,
     CallDirect, CallIndirect, CallClosure, CallVirtual, CallRuntime,
-    ClosureNew, EvidenceVector, EvidenceAddress, ArenaTarget, PromoteCtx, RehomeWork, EffectPerform, HandlerInstall, PanicHook,
+    ClosureNew, EvidenceVector, EvidenceAddress, ArenaTarget, PromoteCtx, EffectPerform, HandlerInstall, PanicHook,
     Let, CellLet, VolatileLet, Assign, ExprStmt, Return, If, Loop, Break, Continue, Block, Switch, WithScope,
     Panic, Unreachable, PanicCatch, PanicCatchExit, TraceFrame,
 }
@@ -72,11 +72,9 @@ pub type IrNode {
     // the slot's neighbour, so record stamps it from the slot on every EffectPerform and the
     // printer never spells it; "" on every other kind.
     userdata_member: Str
-    // How a closure is moved into an arena: what each capture holds, and the function that
-    // walks them. Neither is derivable from the body symbol, so a ClosureNew names both;
-    // "" on every other kind, and on a closure that captures nothing or is never promoted.
-    capture_descs: Str
-    promoter: Str
+    // The arena that the node makes its value in, as ir_mark_arena took it; "" for the heap
+    // and on every kind that takes no mark (ir_call_arena).
+    arena: Str
     // The function that answers the collector descriptor a Box allocates its copy with, so
     // the collector scans only the copy's pointer words; "" on every other kind, and on a
     // Box whose copy is scanned whole.
@@ -93,14 +91,13 @@ type IrSlots {
     payload_member: Str
     kops_table: Str
     userdata_member: Str
-    capture_descs: Str
-    promoter: Str
+    arena: Str
     gc_layout: Str
     end_symbol: Str
 }
 
 fn no_slots() -> IrSlots {
-    IrSlots { decl: -1, tag_member: "", payload_member: "", kops_table: "", userdata_member: "", capture_descs: "", promoter: "", gc_layout: "", end_symbol: "" }
+    IrSlots { decl: -1, tag_member: "", payload_member: "", kops_table: "", userdata_member: "", arena: "", gc_layout: "", end_symbol: "" }
 }
 
 // One part of the arena, a column per field and a row per node. A list of records boxes
@@ -466,7 +463,7 @@ pub fn ir_node(id: Int) -> IrNode ! State {
         c_name: p.c_names.get(at).unwrap(), slot_form: p.slot_forms.get(at).unwrap(), must_materialize: p.marks.get(at).unwrap() % LENDS_MARK,
         kids: ir_kids(id), decl: s.decl, tag_member: s.tag_member, payload_member: s.payload_member,
         kops_table: s.kops_table, userdata_member: s.userdata_member,
-        capture_descs: s.capture_descs, promoter: s.promoter, gc_layout: s.gc_layout, end_symbol: s.end_symbol,
+        arena: s.arena, gc_layout: s.gc_layout, end_symbol: s.end_symbol,
     }
 }
 pub fn ir_kind(id: Int) -> IrKind ! State { part_of(id).kinds.get(index_in_part(id)).unwrap() }
@@ -483,19 +480,12 @@ pub fn ir_kops_table(id: Int) -> Str ! State { slots_of(id).kops_table }
 
 pub fn ir_userdata_member(id: Int) -> Str ! State { slots_of(id).userdata_member }
 
-pub fn ir_capture_descs(id: Int) -> Str ! State { slots_of(id).capture_descs }
-
-// A call that makes its value in the innermost open arena. The word goes in the slot that only
-// a closure uses, so the dump and the parser carry it.
+// A call that makes its value in the innermost open arena.
 pub let IN_OPEN_ARENA = "open_arena"
 
 // `arena` is IN_OPEN_ARENA or the local that holds the arena of the caller.
 pub fn ir_mark_arena(id: Int, arena: Str) ! State {
-    let _ = match ir_kind(id) {
-        // The slot that a call uses names the captures of a closure.
-        IrKind.ClosureNew => set_named_slots(id, arena, ir_capture_descs(id), ir_promoter(id))
-        _ => set_named_slots(id, ir_kops_table(id), arena, ir_promoter(id))
-    }
+    let _ = set_named_slots(id, ir_kops_table(id), arena)
 }
 
 // Whether a call answers nothing. A local of its type is spelled as a word, so the spelling of
@@ -508,13 +498,10 @@ pub fn ir_answers_nothing(id: Int) -> Bool ! State {
 // The arena that a call, a closure or a cell was marked with, or "".
 pub fn ir_call_arena(id: Int) -> Str ! State {
     match ir_kind(id) {
-        IrKind.ContainerNew | IrKind.CallRuntime | IrKind.CallDirect | IrKind.CellLet => ir_capture_descs(id)
-        IrKind.ClosureNew => ir_kops_table(id)
+        IrKind.ContainerNew | IrKind.CallRuntime | IrKind.CallDirect | IrKind.CellLet | IrKind.ClosureNew => slots_of(id).arena
         _ => ""
     }
 }
-
-pub fn ir_promoter(id: Int) -> Str ! State { slots_of(id).promoter }
 
 pub fn ir_gc_layout(id: Int) -> Str ! State { slots_of(id).gc_layout }
 pub fn ir_end_symbol(id: Int) -> Str ! State { slots_of(id).end_symbol }
@@ -754,7 +741,6 @@ fn stable_within(id: Int, budget: Int) -> Bool {
         IrKind.EvidenceAddress => true
         IrKind.ArenaTarget => kids_stable(id, budget)
         IrKind.PromoteCtx => kids_stable(id, budget)
-        IrKind.RehomeWork => true
         IrKind.Unary => unary_keeps_value(ir_c_name(id)) && kids_stable(id, budget)
         IrKind.Binary => kids_stable(id, budget)
         IrKind.Cast => kids_stable(id, budget)
@@ -826,7 +812,7 @@ pub fn ir_all_kinds() -> List[IrKind] {
         IrKind.ContainerSpread, IrKind.Box, IrKind.Unbox, IrKind.SizedAlloc, IrKind.HeapAlloc,
         IrKind.CarrierWrap, IrKind.CarrierUnwrap, IrKind.CarrierTag, IrKind.CellRef, IrKind.Lend,
         IrKind.CallDirect, IrKind.CallIndirect, IrKind.CallClosure, IrKind.CallVirtual, IrKind.CallRuntime,
-        IrKind.ClosureNew, IrKind.EvidenceVector, IrKind.EvidenceAddress, IrKind.ArenaTarget, IrKind.PromoteCtx, IrKind.RehomeWork,
+        IrKind.ClosureNew, IrKind.EvidenceVector, IrKind.EvidenceAddress, IrKind.ArenaTarget, IrKind.PromoteCtx,
         IrKind.EffectPerform, IrKind.HandlerInstall, IrKind.PanicHook,
         IrKind.Let, IrKind.CellLet, IrKind.VolatileLet, IrKind.Assign, IrKind.ExprStmt, IrKind.Return, IrKind.If, IrKind.Loop,
         IrKind.Break, IrKind.Continue, IrKind.Block, IrKind.Switch, IrKind.WithScope,
@@ -869,7 +855,6 @@ pub fn ir_kind_name(kind: IrKind) -> Str {
         IrKind.EvidenceAddress => "EvidenceAddress"
         IrKind.ArenaTarget => "ArenaTarget"
         IrKind.PromoteCtx => "PromoteCtx"
-        IrKind.RehomeWork => "RehomeWork"
         IrKind.EffectPerform => "EffectPerform"
         IrKind.HandlerInstall => "HandlerInstall"
         IrKind.PanicHook => "PanicHook"
@@ -958,7 +943,6 @@ fn kind_needs_c_name(kind: IrKind) -> Bool {
         IrKind.ClosureNew => true
         IrKind.EvidenceVector => true
         IrKind.ArenaTarget => true
-        IrKind.RehomeWork => true
         IrKind.EffectPerform => true
         IrKind.HandlerInstall => true
         IrKind.PanicHook => true
@@ -1035,7 +1019,6 @@ fn kind_max_kids(kind: IrKind) -> Int {
         IrKind.EvidenceAddress => 1
         IrKind.ArenaTarget => 1
         IrKind.PromoteCtx => 1
-        IrKind.RehomeWork => 0
         IrKind.HandlerInstall => 2
         IrKind.PanicHook => 2
         IrKind.Let => 1
@@ -1172,15 +1155,15 @@ fn stamp_tagged_members(id: Int) -> Int {
 // a constructor parameter and not a setter so a lowerer can not forget it and leave a
 // hashed container with no way to compare its keys.
 pub fn ir_container_new(tid: Int, span: Int, c_spelling: Str, ctor_symbol: Str, kops_table: Str, elems: List[Int]) -> Int ! State {
-    set_named_slots(ir_new(IrKind.ContainerNew, tid, span, c_spelling, ctor_symbol, SlotForm.InlineWord, elems), kops_table, "", "")
+    set_named_slots(ir_new(IrKind.ContainerNew, tid, span, c_spelling, ctor_symbol, SlotForm.InlineWord, elems), kops_table, "")
 }
 
 // The named slots in one place: the dump writes them together and the parser reads them
-// together, so a node is stamped with all three at once.
-fn set_named_slots(id: Int, kops: Str, capture_descs: Str, promoter: Str) -> Int {
-    if kops == "" && capture_descs == "" && promoter == "" { return id }
+// together, so a node is stamped with both at once.
+fn set_named_slots(id: Int, kops: Str, arena: Str) -> Int {
+    if kops == "" && arena == "" { return id }
     let s = slots_of(id)
-    set_slots(id, IrSlots { kops_table: kops, capture_descs: capture_descs, promoter: promoter, ..s })
+    set_slots(id, IrSlots { kops_table: kops, arena: arena, ..s })
     id
 }
 
@@ -1204,13 +1187,6 @@ fn set_gc_layout(id: Int, gc_layout: Str) -> Int {
     let s = slots_of(id)
     set_slots(id, IrSlots { gc_layout: gc_layout, ..s })
     id
-}
-
-// A box allocated in the target of the promotion `ctx` names (the GC heap when it is NULL)
-// instead of the current arena: a promotion walker's copies must not land in the arena that
-// is dying.
-pub fn ir_box_into(tid: Int, span: Int, c_spelling: Str, pointee_spelling: Str, value: Int, ctx: Int) -> Int ! State {
-    node2(IrKind.Box, tid, span, c_spelling, pointee_spelling, SlotForm.PointerBoxed, value, ctx)
 }
 
 // A box allocated in the arena `target` names (an ArenaTarget) instead of the current one.
@@ -1295,16 +1271,11 @@ pub fn ir_call_runtime(tid: Int, span: Int, c_spelling: Str, symbol: Str, slot_f
     sequence_kids(ir_new(IrKind.CallRuntime, tid, span, c_spelling, symbol, slot_form, args), 0)
 }
 
-// capture_descs names the table describing what each capture holds and promoter the
-// function that moves them into an arena; each is "" when there is nothing to name. Both
-// are constructor parameters and not setters so a lowerer can not leave a promotable
-// closure with no way to be promoted.
-pub fn ir_closure_new(tid: Int, span: Int, c_spelling: Str, fn_symbol: Str, capture_descs: Str, promoter: Str, captures: List[Int]) -> Int ! State {
-    set_named_slots(ir_new(IrKind.ClosureNew, tid, span, c_spelling, fn_symbol, SlotForm.InlineWord, captures), "", capture_descs, promoter)
+pub fn ir_closure_new(tid: Int, span: Int, c_spelling: Str, fn_symbol: Str, captures: List[Int]) -> Int ! State {
+    ir_new(IrKind.ClosureNew, tid, span, c_spelling, fn_symbol, SlotForm.InlineWord, captures)
 }
 
-// The arena a promotion copies into: a walker's target parameter, or the local a `with arena`
-// scope binds to the arena that was current when the scope was entered. It has no Blink
+// The arena a value is made in or a promotion copies into, by its C name. It has no Blink
 // type, so like the evidence vector its tid is -1. NULL at run time means the GC heap.
 pub fn ir_arena_target(span: Int, c_name: Str) -> Int ! State {
     node0(IrKind.ArenaTarget, -1, span, "blink_arena_t*", c_name, SlotForm.InlineWord)
@@ -1316,27 +1287,15 @@ pub fn ir_container_owner(span: Int, container: Int) -> Int ! State {
     node1(IrKind.ArenaTarget, -1, span, "blink_arena_t*", "owner", SlotForm.InlineWord, container)
 }
 
-// One promotion: where its copies go, which arenas are closing, and the records it has
-// already copied, so a cell or closure two captures share is copied once. A boundary makes
-// one from the ArenaTarget it copies into; a walker reads the one it was handed, its
-// parameter c_name. Like the ArenaTarget it has no Blink type.
+// One copy of the text a value holds: the place its copies go. A boundary makes one from the
+// ArenaTarget it copies into; a walker reads the one it was handed, its parameter c_name. Like
+// the ArenaTarget it has no Blink type.
 pub fn ir_promote_ctx(span: Int, target: Int) -> Int ! State {
     node1(IrKind.PromoteCtx, -1, span, "blink_promote_ctx*", "", SlotForm.InlineWord, target)
 }
 
 pub fn ir_promote_ctx_param(span: Int, c_name: Str) -> Int ! State {
     node0(IrKind.PromoteCtx, -1, span, "blink_promote_ctx*", c_name, SlotForm.InlineWord)
-}
-
-// The boxes one store has copied and not yet fixed, and the arena they go to: the parameter
-// c_name of a rehome fixer (cg_rehome). Like the ArenaTarget it has no Blink type.
-pub fn ir_rehome_work(span: Int, c_name: Str) -> Int ! State {
-    node0(IrKind.RehomeWork, -1, span, "blink_rehome_work*", c_name, SlotForm.InlineWord)
-}
-
-// The arena the boxes of `work` go to: its `home` member.
-pub fn ir_rehome_home(span: Int, work: Int) -> Int ! State {
-    node1(IrKind.ArenaTarget, -1, span, "blink_arena_t*", "home", SlotForm.InlineWord, work)
 }
 
 // The evidence vector in scope: the `blink_ev*` parameter of an effectful function
@@ -1467,10 +1426,9 @@ pub fn ir_with_scope(span: Int, cleanup_symbol: Str, resource: Int, body: Int) -
     node2(IrKind.WithScope, -1, span, "", cleanup_symbol, SlotForm.Inline, resource, body)
 }
 
-// An arena block. target_name is the local the scope binds to the arena it was entered
-// from, for an ArenaTarget in the body to read; "" when nothing in the body promotes.
-pub fn ir_arena_scope(span: Int, target_name: Str, body: Int) -> Int ! State {
-    node1(IrKind.WithScope, -1, span, "", target_name, SlotForm.Inline, body)
+// An arena block.
+pub fn ir_arena_scope(span: Int, body: Int) -> Int ! State {
+    node1(IrKind.WithScope, -1, span, "", "", SlotForm.Inline, body)
 }
 
 pub fn ir_panic(span: Int, message: Int) -> Int ! State {
@@ -1816,8 +1774,6 @@ fn verify_fields(id: Int, kind: IrKind, mut errs: List[Str]) {
         }
     } else if kind == IrKind.ArenaTarget {
         if ir_tid(id) >= 0 { errs.push("{node_label(id)}: carries tid {ir_tid(id)}, an arena pointer has no Blink type") }
-    } else if kind == IrKind.RehomeWork {
-        if ir_tid(id) >= 0 { errs.push("{node_label(id)}: carries tid {ir_tid(id)}, a rehome work list has no Blink type") }
     } else if kind == IrKind.PromoteCtx {
         if ir_tid(id) >= 0 { errs.push("{node_label(id)}: carries tid {ir_tid(id)}, a promotion context has no Blink type") }
         if ir_kid_count(id) == 0 && ir_c_name(id) == "" { errs.push("{node_label(id)}: a context with no target names no parameter") }
@@ -2134,13 +2090,9 @@ fn dump_node(mut sb: StringBuilder, id: Int, depth: Int, refs: List[Int], mut la
         sb.write(" kops=")
         sb.write(quote(n.kops_table))
     }
-    if n.capture_descs != "" {
-        sb.write(" descs=")
-        sb.write(quote(n.capture_descs))
-    }
-    if n.promoter != "" {
-        sb.write(" promoter=")
-        sb.write(quote(n.promoter))
+    if n.arena != "" {
+        sb.write(" arena=")
+        sb.write(quote(n.arena))
     }
     if n.gc_layout != "" {
         sb.write(" gclayout=")
@@ -2228,8 +2180,7 @@ fn parse_node(mut labels: List[Int]) -> Int {
     let decl = if eat("@") { read_int() } else { -1 }
     if pr_failed { return -1 }
     let mut kops = ""
-    let mut descs = ""
-    let mut promoter = ""
+    let mut arena = ""
     let mut gc_layout = ""
     let mut end_symbol = ""
     skip_ws()
@@ -2241,10 +2192,8 @@ fn parse_node(mut labels: List[Int]) -> Int {
         if pr_failed { return -1 }
         if field == "kops" {
             kops = text
-        } else if field == "descs" {
-            descs = text
-        } else if field == "promoter" {
-            promoter = text
+        } else if field == "arena" {
+            arena = text
         } else if field == "gclayout" {
             gc_layout = text
         } else if field == "end" {
@@ -2272,7 +2221,7 @@ fn parse_node(mut labels: List[Int]) -> Int {
         Some(f) => f
         None => return fail()
     }
-    let built = set_gc_layout(set_named_slots(stamp_tagged_members(ir_new(kind, tid, span, spelling, name, slot, kids)), kops, descs, promoter), gc_layout)
+    let built = set_gc_layout(set_named_slots(stamp_tagged_members(ir_new(kind, tid, span, spelling, name, slot, kids)), kops, arena), gc_layout)
     let id = set_end_symbol(built, end_symbol)
     if mat == 1 { ir_mark_materialize(id) }
     if decl >= 0 { set_decl(id, decl) }

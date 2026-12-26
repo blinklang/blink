@@ -1,7 +1,6 @@
-// A store of an Option wider than a word is common, and in an arena its box is nearly always
-// in the right place already. So the store finds the arena of the container once, and looks
-// at the address of the box in a function the C compiler can inline. Only a value whose boxes
-// hold boxes needs the work list of a fixer.
+// A store of an Option wider than a word is common. The container keeps a pointer to the box,
+// so the box must live as long as the container. The store finds the arena of the container
+// once and makes the box there, so nothing looks at the box or moves it later.
 
 import compile_test_helpers
 
@@ -25,7 +24,19 @@ fn naming(c: Str, word: Str) -> List[Str] {
     out
 }
 
-test "a push of a wide Option looks up the owner once and calls no fixer" {
+// The lines of the C body of `fill`, the function that makes the store.
+fn fill_body(c: Str) -> Str {
+    let mut out: List[Str] = []
+    let mut inside = false
+    for line in c.split("\n") {
+        if line.contains("fill(") && line.ends_with("\{") { inside = true }
+        if inside { out.push(line.trim()) }
+        if line == "}" { inside = false }
+    }
+    out.join("\n")
+}
+
+test "a push of a wide Option looks up the owner once and makes the box there" {
     let c = emit_c("flat", #"
 type Wide { a: Int, b: Int, c: Int }
 fn fill(mut l: List[Option[Wide]], n: Int) {
@@ -37,28 +48,44 @@ fn main() {
     io.println("{l.len()}")
 }
 "#)
-    assert_eq(naming(c, "blink_arena_here(_cg_own").len(), 1)
-    let walkers = naming(c, "rehome_Option_4Wide(")
-    assert(walkers.len() > 0)
-    assert(walkers.get(0).unwrap().starts_with("static inline "), walkers.get(0).unwrap())
-    assert(naming(c, "blink_rehome_stays(home, ").len() > 0)
-    assert_eq(naming(c, "rehomefix_Option_4Wide").len(), 0)
+    let body = fill_body(c)
+    assert_eq(naming(body, "blink_arena_here(").len(), 1, body)
+    let boxes = naming(body, "blink_alloc_in(blink_arena_here(_cg_own")
+    assert_eq(boxes.len(), 1, body)
+    assert(boxes.get(0).unwrap().contains("sizeof(blink_Option_4Wide)"), body)
+    assert_eq(naming(body, "blink_list_push(").len(), 1, body)
+    assert_eq(naming(c, "rehome").len(), 0)
 }
 
-test "a push of a value whose box holds a box goes through its fixer" {
-    let c = emit_c("deep", #"
+test "a push of a value whose box holds a box looks up the owner once, and the value stays after an arena" {
+    let src = #"
 type Wide { a: Int, b: Int, c: Int }
 fn fill(mut l: List[Option[Option[Wide]]], n: Int) {
-    l.push(Some(Some(Wide { a: n, b: n, c: n })))
+    l.push(Some(Some(Wide { a: n, b: n + 1, c: n + 2 })))
 }
 fn main() {
     let mut l: List[Option[Option[Wide]]] = []
-    fill(l, 1)
-    io.println("{l.len()}")
+    with arena { fill(l, 7) }
+    match l.get(0) {
+        Some(Some(Some(w))) => io.println("{l.len()}: {w.a} {w.b} {w.c}")
+        _ => io.println("no value")
+    }
 }
-"#)
-    assert(naming(c, "blink_rehome_run(home, ").len() > 0)
-    assert(naming(c, "blink_rehome_later(work, ").len() > 0)
+"#
+    let c = emit_c("deep", src)
+    let body = fill_body(c)
+    // The list holds only the outer box, so only that one goes where the list is. The boxes in
+    // it are made in the memory of `fill`, which has no arena of its own: the GC heap.
+    assert_eq(naming(body, "blink_arena_here(").len(), 1, body)
+    let boxes = naming(body, "blink_alloc_in(blink_arena_here(_cg_own")
+    assert_eq(boxes.len(), 1, body)
+    assert(boxes.get(0).unwrap().contains("sizeof(blink_Option_Option_4Wide)"), body)
+    assert_eq(naming(body, "blink_alloc(sizeof(blink_Option_4Wide))").len(), 1, body)
+    assert_eq(naming(c, "rehome").len(), 0)
+    // A debug build overwrites the memory of an arena that ended.
+    let r = compile_test_helpers.compile_and_run_debug(src, "boxed_store_deep")
+    assert_eq(r.exit_code, 0, r.err_out)
+    assert_eq(r.out, "1: 7 8 9\n")
 }
 
 // Enums `depth` levels deep, each with four variants that hold the level below by value.

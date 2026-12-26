@@ -129,10 +129,8 @@ printable through `em_kops_table`; the ctor slot is what is missing), so the pri
 reports it as an `I0003` and writes a marker instead of a call that does not compile.
 The gap has a ticket against `ir.bl`.
 
-`ClosureNew` passes its descriptor table and promoter, or `NULL` for an empty slot.
-`PromoteCtx` at an arena boundary prints `BLINK_PROMOTE_CTX(target)`, a stack context
-for one promotion; in a walker it prints the parameter it names. `RehomeWork` prints the
-parameter it names, and `ir_rehome_home` prints the arena of that work list, `work->home`.
+`PromoteCtx` at a boundary prints `BLINK_PROMOTE_CTX(target)`, a stack context for one
+promotion; in a walker it prints the parameter it names.
 
 `StructNew` prints a positional compound literal, because the IR carries no field
 names. The driver must pass the kids in declaration order.

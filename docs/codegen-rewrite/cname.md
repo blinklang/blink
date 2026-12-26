@@ -72,8 +72,7 @@ archive name takes the form.
 | 9 | helper keyed on a type or a user effect | `blink_9{word}_{segment}`; `blink_9ue_{E root}_vtable`, `blink_9ue_{E root}_default_{op}` |
 
 Every part is escaped, so it holds no `_` that is not followed by `1`. A type helper's
-word (`promote`, `rehome`, `rehomefix`, `gclayout`, `rangedebug`, `eq`, `promoteclosure`,
-`captureword`, `capturecell`) holds no `_`, so the word ends at the first one.
+word (`promote`, `gclayout`, `rangedebug`, `eq`) holds no `_`, so the word ends at the first one.
 
 A declared type's segment starts with its class digit too (`4Point`, `5mymod_Ngx`), so no
 type can spell a builtin's segment (`int`, `List`, `Option_str`) inside a carrier or a mono
@@ -104,7 +103,7 @@ Box[T] stay apart.
 | Typedef | `c_typedef_name(tid)` | struct, enum, Option, Result or tuple tid | `Option[Int]` -> `blink_Option_int`; `Result[Void, Str]` -> `blink_Result_void_str`; `(Int, Str)` -> `blink_Tuple2_int_str` |
 | Variant tag macro | `c_variant_tag_macro(td, v)` / `c_mono_variant_tag_macro(tid, v)` | type decl node or instance tid, variant node | `Shape.Circle` -> `blink_4Shape_Circle_TAG`; `Tree[Int].Leaf` -> `blink_4Tree_0Int_Leaf_TAG` |
 | Derived method | `c_derive_method_name(td, m)` | type decl node, method | `Point` `eq` -> `blink_84Point_eq`; `User` `to_json` -> `blink_84User_to_1json` |
-| Type helper | `c_promote_walker_name(tid)`, `c_values_eq_name(tid)`, ... | tid | `List[Int]` promote -> `blink_9promote_List_int`; `(Int, Str)` eq -> `blink_9eq_Tuple2_int_str` |
+| Type helper | `c_promote_walker_name(tid)`, `c_values_eq_name(tid)`, ... | tid | `Option[Str]` promote -> `blink_9promote_Option_str`; `(Int, Str)` eq -> `blink_9eq_Tuple2_int_str` |
 | Impl method | `c_impl_method_name(im, m)` / `_q(im, trait, m)` | impl node, method | `impl Greet for Point` `greet` -> `blink_6Point_Greet_greet`; `impl From[Int] for Point` `from` -> `blink_6Point_From_from_0Int`; `impl TryFrom[Int] for Char` -> `blink_7std_1char_Char_TryFrom_try_1from_0Int`; in `mymod` -> `blink_7mymod_Ngx_Greet2_greet2`; a trait `Tr` that modules `a` and `b` both declare -> `blink_6Point_Tr_2a_go` |
 | Poly impl method instance | `c_poly_method_name(im, m, args_tid, source_tid)` | impl node, method, interned tuple tid of the impl binders, source tid with them filled in (-1 unless From or TryFrom) | `impl[T] From[List[T]] for Box[T]` at `Int` -> `blink_6Box_From_from_0List_1int_0Int` |
 | Display dispatcher | `c_display_dispatch_name(im)` | impl node | `blink_6Point_Display_display` |

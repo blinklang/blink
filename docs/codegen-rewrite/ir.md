@@ -113,7 +113,7 @@ a value node; *stmt* any statement; *Block* the `Block` kind; *Const* the
 | `EnumNew` | `ir_enum_new(tid, span, c_spelling, variant, member, tag, payload)` | `[tag: Const, payload_0 .. : value]` in declaration order | the union member the payload fills; empty for a variant with no payload | `Inline` |
 | `ContainerNew` | `ir_container_new(tid, span, c_spelling, ctor_symbol, elems)` | `[elem_0 .. : value]` (Map: key, value, key, value ...); an element may be a `ContainerSpread` | the runtime constructor symbol | `InlineWord` |
 | `ContainerSpread` | `ir_container_spread(tid, span, c_spelling, extend_symbol, source)` | `[source: value]` | the runtime copy symbol (`blink_list_extend`) | `InlineWord` |
-| `Box` | `ir_box(tid, span, c_spelling, pointee_spelling, value)` or `ir_box_into(..., value, ctx)` | `[value: value]`, plus `[ctx: PromoteCtx]` in a walker, whose box lands in the target | the pointee C type, the `sizeof` operand | `PointerBoxed` |
+| `Box` | `ir_box(tid, span, c_spelling, pointee_spelling, value)` or `ir_box_in(..., value, target)` | `[value: value]`, plus `[target: ArenaTarget]` for a box that does not go in the current arena | the pointee C type, the `sizeof` operand | `PointerBoxed` |
 | `Unbox` | `ir_unbox(tid, span, c_spelling, slot_form, ptr)` | `[ptr: value]` | empty | caller |
 | `SizedAlloc` | `ir_sized_alloc(tid, span, c_spelling, elem_spelling, scope, count)` | `[scope: value, count: value]` | the element C type, the `sizeof` operand | `PointerBoxed` |
 | `HeapAlloc` | `ir_heap_alloc(tid, span, c_spelling, elem_spelling)` | none | the element C type, the `sizeof` operand | `PointerBoxed` |
@@ -126,12 +126,11 @@ a value node; *stmt* any statement; *Block* the `Block` kind; *Const* the
 | `CallClosure` | `ir_call_closure(tid, span, c_spelling, fn_type, slot_form, closure, args)` | `[closure: value, arg_0 .. : value]` | the C function-pointer type the `fn_ptr` is cast to | caller |
 | `CallVirtual` | `ir_call_virtual(tid, span, c_spelling, slot, slot_form, receiver, args)` | `[receiver: value, arg_0 .. : value]` | the vtable slot name | caller |
 | `CallRuntime` | `ir_call_runtime(tid, span, c_spelling, symbol, slot_form, args)` | `[arg_0 .. : value]` | a `blink_*` runtime symbol | caller |
-| `ClosureNew` | `ir_closure_new(tid, span, c_spelling, fn_symbol, capture_descs, promoter, captures)` | `[capture_0 .. : value]` | the lifted function's C symbol; the descriptor table and promoter are two more slots, empty when absent | `InlineWord` |
+| `ClosureNew` | `ir_closure_new(tid, span, c_spelling, fn_symbol, captures)` | `[capture_0 .. : value]` | the lifted function's C symbol | `InlineWord` |
 | `EvidenceVector` | `ir_evidence_vector(span, c_spelling, c_name, slot_form)` | none | `__ev` (PointerBoxed param) or `(*__blink_ev_cur)` (Inline: the running task's vector) | caller |
 | `EvidenceAddress` | `ir_evidence_address(span, vector)` | `[vector: EvidenceVector held inline]` | empty; the vector owns the name | `InlineWord` |
-| `ArenaTarget` | `ir_arena_target(span, c_name)`, `ir_container_owner(span, container)` or `ir_rehome_home(span, work)` | none for a named arena, `[holder: value]` for an arena read off a container or a work list | the arena's C identifier, or the member read: `owner`, `home`. The printer passes an `owner` through `blink_arena_here`, which gives NULL (the GC heap) when that arena is not open on the running thread | `InlineWord` |
+| `ArenaTarget` | `ir_arena_target(span, c_name)` or `ir_container_owner(span, container)` | none for a named arena, `[holder: value]` for an arena read off a container | the arena's C identifier, or the member read, `owner`. The printer passes an `owner` through `blink_arena_here`, which gives NULL (the GC heap) when that arena is not open on the running thread | `InlineWord` |
 | `PromoteCtx` | `ir_promote_ctx(span, target)` or `ir_promote_ctx_param(span, c_name)` | `[target: ArenaTarget]` for a boundary, none for a walker's parameter | empty at a boundary; the parameter name in a walker | `InlineWord` |
-| `RehomeWork` | `ir_rehome_work(span, c_name)` | none | the work list parameter of a rehome fixer | `InlineWord` |
 | `EffectPerform` | `ir_effect_perform(tid, span, c_spelling, slot, slot_form, slot_read, args)` | `[slot_read: FieldGet over an EvidenceVector, held by pointer; arg_0 .. : value]` | the handler vtable slot | caller |
 
 `ContainerSpread` is `[..xs, y]`: it copies every element of its source into the

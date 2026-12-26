@@ -4,7 +4,7 @@
 
 import ir.{
     ir_reset, ir_verify, ir_const, ir_var_ref, ir_unary, ir_expr_stmt, ir_let, ir_kind,
-    ir_kind_name, ir_c_name, ir_capture_descs, ir_promoter, ir_kid_count, ir_dump, ir_parse,
+    ir_kind_name, ir_c_name, ir_call_arena, ir_mark_arena, IN_OPEN_ARENA, ir_kid_count, ir_dump, ir_parse,
     ir_closure_new, ir_kops_table, ir_container_new, IrKind, ir_new, ir_kind_is_value,
     ir_c_spelling, ir_tid, ir_slot_form, ir_slot_form_name, ir_container_spread, ir_binary,
     ir_call_runtime, ir_kid, ir_node_count, ir_mark_materialize, ir_kids, ir_must_materialize,
@@ -12,9 +12,9 @@ import ir.{
     ir_break, ir_block, ir_switch, ir_unreachable, ir_kind_from_name, ir_global_ref,
     ir_effect_perform, ir_evidence_vector, ir_call_direct, ir_node, ir_span, ir_all_kinds,
     ir_select, ir_cast, ir_field_set, ir_struct_new, ir_tuple_new, ir_enum_new, ir_decl, ir_box,
-    ir_box_into, ir_unbox, ir_carrier_tag, ir_call_indirect, ir_call_closure, ir_call_virtual,
+    ir_box_in, ir_container_owner, ir_unbox, ir_carrier_tag, ir_call_indirect, ir_call_closure, ir_call_virtual,
     ir_sized_alloc, ir_heap_alloc, ir_evidence_address, ir_arena_target, ir_promote_ctx,
-    ir_promote_ctx_param, ir_rehome_home, ir_rehome_work, ir_handler_install, ir_panic_hook, ir_cell_let, ir_volatile_let,
+    ir_promote_ctx_param, ir_handler_install, ir_panic_hook, ir_cell_let, ir_volatile_let,
     ir_cell_ref, ir_continue, ir_with_scope, ir_arena_scope, ir_panic, ir_panic_at,
     ir_panic_catch, ir_panic_catch_exit, ir_trace_frame, ir_col, ir_line, ir_note_source,
     ir_sources_read, ir_track_sources, ir_line_text, ir_pos_begin, ir_pos_take,
@@ -132,51 +132,57 @@ fn assert_eq_int(label: Str, got: Int, want: Int) ! IO.Print {
 fn cap() -> Int { ir_var_ref(1, 0, "int64_t", "n", SlotForm.InlineWord) }
 
 fn capturing_closure() -> Int {
-    ir_closure_new(9, 0, "blink_closure*", "__closure_0", "__closure_0_descs", "__closure_0_promote", [cap()])
+    ir_closure_new(9, 0, "blink_closure*", "__closure_0", [cap()])
 }
 
-// A closure is promoted into an arena by walking its captures, so it must carry both what
-// each capture is and the function that does the walking. Neither is derivable from the
-// body symbol, so the node names them.
-test "a closure names the descriptor table and the promoter its captures are moved with" {
+test "a closure carries its body symbol and its captures" {
     ir_reset()
     let cl = capturing_closure()
-    assert_eq_str("the body symbol stays in c_name", ir_c_name(cl), "__closure_0")
-    assert_eq_str("descriptors", ir_capture_descs(cl), "__closure_0_descs")
-    assert_eq_str("promoter", ir_promoter(cl), "__closure_0_promote")
-    assert_eq_int("the captures stay the kids", ir_kid_count(cl), 1)
+    assert_eq_str("the body symbol is c_name", ir_c_name(cl), "__closure_0")
+    assert_eq_int("the captures are the kids", ir_kid_count(cl), 1)
+    assert_eq_str("the kid is the captured local", ir_c_name(ir_kid(cl, 0)), "n")
     assert_eq_int("it verifies", ir_verify(cl).len(), 0)
 }
 
-// A closure that captures nothing has nothing to describe, and one that is never promoted
-// has no promoter, so each slot stands on its own.
-test "a closure can name a promoter and no descriptors" {
+// The mark is the one thing that says which arena a closure is made in.
+test "a closure keeps the mark of its arena beside its captures, and one with no mark names none" {
     ir_reset()
-    let cl = ir_closure_new(9, 0, "blink_closure*", "__closure_1", "", "__closure_1_promote", [])
-    assert_eq_str("no descriptors", ir_capture_descs(cl), "")
-    assert_eq_str("promoter", ir_promoter(cl), "__closure_1_promote")
-    let plain = ir_closure_new(9, 0, "blink_closure*", "__closure_2", "", "", [])
-    assert_eq_str("neither", "{ir_capture_descs(plain)}|{ir_promoter(plain)}", "|")
-    assert_eq_int("both verify", ir_verify(cl).len() + ir_verify(plain).len(), 0)
+    let cl = capturing_closure()
+    ir_mark_arena(cl, IN_OPEN_ARENA)
+    assert_eq_str("marked", ir_call_arena(cl), IN_OPEN_ARENA)
+    assert_eq_int("the mark leaves the captures", ir_kid_count(cl), 1)
+    assert_eq_str("the mark leaves the body symbol", ir_c_name(cl), "__closure_0")
+    assert_eq_int("the marked one verifies", ir_verify(cl).len(), 0)
+    let plain = capturing_closure()
+    assert_eq_str("not marked", ir_call_arena(plain), "")
+    assert_eq_int("the other has its captures too", ir_kid_count(plain), 1)
+    assert_eq_int("the other verifies", ir_verify(plain).len(), 0)
 }
 
-test "the descriptor table and the promoter round-trip through dump and parse" {
+test "a closure's arena mark, body symbol and captures round-trip through dump and parse" {
     ir_reset()
-    let text = ir_dump(capturing_closure())
-    let back = ir_parse(text)
-    assert_eq_int("parsed", if back >= 0 { 1 } else { 0 }, 1)
-    assert_eq_str("kind survives", ir_kind_name(ir_kind(back)), "ClosureNew")
-    assert_eq_str("descriptors survive", ir_capture_descs(back), "__closure_0_descs")
-    assert_eq_str("promoter survives", ir_promoter(back), "__closure_0_promote")
-    assert_eq_str("re-dump is stable", ir_dump(back), text)
+    for arena in [IN_OPEN_ARENA, ""] {
+        let cl = capturing_closure()
+        if arena != "" { ir_mark_arena(cl, arena) }
+        let text = ir_dump(cl)
+        let back = ir_parse(text)
+        assert_eq_int("'{arena}' parsed", if back >= 0 { 1 } else { 0 }, 1)
+        assert_eq_str("'{arena}' kind", ir_kind_name(ir_kind(back)), "ClosureNew")
+        assert_eq_str("'{arena}' mark", ir_call_arena(back), arena)
+        assert_eq_str("'{arena}' body symbol", ir_c_name(back), "__closure_0")
+        assert_eq_int("'{arena}' capture count", ir_kid_count(back), 1)
+        assert_eq_str("'{arena}' capture", ir_c_name(ir_kid(back, 0)), "n")
+        assert_eq_str("'{arena}' re-dump is stable", ir_dump(back), text)
+    }
 }
 
-test "a closure that names neither dumps no slot" {
+test "a closure with no arena mark dumps no slot, and a marked one dumps only the mark" {
     ir_reset()
-    let plain = ir_closure_new(9, 0, "blink_closure*", "__closure_2", "", "", [])
+    let plain = ir_closure_new(9, 0, "blink_closure*", "__closure_2", [])
     assert_eq_str("plain", ir_dump(plain), "(ClosureNew 9 0 InlineWord 0 \"blink_closure*\" \"__closure_2\")")
-    let promoted = ir_closure_new(9, 0, "blink_closure*", "__closure_1", "", "__closure_1_promote", [])
-    assert_eq_str("promoter only", ir_dump(promoted), "(ClosureNew 9 0 InlineWord 0 \"blink_closure*\" \"__closure_1\" promoter=\"__closure_1_promote\")")
+    let marked = ir_closure_new(9, 0, "blink_closure*", "__closure_1", [])
+    ir_mark_arena(marked, IN_OPEN_ARENA)
+    assert_eq_str("marked", ir_dump(marked), "(ClosureNew 9 0 InlineWord 0 \"blink_closure*\" \"__closure_1\" arena=\"open_arena\")")
 }
 
 fn int_const_container_new(text: Str) -> Int { ir_const(1, 0, "int64_t", text) }
@@ -539,9 +545,9 @@ fn assert_kind(id: Int, want: IrKind, kids: Int) ! IO.Print {
 }
 
 
-test "the kind set is exactly the 55 kinds of the schema, each with a unique name" {
+test "the kind set is exactly the 54 kinds of the schema, each with a unique name" {
     let kinds = ir_all_kinds()
-    assert_eq_int("kind count", kinds.len(), 55)
+    assert_eq_int("kind count", kinds.len(), 54)
     let mut seen: Map[Str, Int] = Map()
     for k in kinds {
         let name = ir_kind_name(k)
@@ -555,13 +561,13 @@ test "the kind set is exactly the 55 kinds of the schema, each with a unique nam
     assert_eq_int("unknown name", match ir_kind_from_name("Nope") { Some(_k) => 1 None => 0 }, 0)
 }
 
-test "values and statements partition the kinds 34 to 21" {
+test "values and statements partition the kinds 33 to 21" {
     let mut values = 0
     let mut stmts = 0
     for k in ir_all_kinds() {
         if ir_kind_is_value(k) { values += 1 } else { stmts += 1 }
     }
-    assert_eq_int("values", values, 34)
+    assert_eq_int("values", values, 33)
     assert_eq_int("statements", stmts, 21)
     assert_eq_int("Const is a value", if ir_kind_is_value(IrKind.Const) { 1 } else { 0 }, 1)
     assert_eq_int("Block is a statement", if ir_kind_is_value(IrKind.Block) { 1 } else { 0 }, 0)
@@ -612,7 +618,7 @@ test "every value kind is constructible with the documented kids and verifies" {
     assert_kind(bx, IrKind.Box, 1)
     assert_eq_str("Box slot", ir_slot_form_name(ir_slot_form(bx)), "PointerBoxed")
     assert_eq_str("Box pointee", ir_c_name(bx), "blink_Point")
-    let bxi = ir_box_into(6, 0, "blink_Point*", "blink_Point", sn, ir_arena_target(0, "target"))
+    let bxi = ir_box_in(6, 0, "blink_Point*", "blink_Point", sn, ir_arena_target(0, "target"))
     assert_kind(bxi, IrKind.Box, 2)
     assert_valid("a box into a named arena", bxi)
     let ub = ir_unbox(5, 0, "blink_Point", SlotForm.Inline, obj)
@@ -638,7 +644,7 @@ test "every value kind is constructible with the documented kids and verifies" {
     let cr = ir_call_runtime(1, 0, "int64_t", "blink_list_len", SlotForm.InlineWord, [cn])
     assert_kind(cr, IrKind.CallRuntime, 1)
     assert_eq_str("CallRuntime symbol", ir_c_name(cr), "blink_list_len")
-    let nc = ir_closure_new(10, 0, "blink_closure*", "main_lambda_0", "", "", [int_var("cap")])
+    let nc = ir_closure_new(10, 0, "blink_closure*", "main_lambda_0", [int_var("cap")])
     assert_kind(nc, IrKind.ClosureNew, 1)
     let sa = ir_sized_alloc(12, 0, "blink_Point*", "blink_Point", ir_var_ref(13, 0, "blink_list*", "s", SlotForm.PointerBoxed), int_const("4"))
     assert_kind(sa, IrKind.SizedAlloc, 2)
@@ -664,13 +670,11 @@ test "every value kind is constructible with the documented kids and verifies" {
     let pcp = ir_promote_ctx_param(0, "ctx")
     assert_kind(pcp, IrKind.PromoteCtx, 0)
     assert_eq_str("a walker's ctx is its parameter", ir_c_name(pcp), "ctx")
-    let rw = ir_rehome_work(0, "work")
-    assert_kind(rw, IrKind.RehomeWork, 0)
-    assert_eq_int("RehomeWork has no tid", ir_tid(rw), -1)
-    assert_eq_str("RehomeWork is a work list pointer", ir_c_spelling(rw), "blink_rehome_work*")
-    let rh = ir_rehome_home(0, rw)
-    assert_kind(rh, IrKind.ArenaTarget, 1)
-    assert_eq_str("a work list's arena is an arena pointer", ir_c_spelling(rh), "blink_arena_t*")
+    let co = ir_container_owner(0, cn)
+    assert_kind(co, IrKind.ArenaTarget, 1)
+    assert_eq_int("a container's arena has no tid", ir_tid(co), -1)
+    assert_eq_str("a container's arena is an arena pointer", ir_c_spelling(co), "blink_arena_t*")
+    assert_eq_str("a container's arena is read from its owner member", ir_c_name(co), "owner")
     let slot = ir_field_get(12, 0, "blink_io_vtable*", "io", SlotForm.PointerBoxed, ev)
     let ep = ir_effect_perform(1, 0, "int64_t", "print", SlotForm.InlineWord, slot, [int_const("5")])
     assert_kind(ep, IrKind.EffectPerform, 2)
@@ -730,9 +734,9 @@ test "every statement kind is constructible with the documented kids and verifie
     assert_kind(ws, IrKind.WithScope, 1)
     let ws2 = ir_with_scope(0, "main_File_close", int_var("f"), ir_block(0, []))
     assert_kind(ws2, IrKind.WithScope, 2)
-    let asc = ir_arena_scope(0, "arena_prev", ir_block(0, []))
+    let asc = ir_arena_scope(0, ir_block(0, []))
     assert_kind(asc, IrKind.WithScope, 1)
-    assert_eq_str("an arena scope names the arena it was entered from", ir_c_name(asc), "arena_prev")
+    assert_eq_str("an arena scope carries only its body", ir_c_name(asc), "")
     let pn = ir_panic(0, ir_const(2, 0, "blink_str*", "\"boom\""))
     assert_kind(pn, IrKind.Panic, 1)
     let pa = ir_panic_at(0, ir_const(2, 0, "blink_str*", "\"boom\""), ir_const(2, 0, "blink_str*", "\"t.bl\""), int_const("7"))
@@ -1409,7 +1413,8 @@ test "pinned nodes and the current body read right across many body releases" {
     let p1 = int_const_node_kids(1)
     let p2 = int_const_node_kids(2)
     let pinned = ir_block(0, [p1, p2])
-    let pinned_closure = ir_closure_new(1, 0, "blink_closure*", "f_pinned", "descs_p", "promote_p", [p1])
+    let pinned_closure = ir_closure_new(1, 0, "blink_closure*", "f_pinned", [p1])
+    ir_mark_arena(pinned_closure, "arena_p")
     let mut round = 0
     while round < 6 {
         ir_begin_body()
@@ -1421,11 +1426,11 @@ test "pinned nodes and the current body read right across many body releases" {
         assert_kids("round {round} block", blk, kids)
         assert_kids("round {round} second block", blk2, more)
         assert_kids("round {round} pinned", pinned, [p1, p2])
-        assert_eq_str("round {round} pinned descs", ir_capture_descs(pinned_closure), "descs_p")
+        assert_eq_str("round {round} pinned arena", ir_call_arena(pinned_closure), "arena_p")
         round += 1
     }
     assert_kids("pinned after the bodies", pinned, [p1, p2])
-    assert_eq_str("pinned promoter", ir_promoter(pinned_closure), "promote_p")
+    assert_eq_str("pinned arena", ir_call_arena(pinned_closure), "arena_p")
 }
 
 test "a node of a later body does not inherit the slots of the node a released body put at its index" {
@@ -1433,10 +1438,12 @@ test "a node of a later body does not inherit the slots of the node a released b
     ir_begin_body()
     let e = ir_enum_new(1, 0, "E", 42, "V", int_const_node_kids(0), [])
     let m = ir_container_new(1, 0, "blink_map*", "blink_map_new", "kops_t", [])
-    let cl = ir_closure_new(1, 0, "blink_closure*", "f", "descs_t", "promote_t", [])
+    let cl = ir_closure_new(1, 0, "blink_closure*", "f", [])
+    ir_mark_arena(cl, "arena_t")
     ir_mark_materialize(m)
     assert_eq_int("enum decl", ir_decl(e), 42)
     assert_eq_str("map kops", ir_kops_table(m), "kops_t")
+    assert_eq_str("closure arena", ir_call_arena(cl), "arena_t")
     assert_eq_int("map mark", ir_must_materialize(m), 1)
     ir_begin_body()
     let mut fresh: List[Int] = []
@@ -1448,8 +1455,8 @@ test "a node of a later body does not inherit the slots of the node a released b
     for id in fresh {
         assert_eq_int("fresh {id} decl", ir_decl(id), -1)
         assert_eq_str("fresh {id} kops", ir_kops_table(id), "")
-        assert_eq_str("fresh {id} descs", ir_capture_descs(id), "")
-        assert_eq_str("fresh {id} promoter", ir_promoter(id), "")
+        assert_eq_str("fresh {id} arena", ir_call_arena(id), "")
+        assert(!ir_dump(id).contains("arena="), ir_dump(id))
         assert_eq_int("fresh {id} mark", ir_must_materialize(id), 0)
         assert_eq_int("fresh {id} kids", ir_kid_count(id), 0)
     }
@@ -1792,8 +1799,8 @@ test "a filled container or closure binds, an empty one does not" {
     ir_reset()
     assert(ir_binds_statement(ir_container_new(3, 0, "blink_list*", "blink_list_new", "", [int_const("1")])))
     assert(!ir_binds_statement(ir_container_new(3, 0, "blink_list*", "blink_list_new", "", [])))
-    assert(ir_binds_statement(ir_closure_new(4, 0, "blink_closure*", "thunk", "", "", [bool_var("c")])))
-    assert(!ir_binds_statement(ir_closure_new(4, 0, "blink_closure*", "thunk", "", "", [])))
+    assert(ir_binds_statement(ir_closure_new(4, 0, "blink_closure*", "thunk", [bool_var("c")])))
+    assert(!ir_binds_statement(ir_closure_new(4, 0, "blink_closure*", "thunk", [])))
 }
 
 test "a node marked to materialise binds" {
@@ -2616,10 +2623,10 @@ test "the scope rule reaches an assignment target, a condition and a loop body" 
 
 test "a closure capture is a read in the enclosing frame" {
     ir_reset()
-    let cl = ir_closure_new(1, 0, "blink_closure", "blink_lambda_0", "", "", [iv_verify_varref("g")])
+    let cl = ir_closure_new(1, 0, "blink_closure", "blink_lambda_0", [iv_verify_varref("g")])
     assert_rejects_verify_varref("capture of g", ir_block(0, [ir_expr_stmt(0, cl)]), NO_FRAME, "reads `g`")
     ir_reset()
-    let cl2 = ir_closure_new(1, 0, "blink_closure", "blink_lambda_0", "", "", [iv_verify_varref("h")])
+    let cl2 = ir_closure_new(1, 0, "blink_closure", "blink_lambda_0", [iv_verify_varref("h")])
     assert_valid_verify_varref("capture of a declared h", ir_block(0, [ilet("h"), ir_expr_stmt(0, cl2)]), NO_FRAME)
 }
 
@@ -2633,18 +2640,18 @@ test "ir_verify judges shape alone, so a fragment with a bare VarRef still verif
 fn list_var_with_first(name: Str) -> Int { ir_var_ref(4, 0, "blink_list*", name, SlotForm.InlineWord) }
 
 // A stage that moves a wrapper's operand into a temp rebuilds the wrapper around the temp.
-// A box made for a promotion carries the promotion as its second kid; losing it would
-// allocate the copy in the arena that is about to die.
-test "a promotion box keeps its promotion kid when its value is swapped" {
+// A box made for a container carries the container's arena as its second kid; losing it would
+// allocate the box in the open arena, which can end before the container does.
+test "a box in a container's arena keeps the arena kid when its value is swapped" {
     ir_reset()
-    let ctx = int_var_inline_rule("ctx")
-    let boxed = ir_box_into(7, 3, "Foo*", "Foo", int_var_inline_rule("a"), ctx)
+    let owner = ir_container_owner(0, int_var_inline_rule("xs"))
+    let boxed = ir_box_in(7, 3, "Foo*", "Foo", int_var_inline_rule("a"), owner)
     let held = int_var_inline_rule("held")
     let again = ir_with_first_kid(boxed, held)
     assert_eq_str("kind", if ir_kind(again) == IrKind.Box { "Box" } else { "other" }, "Box")
     assert_eq_int("kid count", ir_kid_count(again), 2)
     assert_eq_int("value kid", ir_kid(again, 0), held)
-    assert_eq_int("promotion kid", ir_kid(again, 1), ctx)
+    assert_eq_int("arena kid", ir_kid(again, 1), owner)
     assert_eq_int("tid", ir_tid(again), 7)
     assert_eq_int("span", ir_span(again), 3)
     assert_eq_str("spelling", ir_c_spelling(again), "Foo*")
