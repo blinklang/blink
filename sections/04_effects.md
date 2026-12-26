@@ -1552,7 +1552,16 @@ if admin {
 }
 ```
 
-An assignment does not change the type of the binding (§4.15.5). When a handler in the loop has effects, the type of the binding names them: `let mut server: Server[! IO.Log] = net.listen("0.0.0.0", 8080)`.
+An assignment does not change the type of the binding (§4.15.5). When a handler in the loop has effects, the type of the binding names them. A `let` with that type and `net.listen(..)` alone is E0574, because `net.listen` gives a `Server` and a `Server` keeps its routes in a list (§4.15.5, *A slot inside a type argument*). Give the new value an empty list of its own:
+
+```blink fragment
+let mut server: Server[! IO.Log] = Server { routes: [], ..net.listen("0.0.0.0", 8080) }
+for page in ["/users/:id", "/members/:id"] {
+    server = server.get(page, show_user)       // OK: `show_user` does `IO.Log`
+}
+```
+
+A chain that starts with such a handler needs no type: `let mut server = net.listen("0.0.0.0", 8080).get("/users/:id", show_user)`.
 
 **A dropped result registers nothing.** A registration whose result nobody uses draws the warning W0606 (§3.2.2, *Discarded copies*):
 
@@ -1585,6 +1594,25 @@ let server = add_user_routes(net.listen("0.0.0.0", 8080))    // Server[! IO.Log]
 ```
 
 A return type `Server[! _]` there is E0574, because `IO.Log` is not in the slot of the parameter (§4.15.2, *Whose `_` it is*).
+
+**A function that names the row** of its server takes a server with that row only, because the server keeps its routes in a list (§4.15.5, *A slot inside a type argument*). A function that must take any server writes `Server[! _]`:
+
+```blink fragment
+fn run_logged(server: Server[! IO.Log]) -> Result[(), ServerError] ! Net.Listen, IO.Log {
+    net.serve(server)
+}
+fn run_any(server: Server[! _]) -> Result[(), ServerError] ! Net.Listen, _ {
+    net.serve(server)
+}
+
+fn main() {
+    let plain = net.listen("0.0.0.0", 8080).get("/health", health)    // Server
+    let logged = plain.get("/users/:id", show_user)                   // Server[! IO.Log]
+    run_logged(logged)                                                // OK
+    run_logged(plain)                                                 // error[EffectMismatchInFnType]
+    run_any(plain)                                                    // OK
+}
+```
 
 No operation of the `net` handle takes a raw file descriptor or gives one. A program that needs a TCP socket uses `tcp_connect` or `TcpListener.accept` (§4.4.6), which give a value, not a number. A call such as `net.connect(host, port)` or `net.read(fd, n)` is E0505 (see the removed-names table in §4.4).
 
@@ -10135,7 +10163,7 @@ error[EffectMismatchInFnType]: effect mismatch in function type
    = help: give `s` a pure callback type, `fn(fn() -> Int) -> Int`, or let `run_pure` take an effectful callback (§4.15.2)
 ```
 
-`EffectMismatchInFnType` (E0574) fires when the two function types have the same parameter and return types and only a row does not fit. If a parameter or return type also differs, `TypeError` (E0300) fires alone. One site gets one of the two errors, never both. E0574 is an error, so `@allow` does not apply to it, and it has no machine-applicable fix: the writer chooses between a wider slot and a callback with fewer effects.
+`EffectMismatchInFnType` (E0574) fires when the two function types have the same parameter and return types and only a row does not fit, or when two types differ only in the row of a slot (§4.15.5). If a parameter or return type also differs, `TypeError` (E0300) fires alone. One site gets one of the two errors, never both. E0574 is an error, so `@allow` does not apply to it, and it has no machine-applicable fix: the writer chooses between a wider slot and a callback with fewer effects.
 
 It fires at each place where a value meets a declared type: the sites of `InsufficientHandlerCoverage` (E0563, §4.7.1), and each element of a list or map literal that has a declared element type. It also fires at a value whose row has no fit in a generic call, an `if`, a `match` or a list literal, with or without a declared type (*Fn values with different rows for one type parameter* below). A `let` with no type takes the full row of its value, so the `let` adds no error of its own:
 
@@ -10177,7 +10205,7 @@ error[EffectMismatchInFnType]: effect mismatch in function type
   = help: or remove `IO.Log` from the callback
 ```
 
-**A function type inside a type argument.** In a type argument (`List`, `Map`, `Option`, `Result`, a tuple), the row of a function type must match the expected row exactly. Each element of a list or map literal fits on its own, by the rule above. A row slot `T[! R]` follows §4.15.5. A callback whose own parameter has a `! _`, such as middleware, follows §4.15.2 *Whose `_` it is*.
+**A function type inside a type argument.** In a type argument (of `List`, `Map`, `Option`, a tuple or any other type), the row of a function type must match the expected row exactly. Each element of a list or map literal fits on its own, by the rule above. The same rule holds for the row of a slot: a `List[Hold]` is not a `List[Hold[! IO.Print]]` (§4.15.5, *A slot inside a type argument*). A callback whose own parameter has a `! _`, such as middleware, follows §4.15.2 *Whose `_` it is*.
 
 ```blink
 fn pure_f() -> Int {
@@ -11291,6 +11319,237 @@ error[EffectMismatchInFnType]: effect mismatch in function type
 ```
 
 For a field of `Server`, the help names the method that makes the new value, for example `.with_error_handler(log_error)` (§4.4.2).
+
+**A slot inside a type argument.** A slotted value with a smaller row fits a larger one when each of its fields fits: a `Hold` whose callback is pure goes to a parameter `Hold[! IO.Print]`. Inside a type argument the two rows must be equal, as for a function type there (§4.15.1). A list can have two names, and a callback that one name adds is a callback that the other name calls:
+
+```blink pending
+type Hold[! _] {
+    f: fn() -> () ! _
+}
+
+fn quiet() {}
+
+fn loud() ! IO.Print {
+    io.println("loud")
+}
+
+fn look(xs: List[Hold]) {                       // pure: it calls only pure callbacks
+    for h in xs {
+        (h.f)()
+    }
+}
+
+fn fill(mut xs: List[Hold[! IO.Print]]) {
+    xs.push(Hold { f: loud })
+}
+
+fn count(xs: List[Hold[! IO.Print]]) -> Int {
+    xs.len()
+}
+
+fn go(k: fn(List[Hold[! IO.Print]]) -> ()) {    // `go` declares no effect
+    let xs = [Hold { f: quiet }]
+    k(xs)                                       // error[EffectMismatchInFnType]
+    look(xs)                                    // if `k(xs)` were legal, this could print "loud"
+}
+
+fn main() {
+    go(fill)                                    // OK: `fill` has the type that `go` names
+    let xs = [Hold { f: quiet }]
+    let n = count(xs)                           // error[EffectMismatchInFnType]
+    io.println("{n}")
+}
+```
+
+```
+error[EffectMismatchInFnType]: effect mismatch in function type
+  --> app.bl:27:7
+   |
+27 |     k(xs)
+   |       ^^ expected `List[Hold[! IO.Print]]`, found `List[Hold]`
+   |
+   = note: rows inside a type argument must match
+   = help: give the list the row where you make it: `let xs: List[Hold[! IO.Print]] = [Hold { f: quiet }]`
+   = help: or let `k` take a list of any row: `k: fn(List[Hold[! _]]) -> ()`
+```
+
+The first help is for a caller that accepts the effect, and the second is for a `k` that only reads. In this program, the first makes `look(xs)` an error, and the second makes `go(fill)` one: `fill` cannot get a list that `look` reads.
+
+`count` only reads its list, and `count(xs)` is still an error. The rule does not ask what the callee does, and a `mut` on the parameter plays no part: a fn type does not carry it (§3.6). The rule is the same at an argument, a `let`, an assignment, a field and a `return`, and for a call through a fn value.
+
+These programs are legal:
+
+```blink
+type Hold[! _] {
+    f: fn() -> () ! _
+}
+
+fn quiet() {}
+
+fn loud() ! IO.Print {
+    io.println("loud")
+}
+
+fn fill(mut xs: List[Hold[! IO.Print]]) {
+    xs.push(Hold { f: loud })
+}
+
+fn count(xs: List[Hold[! _]]) -> Int {
+    xs.len()
+}
+
+fn go(k: fn(List[Hold[! _]]) -> Int) -> Int {
+    let xs = [Hold { f: quiet }]
+    k(xs)                                       // OK: `k` takes a list of any row
+}
+
+fn total(xs: List[Hold[! IO.Print]]) -> Int {
+    xs.len()
+}
+
+fn with_list[T](xs: List[T], k: fn(List[T]) -> ()) {
+    k(xs)
+}
+
+fn main() {
+    let xs = [Hold { f: quiet }]
+    io.println("{count(xs)}")                   // OK: `count` takes a list of any row
+    io.println("{go(count)}")                   // OK
+    io.println("{total([Hold { f: quiet }])}")  // OK: each element of a literal fits on its own
+    io.println("{total(xs.map(fn(h) { h }))}")  // OK: `map` makes a new list, and each `h` fits it
+    let mut wide: List[Hold[! IO.Print]] = [Hold { f: quiet }]
+    fill(wide)                                  // OK: `wide` has the row of the parameter
+    with_list(wide, fill)                       // OK: `T` is `Hold[! IO.Print]`
+    io.println("{total(wide)}")                 // prints 3
+}
+```
+
+**The result of a call** has the type that the signature of the fn declares, and a written type at the `let` does not change a row in it. A row that comes from a list which exists already does not change either. A type parameter that nothing else fixes, such as the `U` of `map`, takes the written type:
+
+```blink
+type Hold[! _] {
+    f: fn() -> () ! _
+}
+
+fn quiet() {}
+
+fn make() -> List[Hold] {
+    [Hold { f: quiet }]
+}
+
+fn same(xs: List[Hold]) -> List[Hold] {
+    xs
+}
+
+fn main() {
+    let xs = make()
+    let a: List[Hold[! IO.Print]] = make()                     // error[EffectMismatchInFnType]
+    let b: List[Hold[! IO.Print]] = same(xs)                   // error[EffectMismatchInFnType]
+    let c: List[Hold[! IO.Print]] = xs.filter(fn(_h) { true }) // error[EffectMismatchInFnType]: `xs` fixes `T`
+    let d: List[Hold[! IO.Print]] = xs.map(fn(h) { h })        // OK: each `h` fits `U` on its own
+    io.println("{a.len() + b.len() + c.len() + d.len()}")
+}
+```
+
+`make` gives a new list and `same` gives the list of its caller, but their signatures do not show this. So the two calls have the same answer.
+
+The rule is the same for each type argument: of `Map`, of `Channel`, of a type of the program such as `Box[Hold]`, and also of a type that nothing can change after it exists, such as `Option` or a tuple. A slotted value fits when each of its fields fits. So a `Hold` fits, and a type that keeps a list of slotted values does not:
+
+```blink pending
+type Hold[! _] {
+    f: fn() -> () ! _
+}
+
+fn quiet() {}
+
+fn loud() ! IO.Print {
+    io.println("loud")
+}
+
+type Reg[! _] {
+    items: List[Hold[! _]]
+}
+
+fn one(h: Hold[! IO.Print]) ! IO.Print {
+    (h.f)()
+}
+
+fn see(o: Option[Hold[! IO.Print]]) -> Bool {
+    o.is_some()
+}
+
+fn size(r: Reg[! IO.Print]) -> Int {
+    r.items.len()
+}
+
+fn main() {
+    let h = Hold { f: quiet }
+    one(h)                                      // OK: no type argument
+    let o = Some(h)
+    io.println("{see(o)}")                      // error[EffectMismatchInFnType]
+    io.println("{see(Some(h))}")                // OK: a new value
+    let r = Reg { items: [h] }
+    io.println("{size(r)}")                     // error[EffectMismatchInFnType]: the list in `items`
+}
+```
+
+```
+error[EffectMismatchInFnType]: effect mismatch in function type
+  --> app.bl:34:23
+   |
+34 |     io.println("{size(r)}")
+   |                       ^ expected `Reg[! IO.Print]`, found `Reg`
+   |
+   = note: the field `items` of `Reg` is a `List[Hold[! _]]`, and rows inside a type argument must match
+   = help: give the value the row where you make it: `let r: Reg[! IO.Print] = Reg { items: [h] }`
+   = help: or let `size` take any row: `r: Reg[! _]`
+```
+
+A field that is not `pub` counts too. So the author of a slotted type who adds a list of slotted values to it can break a caller that passes a value with a smaller row.
+
+In the type of a callback, a parameter `List[Hold[! _]]` takes a list of any row (§4.15.2, *Whose `_` it is*). A fn that takes only one row does not fit it:
+
+```blink pending
+type Hold[! _] {
+    f: fn() -> () ! _
+}
+
+fn quiet() {}
+
+fn loud() ! IO.Print {
+    io.println("loud")
+}
+
+fn count(xs: List[Hold[! _]]) -> Int {
+    xs.len()
+}
+
+fn fill(mut xs: List[Hold[! IO.Print]]) -> Int {
+    xs.push(Hold { f: loud })
+    xs.len()
+}
+
+fn go(k: fn(List[Hold[! _]]) -> Int) -> Int {
+    let xs = [Hold { f: quiet }]
+    k(xs)
+}
+
+fn main() {
+    io.println("{go(count)}")                   // OK
+    io.println("{go(fill)}")                    // error[EffectMismatchInFnType] at `fill`
+}
+```
+
+```
+error[EffectMismatchInFnType]: effect mismatch in function type
+  --> app.bl:27:21
+   |
+27 |     io.println("{go(fill)}")
+   |                     ^^^^ `fill` takes a `List[Hold[! IO.Print]]`
+   |
+   = note: `k` must take a list of any row: `go` can pass a list whose callbacks are pure
+   = help: let `go` name the row: `k: fn(List[Hold[! IO.Print]]) -> Int`, and give `xs` in `go` the same row
+```
 
 **A type outside the standard library.** The rules are the same for every type.
 
