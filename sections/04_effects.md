@@ -10137,7 +10137,7 @@ error[EffectMismatchInFnType]: effect mismatch in function type
 
 `EffectMismatchInFnType` (E0574) fires when the two function types have the same parameter and return types and only a row does not fit. If a parameter or return type also differs, `TypeError` (E0300) fires alone. One site gets one of the two errors, never both. E0574 is an error, so `@allow` does not apply to it, and it has no machine-applicable fix: the writer chooses between a wider slot and a callback with fewer effects.
 
-It fires at each place where a value meets a declared type: the sites of `InsufficientHandlerCoverage` (E0563, §4.7.1), and each element of a list or map literal that has a declared element type. A `let` with no type takes the full row of its value, so it never fires there:
+It fires at each place where a value meets a declared type: the sites of `InsufficientHandlerCoverage` (E0563, §4.7.1), and each element of a list or map literal that has a declared element type. It also fires at a value whose row has no fit in a generic call, an `if`, a `match` or a list literal, with or without a declared type (*Fn values with different rows for one type parameter* below). A `let` with no type takes the full row of its value, so the `let` adds no error of its own:
 
 ```blink
 fn main() ! IO.Log {
@@ -10206,6 +10206,293 @@ error[EffectMismatchInFnType]: effect mismatch in function type
    = note: rows inside a type argument must match
    = help: give `ps` the type `List[fn() -> Int ! IO.Log]`
 ```
+
+##### Fn values with different rows for one type parameter
+
+When the arguments of a call give one type parameter `T` function types that differ only in a row, `T` gets the union of the rows. A row inside a parameter runs the other way, as above: `T` gets the effects that every argument accepts (`pick(ignore, run_pure)` below). The order of the arguments does not count.
+
+Two fn values with different rows are no error by themselves. The error comes where the result meets a narrower type (E0574), or where a fn that does not declare the effect calls it (E0500). When the narrower type is the expected type of the call itself, the error is at the argument (*A written type* below):
+
+```blink pending
+fn one() -> Int { 1 }
+fn say() -> Int ! IO.Print {
+    io.println("say")
+    2
+}
+
+fn pick[T](_a: T, b: T) -> T { b }
+fn first[T](a: T, _b: T) -> T { a }
+fn same_type[T](_a: T, _b: T) { }
+fn run_pure(f: fn() -> Int) -> Int { f() }
+
+fn quiet() -> Int {
+    same_type(one, say)       // OK: nothing calls `say`
+    let h = pick(one, say)    // OK: `h` is `fn() -> Int ! IO.Print`, and `pick(say, one)` gives the same type
+    let g = first(one, say)   // OK: `g` has the same type as `h`, although `first` returns `one`
+    let _ = g
+    run_pure(h)               // error[E0574]
+}
+```
+
+```
+error[EffectMismatchInFnType]: effect mismatch in function type
+  --> app.bl:17:14
+   |
+17 |     run_pure(h)               // error[E0574]
+   |              ^ expected pure `fn() -> Int`, found `fn() -> Int ! IO.Print`
+   |
+   = note: `h` has `IO.Print` because of the argument `say` at 14:23
+   = help: to let `run_pure` take an effectful callback, write `fn run_pure(f: fn() -> Int ! _) -> Int ! _` (§4.15.2)
+```
+
+The note is required, for E0500 also: the argument that brought the effect can be many lines above the error. The clause rows of handler values (§4.7.1) and the fields of a generic struct literal follow the same rule: `pick(h1, h2)` and `Two { a: one, b: say }`, with `type Two[T] { a: T, b: T }`, take the union.
+
+In each case below, a call compiles when one row for `T` fits every argument and the expected type. One case is stricter: a closure parameter with no written type gets its row before the compiler reads the body.
+
+**A callback in the call.** A callback that gives back a `T` gives a value of that type, so the row of its result is in the union. A callback that takes a `T` and gives back another type adds nothing. Each callback that takes a `T` must accept the union. When only callbacks that take a `T` fix it, the row holds the effects that all of them accept:
+
+```blink pending
+type Loud = fn() -> Int ! IO.Print
+
+fn one() -> Int { 1 }
+fn say() -> Int ! IO.Print {
+    io.println("say")
+    2
+}
+fn run_pure(f: fn() -> Int) -> Int { f() }
+fn ignore(_f: fn() -> Int ! IO.Print) -> Int { 0 }
+fn swap(_f: fn() -> Int ! IO.Print) -> Loud { say }
+
+fn use_with[T](f: fn(T) -> Int, x: T) -> Int { f(x) }
+fn both[T](_f: fn(T) -> Int, _g: fn(T) -> Int) { }
+fn pick[T](_a: T, b: T) -> T { b }
+fn step[T](x: T, f: fn(T) -> T) -> T { f(x) }
+
+fn main() {
+    let _ = use_with(ignore, one)   // OK
+    both(run_pure, ignore)          // OK: both accept a pure fn
+    let g = pick(ignore, run_pure)  // OK: `g` takes only a pure fn
+    let _ = g(one)                  // OK
+    let _ = step(one, swap)         // OK: the result is `fn() -> Int ! IO.Print`
+}
+```
+
+```blink pending
+fn one() -> Int { 1 }
+fn say() -> Int ! IO.Print {
+    io.println("say")
+    2
+}
+fn run_pure(f: fn() -> Int) -> Int { f() }
+fn ignore(_f: fn() -> Int ! IO.Print) -> Int { 0 }
+
+fn use_with[T](f: fn(T) -> Int, x: T) -> Int { f(x) }
+fn pick[T](_a: T, b: T) -> T { b }
+
+fn main() {
+    let _ = use_with(run_pure, say)  // error[E0574] at `run_pure`
+    let g = pick(ignore, run_pure)
+    let _ = g(say)                   // error[E0574] at `say`
+}
+```
+
+A callback that takes only a pure fn and gives back an effectful one does not accept its own result:
+
+```blink
+type Loud = fn() -> Int ! IO.Print
+
+fn one() -> Int { 1 }
+fn say() -> Int ! IO.Print {
+    io.println("say")
+    2
+}
+fn swap_pure(_f: fn() -> Int) -> Loud { say }
+fn step[T](x: T, f: fn(T) -> T) -> T { f(f(x)) }
+
+fn main() {
+    let _ = step(one, swap_pure)     // error[E0574] at `swap_pure`
+}
+```
+
+A closure literal is a callback like any other when it has no parameter, or when each parameter has a written type. A parameter with no written type gets its type before the compiler reads the body. When that type is `T`, it comes from the expected type of the call, or else from the other arguments. The body does not widen it:
+
+```blink pending
+type Loud = fn() -> Int ! IO.Print
+
+fn one() -> Int { 1 }
+fn say() -> Int ! IO.Print {
+    io.println("say")
+    2
+}
+fn or_make[T](_x: T, make: fn() -> T) -> T { make() }
+fn step[T](x: T, f: fn(T) -> T) -> T { f(x) }
+fn keep[T](x: T, f: fn(T) -> Int) -> T {
+    let _ = f(x)
+    x
+}
+
+fn main() {
+    let _ = or_make(one, fn() { say })        // OK: the result is `fn() -> Int ! IO.Print`
+    let _ = step(one, fn(_f: Loud) { say })   // OK: the same
+    let h: Loud = step(one, fn(_f) { say })   // OK: `_f` is `Loud`
+    let _ = h
+    let _ = keep(one, fn(f) { f() })          // OK: `f` is `fn() -> Int`
+}
+```
+
+```blink
+type Loud = fn() -> Int ! IO.Print
+
+fn one() -> Int { 1 }
+fn say() -> Int ! IO.Print {
+    io.println("say")
+    2
+}
+fn step[T](x: T, f: fn(T) -> T) -> T { f(x) }
+fn keep[T](x: T, f: fn(T) -> Int) -> T {
+    let _ = f(x)
+    x
+}
+
+fn main() {
+    let _ = step(one, fn(_f) { say })         // error[E0574] at `say`: `_f` is `fn() -> Int`
+    let h: Loud = keep(one, fn(f) { f() })    // error[E0574] at the closure: `f` is `Loud`
+    let _ = h
+}
+```
+
+The help for the first error writes the type of the parameter, `fn(_f: fn() -> Int ! IO.Print)`. The help for the second names the `let` type as the source of the row, and writes `fn(f: fn() -> Int)`.
+
+**A written type.** A written type argument is `T`, and each argument must fit it. An expected type limits the result, and it fills a closure parameter with no written type (above). It does not change what a named fn must accept:
+
+```blink pending
+type Loud = fn() -> Int ! IO.Print
+
+fn one() -> Int { 1 }
+fn say() -> Int ! IO.Print {
+    io.println("say")
+    2
+}
+fn run_pure(f: fn() -> Int) -> Int { f() }
+fn pair[T](a: T, b: T) -> List[T] { [a, b] }
+fn keep[T](x: T, f: fn(T) -> Int) -> T {
+    let _ = f(x)
+    x
+}
+
+fn main() {
+    let h: Loud = keep(one, run_pure)         // OK: the result is pure, and it fits `Loud`
+    let xs: List[Loud] = pair(one, say)       // OK in both orders: a type argument matches exactly, so `T` is `Loud`
+    let _ = h
+    let _ = xs
+}
+```
+
+```blink
+type Loud = fn() -> Int ! IO.Print
+
+fn one() -> Int { 1 }
+fn say() -> Int ! IO.Print {
+    io.println("say")
+    2
+}
+fn run_pure(f: fn() -> Int) -> Int { f() }
+fn pick[T](_a: T, b: T) -> T { b }
+fn keep[T](x: T, f: fn(T) -> Int) -> T {
+    let _ = f(x)
+    x
+}
+
+fn main() {
+    let h: fn() -> Int = pick(one, say)       // error[E0574] at `say`, in both orders
+    let _ = h
+    let _ = keep[Loud](one, run_pure)         // error[E0574] at `run_pure`
+}
+```
+
+**A container.** In a tuple literal or a constructor call that is an argument, each value fits on its own, as in a list literal. A container that exists already, under a name or as the result of a call, keeps its exact row. When the call has one such container, it fixes `T`, and the other values must fit it. When it has two that differ, neither fixes `T`: the call is an error at the first one that does not have the union, with a note at the other:
+
+```blink pending
+type Loud = fn() -> Int ! IO.Print
+
+fn one() -> Int { 1 }
+fn say() -> Int ! IO.Print {
+    io.println("say")
+    2
+}
+fn pick[T](_a: T, b: T) -> T { b }
+fn put[T](_xs: List[T], _x: T) { }
+
+fn accepted() {
+    let _ = pick([one], [say])            // OK: `List[fn() -> Int ! IO.Print]`
+    let _ = pick(Some(one), Some(say))    // OK: `Option[fn() -> Int ! IO.Print]`
+    let loud = [say]
+    put(loud, one)                        // OK: `one` fits
+}
+
+fn refused() {
+    let calm = [one]
+    let loud = [say]
+    let _ = pick(calm, loud)              // error[E0574] at `calm`
+    let _ = pick(loud, calm)              // error[E0574] at `calm`
+    put(calm, say)                        // error[E0574] at `say`
+}
+```
+
+```
+error[EffectMismatchInFnType]: effect mismatch in function type
+  --> app.bl:21:18
+   |
+21 |     let _ = pick(calm, loud)              // error[E0574] at `calm`
+   |                  ^^^^ expected `List[fn() -> Int ! IO.Print]`, found `List[fn() -> Int]`
+   |
+   = note: `loud` at 21:24 has `IO.Print`, and rows inside a type argument must match
+   = help: give `calm` the type `List[fn() -> Int ! IO.Print]`
+```
+
+If neither container has the union, such as one with `IO.Print` and one with `IO.Log`, the help names the union type for both. The narrow list can also be a parameter, as in `join` here. No `let` can give it another type, so the help builds a new list:
+
+```blink pending
+type Loud = fn() -> Int ! IO.Print
+
+fn pick[T](_a: T, b: T) -> T { b }
+
+fn join(calm: List[fn() -> Int], loud: List[Loud]) -> List[Loud] {
+    let wide: List[Loud] = calm.map(fn(f) { f })    // OK: a new list, and each `f` fits `Loud`
+    pick(wide, loud)
+}
+```
+
+**`if`, `match` and list literals.** With no expected type, the branches of an `if`, the arms of a `match` and the elements of a list literal follow the rules of the arguments above:
+
+```blink pending
+fn one() -> Int { 1 }
+fn say() -> Int ! IO.Print {
+    io.println("say")
+    2
+}
+fn run_pure(f: fn() -> Int) -> Int { f() }
+fn ignore(_f: fn() -> Int ! IO.Print) -> Int { 0 }
+
+fn accepted(c: Bool) {
+    let _ = if c { [one] } else { [say] }         // OK: `List[fn() -> Int ! IO.Print]`
+    let g = if c { run_pure } else { ignore }     // OK: `g` takes only a pure fn
+    let _ = g(one)                                // OK
+}
+
+fn refused(c: Bool) {
+    let calm = [one]
+    let loud = [say]
+    let _ = if c { calm } else { loud }           // error[E0574] at `calm`
+    let _ = [loud, calm]                          // error[E0574] at `calm`
+    let g = if c { run_pure } else { ignore }
+    let _ = g(say)                                // error[E0574] at `say`
+}
+```
+
+Without the error at `calm`, one list would have two types. A push of `say` through the wider one would put it in a list of pure fns.
+
+(Panel vote: 6-0 on the union, the closure literals and the set of cases above; 6-0 after a second round on the untyped parameter; 5-1 on the two error sites. See [Rows of a Type Parameter rationale](../decisions/type-parameter-rows.md).)
 
 #### 4.15.2 Wildcard Effect Forwarding
 
