@@ -1797,147 +1797,96 @@ build/blinkc src/main.bl output.c --emit blink   # emit formatted Blink (formatt
 
 ## Arena
 
-Opt-in bump allocation via the `! Arena` effect. See spec §5.2 / §5.2.1 for the
-full semantics; this topic covers the one rule you cannot derive from prose:
-**handler composition order around `arena`**.
+`with arena { }` frees the values of a block together, at its `}`. The full rules are in
+spec §5.2 and §5.2.1.
 
 ## The `! Arena` effect marker
 
-Functions that allocate into the caller's arena carry `! Arena` in their
-effect row:
+`! Arena` in a row says that the function makes its values where its caller wants them:
 
 ```blink
-fn build_node(x: i32) -> Node ! Arena {
-    Node { value: x, next: none }   // allocated in caller's arena
-}
+fn rows(n: Int) -> List[Str] ! Arena { ["a_{n}"] }
+
+let a = rows(1)                        // no block: the garbage collector frees the list
+let k = with arena { rows(2).len() }   // the `}` frees the list
 ```
 
-Callers inside `with arena { }` satisfy the effect automatically. Callers
-outside must either propagate the effect (by carrying `! Arena` themselves)
-or wrap the call in `with arena { }` so the allocation has a target.
+A caller needs no `Arena` in its own row, in a block or outside one.
 
-**Lint W0701** warns when `! Arena` adds nothing: each `Arena` call of the
-function is in its own `with arena { }` block, and nothing outside the block
-makes a value that a block can cover.
+These built-in methods are std functions with `Arena` in the row, so a block covers what they
+make. `xs.map(f)` calls `list_map`:
+
+```blink
+fn list_map[T, U](ls: List[T], f: fn(T) -> U ! _) -> List[U] ! Arena, _
+fn list_filter[T](ls: List[T], f: fn(T) -> Bool ! _) -> List[T] ! Arena, _
+fn list_find[T](ls: List[T], f: fn(T) -> Bool ! _) -> Option[T] ! Arena, _
+fn list_flat_map[T, U](ls: List[T], f: fn(T) -> List[U] ! _) -> List[U] ! Arena, _
+fn list_sort_by[T](ls: List[T], cmp: fn(T, T) -> Ordering ! _) -> List[T] ! Arena, _
+fn list_sort[T: Ord](ls: List[T]) -> List[T] ! Arena
+fn iter_collect[T](it: Iterator[T]) -> List[T] ! Arena
+fn iter_find[T](it: Iterator[T], f: fn(T) -> Bool ! _) -> Option[T] ! Arena, _
+fn map_filter[K: Hash, V](m: Map[K, V], f: fn(K, V) -> Bool ! _) -> Map[K, V] ! Arena, _
+fn map_map_values[K: Hash, V, U](m: Map[K, V], f: fn(K, V) -> U ! _) -> Map[K, U] ! Arena, _
+fn map_merge[K: Hash, V](a: Map[K, V], b: Map[K, V]) -> Map[K, V] ! Arena
+fn option_map[T, U](o: Option[T], f: fn(T) -> U ! _) -> Option[U] ! Arena, _
+fn result_map[T, U, E](r: Result[T, E], f: fn(T) -> U ! _) -> Result[U, E] ! Arena, _
+```
 
 ## When to reach for `with arena { }`
 
-Wrap a hot path where GC pressure is measurable and all transient allocations
-can die at the same program point:
+Use a block for a hot path that makes many values which all end at the same point:
 
 ```blink
 let summary = with arena {
-    process_batch(items)   // allocates freely inside; freed at `}`
+    process_batch(items)   // `process_batch` has `! Arena`: its values are freed at `}`
 }
 ```
 
-The block is an expression. Its tail value is deep-copied (promoted) into the
-next allocator out — the **nearest enclosing arena** if one is active,
-otherwise the **GC heap**. Allocations not reachable from the tail are freed
-in one shot at `}`.
+An arena is a choice about memory. It refuses no program and changes no result. A value made in the
+block stays valid for as long as the program can reach it. The `}` frees the values that stay in
+the block, and the garbage collector frees the rest.
 
-## Execution timeline: `with h1, arena, h2 { body }`
+The block covers what its own text makes (literals, `"{n}"`, built-in methods) and what a call
+makes when the row of the call has `Arena`. A call with no `Arena` in its row makes ordinary
+garbage-collected values: no speed gain, and no warning says so.
 
-Blink composes `with` handlers left-to-right on entry, right-to-left on exit
-(standard LIFO). The arena is just another `BlockHandler`, so the rule that
-matters is **positional**: anything right of `arena` runs its `exit()` before
-promotion; anything left runs `exit()` after.
+## Arena: The value of the block (arena)
 
-Timeline for `with h1, arena, h2 { body }`:
-
-1. `h1.enter()`
-2. `arena.enter()` — snapshots `__blink_current_arena` (the promotion target)
-3. `h2.enter()`
-4. `body` executes; produces `tail` allocated inside the inner arena
-5. `h2.exit(ok)` — **pre-promotion**: `tail` still points into the inner arena
-6. `blink_9promote_<T>(tail, snapshot_target)` — deep-copies `tail` into the
-   allocator captured at step 2
-7. `arena.exit(ok)` — restores TLS, destroys the inner arena
-8. `h1.exit(ok)` — **post-promotion**: observes the promoted `tail`
-
-**Rule of thumb:** handlers **right** of `arena` see pre-promotion state;
-handlers **left** see post-promotion state. Position in the `with` clause =
-position in the teardown timeline.
-
-## Arena: Worked Example (arena)
-
-
-```blink
-// `logger` logs the final promoted value. `trace` records the raw
-// in-arena shape before it's deep-copied out.
-fn main() {
-    with logger, arena, trace {
-        let tmp = [1, 2, 3]
-        tmp                       // tail expression
-    }
-    // trace.exit saw `tmp` as an arena-local list.
-    // logger.exit saw `tmp` after promotion into the GC heap —
-    // .len() etc. read through a freshly-walked copy.
-}
-```
-
-If `trace` tried to stash a reference to `tmp` past `arena.exit()`, that
-reference would dangle — which is why `! Arena` escape analysis exists
-(`E0700`). Handlers **left** of `arena` are the safe place to retain the
-result, because by the time their `exit()` runs, the value has already been
-copied out.
+The value of the block is its last expression. It is not a copy: an older list that the block gives
+stays that list. It can have any type, also a type that holds itself or a closure. A value that
+leaves with `return` or `?` is the value of the block too. None of these gives a warning.
 
 ## Nested arenas
 
-Each `with arena { }` snapshots its own outer target at `enter()`. Inner
-tails promote into the outer arena; the outermost block promotes into the
-GC heap. No handler-stack walk, no extra TLS slots — see spec §5.2.1 pt 4.
+Each block frees its own values at its own `}`. The value of the inner block belongs to the outer
+block from then on. A function literal belongs to the innermost block it is written in, also when
+another block calls it.
 
-## Arena: Nested Closure Captures (arena)
+## Execution timeline: `with h1, arena, h2 { body }`
 
-
-Closure-typed tails whose captures include other closures (or arena-allocated
-values reachable through those closures) now promote correctly. Each
-`blink_closure` carries a per-capture type-descriptor table; the generated
-`blink_9promoteclosure_<Mangled>` walks it and recurses structurally, so a
-closure capturing a closure capturing a list-of-records deep-copies in one
-pass. See `decisions/arena-nested-closure-capture-promotion.md`.
-
-## Arena: Early Exits (arena)
-
-
-`return expr` and `expr?` inside `with arena { body }` promote `expr` into
-the same target the tail would have used, then run `arena.exit(false)` (which
-still destroys the inner arena), then propagate. See spec §5.2.1 pt 2.
+The items enter from left to right and exit from right to left, as in each `with`. A value from
+`body` is valid in the `exit` of `h1` and of `h2`.
 
 ## Arena: Diagnostics (arena)
 
+- `W0711 ArenaValueKept`: the compiler cannot show that the `}` frees a value of the block. The
+  program is correct, but this value gives no speed gain. `--strict` makes it an error;
+  `@allow(ArenaValueKept)` hides it. Fix: make the value the value of the block, and store it after:
 
-- `E0700 ArenaValueEscapes` — value allocated in the block reaches a
-  non-promotable position (closure capture, field store on an outside
-  target, argument to a non-arena-local parameter, etc.). An assignment of
-  what a built-in method makes in the block (`xs.map(f)`, `s.concat("b")`)
-  counts too, and so does what may come out of a value the block fills, by
-  `m.get(k).unwrap()`, a field, a pattern or a `for`. A put in any branch counts.
-  Return the value from the block instead. E0700 prints the
-  resolved promotion target (`GC heap` or `outer arena`) so nested-arena
-  escapes are debuggable.
-- `E0701 ArenaTypeContainsCycle` — a type crossing the boundary holds a
-  value of its own type; the walker cannot copy it into another allocator.
-  The compiler checks a crossing type with no type parameter in the body. It
-  checks a generic arena helper at each call, with the concrete type, so
-  `keep(fn() { 7 })` passes and `keep(fn() { Node { … } })` fails. The error
-  points at the first call with no type parameter. A note names each generic
-  call on the way, the arena line and the field that closes the cycle:
-
-  ```
-  error[ArenaTypeContainsCycle]: `Node` leaves the arena as `T`, and `Node` holds a value of its own type
-    --> main.bl:30:13
-     |
-  30 |     let n = wrap(fn() { Node { v: 1, next: None } })
-     |             ^
-    note: required by `keep[T]`, called at main.bl:9:5
-    note: `T` leaves the arena in `keep`, at main.bl:5:18
-    note: `Node` holds itself through field `next: Option[Node]`
-    help: build this value outside the `with arena { }` block, or return a part of it whose type does not hold itself
+  ```blink
+  let mut groups: List[List[Str]] = []
+  let n = 7
+  with arena {
+      let xs = ["a_{n}"]
+      groups.push(xs)                          // W0711: `groups` keeps `xs`
+  }
+  groups.push(with arena { ["b_{n}"] })        // no warning
   ```
 
-See §5.2.1 "Expression-form semantics" point 3 for the spec cross-reference.
+  An older place has its own copy of a `Str` or a number, so `names.push("b_{n}")` gives no
+  warning. A task can run after the `}`: put the `with arena { }` in the body of the task.
+- `W0701 ArenaEffectRedundant`: each `Arena` call of the function is in its own `with arena { }`
+  block, and nothing outside the block makes a value that a block can cover. Remove `! Arena`.
 
 ## Language Facts, Part 1 (facts, key facts)
 
