@@ -121,7 +121,7 @@ fn main() {
 
 The types at the line show if a call is covered. `lens` below has the row of its callback, so the list that it makes is covered in one call and not in the other:
 
-```blink pending
+```blink
 effect Src {
     effect Get {
         fn rows() -> List[Str]
@@ -178,7 +178,7 @@ fn main() {
 
 A program may keep a value made in the block in any place: module state, an older list, a closure, a handler, a task. Each line below is legal.
 
-```blink pending
+```blink
 let mut groups: List[List[Str]] = []
 let mut calls = 0
 
@@ -245,7 +245,7 @@ The program prints `after block` and `1`. To free the list early, put a `with ar
 
 A function that the block gets as a parameter can keep its argument too, and the program is legal:
 
-```blink pending
+```blink
 type Req { path: Str, headers: Map[Str, Str] }
 
 fn serve(n: Int, handle: fn(Req) -> Str) -> Str {
@@ -289,7 +289,7 @@ fn main() {
 
 The value can have any type. A type that holds itself is legal, and so is a type parameter, a closure and a closure that another function made:
 
-```blink pending
+```blink
 type Node { v: Int, kids: List[Node] }
 
 fn parse(n: Int) -> Node ! Arena {
@@ -506,7 +506,7 @@ warning[ArenaCoversNothing]: this block covers no value
 
 *What the block covers* above says which values count. There is no warning when the text does not settle it: a part has a type parameter as its type, as in `Some(x)` with `x: T`, or the value can be old or new, as in `names.get(0)` on an older `List[Str]`. Examples:
 
-```blink pending
+```blink
 type P { n: Int }
 
 type Named { name: Str }
@@ -579,7 +579,7 @@ fn main() {
 
 A literal that is written in the outer block belongs to the outer block, also when the inner block calls it:
 
-```blink pending
+```blink
 fn build(n: Int) -> List[Str] ! Arena { ["r_{n}"] }
 
 fn main() {

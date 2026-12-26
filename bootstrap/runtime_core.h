@@ -141,9 +141,8 @@ typedef struct blink_arena_chunk {
     int64_t used;
 } blink_arena_chunk;
 
-/* parent is the arena that was current when this one was made: the arena a
-   `with arena` block was entered from. Promotion walks it to tell whether a
-   pointer lives in an arena that is closing. */
+/* parent is the innermost arena that was open when this one was made: the arena a
+   `with arena` block was entered from. */
 typedef struct blink_arena_t {
     blink_arena_chunk* head;
     int64_t default_chunk_size;
@@ -151,21 +150,29 @@ typedef struct blink_arena_t {
     int64_t depth; /* 1 when `parent` is NULL, else one more than the parent's */
 } blink_arena_t;
 
+/* A thread has two arena words. __blink_open_arena is the innermost open arena of the thread.
+   __blink_current_arena is where an allocation that names no place goes, and NULL is the GC
+   heap. An open arena is not an allocation target: only a site whose value is proved to end
+   with the block names the arena, so a value of any other site can leave the block as it is. */
+
 /* blink_arenas_open counts the open arenas of all threads (blink_rehome_keeps). A panic past
    BLINK_PANIC_CLEANUP_MAX cleanups leaves it too high, which is safe: a store then only makes
    copies that it does not need. */
 
 #ifdef BLINK_USE_EXTERN_RUNTIME_STORAGE
   #ifdef BLINK_RUNTIME_STORAGE_DEFINE
+    __thread blink_arena_t* __blink_open_arena = NULL;
     __thread blink_arena_t* __blink_current_arena = NULL;
     int64_t blink_arenas_open = 0;
     uint64_t blink_map_seed = 0;
   #else
+    extern __thread blink_arena_t* __blink_open_arena;
     extern __thread blink_arena_t* __blink_current_arena;
     extern int64_t blink_arenas_open;
     extern uint64_t blink_map_seed;
   #endif
 #else
+static __thread blink_arena_t* __blink_open_arena = NULL;
 static __thread blink_arena_t* __blink_current_arena = NULL;
 static int64_t blink_arenas_open = 0;
 static uint64_t blink_map_seed = 0;
@@ -695,7 +702,7 @@ BLINK_RT_FN blink_arena_t* blink_arena_create(int64_t chunk_size) {
     if (!a) { fprintf(stderr, "blink: out of memory\n"); exit(1); }
     a->default_chunk_size = chunk_size > 0 ? chunk_size : BLINK_ARENA_DEFAULT_CHUNK_SIZE;
     a->head = blink_arena_chunk_new(a->default_chunk_size);
-    a->parent = __blink_current_arena;
+    a->parent = __blink_open_arena;
     a->depth = a->parent ? a->parent->depth + 1 : 1;
     __atomic_fetch_add(&blink_arenas_open, 1, __ATOMIC_RELAXED);
     return a;
@@ -738,12 +745,24 @@ BLINK_RT_FN void blink_arena_destroy(blink_arena_t* a) {
 }
 #endif
 
+/* The end of an arena's block. In a --debug build the memory is overwritten and left to the
+   collector, so a read of a value that ended with the block finds the pattern and not the old
+   value. Inline in every TU, so a --debug build has it with the prebuilt archive too. */
+#define BLINK_ARENA_DEAD_BYTE 0xDB
+static inline void blink_arena_close(blink_arena_t* a) {
+#ifdef BLINK_DEBUG
+    for (blink_arena_chunk* c = a->head; c; c = c->next) memset(c->data, BLINK_ARENA_DEAD_BYTE, (size_t)c->capacity);
+    a->head = NULL;
+#endif
+    blink_arena_destroy(a);
+}
+
 /* Exposed as `std.arena.bytes_used()`. Sums logical bump-allocated bytes
    (including alignment padding) across chunks of the active arena. */
 BLINK_RT_FN int64_t blink_arena_bytes_used(void);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN int64_t blink_arena_bytes_used(void) {
-    blink_arena_t* a = __blink_current_arena;
+    blink_arena_t* a = __blink_open_arena;
     if (a == NULL) return 0;
     int64_t total = 0;
     blink_arena_chunk* c = a->head;
@@ -876,7 +895,7 @@ static inline GC_descr blink_gc_descr_get(blink_gc_descr_cell* cell, int64_t siz
    to the heap. */
 static inline blink_arena_t* blink_arena_here(blink_arena_t* owner) {
     if (owner == NULL) return NULL;
-    for (blink_arena_t* a = __blink_current_arena; a != NULL; a = a->parent) {
+    for (blink_arena_t* a = __blink_open_arena; a != NULL; a = a->parent) {
         if (a == owner) return owner;
     }
     return NULL;
@@ -1337,7 +1356,7 @@ struct blink_rehome_work {
    load sees the arena. An await that runs the task inline is one thread: the waiter's
    arenas stay counted while the task runs with none of its own. */
 static inline int blink_rehome_keeps(blink_arena_t* home) {
-    return home == __blink_current_arena
+    return home == __blink_open_arena
         && __atomic_load_n(&blink_arenas_open, __ATOMIC_RELAXED) == (home ? home->depth : 0);
 }
 
@@ -1413,7 +1432,7 @@ typedef struct blink_promote_ctx {
     int64_t fwd_cap;
 } blink_promote_ctx;
 
-#define BLINK_PROMOTE_CTX(target) (&(blink_promote_ctx){ (target), __blink_current_arena, NULL, 0, 0 })
+#define BLINK_PROMOTE_CTX(target) (&(blink_promote_ctx){ (target), __blink_open_arena, NULL, 0, 0 })
 
 BLINK_RT_FN void* blink_promote_ctx_alloc(blink_promote_ctx* ctx, int64_t size);
 #ifndef BLINK_RUNTIME_DECLS_ONLY

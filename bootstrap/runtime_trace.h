@@ -1046,6 +1046,7 @@ BLINK_RT_FN void blink_task_run_inline(blink_task* task) {
     int armed = __blink_panic_armed;
     int draining = __blink_in_cleanup_drain;
     void (*hook)(const char*) = __blink_panic_test_hook;
+    blink_arena_t* open_arena = __blink_open_arena;
     blink_arena_t* arena = __blink_current_arena;
     blink_trace_frame* frames = __blink_trace_frames;
     int64_t frame_cap = __blink_trace_frame_cap;
@@ -1054,6 +1055,7 @@ BLINK_RT_FN void blink_task_run_inline(blink_task* task) {
     __blink_panic_armed = 0;
     __blink_in_cleanup_drain = 0;
     __blink_panic_test_hook = NULL;
+    __blink_open_arena = NULL;
     __blink_current_arena = NULL;
     __blink_trace_frames = NULL;
     __blink_trace_frame_cap = 0;
@@ -1068,6 +1070,7 @@ BLINK_RT_FN void blink_task_run_inline(blink_task* task) {
     __blink_panic_armed = armed;
     __blink_in_cleanup_drain = draining;
     __blink_panic_test_hook = hook;
+    __blink_open_arena = open_arena;
     __blink_current_arena = arena;
 }
 #endif
