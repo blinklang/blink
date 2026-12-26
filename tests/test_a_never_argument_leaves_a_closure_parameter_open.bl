@@ -1,0 +1,178 @@
+// Inference never chooses `Never` for a slot that the program left open (sections/03_types.md
+// §3.2). So a call `id(panic(".."))` of a local closure does not type its parameter: a
+// later call does. Each diverging argument sits on a path that does not run, or leaves
+// its function.
+
+import compile_test_helpers
+
+type Holder[T] {
+    v: T
+}
+
+type Ops[T] {
+    f: fn(T) -> T
+    v: Option[T]
+}
+
+trait Swap[T] {
+    fn swap(self, x: T) -> T
+}
+
+impl[T] Swap[T] for Holder[T] {
+    fn swap(self, x: T) -> T { if false { x } else { self.v } }
+}
+
+fn spin() -> Never {
+    loop { let _ = 1 }
+}
+
+fn second[T](a: T, b: T) -> T { if false { a } else { b } }
+
+fn panic_first(go: Bool) -> Int {
+    let id = fn(x) { x }
+    if go { id(panic("not reached")) }
+    id(3)
+}
+
+fn panic_last(go: Bool) -> Int {
+    let id = fn(x) { x }
+    let r = id(3)
+    if go { id(panic("not reached")) }
+    r
+}
+
+fn panic_through_a_local(go: Bool) -> Int {
+    let id = fn(x) { x }
+    if go {
+        let p = panic("not reached")
+        id(p)
+    }
+    id(3)
+}
+
+fn return_first(go: Bool) -> Int {
+    let id = fn(x) { x }
+    if go { id({ return 9 }) }
+    id(3)
+}
+
+fn endless_loop_first(go: Bool) -> Int {
+    let id = fn(x) { x }
+    if go { id({ loop { let _ = 1 } }) }
+    if go { id(spin()) }
+    id(3)
+}
+
+fn exit_first(go: Bool) -> Int ! Env.Exit {
+    let id = fn(x) { x }
+    if go { id(env.exit(1)) }
+    id(3)
+}
+
+fn branches_that_both_panic_first(go: Bool) -> Int {
+    let id = fn(x) { x }
+    if go { id(if go { panic("a") } else { panic("b") }) }
+    id(3)
+}
+
+fn match_arm_first(o: Option[Int]) -> Int {
+    let fail = fn(x) { x }
+    let r = match o {
+        Some(v) => v
+        None => fail(panic("not reached"))
+    }
+    r + fail(3)
+}
+
+fn never_in_the_first_of_two(go: Bool) -> Int {
+    let pick = fn(x, y) { if x > 100 { x } else { y } }
+    if go { let _ = pick(panic("not reached"), 1) }
+    pick(3, 4)
+}
+
+fn never_in_the_second_of_two(go: Bool) -> Str {
+    let pick = fn(_x, y) { y }
+    if go { let _ = pick(4, panic("not reached")) }
+    pick(3, "s")
+}
+
+fn result_built_from_the_parameter(go: Bool) -> Str {
+    let one = fn(x) { [x] }
+    let some = fn(x) { Some(x) }
+    if go {
+        let _ = one(panic("not reached"))
+        let _ = some(panic("not reached"))
+    }
+    "{one("a").get(0) ?? "none"}{some("b") ?? "none"}"
+}
+
+fn closure_in_a_field(go: Bool) -> Int {
+    let o = Ops { f: fn(x) { x }, v: None }
+    if go { (o.f)(panic("not reached")) }
+    (o.f)(3)
+}
+
+fn open_list_beside_never(go: Bool) -> Int {
+    let mut xs = []
+    if go { let _ = second(xs, panic("not reached")) }
+    xs.push(3)
+    xs.get(0).unwrap()
+}
+
+fn open_receiver_beside_never(go: Bool) -> Int {
+    let h = Holder { v: None }
+    if go { let _ = h.swap(panic("not reached")) }
+    h.swap(Some(3)) ?? 7
+}
+
+test "a panic as the first argument leaves the parameter to the next call, in either order" {
+    assert_eq(panic_first(false), 3)
+    assert_eq(panic_last(false), 3)
+    assert_eq(panic_through_a_local(false), 3)
+    assert_eq(branches_that_both_panic_first(false), 3)
+    assert_eq(match_arm_first(Some(1)), 4)
+}
+
+test "a return, an endless loop and a process exit leave the parameter open too" {
+    assert_eq(return_first(false), 3)
+    assert_eq(return_first(true), 9)
+    assert_eq(endless_loop_first(false), 3)
+    assert_eq(exit_first(false), 3)
+}
+
+test "a Never argument leaves only its own parameter open" {
+    assert_eq(never_in_the_first_of_two(false), 4)
+    assert_eq(never_in_the_second_of_two(false), "s")
+}
+
+test "a result built from the parameter takes its type from the next call" {
+    assert_eq(result_built_from_the_parameter(false), "ab")
+}
+
+test "a closure in a field takes its parameter from the next call" {
+    assert_eq(closure_in_a_field(false), 3)
+}
+
+test "a Never argument fits a parameter whose type is still open in part" {
+    assert_eq(open_list_beside_never(false), 3)
+    assert_eq(open_receiver_beside_never(false), 7)
+}
+
+test "a closure called only with Never is under-determined at its let" {
+    let out = compile_test_helpers.compile_and_capture("fn main() \{\n    let id = fn(x) \{ x \}\n    if false \{ id(panic(\"x\")) \}\n\}\n", "never_only_closure_arg")
+    compile_test_helpers.expect_error(out, "CannotInferType", "called only with Never")
+    compile_test_helpers.expect_contains(out, "cannot infer a type for `id`", "called only with Never")
+    assert_eq(compile_test_helpers.count_of(out, "CannotInferType"), 1)
+}
+
+test "two real calls after a Never call must still agree" {
+    let out = compile_test_helpers.compile_and_capture("fn main() \{\n    let id = fn(x) \{ x \}\n    if false \{ id(panic(\"x\")) \}\n    let _ = id(3)\n    let _ = id(\"s\")\n\}\n", "never_then_int_then_str")
+    compile_test_helpers.expect_error(out, "TypeError", "Int then Str")
+    compile_test_helpers.expect_contains(out, "expects Int, got Str", "Int then Str")
+}
+
+test "a named generic function called only with Never names its unbound type parameter" {
+    let out = compile_test_helpers.compile_and_capture("fn id[T](x: T) -> T \{ x \}\nfn main() \{\n    if false \{ id(panic(\"x\")) \}\n    let _ = id(3)\n\}\n", "never_generic_fn_arg")
+    compile_test_helpers.expect_error(out, "CannotInferType", "generic fn at Never")
+    compile_test_helpers.expect_contains(out, "type parameter `T` of `id`", "generic fn at Never")
+}

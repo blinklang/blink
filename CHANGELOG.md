@@ -20,6 +20,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   let t = Token { value: "x" }
   ```
 
+- **A closure that is called only with an argument that never completes is `E0301 CannotInferType` (section 3.4).** With `let id = fn(x) { x }` and only `id(panic("x"))`, nothing gives `x` a type; before, the compiler took `Never`. Write the type: `fn(x: Int) { x }`. Two later calls that disagree, `id(3)` and `id("s")`, are now `E0300`.
+
 - **`Bytes.get` returns `Option[U8]`, not `Option[Int]` (section 3.2).** A byte that you read has the type that `for x in b` gives. Where an `Int` is needed, add `.to_int()`: `b.get(i).unwrap() * 256` becomes `b.get(i).unwrap().to_int() * 256`. Arithmetic on two bytes is `U8` arithmetic, so a sum above 255 or a difference below 0 panics at run time: write `.to_int()` before a sum or a difference that can leave 0 to 255. A default of `-1` is no longer a byte, and is `error[IntLiteralOutOfRange]`: match on `None`, or use `b.get(i).is_none()`. `b.get(i) == Some(10)` is now E0300, because the compiler does not yet give the `10` the type of the other side: write `b.get(i).unwrap() == 10`, or `(b.get(i) ?? 0) == 10`. `Bytes.push` and `Bytes.set` take an `Int`, as before.
 
 - **`Errno` is a one-field struct, `Errno { code: Int }`, and `FsError.code` is now `FsError.errno` (sections 4.4 and 3.3).** Write `Errno { code: 5 }` for `Errno.Errno(5)`, the pattern `Errno { code }` for `Errno(code)`, `e.code` to read the number, and `err.errno.code` for `err.code`. `debug()` gives `Errno { code: 2 }`, not `Errno(2)`. `ProcessError.code` and the `code` of `NetError.Os` keep their names.
@@ -292,6 +294,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 - **A handler that answers `Process` has `Process.Trap` in its row (section 4.4.8).** A type that names each effect of such a handler, such as `Handler[Process ! (Process.Signal, Process.Spawn)]`, needs `Process.Trap` too, if the handler leaves `trap` to the enclosing one.
 
 ## Fixes (unreleased)
+
+- **An argument that never completes does not type a parameter that is still open (section 3.2).** With `let id = fn(x) { x }`, a first call `id(panic("x"))` made `x` a `Never`, and `id(3)` after it passed the check and crashed. Now a later call gives the type. A `let` in an inner block that holds the result of the first call, as `if go { let s = id(panic("x")) }`, still needs a written type (`E0301`). An argument of type `Never` also fits a parameter that is open in part: `second(xs, panic("x"))` with `let mut xs = []` was `TypeError` (`expects List[?], got Never`).
 
 - **`T??` in a type is `Option[Option[T]]`, and `(A, B)?` is an optional tuple (section 3.4).** The parser stopped at each with "expected IDENT". `??` in an expression is still the default operator.
 
