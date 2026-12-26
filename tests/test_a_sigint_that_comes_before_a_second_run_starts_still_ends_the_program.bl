@@ -1,0 +1,59 @@
+// A SIGINT that comes while a `process.run` waits ends the program once its runs have ended
+// (sections/04_effects.md §4.4.8). A second run that starts meanwhile does not change that.
+import compile_test_helpers
+
+// `first` ignores the SIGINT that it sends its parent, and ends only after the second run waits
+// too. A run waits only once its child has closed its output.
+fn child_src() -> Str {
+    #"trap '' INT
+exec >/dev/null 2>&1
+until_waits() {
+    tries=0
+    until [ "$(cat /proc/$PPID/task/*/wchan | grep -o do_wait | wc -l)" -ge $1 ]; do
+        tries=$((tries+1))
+        [ $tries -lt 2000 ] || exit 1
+        sleep 0.01
+    done
+}
+if [ $2 = first ]; then
+    until_waits 1
+    kill -INT $PPID
+    touch $1/sent
+    tries=0
+    until [ -e $1/both ] || [ $tries -ge 2000 ]; do tries=$((tries+1)); sleep 0.01; done
+else
+    until_waits 2 && touch $1/both
+fi
+"#
+}
+
+fn program_src() -> Str {
+    #"fn main() {
+    let dir = env.args().get(1).unwrap()
+    async.scope {
+        async.spawn(fn() { let _ = process.run("sh", ["{dir}/child.sh", dir, "first"]) })
+        async.spawn(fn() {
+            while fs.read("{dir}/sent").is_err() { time.sleep(Duration.ms(10)) }
+            let _ = process.run("sh", ["{dir}/child.sh", dir, "second"])
+        })
+    }
+    io.eprintln("still here")
+}
+"#
+}
+
+test "a second run that starts after a SIGINT does not lose it" {
+    if compile_test_helpers.sh("uname -s") == "Linux" {
+        let _ = compile_test_helpers.build_bin(program_src(), "_sigint_two_runs", [])
+        let dir = "{compile_test_helpers.scratch_root()}/_sigint_two_runs"
+        fs.write("{dir}/child.sh", child_src()).unwrap()
+        let said = compile_test_helpers.sh("timeout -k 1 60 {dir}/_sigint_two_runs_bin {dir} 2>&1; echo \"exit $?\"; ls {dir}/both")
+        assert(said.contains("/both"), "the two runs did not overlap: {said}")
+        assert(said.contains("exit 130"), said)
+        assert(!said.contains("still here"), said)
+    }
+}
+
+test "the scratch directory goes away" {
+    compile_test_helpers.clean_bin("_sigint_two_runs")
+}

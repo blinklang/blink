@@ -1,0 +1,436 @@
+// `net.serve` holds SIGTERM and SIGINT for as long as it runs, so a signal that comes as soon as
+// the port takes clients starts the drain (sections/04_effects.md §4.4.2 *Stopping a server*). On
+// each path where no serving starts, the signals have their default action again.
+//
+// A library that the server loads first sends the signal from inside listen(2), bind(2) or
+// sigaction(2), so it always comes at the same point of the program.
+import compile_test_helpers
+import std.process.{ChildEnd, SIGINT, SIGTERM}
+
+fn shim_src() -> Str {
+    #"#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+static int sends_in(const char* call) {
+    const char* at = getenv("SEND_IN");
+    return at && strcmp(at, call) == 0;
+}
+static void send_it(void) { kill(getpid(), atoi(getenv("SEND_SIG"))); }
+// With SYNC, a bind that takes the signal makes SYNC/sent and waits for SYNC/go.
+static const char* sync_file(char* out, const char* name) {
+    snprintf(out, 512, "%s/%s", getenv("SYNC"), name);
+    return out;
+}
+static void touch(const char* path) { close(open(path, O_CREAT | O_WRONLY, 0600)); }
+int listen(int fd, int n) {
+    int (*real)(int, int) = (int (*)(int, int))dlsym(RTLD_NEXT, "listen");
+    int r = real(fd, n);
+    if (r == 0 && sends_in("listen")) send_it();
+    char path[512];
+    if (r == 0 && getenv("SYNC") && access(sync_file(path, "sent"), F_OK) == 0) touch(sync_file(path, "go"));
+    return r;
+}
+// The first time SIGINT gets its default action back, the server still holds it.
+int sigaction(int sig, const struct sigaction* act, struct sigaction* old) {
+    static int sent = 0;
+    int (*real)(int, const struct sigaction*, struct sigaction*) = (int (*)(int, const struct sigaction*, struct sigaction*))dlsym(RTLD_NEXT, "sigaction");
+    struct sigaction now;
+    if (sends_in("sigaction") && !sent && sig == SIGINT && act && act->sa_handler == SIG_DFL
+        && real(sig, NULL, &now) == 0 && now.sa_handler != SIG_DFL) {
+        sent = 1;
+        raise(SIGINT);
+    }
+    return real(sig, act, old);
+}
+int bind(int fd, const struct sockaddr* a, socklen_t n) {
+    int (*real)(int, const struct sockaddr*, socklen_t) = (int (*)(int, const struct sockaddr*, socklen_t))dlsym(RTLD_NEXT, "bind");
+    int port = ntohs(((const struct sockaddr_in*)a)->sin_port);
+    int at = atoi(getenv("SEND_PORT"));
+    char path[512];
+    if (sends_in("bind") && getenv("BOTH_FAIL")) {
+        // Neither bind ends before both servers run and the signal is sent.
+        touch(sync_file(path, port == at ? "one" : "two"));
+        sync_file(path, port == at ? "two" : "sent");
+        for (int i = 0; i < 2000 && access(path, F_OK) != 0; i++) usleep(10000);
+        if (port == at) { send_it(); touch(sync_file(path, "sent")); }
+        errno = EADDRINUSE;
+        return -1;
+    }
+    if (!sends_in("bind") || port != at) return real(fd, a, n);
+    send_it();
+    if (getenv("SYNC")) {
+        touch(sync_file(path, "sent"));
+        sync_file(path, "go");
+        for (int i = 0; i < 2000 && access(path, F_OK) != 0; i++) usleep(10000);
+    }
+    errno = EADDRINUSE;
+    return -1;
+}
+"#
+}
+
+fn server_src() -> Str {
+    #"// A signal ends the program with no flush of stdout, so each line goes to stderr.
+import std.http.{Request, Response, ServerError}
+import std.net_tcp.{tcp_listen}
+import std.process.{SIGTERM}
+fn show(got: Result[(), ServerError]) -> Str { match got { Ok(_) => "serve ok"
+    Err(e) => e.debug() } }
+fn serve_once(host: Str, port: Int) -> Str ! Net.Listen, Async {
+    show(net.serve(net.listen(host, port).get("/hi", fn(_r: Request) -> Response { Response.ok("hi") })))
+}
+fn term() ! Process.Spawn { let _ = process.run("sh", ["-c", "kill -TERM $PPID"]) }
+fn say(port: Int, path: Str) -> Str ! Net.Connect, Time.Sleep {
+    let mut tries = 0
+    while tries < 200 {
+        match net.get("http://127.0.0.1:{port}{path}") {
+            Ok(r) => return "{r.status} {r.body.to_str().unwrap()}"
+            Err(_) => time.sleep(Duration.ms(50))
+        }
+        tries = tries + 1
+    }
+    "no answer"
+}
+fn wait_for(path: Str) ! FS.Read, Time.Sleep { while fs.read(path).is_err() { time.sleep(Duration.ms(10)) } }
+// A server closes its port when its drain starts.
+fn wait_for_close(port: Int) ! Net.Connect, Time.Sleep {
+    while net.get("http://127.0.0.1:{port}/none").is_ok() { time.sleep(Duration.ms(10)) }
+}
+fn panics_beside_a_server(port: Int) -> Str ! Net.Listen, Net.Connect, Async, IO.Eprint, Time.Sleep {
+    async.scope {
+        async.spawn(fn() { io.eprintln("inner {serve_once("127.0.0.1", port)}") })
+        async.spawn(fn() {
+            let _ = say(port, "/hi")
+            panic("beside the server")
+        })
+    }
+    "not here"
+}
+fn main() {
+    let port = env.args().get(1).unwrap().parse_int().unwrap()
+    match env.args().get(2).unwrap() {
+        "plain" => io.eprintln(serve_once("127.0.0.1", port))
+        "let_go" => {
+            io.eprintln(serve_once("127.0.0.1", 70000))
+            time.sleep(Duration.seconds(20))
+        }
+        "bad_port" => io.eprintln(serve_once("127.0.0.1", 70000))
+        "bad_host" => io.eprintln(serve_once("", port))
+        "held_port" => {
+            let held = tcp_listen("127.0.0.1", port).unwrap()
+            io.eprintln(serve_once("127.0.0.1", port))
+            held.close()
+        }
+        "nested" => async.scope {
+            async.spawn(fn() {
+                let outer = net.listen("127.0.0.1", port)
+                    .get("/again", fn(_r: Request) -> Response ! Net.Listen, Async { Response.ok(serve_once("127.0.0.1", port)) })
+                    .get("/panic", fn(_r: Request) -> Response ! Net.Listen, Net.Connect, Async, IO.Eprint, Time.Sleep { Response.ok(panics_beside_a_server(port + 1)) })
+                io.eprintln(show(net.serve(outer)))
+            })
+            async.spawn(fn() {
+                for _i in 0..3 { io.eprintln(say(port, "/again")) }
+                io.eprintln(say(port, "/panic"))
+                term()
+            })
+        }
+        "trapped" => {
+            let mut seen: Option[Channel[Int]] = None
+            with process.trap([SIGTERM]).unwrap() as trap {
+                let ch = trap.channel()
+                seen = Some(ch)
+                async.scope {
+                    // An unread signal would merge with a second one, so the bind waits for this read.
+                    async.spawn(fn() {
+                        io.eprintln("trap got {ch.recv() == Some(SIGTERM)}")
+                        fs.write("{env.var("SYNC").unwrap()}/go", "").unwrap()
+                    })
+                    async.spawn(fn() { io.eprintln(serve_once("127.0.0.1", port)) })
+                }
+            }
+            // The close of a trap puts a signal that still waits into the channel.
+            let mut more = 0
+            for _sig in seen.unwrap() { more = more + 1 }
+            io.eprintln("then {more} more")
+        }
+        "child" | "late_child" => async.scope {
+            let mode = env.args().get(2).unwrap()
+            let sync = env.var("SYNC").unwrap()
+            // The signal ends this program as soon as the child has ended.
+            async.spawn(fn() { let _ = process.run("sh", ["{sync}/../child.sh", sync, mode]) })
+            async.spawn(fn() {
+                wait_for("{sync}/ready")
+                io.eprintln(serve_once("127.0.0.1", port))
+                // Only so that a second signal would come before the child ends.
+                time.sleep(Duration.ms(200))
+                fs.write("{sync}/ended", "").unwrap()
+            })
+        }
+        "both_fail" => async.scope {
+            async.spawn(fn() { io.eprintln("first {serve_once("127.0.0.1", port)}") })
+            async.spawn(fn() { io.eprintln("second {serve_once("127.0.0.1", port + 1)}") })
+        }
+        "other_drained" => async.scope {
+            async.spawn(fn() {
+                io.eprintln("first {serve_once("127.0.0.1", port + 1)}")
+                fs.write("{env.var("SYNC").unwrap()}/go", "").unwrap()
+            })
+            async.spawn(fn() {
+                let _ = say(port + 1, "/hi")
+                io.eprintln("second {serve_once("127.0.0.1", port)}")
+            })
+        }
+        "other_draining" | "other_stopped" => async.scope {
+            let sync = env.var("SYNC").unwrap()
+            let stop = channel.new[Int](buffer: 1)
+            let stopped = env.args().get(2).unwrap() == "other_stopped"
+            async.spawn(fn() {
+                let first = net.listen("127.0.0.1", port + 1).stop_on(stop).get("/slow", fn(_r: Request) -> Response ! FS, Time.Sleep {
+                    fs.write("{sync}/open", "").unwrap()
+                    wait_for("{sync}/ended")
+                    Response.ok("slow")
+                })
+                io.eprintln("first {show(net.serve(first))}")
+            })
+            async.spawn(fn() { io.eprintln("client {say(port + 1, "/slow")}") })
+            async.spawn(fn() {
+                wait_for("{sync}/sent")
+                wait_for_close(port + 1)
+                fs.write("{sync}/go", "").unwrap()
+            })
+            async.spawn(fn() {
+                wait_for("{sync}/open")
+                if stopped {
+                    stop.send(1)
+                    wait_for_close(port + 1)
+                }
+                io.eprintln("second {serve_once("127.0.0.1", port)}")
+                // Only so that a second signal would come before the drain ends.
+                time.sleep(Duration.ms(200))
+                fs.write("{sync}/ended", "").unwrap()
+            })
+        }
+        "other_starts" => async.scope {
+            async.spawn(fn() { io.eprintln("first {serve_once("127.0.0.1", port)}") })
+            async.spawn(fn() {
+                wait_for("{env.var("SYNC").unwrap()}/sent")
+                // Only so that the first server alone takes the signal; a shorter time also passes.
+                time.sleep(Duration.ms(200))
+                io.eprintln("second {serve_once("127.0.0.1", port + 1)}")
+            })
+        }
+        _ => {}
+    }
+    io.eprintln("sending")
+    term()
+    time.sleep(Duration.seconds(5))
+    io.eprintln("still here")
+}
+"#
+}
+
+// Counts the SIGINTs it gets. Its parent waits for it, with a handler for SIGINT, only once the
+// child has closed its output. The late child does that after the signal came.
+fn child_src() -> Str {
+    #"dir=$1
+mode=$2
+n=0
+trap 'n=$((n+1)); [ $mode = late_child ] || touch $dir/go' INT
+until_ok() {
+    tries=0
+    until "$@"; do
+        tries=$((tries+1))
+        [ $tries -lt 2000 ] || { echo "gave up on: $*" > $dir/count; exit 1; }
+        sleep 0.01
+    done
+}
+if [ $mode = late_child ]; then touch $dir/ready; until_ok [ -e $dir/sent ]; fi
+exec >/dev/null 2>&1
+# The kernel has to show symbol names in wchan; where it shows 0, this gives up.
+until_ok grep -q do_wait /proc/$PPID/task/*/wchan
+if [ $mode = late_child ]; then touch $dir/go; else touch $dir/ready; fi
+until_ok [ -e $dir/ended ]
+echo $n > $dir/count
+"#
+}
+
+let mut built = false
+
+fn dir() -> Str ! Env.Read, Process.Spawn { "{compile_test_helpers.scratch_root()}/_serve_holds" }
+
+/// The shell command that runs the server in `mode`. With `send_in`, `sig` comes during that call.
+fn command(port: Int, mode: Str, send_in: Str, *, sig: Int = SIGTERM) -> Str ! FS.Write, Process.Spawn, Env.Read {
+    if !built {
+        let _ = compile_test_helpers.build_bin(server_src(), "_serve_holds", [])
+        fs.write("{dir()}/shim.c", shim_src()).unwrap()
+        fs.write("{dir()}/child.sh", child_src()).unwrap()
+        assert_eq(compile_test_helpers.sh("cc -shared -fPIC -o {dir()}/shim.so {dir()}/shim.c -ldl 2>&1; echo $?"), "0")
+        built = true
+    }
+    let sync = "{dir()}/{mode}"
+    let _ = compile_test_helpers.sh("rm -rf {sync}; mkdir {sync}")
+    let hold = if mode.starts_with("other_") || mode == "trapped" || mode.ends_with("child") { "SYNC={sync}" } else if mode == "both_fail" { "SYNC={sync} BOTH_FAIL=1" } else { "" }
+    let preload = if send_in == "" { "" } else { "{hold} SEND_IN={send_in} SEND_SIG={sig} SEND_PORT={port} LD_PRELOAD={dir()}/shim.so" }
+    "env {preload} timeout -k 1 60 {dir()}/_serve_holds_bin {port} {mode} 2>&1"
+}
+
+/// The output, then the exit code, of that command.
+fn run(port: Int, mode: Str, send_in: Str, *, sig: Int = SIGTERM) -> Str ! FS.Write, Process.Spawn, Env.Read {
+    compile_test_helpers.sh("{command(port, mode, send_in, sig: sig)}; echo \"exit $?\"")
+}
+
+fn has(said: Str, part: Str) { assert(said.contains(part), "`{part}` is not in: {said}") }
+fn lacks(said: Str, part: Str) { assert(!said.contains(part), "`{part}` is in: {said}") }
+
+fn on_linux() -> Bool ! Process.Spawn { compile_test_helpers.sh("uname -s") == "Linux" }
+
+test "a signal that comes as the port opens starts the drain" {
+    if on_linux() {
+        let said = run(29961, "plain", "listen")
+        has(said, "serve ok\nsending\nexit 143")
+        has(said, "blink: SIGTERM: draining 0 open requests (up to 20s); a second SIGTERM or SIGINT ends the process\n")
+        has(said, "blink: drain done in ")
+    }
+}
+
+test "a SIGINT that comes as the port opens starts the drain" {
+    if on_linux() {
+        let said = run(29961, "plain", "listen", sig: SIGINT)
+        has(said, "blink: SIGINT: draining 0 open requests")
+        has(said, "serve ok\nsending\nexit 143")
+    }
+}
+
+test "a signal that comes during a bind that fails ends the process" {
+    if on_linux() {
+        for (sig, code) in [(SIGTERM, 143), (SIGINT, 130)] {
+            let said = run(29962, "plain", "bind", sig: sig)
+            has(said, "exit {code}")
+            lacks(said, "draining")
+            lacks(said, "sending")
+            // The code alone could also come from an exit call.
+            let ended = process.run("sh", ["-c", "exec {command(29962, "plain", "bind", sig: sig)}"]).unwrap()
+            assert_eq(ended.end, ChildEnd.Signaled(sig))
+        }
+    }
+}
+
+test "a signal that two servers took is not lost when both binds fail" {
+    if on_linux() {
+        let said = run(29971, "both_fail", "bind")
+        has(said, "exit 143")
+        lacks(said, "draining")
+        lacks(said, "sending")
+    }
+}
+
+test "a bind that fails beside a server that stop_on drains sends no second signal" {
+    if on_linux() {
+        let said = run(29973, "other_stopped", "bind")
+        has(said, "in use")
+        has(said, "stop_on: draining")
+        lacks(said, "SIGTERM: draining")
+        has(said, "client 200 slow\n")
+        has(said, "first serve ok\n")
+        has(said, "sending\nexit 143")
+    }
+}
+
+test "a child that a run waits for gets one SIGINT when a bind fails" {
+    if on_linux() {
+        let said = run(29962, "child", "bind", sig: SIGINT)
+        has(said, "in use")
+        assert_eq(fs.read("{dir()}/child/count").unwrap().trim(), "1")
+        has(said, "exit 130")
+        lacks(said, "sending")
+    }
+}
+
+test "a child gets the SIGINT of a failed bind when its run began to wait after the signal" {
+    if on_linux() {
+        let said = run(29962, "late_child", "bind", sig: SIGINT)
+        has(said, "in use")
+        assert_eq(fs.read("{dir()}/late_child/count").unwrap().trim(), "1")
+        has(said, "exit 130")
+        lacks(said, "sending")
+    }
+}
+
+test "a SIGINT that comes as a server lets it go ends the process" {
+    if on_linux() {
+        let said = run(29962, "let_go", "sigaction", sig: SIGINT)
+        has(said, "exit 130")
+        lacks(said, "sending")
+    }
+}
+
+test "a trap that is open keeps a signal that comes during a bind that fails" {
+    if on_linux() {
+        let said = run(29962, "trapped", "bind")
+        has(said, "in use")
+        has(said, "trap got true\n")
+        has(said, "\nthen 0 more\nsending\nexit 143")
+    }
+}
+
+test "a signal that another server drained for does not come again when a bind fails" {
+    if on_linux() {
+        let said = run(29965, "other_drained", "bind")
+        has(said, "first serve ok\n")
+        has(said, "in use")
+        assert_eq(compile_test_helpers.count_of(said, "SIGTERM: draining"), 1)
+        has(said, "sending\nexit 143")
+    }
+}
+
+test "a bind that fails while another server drains leaves that drain to end" {
+    if on_linux() {
+        let said = run(29969, "other_draining", "bind")
+        has(said, "in use")
+        has(said, "client 200 slow\n")
+        has(said, "first serve ok\n")
+        assert_eq(compile_test_helpers.count_of(said, "SIGTERM: draining"), 1)
+        has(said, "sending\nexit 143")
+    }
+}
+
+test "a signal that came before a bind failed drains a server that started later" {
+    if on_linux() {
+        let said = run(29967, "other_starts", "bind")
+        has(said, "in use")
+        assert_eq(compile_test_helpers.count_of(said, "SIGTERM: draining"), 1)
+        has(said, "second serve ok\n")
+        has(said, "sending\nexit 143")
+    }
+}
+
+test "after a serve that opened no port, a signal has its default action" {
+    for (mode, why) in [("bad_port", "port out of range"), ("bad_host", "DNS resolution failed"), ("held_port", "in use")] {
+        let said = run(29963, mode, "")
+        has(said, why)
+        has(said, "sending\nexit 143")
+        lacks(said, "still here")
+    }
+}
+
+test "a serve that fails or panics beside a running server leaves that server its signals" {
+    let said = run(29964, "nested", "")
+    assert_eq(compile_test_helpers.count_of(said, "in use"), 3)
+    has(said, "500 ")
+    lacks(said, "inner")
+    assert_eq(compile_test_helpers.count_of(said, "SIGTERM: draining"), 1)
+    has(said, "serve ok\nsending\nexit 143")
+    lacks(said, "still here")
+}
+
+test "the scratch directory goes away" {
+    compile_test_helpers.clean_bin("_serve_holds")
+}

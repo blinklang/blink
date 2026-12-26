@@ -334,7 +334,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **The error handler of a server takes a `ServerError`, and a route may have its own (section 4.4.2).** `server_on_error` takes `fn(Request, ServerError) -> Response`, not `fn(Request, Str) -> Response`, and `Server.error_handler` is that function and no longer an `ErrorHandler` record, so `srv.error_handler.on_error(..)` is now `srv.error_handler(..)`. `ServerError` has `HandlerPanic`, `Timeout`, `Internal` and `Bind`. The default handler answers a plain-text 500 (503 for `Timeout`) and its body no longer holds the error text. `server_route_on_error` sets the handler of the route added last.
 
-- **SIGTERM and SIGINT drain an HTTP server; they no longer end it at once (section 4.4.2).** `net.serve` holds both signals while it runs. The first one closes the listener and lets the open requests end for up to `ServerLimits.drain`, 20 s by default; then `net.serve` returns and the code after it runs, so a stopped server exits 0 and not 143. A second signal ends the process at once with 143 or 130. To end at once on the first SIGTERM, trap it with `process.trap` and call `env.exit(143)`.
+- **SIGTERM and SIGINT drain an HTTP server; they no longer end it at once (section 4.4.2).** `net.serve` holds both signals from before its port opens until it returns. When the port does not open, a signal that came meanwhile goes to its action from before. When the server runs, the first signal closes the listener and lets the open requests end for up to `ServerLimits.drain`, 20 s by default; then `net.serve` returns and the code after it runs, so a stopped server exits 0 and not 143. A `process.run` that starts during that drain does not send the first signal to its child. A second signal ends the process at once with 143 or 130. To end at once on the first SIGTERM, trap it with `process.trap` and call `env.exit(143)`.
 
 - **`ProcessOp` has the variant `Trap` (section 4.4.8).** A `match` on `ProcessError.op` that names each variant needs a `ProcessOp.Trap` arm.
 
@@ -387,6 +387,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   A tuple with an element that never completes has the type `Never` at that element. Before, `k((1, panic("x")))` passed the check when `k` got `fn(x: (Int, Str)) { 3 }`. After, stop outside the tuple: `let s: Str = panic("x")`, then `k((1, s))`.
 
 ## Fixes (unreleased)
+
+- **A SIGINT is no longer lost when a second `process.run` starts to wait (section 4.4.8).** With two runs at once, the second one cleared the note that a SIGINT had come during the first, and the program went on after both. Now the program ends by the signal once the last of the runs has ended.
 
 - **An argument that never completes does not type a parameter that is still open (section 3.2).** With `let id = fn(x) { x }`, a first call `id(panic("x"))` made `x` a `Never`, and `id(3)` after it passed the check and crashed. Now a later call gives the type. A `let` in an inner block that holds the result of the first call, as `if go { let s = id(panic("x")) }`, still needs a written type (`E0301`). An argument of type `Never` also fits a parameter that is open in part: `second(xs, panic("x"))` with `let mut xs = []` was `TypeError` (`expects List[?], got Never`).
 

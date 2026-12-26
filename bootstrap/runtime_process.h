@@ -101,12 +101,14 @@ static inline blink_ProcessResult blink_process_result_none(const char* err_out)
 #ifdef BLINK_USE_EXTERN_RUNTIME_STORAGE
   #ifdef BLINK_RUNTIME_STORAGE_DEFINE
     volatile pid_t blink_child_pid = 0;
+    volatile pid_t blink_sigint_sent = 0;
     volatile sig_atomic_t blink_got_sigint = 0;
     pthread_mutex_t blink_sigint_mu = PTHREAD_MUTEX_INITIALIZER;
     int blink_sigint_users = 0;
     struct sigaction blink_sigint_saved;
   #else
     extern volatile pid_t blink_child_pid;
+    extern volatile pid_t blink_sigint_sent;
     extern volatile sig_atomic_t blink_got_sigint;
     extern pthread_mutex_t blink_sigint_mu;
     extern int blink_sigint_users;
@@ -114,6 +116,7 @@ static inline blink_ProcessResult blink_process_result_none(const char* err_out)
   #endif
 #else
 static volatile pid_t blink_child_pid = 0;
+static volatile pid_t blink_sigint_sent = 0;
 static volatile sig_atomic_t blink_got_sigint = 0;
 static pthread_mutex_t blink_sigint_mu = PTHREAD_MUTEX_INITIALIZER;
 static int blink_sigint_users = 0;
@@ -125,9 +128,11 @@ static int blink_signal_note_if_held(int sig);
 static void blink_signal_child_reset(void);
 static int blink_signal_exec(const char* cmd, char** argv);
 
+/* blink_sigint_sent comes first: the note wakes a thread that reads it (blink_signal_again). */
 static void blink_sigint_handler(int sig) {
-    if (!blink_signal_note_if_held(sig)) blink_got_sigint = 1;
     pid_t p = blink_child_pid;
+    if (p > 0) blink_sigint_sent = p;
+    if (!blink_signal_note_if_held(sig)) blink_got_sigint = 1;
     if (p > 0) kill(p, SIGINT);
 }
 
@@ -138,6 +143,7 @@ static void blink_sigint_handler(int sig) {
 static void blink_sigint_enter(void) {
     pthread_mutex_lock(&blink_sigint_mu);
     if (blink_sigint_users++ == 0) {
+        blink_got_sigint = 0;
         struct sigaction sa;
         memset(&sa, 0, sizeof(sa));
         sa.sa_handler = blink_sigint_handler;
@@ -147,10 +153,17 @@ static void blink_sigint_enter(void) {
     pthread_mutex_unlock(&blink_sigint_mu);
 }
 
-static void blink_sigint_leave(void) {
+/* 1 when the caller has to raise SIGINT. Only the last run does: before that, the shared handler
+ * would take it again. The answer is read under the lock, as the next run clears the flag. */
+static int blink_sigint_leave(void) {
+    int got = 0;
     pthread_mutex_lock(&blink_sigint_mu);
-    if (--blink_sigint_users == 0) sigaction(SIGINT, &blink_sigint_saved, NULL);
+    if (--blink_sigint_users == 0) {
+        sigaction(SIGINT, &blink_sigint_saved, NULL);
+        got = blink_got_sigint;
+    }
     pthread_mutex_unlock(&blink_sigint_mu);
+    return got;
 }
 
 static int blink_sigaction_is_default(const struct sigaction* sa) {
@@ -2015,12 +2028,12 @@ BLINK_UNUSED static blink_child_box* blink_child_run_blocking(const char* cmd, c
                      out_pipe[0], err_pipe[0], &out, &err, -1);
     /* A Ctrl-C while the child runs reaches it, and the parent takes it once the child is
      * reaped. */
+    blink_sigint_sent = 0;
     blink_child_pid = pid;
-    blink_got_sigint = 0;
     blink_sigint_enter();
     int status = 0;
     int we = blink_child_waitpid(pid, &status);
-    blink_sigint_leave();
+    int got_sigint = blink_sigint_leave();
     blink_child_pid = 0;
     if (we != 0) {
         box->err = we;
@@ -2030,7 +2043,7 @@ BLINK_UNUSED static blink_child_box* blink_child_run_blocking(const char* cmd, c
         blink_process_result_set_status(&box->result, status);
         box->waited = 1;
     }
-    if (blink_got_sigint) raise(SIGINT);
+    if (got_sigint) raise(SIGINT);
     return box;
 }
 

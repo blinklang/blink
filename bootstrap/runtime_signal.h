@@ -27,6 +27,8 @@ typedef struct blink_signal_server {
     struct blink_signal_server* next;
     int (*signalled)(void* server, int sig);
     void* server;
+    /* The signal that it took, or 0. */
+    int took;
 } blink_signal_server;
 
 typedef struct blink_signal_slot {
@@ -44,6 +46,10 @@ typedef struct blink_signal_state {
     int noted[NSIG];
     blink_signal_slot slots[NSIG];
     blink_signal_server* servers;
+    /* Of the last signal that servers took: how many of them still run, and if one of those that
+       ended had an open port. */
+    int takers;
+    int answered;
 } blink_signal_state;
 
 #define BLINK_SIGNAL_STATE_INIT { .mu = PTHREAD_MUTEX_INITIALIZER, .wake_rd = -1, .wake_wr = -1 }
@@ -152,6 +158,25 @@ static void blink_signal_servers_locked(int sig) {
     int again = 0;
     for (blink_signal_server* v = blink_signals.servers; v != NULL; v = v->next) again |= v->signalled(v->server, sig);
     if (again) blink_signal_end_program(sig);
+    blink_signals.takers = 0;
+    blink_signals.answered = 0;
+    for (blink_signal_server* v = blink_signals.servers; v != NULL; v = v->next) {
+        v->took = sig;
+        blink_signals.takers++;
+    }
+}
+
+/* Sends the process a signal that it has already had once. When the child of the run that waits got
+   it the first time, the handler of that run would send it to the child again. */
+static void blink_signal_again(int sig) {
+    int child_has_it = 0;
+    if (sig == SIGINT) {
+        pthread_mutex_lock(&blink_sigint_mu);
+        child_has_it = blink_sigint_users > 0 && blink_child_pid > 0 && blink_sigint_sent == blink_child_pid;
+        if (child_has_it && !blink_signal_note_if_held(sig)) blink_got_sigint = 1;
+        pthread_mutex_unlock(&blink_sigint_mu);
+    }
+    if (!child_has_it) kill(getpid(), sig);
 }
 
 /* Caller holds blink_signals.mu. 1 when a signal still waits for a place in its channel. */
@@ -164,7 +189,7 @@ static int blink_signal_deliver_locked(int sig) {
     }
     if (ch == NULL) {
         /* The handler ran while the holder let go: the signal belongs to the action from before. */
-        kill(getpid(), sig);
+        blink_signal_again(sig);
         return 0;
     }
     if (blink_signal_put(ch, sig)) return 0;
@@ -409,7 +434,10 @@ static int blink_signal_serve_begin(blink_signal_server* v) {
     return e;
 }
 
-static void blink_signal_serve_end(blink_signal_server* v) {
+/* `served` is 0 for a server that never had an open port. When no server that took a signal had
+   one, the signal has stopped nothing, so it goes to the action that holds now. */
+static void blink_signal_serve_end(blink_signal_server* v, int served) {
+    int unanswered = 0;
     pthread_mutex_lock(&blink_signals.mu);
     blink_signal_server** at = &blink_signals.servers;
     while (*at != NULL && *at != v) at = &(*at)->next;
@@ -420,6 +448,10 @@ static void blink_signal_serve_end(blink_signal_server* v) {
             if (blink_signals.slots[sig].held && blink_signals.slots[sig].ch == NULL) blink_signal_deliver_locked(sig);
         }
         *at = v->next;
+        if (v->took) {
+            blink_signals.answered |= served;
+            if (--blink_signals.takers == 0 && !blink_signals.answered) unanswered = v->took;
+        }
         for (int i = 0; i < 2 && blink_signals.servers == NULL; i++) {
             int sig = blink_signal_server_sigs[i];
             if (blink_signals.slots[sig].held && blink_signals.slots[sig].ch == NULL) blink_signal_give_locked(sig);
@@ -430,6 +462,7 @@ static void blink_signal_serve_end(blink_signal_server* v) {
         }
     }
     pthread_mutex_unlock(&blink_signals.mu);
+    if (unanswered) blink_signal_again(unanswered);
 }
 
 #endif

@@ -129,7 +129,8 @@ typedef struct blink_http_server {
 
 #define BLINK_HTTP_STOP_ON (-1)
 
-BLINK_RT_FN blink_http_server* blink_http_server_new(blink_tcp_handle* listener, int64_t read_ns, int64_t idle_ns, int64_t write_ns, int64_t handler_ns, int64_t header_bytes, int64_t body_bytes, int64_t connections, int64_t drain_ns, int64_t accept_count);
+BLINK_RT_FN blink_http_server* blink_http_server_new(int64_t read_ns, int64_t idle_ns, int64_t write_ns, int64_t handler_ns, int64_t header_bytes, int64_t body_bytes, int64_t connections, int64_t drain_ns, int64_t accept_count);
+BLINK_RT_FN void blink_http_server_accept_from(blink_http_server* s, blink_tcp_handle* listener);
 BLINK_RT_FN int64_t blink_http_server_next(blink_http_server* s);
 BLINK_RT_FN blink_http_exchange* blink_http_server_exchange(blink_http_server* s);
 BLINK_RT_FN void blink_http_server_close(blink_http_server* s);
@@ -835,11 +836,10 @@ static int64_t blink_http_next_blocking(blink_http_server* s, int* stopped) {
     }
 }
 
-BLINK_RT_FN blink_http_server* blink_http_server_new(blink_tcp_handle* listener, int64_t read_ns, int64_t idle_ns, int64_t write_ns, int64_t handler_ns, int64_t header_bytes, int64_t body_bytes, int64_t connections, int64_t drain_ns, int64_t accept_count) {
+BLINK_RT_FN blink_http_server* blink_http_server_new(int64_t read_ns, int64_t idle_ns, int64_t write_ns, int64_t handler_ns, int64_t header_bytes, int64_t body_bytes, int64_t connections, int64_t drain_ns, int64_t accept_count) {
     blink_http_server* s = (blink_http_server*)blink_alloc_shared(sizeof(blink_http_server));
     memset(s, 0, sizeof *s);
     pthread_mutex_init(&s->mu, NULL);
-    s->listener = listener;
     s->read_ns = read_ns;
     s->idle_ns = idle_ns;
     s->write_ns = write_ns;
@@ -862,6 +862,9 @@ BLINK_RT_FN blink_http_server* blink_http_server_new(blink_tcp_handle* listener,
     }
     return s;
 }
+
+/* A server holds its signals before its port opens, so the listener comes after the server. */
+BLINK_RT_FN void blink_http_server_accept_from(blink_http_server* s, blink_tcp_handle* listener) { s->listener = listener; }
 
 BLINK_RT_FN int64_t blink_http_server_next(blink_http_server* s) {
     /* What the loop makes outlives the arena of the block that is open now. */
@@ -941,7 +944,7 @@ BLINK_RT_FN void blink_http_server_close(blink_http_server* s) {
     /* Before s->mu: the thread that brings the signals takes that lock second. */
     if (s->holds) {
         s->holds = 0;
-        blink_signal_serve_end(&s->signals);
+        blink_signal_serve_end(&s->signals, s->listener != NULL);
     }
     pthread_mutex_lock(&s->mu);
     if (!s->closed) {
@@ -949,7 +952,7 @@ BLINK_RT_FN void blink_http_server_close(blink_http_server* s) {
         for (int64_t i = 0; i < s->conn_count; i++) blink_http_conn_close(s, s->conns[i]);
         s->conn_count = 0;
         s->ready = s->ready_last = s->current = NULL;
-        if (s->accept_left < 0) {
+        if (s->accept_left < 0 && s->listener) {
             int64_t fd = blink_tcp_handle_take(s->listener);
             if (fd >= 0) close((int)fd);
         }
