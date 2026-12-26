@@ -14,7 +14,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
   To fix it, write the type of the parameter: `fn(o: U8?) { o ?? 200 }`. For a `Result`, use a `match`.
 
-- **A value of a type parameter does not fit a `Never` slot (section 3.2).** A call, a return, a `let`, an assignment, a field and a type argument such as `List[T]` against `List[Never]` now give `E0300`. Before, `blink check` passed them, so a program could put a real value in a `Never` slot.
+- **A value of a type parameter does not fit a `Never` slot (section 3.2).** A call, a return, a `let`, an assignment, a field and a type argument such as `List[T]` against `List[Never]` now give `E0300`. A `?` whose error is not `Never`, in a function with a `Never` error type, is now `QuestionMarkErrorMismatch`. Before, `blink check` passed them, so a program could put a real value in a `Never` slot.
 
   ```blink fragment
   fn n(a: Never) -> Int { a }
