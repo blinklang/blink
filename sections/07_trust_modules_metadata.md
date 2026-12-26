@@ -5700,6 +5700,7 @@ All compiler-known traits are in the prelude. They are compiler-known for one of
 | `Debug` | `.debug()`, `@derive(Debug)`, the failure text of `assert_eq` |
 | `Serialize`, `Deserialize` | `@derive(Serialize, Deserialize)`, `json.encode`, `json.decode[T]` (§3.6.2) |
 | `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg` | Arithmetic operators (sealed) |
+| `BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr`, `BitNot` | Bitwise operators (sealed) |
 | `From[T]` | Infallible conversion, `Into` auto-derivation |
 | `Into[T]` | `.into()` method (auto-derived from `From`) |
 | `TryFrom[T]` | Fallible conversion, `TryInto` auto-derivation |

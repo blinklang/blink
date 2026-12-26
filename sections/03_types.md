@@ -9111,6 +9111,12 @@ Certain traits have special meaning to the compiler. They are defined in the sta
 | `Div` | Enables `/` operator. Sealed to numeric types. |
 | `Rem` | Enables `%` operator. Sealed to numeric types. |
 | `Neg` | Enables unary `-` operator. Sealed to signed numeric types. |
+| `BitAnd` | Enables `&` operator. Sealed to integer types. |
+| `BitOr` | Enables `\|` operator. Sealed to integer types. |
+| `BitXor` | Enables `^` operator. Sealed to integer types. |
+| `Shl` | Enables `<<` operator. Sealed to integer types. |
+| `Shr` | Enables `>>` operator. Sealed to integer types. |
+| `BitNot` | Enables unary `~` operator. Sealed to integer types. |
 | `From[T]` | Infallible type conversion. Enables `Into[T]` auto-derivation. User-implemented. |
 | `Into[T]` | Auto-derived mirror of `From`. Provides `.into()` method syntax. Never user-implemented. |
 | `TryFrom[T]` | Fallible conversion returning `Result[Self, ConversionError]`. Enables `TryInto[T]` auto-derivation. Auto-generated for refinement types. |
