@@ -1,0 +1,301 @@
+// `Arena` says where the memory of a value comes from and changes no result, so a row that
+// leaves it out is legal wherever two rows are compared (sections/05_memory_compile_errors.md
+// 5.2.1). Every other effect keeps its error at the same places.
+
+import compile_test_helpers
+
+let BUILD: Str = #"
+fn build(n: Int) -> List[Str] ! Arena {
+    ["r_{n}"]
+}
+"#
+
+fn runs_with(body: Str, tag: Str, want: Str) ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
+    let r = compile_test_helpers.compile_and_run(body.concat(BUILD), "arena_row_{tag}")
+    assert_eq(r.out.trim(), want)
+}
+
+fn gives(src: Str, tag: Str, code: Str) ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
+    let out = compile_test_helpers.compile_and_capture(src, "arena_row_{tag}")
+    compile_test_helpers.expect_error(out, code, tag)
+}
+
+test "a fn with no Arena calls a fn with Arena" {
+    runs_with(#"fn quiet(n: Int) -> Int {
+    build(n).len()
+}
+
+fn main() {
+    io.println("{quiet(1)}")
+}
+"#, "call", "1")
+}
+
+test "a fn value with Arena goes to a place whose fn type has no Arena" {
+    runs_with(#"type Hold {
+    f: fn(Int) -> List[Str]
+}
+
+fn use(f: fn(Int) -> List[Str]) -> Int {
+    f(2).len()
+}
+
+fn pick() -> fn(Int) -> List[Str] {
+    build
+}
+
+fn main() {
+    let f: fn(Int) -> List[Str] = build
+    let h = Hold { f: build }
+    let p = pick()
+    io.println("{f(1).len()} {use(build)} {(h.f)(3).len()} {p(4).len()}")
+}
+"#, "fn_value", "1 1 1 1")
+}
+
+test "a callback that takes a fn with no Arena goes where its parameter has Arena" {
+    runs_with(#"fn run_plain(f: fn(Int) -> List[Str]) -> Int {
+    f(1).len()
+}
+
+fn outer(g: fn(fn(Int) -> List[Str] ! Arena) -> Int) -> Int {
+    g(build)
+}
+
+fn main() {
+    io.println("{outer(run_plain)}")
+}
+"#, "contra", "1")
+}
+
+test "a handler with Arena in its clause row goes to a handler type with none" {
+    runs_with(#"effect Store {
+    effect Load {
+        fn load(n: Int) -> List[Str]
+    }
+}
+
+fn mk() -> Handler[Store.Load] {
+    handler Store.Load {
+        fn load(n: Int) -> List[Str] {
+            build(n)
+        }
+    }
+}
+
+fn typed() -> Handler[Store.Load ! Arena] {
+    mk()
+}
+
+fn back() -> Handler[Store.Load] {
+    typed()
+}
+
+fn main() {
+    with back() {
+        io.println("{store.load(1).len()}")
+    }
+}
+"#, "handler", "1")
+}
+
+test "the close of a with item has Arena and the fn around it has none" {
+    runs_with(#"type Held {
+    n: Int
+}
+
+impl Closeable for Held {
+    fn close(self) ! Arena {
+        let _ = build(self.n)
+    }
+}
+
+fn hold() -> Int {
+    with Held { n: 4 } as h {
+        h.n
+    }
+}
+
+fn main() {
+    io.println("{hold()}")
+}
+"#, "with_item", "4")
+}
+
+test "an impl method has Arena and its trait method has none" {
+    runs_with(#"trait Rows {
+    fn rows(self) -> List[Str]
+}
+
+type R {
+    n: Int
+}
+
+impl Rows for R {
+    fn rows(self) -> List[Str] ! Arena {
+        build(self.n)
+    }
+}
+
+fn count[T: Rows](t: T) -> Int {
+    t.rows().len()
+}
+
+fn main() {
+    let r = R { n: 1 }
+    io.println("{r.rows().len()} {count(r)}")
+}
+"#, "impl", "1 1")
+}
+
+test "a type argument does not count Arena in either direction" {
+    runs_with(#"fn plain(n: Int) -> List[Str] {
+    ["p_{n}"]
+}
+
+fn no_row(fs: List[fn(Int) -> List[Str]]) -> Int {
+    fs.len()
+}
+
+fn with_row(fs: List[fn(Int) -> List[Str] ! Arena]) -> Int {
+    fs.len()
+}
+
+fn main() {
+    let a: List[fn(Int) -> List[Str] ! Arena] = [build]
+    let b: List[fn(Int) -> List[Str]] = [plain]
+    io.println("{no_row(a)} {with_row(b)}")
+}
+"#, "type_argument", "1 1")
+}
+
+test "the row of a slot does not count Arena in either direction" {
+    runs_with(#"type Hold[! _] {
+    f: fn(Int) -> List[Str] ! _
+}
+
+fn one(h: Hold) -> Int {
+    (h.f)(1).len()
+}
+
+fn no_row(hs: List[Hold]) -> Int {
+    hs.len()
+}
+
+fn with_row(hs: List[Hold[! Arena]]) -> Int {
+    hs.len()
+}
+
+fn plain(n: Int) -> List[Str] {
+    ["p_{n}"]
+}
+
+fn main() {
+    let a: List[Hold[! Arena]] = [Hold { f: build }]
+    let b: List[Hold] = [Hold { f: plain }]
+    io.println("{one(Hold { f: build })} {no_row(a)} {with_row(b)}")
+}
+"#, "slot", "1 1 1")
+}
+
+test "only a call whose own row has Arena puts its values in the open arena" {
+    runs_with(#"import std.arena.{bytes_used}
+
+fn quiet(n: Int) -> Int {
+    build(n).len()
+}
+
+fn main() {
+    let f: fn(Int) -> List[Str] = build
+    with arena {
+        let start = bytes_used()
+        let a = quiet(1)
+        let b = f(1).len()
+        let none = bytes_used() - start
+        let c = build(1).len()
+        let some = bytes_used() - start
+        io.println("{a} {b} {c} {none} {some > 0}")
+    }
+}
+"#, "coverage", "1 1 1 0 true")
+}
+
+test "another effect beside Arena keeps its error and Arena is not named" {
+    let call = #"fn loud(n: Int) -> List[Str] ! Arena, IO.Print {
+    io.println("x")
+    ["r_{n}"]
+}
+
+fn quiet() -> Int {
+    loud(1).len()
+}
+
+fn main() {
+    io.println("{quiet()}")
+}
+"#
+    let out = compile_test_helpers.compile_and_capture(call, "arena_row_other_call")
+    compile_test_helpers.expect_error(out, "E0500", "IO.Print is missing")
+    assert(!out.contains("`Arena`"))
+    gives(#"fn loud(n: Int) -> List[Str] ! Arena, IO.Print {
+    io.println("x")
+    ["r_{n}"]
+}
+
+fn main() {
+    let f: fn(Int) -> List[Str] = loud
+    io.println("{f(1).len()}")
+}
+"#, "other_value", "E0574")
+    gives(#"fn n(fs: List[fn() -> () ! IO.Print, Arena]) -> Int {
+    fs.len()
+}
+
+fn main() {
+    let xs: List[fn() -> ()] = []
+    io.println("{n(xs)}")
+}
+"#, "other_type_argument", "E0574")
+    gives(#"trait Rows {
+    fn rows(self) -> Int
+}
+
+type R {
+    n: Int
+}
+
+impl Rows for R {
+    fn rows(self) -> Int ! Arena, IO.Print {
+        io.println("x")
+        self.n
+    }
+}
+
+fn main() {
+    io.println("{R { n: 1 }.rows()}")
+}
+"#, "other_impl", "E0904")
+}
+
+test "an effect that the program declares as Arena keeps its error" {
+    gives(#"effect Arena {
+    effect Grow {
+        fn grow() -> Int
+    }
+}
+
+fn wide() -> Int ! Arena {
+    arena.grow()
+}
+
+fn quiet() -> Int {
+    wide()
+}
+
+fn main() {
+    with handler Arena.Grow { fn grow() -> Int { 1 } } {
+        io.println("{quiet()}")
+    }
+}
+"#, "own_effect", "E0500")
+}

@@ -6554,7 +6554,7 @@ This is the one normative statement of these rules. §9.1 (*The Effect Row*, *`@
 
 **`Arena` is the exception.** `Arena` says where the memory of a value comes from, and it changes no result. So a missing `Arena` in a row is never an error, at a call or in any other comparison of two rows (§5.2.1 *`! Arena` functions*):
 
-```blink pending
+```blink
 fn build(n: Int) -> List[Str] ! Arena { ["r_{n}"] }
 
 fn quiet(n: Int) -> Int { build(n).len() }    // OK: `quiet` does not declare `Arena`

@@ -158,7 +158,7 @@ The garbage collector frees a value that no block covers. A block whose text and
 
 A block does not change the row of a literal: a literal that calls an `! Arena` function has `Arena` in its row, also when a block is around that call. A function type with no `Arena` accepts it (*`! Arena` functions* below):
 
-```blink pending
+```blink
 fn build(n: Int) -> List[Str] ! Arena { ["r_{n}"] }
 
 fn late() -> fn() -> List[Str] {
@@ -331,7 +331,7 @@ fn main() {
 
 `! Arena` on a function says that a block around a call of it covers the values that its body makes. It gives a caller no duty. When no block covers the call, the values are ordinary garbage-collected values:
 
-```blink pending
+```blink
 fn build(n: Int) -> List[Str] ! Arena { ["r_{n}"] }
 
 fn quiet(n: Int) -> Int { build(n).len() }           // OK. No block around a call of `quiet` covers the list
@@ -351,7 +351,7 @@ fn main() {
 
 The rule holds inside a type argument too. The type that the call reads still decides coverage:
 
-```blink pending
+```blink
 fn build(n: Int) -> List[Str] ! Arena { ["r_{n}"] }
 
 fn main() {
@@ -367,7 +367,7 @@ fn main() {
 
 An impl method may have `! Arena` when the trait method has none. A call on a known type has the row of the impl method. A call through a bound has the row of the trait method, for every type:
 
-```blink pending
+```blink
 trait Rows {
     fn rows(self) -> List[Str]
 }
@@ -396,7 +396,7 @@ To cover the call in `all` too, write `! Arena` on `rows` in the trait.
 
 **The standard library.** A function of `std` that makes a new value for its caller, and keeps it nowhere, has `! Arena`. A function that keeps what it makes, such as one with a cache, has no `! Arena`. So a block around `split_path` covers its list, and the signature shows it. The other sections can leave `Arena` out of a `std` signature; `blink doc` shows the full row.
 
-```blink pending
+```blink
 import std.arena
 import std.http_dispatch.{split_path}    // pub fn split_path(path: Str) -> List[Str] ! Arena
 
@@ -453,7 +453,7 @@ The counters of `std.arena` tell a program how much memory the arena holds. They
 
 `arena.bytes_used` reads the innermost arena that is open where it runs, also when no block covers the function that calls it. With no arena open it gives 0:
 
-```blink pending
+```blink
 import std.arena
 
 fn build(n: Int) -> List[Str] ! Arena { ["r_{n}"] }
@@ -476,7 +476,7 @@ So `used() > 0` does not say that a block covers the body of `used`. To see if a
 
 A block that covers no value gives no speed gain. The compiler warns at `arena` (`ArenaCoversNothing`) when the text of the block makes no value that a block can cover, and no call in this text has `Arena`, `_` or a row parameter in its row:
 
-```blink pending
+```blink
 fn build(n: Int) -> List[Str] ! Arena { ["r_{n}"] }
 
 fn quiet(n: Int) -> Int { build(n).len() }
