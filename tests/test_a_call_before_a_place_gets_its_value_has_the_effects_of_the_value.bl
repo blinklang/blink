@@ -1,0 +1,341 @@
+// A call can come before the value that gives a place its type. The place holds one function type,
+// so that call has the effects of the function that the place takes later
+// (sections/03_types.md §3.4, sections/04_effects.md §4.15.5).
+import compile_test_helpers
+
+type Held[T] {
+    v: Option[T]
+}
+
+const HEAD = "fn plain(x: Int) -> Int \{ x + 1 \}\nfn loud(x: Int) -> Int ! IO \{\n    io.println(\"loud\")\n    x\n\}\nfn fill_plain(mut o: List[fn(Int) -> Int]) \{ o.push(plain) \}\nfn fill_loud(mut o: List[fn(Int) -> Int ! IO]) \{ o.push(loud) \}\nfn run(f: fn(Int) -> Int) -> Int \{ f(1) \}\ntype Maybe[T] \{ Has(T) Not \}\ntype Bag[T] \{ v: List[T] \}\n"
+
+fn compiled(body: Str, f: Str, tag: Str) -> Str ! FS, Process, Env {
+    let text = body.replace("PUT", f)
+    compile_test_helpers.compile_and_capture(
+        "{HEAD}fn go() -> Int \{\n{text}\n\}\nfn main() \{ io.println(\"\{go()\}\") \}\n",
+        tag
+    )
+}
+
+// `go` has no effect in its signature, so it can call `plain` and not `loud`.
+fn charged(body: Str, tag: Str) ! FS, Process, Env {
+    compile_test_helpers.expect_error(compiled(body, "loud", "{tag}_loud"), "UndeclaredEffect", tag)
+    compile_test_helpers.expect_compiles_clean(compiled(body, "plain", "{tag}_plain"), tag)
+}
+
+fn plain(x: Int) -> Int {
+    x + 1
+}
+
+fn loud(x: Int) -> Int ! IO {
+    io.println("loud")
+    x + 10
+}
+
+test "a match before an assignment has the effects of the value" {
+    charged(
+        "let mut e = None\nlet _n = match e \{ Some(f) => f(1)\nNone => 0 \}\ne = Some(PUT)\nmatch e \{ Some(f) => f(1)\nNone => 0 \}",
+        "open_place_option"
+    )
+    charged(
+        "let mut e = Maybe.Not\nlet _n = match e \{ Has(f) => f(1)\nNot => 0 \}\ne = Maybe.Has(PUT)\n0",
+        "open_place_enum"
+    )
+    charged(
+        "let mut e = None\nlet n = match e \{ Some(f) => f(1)\nNone => 0 \}\ne = Some(PUT)\nn",
+        "open_place_only_before"
+    )
+    charged(
+        "let mut e = None\nlet n = match e \{ Some(Some(f)) => f(1)\n_ => 0 \}\ne = Some(Some(PUT))\nn",
+        "open_place_nested"
+    )
+    charged(
+        "let mut e = Err(\"x\")\nlet n = match e \{ Ok(f) => f(1)\nErr(_) => 0 \}\ne = Ok(PUT)\nn",
+        "open_place_result"
+    )
+    charged(
+        "let mut e = None\nlet n = match e \{ Some((f, k)) => \{ let j: Int = k\nlet r: Int = f(j)\nr \}\nNone => 0 \}\ne = Some((PUT, 2))\nn",
+        "open_place_in_tuple"
+    )
+}
+
+test "a match in a loop before an assignment has the effects of the value" {
+    charged(
+        "let mut e = None\nlet mut n = 0\nfor _i in 0..2 \{\nmatch e \{ Some(f) => \{ let r: Int = f(1)\nn = n + r \}\nNone => \{\} \}\ne = Some(PUT)\n\}\nn",
+        "open_place_loop_match"
+    )
+}
+
+test "an unwrap, a let pattern and an alias before an assignment has the effects of the value" {
+    charged(
+        "let mut e = None\nlet mut n = 0\nfor i in 0..2 \{\nif i > 0 \{ let r: Int = e.unwrap()(1)\nn = n + r \}\ne = Some(PUT)\n\}\nn",
+        "open_place_unwrap"
+    )
+    charged(
+        "let mut e = None\nlet n = match e \{ Some(f) => \{ let (g, _k) = (f, 1)\nlet r: Int = g(1)\nr \}\nNone => 0 \}\ne = Some(PUT)\nn",
+        "open_place_let_tuple"
+    )
+    charged(
+        "let mut e = None\nlet n = match e \{ Some(f) => \{ let g = f\nlet r: Int = g(1)\nr \}\nNone => 0 \}\ne = Some(PUT)\nn",
+        "open_place_alias"
+    )
+}
+
+test "a closure that captures the open value has the effects of the value" {
+    charged(
+        "let mut e = None\nlet g = fn() \{ match e \{ Some(f) => f(1)\nNone => 0 \} \}\ne = Some(PUT)\ng()",
+        "open_place_capture"
+    )
+}
+
+test "a loop over an open list before a push has the effects of the value" {
+    charged(
+        "let mut xs = []\nlet mut n = 0\nfor _i in 0..2 \{\nfor f in xs \{ let r: Int = f(1)\nn = n + r \}\nxs.push(PUT)\n\}\nn",
+        "open_place_push"
+    )
+    charged(
+        "let mut xs = []\nlet mut n = 0\nfor _i in 0..2 \{\nfor f in xs \{ let r: Int = f(1)\nn = n + r \}\nxs.insert(0, PUT)\n\}\nn",
+        "open_place_insert"
+    )
+    charged(
+        "let mut b = Bag \{ v: [] \}\nlet mut n = 0\nfor _i in 0..2 \{\nfor f in b.v \{ let r: Int = f(1)\nn = n + r \}\nb.v.push(PUT)\n\}\nn",
+        "open_place_push_field"
+    )
+    charged(
+        "let mut xs = []\nlet mut n = 0\nfor _i in 0..2 \{\nfor f in xs \{ let r: Int = f(1)\nn = n + r \}\nxs = [PUT]\n\}\nn",
+        "open_place_assign_list"
+    )
+    charged(
+        "let mut m = Map()\nlet mut n = 0\nfor _i in 0..2 \{\nmatch m.get(\"k\") \{ Some(f) => \{ let r: Int = f(1)\nn = n + r \}\nNone => \{\} \}\nm.insert(\"k\", PUT)\n\}\nn",
+        "open_place_map_insert"
+    )
+}
+
+test "an argument that gives the list its type has the effects of the value" {
+    charged(
+        "let mut xs = []\nlet mut n = 0\nfor _i in 0..2 \{\nfor f in xs \{ let r: Int = f(1)\nn = n + r \}\nfill_PUT(xs)\n\}\nn",
+        "open_place_argument"
+    )
+}
+
+test "two open places that one value joins have the effects of the value" {
+    charged(
+        "let mut a = None\nlet mut b = None\nlet mut n = 0\nfor _i in 0..2 \{\nmatch a \{ Some(f) => \{ let r: Int = f(1)\nn = n + r \}\nNone => \{\} \}\nmatch b \{ Some(f) => \{ let r: Int = f(1)\nn = n + r \}\nNone => \{\} \}\na = b\nb = Some(PUT)\n\}\nn",
+        "open_place_join_before"
+    )
+    charged(
+        "let mut a = None\nlet mut b = None\nlet mut n = 0\nfor _i in 0..2 \{\nmatch a \{ Some(f) => \{ let r: Int = f(1)\nn = n + r \}\nNone => \{\} \}\nmatch b \{ Some(f) => \{ let r: Int = f(1)\nn = n + r \}\nNone => \{\} \}\nb = Some(PUT)\na = b\n\}\nn",
+        "open_place_join_after"
+    )
+}
+
+test "the branches of an if give a value with the effects of each branch" {
+    charged(
+        "let xs = []\nfor f in xs \{ let _r: Int = f(1) \}\nlet ys = if false \{ xs \} else \{ [PUT] \}\nlet mut n = 0\nfor f in ys \{ let r: Int = f(1)\nn = r \}\nn",
+        "join_if_list"
+    )
+    charged(
+        "let xs = []\nfor f in xs \{ let _r: Int = f(1) \}\nlet ys = [PUT, PUT]\nlet mut n = 0\nfor f in if true \{ ys \} else \{ xs \} \{ let r: Int = f(1)\nn = r \}\nn",
+        "join_if_list_direct"
+    )
+    charged(
+        "let e = None\nlet _g = fn() ! IO \{ match e \{ Some(f) => f(1)\nNone => 0 \} \}\nlet x = if false \{ e \} else \{ Some(PUT) \}\nmatch x \{ Some(f) => f(1)\nNone => 0 \}",
+        "join_if_option"
+    )
+    charged(
+        "let e = None\nlet _g = fn() ! IO \{ match e \{ Some(f) => f(1)\nNone => 0 \} \}\nlet x = if true \{ Some(PUT) \} else \{ e \}\nmatch x \{ Some(f) => f(1)\nNone => 0 \}",
+        "join_if_option_first"
+    )
+}
+
+test "the arms of a match give a value with the effects of each arm" {
+    charged(
+        "let e = None\nlet _g = fn() ! IO \{ match e \{ Some(f) => f(1)\nNone => 0 \} \}\nlet x = match 1 \{ 0 => e\n_ => Some(PUT) \}\nmatch x \{ Some(f) => f(1)\nNone => 0 \}",
+        "join_match"
+    )
+    charged(
+        "let e = None\nlet _g = fn() ! IO \{ match e \{ Some(f) => f(1)\nNone => 0 \} \}\nlet x = match 1 \{ 1 => Some(PUT)\n_ => e \}\nmatch x \{ Some(f) => f(1)\nNone => 0 \}",
+        "join_match_first"
+    )
+    charged(
+        "let e = None\nlet _g = fn() ! IO \{ match e \{ Some(f) => f(1)\nNone => 0 \} \}\nlet x = match 2 \{ 0 => None\n1 => e\n_ => Some(PUT) \}\nmatch x \{ Some(f) => f(1)\nNone => 0 \}",
+        "join_match_none_first"
+    )
+    charged(
+        "let e = None\nlet _g = fn() ! IO \{ match e \{ Some(f) => f(1)\nNone => 0 \} \}\nlet (x, k) = match 1 \{ 0 => (e, 1)\n_ => (Some(PUT), 2) \}\nmatch x \{ Some(f) => f(k)\nNone => 0 \}",
+        "join_match_tuple"
+    )
+    charged(
+        "let xs = []\nfor f in xs \{ let _r: Int = f(1) \}\nlet b = if false \{ Bag \{ v: xs \} \} else \{ Bag \{ v: [PUT] \} \}\nlet mut n = 0\nfor f in b.v \{ let r: Int = f(1)\nn = r \}\nn",
+        "join_if_struct"
+    )
+}
+
+test "the elements of a list literal give a value with the effects of each element" {
+    charged(
+        "let e = None\nlet _g = fn() ! IO \{ match e \{ Some(f) => f(1)\nNone => 0 \} \}\nlet zs = [e, Some(PUT)]\nlet mut n = 0\nfor z in zs \{ n = match z \{ Some(f) => f(1)\nNone => n \} \}\nn",
+        "join_list_literal"
+    )
+    charged(
+        "let e = None\nlet _g = fn() ! IO \{ match e \{ Some(f) => f(1)\nNone => 0 \} \}\nlet zs = [Some(PUT), e]\nlet mut n = 0\nfor z in zs \{ n = match z \{ Some(f) => f(1)\nNone => n \} \}\nn",
+        "join_list_literal_first"
+    )
+    charged(
+        "let xs = []\nfor f in xs \{ let _r: Int = f(1) \}\nlet ys = [..xs, PUT]\nlet mut n = 0\nfor f in ys \{ let r: Int = f(1)\nn = r \}\nn",
+        "join_list_spread"
+    )
+}
+
+test "an early return of a closure gives a result with the effects of each return" {
+    charged(
+        "let e = None\nlet _g = fn() ! IO \{ match e \{ Some(f) => f(1)\nNone => 0 \} \}\nlet h = fn(c: Bool) \{ if c \{ return Some(PUT) \}\ne \}\nmatch h(true) \{ Some(f) => f(1)\nNone => 0 \}",
+        "join_early_return"
+    )
+}
+
+test "a function value that a call typed joins another with the effects of both" {
+    charged(
+        "let g = fn(f) \{ let r: Int = f(1)\nlet h = if false \{ f \} else \{ PUT \}\nr + h(1) \}\ng(plain)",
+        "join_bare_if"
+    )
+    charged(
+        "let g = fn(f) \{ let r: Int = f(1)\nlet h = match 1 \{ 0 => f\n_ => PUT \}\nr + h(1) \}\ng(plain)",
+        "join_bare_match"
+    )
+    charged(
+        "let g = fn(f) \{ let r: Int = f(1)\nlet hs = [f, PUT]\nlet mut n = r\nfor h in hs \{ n = n + h(1) \}\nn \}\ng(plain)",
+        "join_bare_list"
+    )
+}
+
+test "a call through one place has the effects of a value that comes to it from another place" {
+    charged(
+        "let mut a = None\nlet mut b = None\nlet _h = fn() ! IO \{ match b \{ Some(f) => f(1)\nNone => 0 \} \}\nlet mut n = 0\nfor _i in 0..3 \{ n = match a \{ Some(f) => f(1)\nNone => 0 \}\na = b\nb = Some(PUT) \}\nn",
+        "linked_option"
+    )
+    charged(
+        "let mut a = []\nlet mut b = []\nlet _h = fn() ! IO \{ for f in b \{ let _r: Int = f(1) \} \}\nlet mut n = 0\nfor _i in 0..3 \{ for f in a \{ let r: Int = f(1)\nn = r \}\na = b\nb = [PUT] \}\nn",
+        "linked_list"
+    )
+    charged(
+        "let mut a = None\nlet mut b = None\nlet mut c = None\nlet _h = fn() ! IO \{ match b \{ Some(f) => f(1)\nNone => 0 \} \}\nlet _k = fn() ! IO \{ match c \{ Some(f) => f(1)\nNone => 0 \} \}\nlet mut n = 0\nfor _i in 0..4 \{ n = match a \{ Some(f) => f(1)\nNone => 0 \}\na = b\nb = c\nc = Some(PUT) \}\nn",
+        "linked_three"
+    )
+    charged(
+        "let mut a = None\nlet mut b = None\nlet mut c = None\nlet _h = fn() ! IO \{ match b \{ Some(f) => f(1)\nNone => 0 \} \}\nlet _k = fn() ! IO \{ match c \{ Some(f) => f(1)\nNone => 0 \} \}\nlet mut n = 0\nfor _i in 0..4 \{ n = match a \{ Some(f) => f(1)\nNone => 0 \}\nb = c\na = b\nc = Some(PUT) \}\nn",
+        "linked_three_later"
+    )
+}
+
+test "a fold with an open start has the effects of the value" {
+    charged(
+        "let mut e = None\nlet n = match e \{ Some(f) => f(1)\nNone => 0 \}\ne = [1].fold(None, fn(_a, _i) \{ Some(PUT) \})\nn",
+        "open_place_fold"
+    )
+}
+
+test "guard: a second value with an effect does not fit the first one" {
+    let r = compiled(
+        "let mut e = None\nlet n = match e \{ Some(f) => f(1)\nNone => 0 \}\ne = Some(plain)\ne = Some(loud)\nn",
+        "",
+        "open_place_two"
+    )
+    compile_test_helpers.expect_error(r, "EffectMismatchInFnType", "open_place_two")
+}
+
+test "guard: a use at a type with no effect gives the place that row" {
+    let body = "let mut e = None\nlet n = match e \{ Some(f) => \{ let r: Int = f(1)\nr + run(f) \}\nNone => 0 \}\ne = Some(PUT)\nn"
+    compile_test_helpers.expect_error(
+        compiled(body, "loud", "open_place_run_loud"),
+        "EffectMismatchInFnType",
+        "open_place_run"
+    )
+    compile_test_helpers.expect_compiles_clean(
+        compiled(body, "plain", "open_place_run_plain"),
+        "open_place_run"
+    )
+}
+
+test "a call before the value has its type runs with the value of a later turn" {
+    let mut e = None
+    let mut n = 0
+    for _i in 0..3 {
+        n = n + match e {
+            Some(f) => f(1)
+            None => 0
+        }
+        e = Some(plain)
+    }
+    assert_eq(n, 4)
+}
+
+test "a caller with the effect makes the call before the value has its type" {
+    let mut xs = []
+    let mut n = 0
+    for _i in 0..2 {
+        for f in xs {
+            let r: Int = f(1)
+            n = n + r
+        }
+        xs.push(loud)
+    }
+    assert_eq(n, 11)
+}
+
+test "a field takes its value after a call through the field" {
+    let mut p = Held { v: None }
+    let mut n = 0
+    for _i in 0..2 {
+        match p.v {
+            Some(f) => {
+                let r: Int = f(1)
+                n = n + r
+            }
+            None => {
+            }
+        }
+        p.v = Some(loud)
+    }
+    assert_eq(n, 11)
+}
+
+test "a value joined from an open place and a function with an effect runs" {
+    let xs = []
+    for f in xs {
+        let _r: Int = f(1)
+    }
+    let ys = if xs.is_empty() { [loud] } else { xs }
+    let mut n = 0
+    for f in ys {
+        let r: Int = f(1)
+        n = n + r
+    }
+    assert_eq(n, 11)
+}
+
+// This row states a limit of the compiler, not a rule of the language: the inner closure
+// calls the parameter that it is joined with, so its row refers to itself and counts as pure.
+test "limit: a function parameter joined with a closure that calls it refuses an effect" {
+    let r = compile_test_helpers.compile_and_capture(
+        "{HEAD}fn go(c: Bool) -> Int ! IO \{\n    let k = fn(f) \{\n        let w = fn(x: Int) \{\n            let r: Int = f(x)\n            r\n        \}\n        let h = if c \{ f \} else \{ w \}\n        h(1)\n    \}\n    k(loud)\n\}\nfn main() \{ io.println(\"\{go(false)\}\") \}\n",
+        "join_self_call_limit"
+    )
+    compile_test_helpers.expect_error(r, "EffectMismatchInFnType", "join_self_call_limit")
+}
+
+fn joined_with_its_caller(c: Bool) -> Int ! IO {
+    let k = fn(f: fn(Int) -> Int ! IO) {
+        let w = fn(x: Int) {
+            let r: Int = f(x)
+            r
+        }
+        let h = if c { f } else { w }
+        h(1)
+    }
+    k(loud)
+}
+
+test "a written row on the parameter lets it join a closure that calls it" {
+    assert_eq(joined_with_its_caller(false), 11)
+    assert_eq(joined_with_its_caller(true), 11)
+}
