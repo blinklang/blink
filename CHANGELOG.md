@@ -681,6 +681,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 ## Fixes (unreleased)
 
+- **A callback of a built-in method may write an item of a `! _` list into a list outside the callback (section 4.15.2).** `q.map(fn(x) { o.push(x)  1 })`, where `q` and `o` are `List[fn() -> () ! _]`, was refused with `x` cannot leave the literal that declares it. The same holds for `filter`, `any`, `for_each`, `sort_by` and a `fold` that starts from `[]`. A list that holds fewer effects still does not take the item.
 - **A type error names a type that the site cannot see with its module (section 10.6).** A type that is not in scope under its bare name at the site of the error now prints as `Box (a.deep)`, also inside a type argument. When two types with one name meet in one message, both print their module. A standard library type prints its public module (`Response (std.http)`). Before, two different types could print as one name, and the message did not say which module a lone type came from.
 - **The order of two `impl` blocks no longer decides whether a program passes (section 3.6).** An impl of a trait with a supertrait, written above the impl of the supertrait for the same type, was `E0911 MissingSupertraitImpl`.
 

@@ -1,0 +1,193 @@
+// The items of a `! _` list have the `_` of the enclosing fn, so a built-in callback may write
+// them into a place outside itself. A `! _` callback that a literal takes may not leave it
+// (sections/04_effects.md §4.15.2).
+
+import std.process.{ProcessResult, ChildEnd}
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/an_item_of_a_wild_list_leaves_a_built_in_callback"
+
+let HEAD = "import std.io\nfn say() ! IO.Print \{ io.println(\"loud\") \}\nfn run_all(xs: List[fn() -> () ! IO.Print]) ! IO.Print \{ for x in xs \{ x() \} \}\nfn quiet() \{ \}\ntype Row[! _] \{ hs: List[fn() -> () ! _] \}\nfn held(r: Row) -> List[fn() -> () ! _] \{ r.hs \}\n"
+
+// A callback whose own fn type declares the `! _` parameter.
+let MW = "fn try_it(mw: fn(fn() -> () ! _) -> Int ! _, next: fn() -> () ! _) -> Int ! _ \{ mw(next) \}\n"
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+// The corpus variables would point the child at the corpus's own archive and module set.
+fn check_in_dir(name: Str, src: Str) -> ProcessResult ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    sh("B=$(pwd)/build/blink; cd {DIR} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE timeout 120 $B check {name}.bl")
+}
+
+fn expect_checks(name: Str, src: Str) -> Str ! FS.Write, Process.Spawn {
+    let r = check_in_dir(name, src)
+    if r.end != ChildEnd.Exited(0) { return "{name}: want exit 0, got {r.end}\n{r.out}{r.err_out}" }
+    ""
+}
+
+// An error that has its own code.
+fn expect_refused(name: Str, src: Str, code: Str) -> Str ! FS.Write, Process.Spawn {
+    let r = check_in_dir(name, src)
+    let out = "{r.out}{r.err_out}"
+    if r.end != ChildEnd.Exited(1) || !out.contains(code) { return "{name}: want {code}, got {r.end}\n{out}" }
+    ""
+}
+
+fn report(problems: List[Str]) ! IO.Eprint {
+    let mut bad = false
+    for p in problems {
+        if p != "" {
+            io.eprintln(p)
+            bad = true
+        }
+    }
+    assert(!bad)
+}
+
+// `body` is the body of a fn that gives back the items of `q`.
+fn item_program(body: Str) -> Str {
+    "{HEAD}fn g(q: List[fn() -> () ! _]) -> List[fn() -> () ! _] \{\n{body}\n\}\nfn main() ! IO \{ run_all(g([say])) \}\n"
+}
+
+test "a built-in callback writes an item of a wild list into a place outside itself" {
+    let _ = sh("mkdir -p {DIR}")
+    let out = "    let mut o: List[fn() -> () ! _] = []\n"
+    report([
+        expect_checks("ok_map", item_program("{out}    let _t = q.map(fn(x) \{\n        o.push(x)\n        1\n    \})\n    o")),
+        expect_checks("ok_filter", item_program("{out}    let _t = q.filter(fn(x) \{\n        o.push(x)\n        true\n    \})\n    o")),
+        expect_checks("ok_any", item_program("{out}    let _t = q.any(fn(x) \{\n        o.push(x)\n        false\n    \})\n    o")),
+        expect_checks("ok_for_each", item_program("{out}    q.into_iter().for_each(fn(x) \{ o.push(x) \})\n    o")),
+        expect_checks("ok_sort_by", item_program("{out}    let _t = q.sort_by(fn(x, y) \{\n        o.push(x)\n        o.push(y)\n        Ordering.Equal\n    \})\n    o")),
+        expect_checks("ok_fold", item_program("    q.fold([], fn(mut m, x) \{\n        m.push(x)\n        m\n    \})")),
+        expect_checks("ok_nested_fold", "{HEAD}fn g(q: List[List[fn() -> () ! _]]) -> List[fn() -> () ! _] \{\n    q.fold([], fn(mut m, xs) \{\n        xs.fold(m, fn(mut n, x) \{\n            n.push(x)\n            n\n        \})\n    \})\n\}\nfn main() ! IO \{ run_all(g([[say]])) \}\n"),
+        expect_checks("ok_tuple_fold", item_program("    let (r, _n) = q.fold(([], 0), fn(acc, x) \{\n        let (mut m, n) = acc\n        m.push(x)\n        (m, n + 1)\n    \})\n    r")),
+    ])
+}
+
+test "an item of a wild list does not reach a place that holds fewer effects" {
+    let _ = sh("mkdir -p {DIR}")
+    let e = "error[EffectMismatchInFnType]"
+    let head = "{HEAD}fn g(q: List[fn() -> () ! _]) -> List[fn() -> ()] \{\n"
+    report([
+        expect_refused("leak_typed", "{head}    let mut o: List[fn() -> ()] = []\n    let _t = q.map(fn(x) \{\n        o.push(x)\n        1\n    \})\n    o\n\}\nfn main() \{\}\n", e),
+        expect_refused("leak_no_type", "{head}    let mut o = []\n    let _t = q.map(fn(x) \{\n        o.push(x)\n        1\n    \})\n    o\n\}\nfn main() \{\}\n", e),
+        expect_refused("leak_fold", "{head}    q.fold([], fn(mut m, x) \{\n        m.push(x)\n        m\n    \})\n\}\nfn main() \{\}\n", e),
+        expect_refused("leak_tuple_seed", "{HEAD}fn g(q: List[fn() -> () ! _], o: List[fn() -> ()]) \{\n    let _t = q.fold((o, 0), fn(acc, x) \{\n        let (mut m, n) = acc\n        m.push(x)\n        (m, n + 1)\n    \})\n\}\nfn main() \{\}\n", e),
+        expect_refused("leak_caller", "{HEAD}fn g(q: List[fn() -> () ! _]) -> List[fn() -> () ! _] \{\n    let mut o: List[fn() -> () ! _] = []\n    let _t = q.map(fn(x) \{\n        o.push(x)\n        1\n    \})\n    o\n\}\nfn pure() \{ for x in g([say]) \{ x() \} \}\nfn main() \{ pure() \}\n", "error[UndeclaredEffect]"),
+    ])
+}
+
+test "a list that may come from elsewhere does not take an item of a wild list" {
+    let _ = sh("mkdir -p {DIR}")
+    let e = "error[EffectMismatchInFnType]"
+    report([
+        expect_refused("leak_field", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row) \{\n    let _t = q.fold(r.hs, fn(mut m, x) \{\n        m.push(x)\n        m\n    \})\n\}\nfn main() \{\}\n", e),
+        expect_checks("ok_field", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row) \{\n    let _t = [quiet].fold(r.hs, fn(mut m, x) \{\n        m.push(x)\n        m\n    \})\n\}\nfn main() \{\}\n"),
+        expect_refused("leak_tuple_item", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row) \{\n    let t = (r.hs, 0)\n    let _t = q.fold(t, fn(acc, x) \{\n        let (mut m, n) = acc\n        m.push(x)\n        (m, n)\n    \})\n\}\nfn main() \{\}\n", e),
+        expect_checks("ok_tuple_item", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row) \{\n    let t = (r.hs, 0)\n    let _t = [quiet].fold(t, fn(acc, x) \{\n        let (mut m, n) = acc\n        m.push(x)\n        (m, n)\n    \})\n\}\nfn main() \{\}\n"),
+        expect_refused("leak_index", "{HEAD}fn g(q: List[fn() -> () ! _], mut ll: List[List[fn() -> () ! _]]) \{\n    let _t = q.fold(ll.get(0).unwrap(), fn(mut m, x) \{\n        m.push(x)\n        m\n    \})\n\}\nfn main() \{\}\n", e),
+        expect_checks("ok_index", "{HEAD}fn g(q: List[fn() -> () ! _], mut ll: List[List[fn() -> () ! _]]) \{\n    let _t = [quiet].fold(ll.get(0).unwrap(), fn(mut m, x) \{\n        m.push(x)\n        m\n    \})\n\}\nfn main() \{\}\n"),
+        expect_refused("leak_call", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row) \{\n    let _t = q.fold(held(r), fn(mut m, x) \{\n        m.push(x)\n        m\n    \})\n\}\nfn main() \{\}\n", e),
+        expect_checks("ok_call", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row) \{\n    let _t = [quiet].fold(held(r), fn(mut m, x) \{\n        m.push(x)\n        m\n    \})\n\}\nfn main() \{\}\n"),
+        expect_refused("leak_spread", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row) \{\n    let _t = q.fold([..r.hs], fn(mut m, x) \{\n        m.push(x)\n        m\n    \})\n\}\nfn main() \{\}\n", e),
+        expect_checks("ok_spread", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row) \{\n    let _t = [quiet].fold([..r.hs], fn(mut m, x) \{\n        m.push(x)\n        m\n    \})\n\}\nfn main() \{\}\n"),
+        expect_refused("leak_nested", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row) \{\n    let _t = [1].fold(r.hs, fn(mut o, _k) \{\n        q.fold(o, fn(mut m, x) \{\n            m.push(x)\n            m\n        \})\n    \})\n\}\nfn main() \{\}\n", e),
+        expect_checks("ok_nested", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row) \{\n    let _t = [1].fold(r.hs, fn(mut o, _k) \{\n        [quiet].fold(o, fn(mut m, x) \{\n            m.push(x)\n            m\n        \})\n    \})\n\}\nfn main() \{\}\n"),
+        expect_refused("leak_result", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row) \{\n    let _t = q.fold([], fn(mut m, x) \{\n        m.push(x)\n        r.hs\n    \})\n\}\nfn main() \{\}\n", e),
+        expect_checks("ok_result", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row) \{\n    let _t = [quiet].fold([], fn(mut m, x) \{\n        m.push(x)\n        r.hs\n    \})\n\}\nfn main() \{\}\n"),
+        expect_refused("leak_reassigned", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row) \{\n    let _t = q.fold([], fn(mut m, x) \{\n        let mut m = m\n        m = r.hs\n        m.push(x)\n        m\n    \})\n\}\nfn main() \{\}\n", "holds no effects"),
+        expect_checks("ok_reassigned", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row) \{\n    let _t = [quiet].fold([], fn(mut m, x) \{\n        let mut m = m\n        m = r.hs\n        m.push(x)\n        m\n    \})\n\}\nfn main() \{\}\n"),
+        expect_refused("leak_captured", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row) \{\n    let mut o: List[fn() -> () ! _] = r.hs\n    let _t = q.map(fn(x) \{\n        o.push(x)\n        1\n    \})\n\}\nfn main() \{\}\n", e),
+        expect_checks("ok_captured", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row) \{\n    let mut o: List[fn() -> () ! _] = r.hs\n    let _t = [quiet].map(fn(x) \{\n        o.push(x)\n        1\n    \})\n\}\nfn main() \{\}\n"),
+    ])
+}
+
+test "a fold accumulator seeded from elsewhere is that list under another name" {
+    let _ = sh("mkdir -p {DIR}")
+    let e = "error[EffectMismatchInFnType]"
+    report([
+        expect_refused("leak_alias", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row) \{\n    let _t = q.fold(r.hs, fn(mut m, x) \{\n        let mut n = m\n        n.push(x)\n        n\n    \})\n\}\nfn main() \{\}\n", e),
+        expect_checks("ok_alias", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row) \{\n    let _t = [quiet].fold(r.hs, fn(mut m, x) \{\n        let mut n = m\n        n.push(x)\n        n\n    \})\n\}\nfn main() \{\}\n"),
+        expect_refused("leak_renamed_item", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row) \{\n    let _t = q.fold(r.hs, fn(mut m, x) \{\n        let y = x\n        m.push(y)\n        m\n    \})\n\}\nfn main() \{\}\n", e),
+        expect_checks("ok_renamed_item", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row) \{\n    let _t = [quiet].fold(r.hs, fn(mut m, x) \{\n        let y = x\n        m.push(y)\n        m\n    \})\n\}\nfn main() \{\}\n"),
+        expect_refused("leak_typed_acc", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row) \{\n    let _t = q.fold(r.hs, fn(mut m: List[fn() -> () ! _], x) \{\n        let y = x\n        m.push(y)\n        m\n    \})\n\}\nfn main() \{\}\n", e),
+        expect_checks("ok_typed_acc", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row) \{\n    let _t = [quiet].fold(r.hs, fn(mut m: List[fn() -> () ! _], x) \{\n        let y = x\n        m.push(y)\n        m\n    \})\n\}\nfn main() \{\}\n"),
+    ])
+}
+
+test "a second name of a fold accumulator is judged by the seed of the fold" {
+    let _ = sh("mkdir -p {DIR}")
+    let e = "error[EffectMismatchInFnType]"
+    report([
+        expect_refused("leak_one_items", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row) \{\n    let _t = q.fold([held(r)], fn(mut m, x) \{\n        let mut n = m\n        n.push(x)\n        n\n    \})\n\}\nfn main() \{\}\n", e),
+        expect_refused("leak_one_field", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row) \{\n    let _t = q.fold(r.hs, fn(mut m, x) \{\n        let mut n = m\n        n.push(x)\n        n\n    \})\n\}\nfn main() \{\}\n", e),
+        expect_checks("ok_one_field", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row) \{\n    let _t = [quiet].fold(r.hs, fn(mut m, x) \{\n        let mut n = m\n        n.push(x)\n        n\n    \})\n\}\nfn main() \{\}\n"),
+        expect_refused("leak_one_name", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row) \{\n    let s = r.hs\n    let _t = q.fold(s, fn(mut m, x) \{\n        let mut n = m\n        n.push(x)\n        n\n    \})\n\}\nfn main() \{\}\n", e),
+        expect_checks("ok_one_name", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row) \{\n    let s = r.hs\n    let _t = [quiet].fold(s, fn(mut m, x) \{\n        let mut n = m\n        n.push(x)\n        n\n    \})\n\}\nfn main() \{\}\n"),
+        expect_refused("leak_one_call", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row) \{\n    let _t = q.fold(held(r), fn(mut m, x) \{\n        let mut n = m\n        n.push(x)\n        n\n    \})\n\}\nfn main() \{\}\n", e),
+        expect_checks("ok_one_call", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row) \{\n    let _t = [quiet].fold(held(r), fn(mut m, x) \{\n        let mut n = m\n        n.push(x)\n        n\n    \})\n\}\nfn main() \{\}\n"),
+        expect_refused("leak_one_param", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row, o: List[fn() -> () ! _]) \{\n    let _t = q.fold(o, fn(mut m, x) \{\n        let mut n = m\n        n.push(x)\n        n\n    \})\n\}\nfn main() \{\}\n", e),
+        expect_checks("ok_one_param", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row, o: List[fn() -> () ! _]) \{\n    let _t = [quiet].fold(o, fn(mut m, x) \{\n        let mut n = m\n        n.push(x)\n        n\n    \})\n\}\nfn main() \{\}\n"),
+        expect_refused("leak_two_field", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row) \{\n    let _t = q.fold(r.hs, fn(mut m, x) \{\n        let mut n = m\n        let mut k = n\n        k.push(x)\n        k\n    \})\n\}\nfn main() \{\}\n", e),
+        expect_checks("ok_two_field", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row) \{\n    let _t = [quiet].fold(r.hs, fn(mut m, x) \{\n        let mut n = m\n        let mut k = n\n        k.push(x)\n        k\n    \})\n\}\nfn main() \{\}\n"),
+        expect_refused("leak_pick_field", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row) \{\n    let _t = q.fold(r.hs, fn(mut m, x) \{\n        let mut n = if true \{ m \} else \{ [] \}\n        n.push(x)\n        n\n    \})\n\}\nfn main() \{\}\n", e),
+        expect_checks("ok_pick_field", "{HEAD}fn g(q: List[fn() -> () ! _], mut r: Row) \{\n    let _t = [quiet].fold(r.hs, fn(mut m, x) \{\n        let mut n = if true \{ m \} else \{ [] \}\n        n.push(x)\n        n\n    \})\n\}\nfn main() \{\}\n"),
+    ])
+}
+
+test "a wild callback that a literal declares as its own parameter does not leave the literal" {
+    let _ = sh("mkdir -p {DIR}")
+    let e = "cannot leave the literal"
+    let out = "{HEAD}{MW}fn g() \{\n    let mut o: List[fn() -> () ! _] = []\n"
+    report([
+        expect_refused("next_push", "{out}    let _ = try_it(fn(next) \{\n        o.push(next)\n        1\n    \}, say)\n\}\nfn main() \{\}\n", e),
+        expect_refused("next_written_type", "{out}    let _ = try_it(fn(next: fn() -> () ! _) \{\n        o.push(next)\n        1\n    \}, say)\n\}\nfn main() \{\}\n", e),
+        expect_refused("next_in_map", "{out}    let _ = try_it(fn(next) \{\n        let _t = [1].map(fn(_k) \{\n            o.push(next)\n            1\n        \})\n        1\n    \}, say)\n\}\nfn main() \{\}\n", e),
+    ])
+}
+
+// A list, an option, a struct or another container of `! _` callbacks is picked by the caller of the
+// literal as a bare callback is.
+test "a wild callback in a container that a literal declares does not leave the literal" {
+    let _ = sh("mkdir -p {DIR}")
+    let e = "cannot leave the literal"
+    report([
+        expect_refused("held_fold_into_outer", "{HEAD}fn try_it(mw: fn(List[fn() -> () ! _]) -> Int ! _, v: List[fn() -> () ! _]) -> Int ! _ \{ mw(v) \}\nfn g() ! IO.Print \{\n    let mut o: List[fn() -> () ! _] = []\n    let _ = try_it(fn(p) \{\n        let _t = p.fold(o, fn(mut m, y) \{\n            m.push(y)\n            m\n        \})\n        1\n    \}, [say])\n\}\nfn main() \{\}\n", e),
+        expect_refused("held_nested_fold_inner", "{HEAD}fn try_it(mw: fn(List[List[fn() -> () ! _]]) -> Int ! _, v: List[List[fn() -> () ! _]]) -> Int ! _ \{ mw(v) \}\nfn g() ! IO.Print \{\n    let mut o: List[fn() -> () ! _] = []\n    let _ = try_it(fn(p) \{\n        let _t = p.fold(o, fn(mut m, l) \{\n            l.fold(m, fn(mut n, y) \{\n                n.push(y)\n                n\n            \})\n        \})\n        1\n    \}, [[say]])\n\}\nfn main() \{\}\n", e),
+        expect_refused("held_list", "{HEAD}type Box[T] \{ v: T \}\nfn try_it(mw: fn(List[fn() -> () ! _]) -> Int ! _, v: List[fn() -> () ! _]) -> Int ! _ \{ mw(v) \}\nfn g() ! IO.Print \{\n    let mut o: List[fn() -> () ! _] = []\n    let _ = try_it(fn(p) \{\n        let _t = p.map(fn(y) \{\n            o.push(y)\n            1\n        \})\n        1\n    \}, [say])\n\}\nfn main() \{\}\n", e),
+        expect_refused("held_option", "{HEAD}type Box[T] \{ v: T \}\nfn try_it(mw: fn(Option[fn() -> () ! _]) -> Int ! _, v: Option[fn() -> () ! _]) -> Int ! _ \{ mw(v) \}\nfn g() ! IO.Print \{\n    let mut o: List[fn() -> () ! _] = []\n    let _ = try_it(fn(p) \{\n        match p \{\n            Some(x) => \{ let _t = [x].map(fn(y) \{\n            o.push(y)\n            1\n        \}) \}\n            None => \{\}\n        \}\n        1\n    \}, Some(say))\n\}\nfn main() \{\}\n", e),
+        expect_refused("held_tuple", "{HEAD}type Box[T] \{ v: T \}\nfn try_it(mw: fn((fn() -> () ! _, Int)) -> Int ! _, v: (fn() -> () ! _, Int)) -> Int ! _ \{ mw(v) \}\nfn g() ! IO.Print \{\n    let mut o: List[fn() -> () ! _] = []\n    let _ = try_it(fn(p) \{\n        let (x, _n) = p\n        let _t = [x].map(fn(y) \{\n            o.push(y)\n            1\n        \})\n        1\n    \}, (say, 1))\n\}\nfn main() \{\}\n", e),
+        expect_refused("held_map", "{HEAD}type Box[T] \{ v: T \}\nfn try_it(mw: fn(Map[Str, fn() -> () ! _]) -> Int ! _, v: Map[Str, fn() -> () ! _]) -> Int ! _ \{ mw(v) \}\nfn g() ! IO.Print \{\n    let mut o: List[fn() -> () ! _] = []\n    let _ = try_it(fn(p) \{\n        let _t = p.values().map(fn(y) \{\n            o.push(y)\n            1\n        \})\n        1\n    \}, \{\n        let mut m: Map[Str, fn() -> () ! IO.Print] = Map()\n        m.insert(\"a\", say)\n        m\n    \})\n\}\nfn main() \{\}\n", e),
+        expect_refused("held_row", "{HEAD}type Box[T] \{ v: T \}\nfn try_it(mw: fn(Row[! _]) -> Int ! _, v: Row[! _]) -> Int ! _ \{ mw(v) \}\nfn g() ! IO.Print \{\n    let mut o: List[fn() -> () ! _] = []\n    let _ = try_it(fn(p) \{\n        let _t = p.hs.map(fn(y) \{\n            o.push(y)\n            1\n        \})\n        1\n    \}, Row \{ hs: [say] \})\n\}\nfn main() \{\}\n", e),
+        expect_refused("held_nested", "{HEAD}type Box[T] \{ v: T \}\nfn try_it(mw: fn(List[List[fn() -> () ! _]]) -> Int ! _, v: List[List[fn() -> () ! _]]) -> Int ! _ \{ mw(v) \}\nfn g() ! IO.Print \{\n    let mut o: List[fn() -> () ! _] = []\n    let _ = try_it(fn(p) \{\n        let _t = p.fold(o, fn(mut m, l) \{\n            l.fold(m, fn(mut n, y) \{\n                n.push(y)\n                n\n            \})\n        \})\n        1\n    \}, [[say]])\n\}\nfn main() \{\}\n", e),
+        expect_refused("held_struct", "{HEAD}type Box[T] \{ v: T \}\nfn try_it(mw: fn(Box[fn() -> () ! _]) -> Int ! _, v: Box[fn() -> () ! _]) -> Int ! _ \{ mw(v) \}\nfn g() ! IO.Print \{\n    let mut o: List[fn() -> () ! _] = []\n    let _ = try_it(fn(p) \{\n        let _t = [p.v].map(fn(y) \{\n            o.push(y)\n            1\n        \})\n        1\n    \}, Box \{ v: say \})\n\}\nfn main() \{\}\n", e),
+    ])
+}
+
+test "a concrete container that a literal declares does not stop a write of the items of a wild list" {
+    let _ = sh("mkdir -p {DIR}")
+    report([
+        expect_checks("concrete_list", "{HEAD}type Box[T] \{ v: T \}\nfn try_it(mw: fn(List[fn() -> () ! IO.Print]) -> Int ! _, v: List[fn() -> () ! IO.Print]) -> Int ! _ \{ mw(v) \}\nfn g(q: List[fn() -> () ! _]) ! IO.Print \{\n    let mut o: List[fn() -> () ! _] = []\n    let _ = try_it(fn(p) \{\n        let _t = q.map(fn(x) \{\n            o.push(x)\n            1\n        \})\n        1\n    \}, [say])\n\}\nfn main() \{\}\n"),
+        expect_checks("concrete_option", "{HEAD}type Box[T] \{ v: T \}\nfn try_it(mw: fn(Option[fn() -> () ! IO.Print]) -> Int ! _, v: Option[fn() -> () ! IO.Print]) -> Int ! _ \{ mw(v) \}\nfn g(q: List[fn() -> () ! _]) ! IO.Print \{\n    let mut o: List[fn() -> () ! _] = []\n    let _ = try_it(fn(p) \{\n        let _t = q.map(fn(x) \{\n            o.push(x)\n            1\n        \})\n        1\n    \}, Some(say))\n\}\nfn main() \{\}\n"),
+        expect_checks("concrete_tuple", "{HEAD}type Box[T] \{ v: T \}\nfn try_it(mw: fn((fn() -> () ! IO.Print, Int)) -> Int ! _, v: (fn() -> () ! IO.Print, Int)) -> Int ! _ \{ mw(v) \}\nfn g(q: List[fn() -> () ! _]) ! IO.Print \{\n    let mut o: List[fn() -> () ! _] = []\n    let _ = try_it(fn(p) \{\n        let _t = q.map(fn(x) \{\n            o.push(x)\n            1\n        \})\n        1\n    \}, (say, 1))\n\}\nfn main() \{\}\n"),
+        expect_checks("concrete_map", "{HEAD}type Box[T] \{ v: T \}\nfn try_it(mw: fn(Map[Str, fn() -> () ! IO.Print]) -> Int ! _, v: Map[Str, fn() -> () ! IO.Print]) -> Int ! _ \{ mw(v) \}\nfn g(q: List[fn() -> () ! _]) ! IO.Print \{\n    let mut o: List[fn() -> () ! _] = []\n    let _ = try_it(fn(p) \{\n        let _t = q.map(fn(x) \{\n            o.push(x)\n            1\n        \})\n        1\n    \}, \{\n        let mut m: Map[Str, fn() -> () ! IO.Print] = Map()\n        m.insert(\"a\", say)\n        m\n    \})\n\}\nfn main() \{\}\n"),
+        expect_checks("concrete_row", "{HEAD}type Box[T] \{ v: T \}\nfn try_it(mw: fn(Row[! IO.Print]) -> Int ! _, v: Row[! IO.Print]) -> Int ! _ \{ mw(v) \}\nfn g(q: List[fn() -> () ! _]) ! IO.Print \{\n    let mut o: List[fn() -> () ! _] = []\n    let _ = try_it(fn(p) \{\n        let _t = q.map(fn(x) \{\n            o.push(x)\n            1\n        \})\n        1\n    \}, Row \{ hs: [say] \})\n\}\nfn main() \{\}\n"),
+        expect_checks("concrete_nested", "{HEAD}type Box[T] \{ v: T \}\nfn try_it(mw: fn(List[List[fn() -> () ! IO.Print]]) -> Int ! _, v: List[List[fn() -> () ! IO.Print]]) -> Int ! _ \{ mw(v) \}\nfn g(q: List[fn() -> () ! _]) ! IO.Print \{\n    let mut o: List[fn() -> () ! _] = []\n    let _ = try_it(fn(p) \{\n        let _t = q.map(fn(x) \{\n            o.push(x)\n            1\n        \})\n        1\n    \}, [[say]])\n\}\nfn main() \{\}\n"),
+        expect_checks("concrete_struct", "{HEAD}type Box[T] \{ v: T \}\nfn try_it(mw: fn(Box[fn() -> () ! IO.Print]) -> Int ! _, v: Box[fn() -> () ! IO.Print]) -> Int ! _ \{ mw(v) \}\nfn g(q: List[fn() -> () ! _]) ! IO.Print \{\n    let mut o: List[fn() -> () ! _] = []\n    let _ = try_it(fn(p) \{\n        let _t = q.map(fn(x) \{\n            o.push(x)\n            1\n        \})\n        1\n    \}, Box \{ v: say \})\n\}\nfn main() \{\}\n"),
+    ])
+}
+
+// A written type is read to its end, however deep it nests.
+test "a write into a deeply nested type reads the whole type" {
+    let _ = sh("mkdir -p {DIR}")
+    report([
+        expect_checks("ok_deep_local", "import std.io\nfn say() ! IO.Print \{ io.println(\"loud\") \}\nfn main() ! IO.Print \{\n    let mut a: List[(fn() -> () ! IO.Print, List[List[List[List[List[List[List[Int]]]]]]])] = []\n    a.push((say, [[[[[[[1]]]]]]]))\n    for x in a \{ let (f, _) = x\n        f() \}\n\}\n"),
+        expect_checks("ok_deep_param", "import std.io\nfn say() ! IO.Print \{ io.println(\"loud\") \}\nfn add(mut a: List[(fn() -> () ! IO.Print, List[List[List[List[List[List[List[Int]]]]]]])], v: List[List[List[List[List[List[List[Int]]]]]]]) \{ a.push((say, v)) \}\nfn main() ! IO.Print \{\n    let mut a: List[(fn() -> () ! IO.Print, List[List[List[List[List[List[List[Int]]]]]]])] = []\n    add(a, [[[[[[[1]]]]]]])\n    for x in a \{ let (f, _) = x\n        f() \}\n\}\n"),
+        expect_checks("ok_deep_field", "import std.io\nfn say() ! IO.Print \{ io.println(\"loud\") \}\ntype S \{ hs: List[fn() -> () ! IO.Print], deep: List[List[List[List[List[List[List[Int]]]]]]] \}\nfn main() ! IO.Print \{\n    let mut s = S \{ hs: [], deep: [[[[[[[1]]]]]]] \}\n    s.hs.push(say)\n    let mut a: List[(fn() -> () ! IO.Print, List[List[List[List[List[List[List[Int]]]]]]])] = []\n    a.push((say, s.deep))\n    for x in a \{ let (f, _) = x\n        f() \}\n\}\n"),
+        expect_checks("ok_recursive_type", "import std.io\nfn say() ! IO.Print \{ io.println(\"loud\") \}\ntype Tree \{\n    Leaf\n    Node(kids: List[Tree])\n\}\nfn main() ! IO.Print \{\n    let mut a: List[(fn() -> () ! IO.Print, Tree)] = []\n    a.push((say, Tree.Node([Tree.Leaf])))\n    for x in a \{ let (f, _) = x\n        f() \}\n\}\n"),
+        expect_refused("deep_pure_holds_wild", "import std.io\nfn say() ! IO.Print \{ io.println(\"loud\") \}\nfn g(q: List[fn() -> () ! _]) \{\n    let mut a: List[(List[List[List[List[List[List[List[List[List[fn() -> ()]]]]]]]]], Int)] = []\n    for x in q \{ a.push(([[[[[[[[[x]]]]]]]]], 1)) \}\n\}\nfn main() \{\}\n", "error[EffectMismatchInFnType]"),
+    ])
+}

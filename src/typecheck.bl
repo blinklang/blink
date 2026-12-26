@@ -78244,6 +78244,13 @@ fn tc_er_place_slots(program: Int, place: Int, owner: ErOwner, depth: Int, whole
     }
     let bk = node_kind(b)
     if bk == NodeKind.Param {
+        // The accumulator of a `fold` over a list from elsewhere is that list.
+        if !tc_er_is_new_list(cur, [], owner, Set()) {
+            match tc_er_fold_acc_sources(b) {
+                Some(srcs) => return tc_er_places_slots(program, srcs, owner, depth + 1, whole, seen)
+                None => {}
+            }
+        }
         let ann = node_type_ann(b)
         if ann != -1 && tc_ann_row_wild_site(ann) != -1 { return Some([tc_er_copy_slot(cur, ["_"], depth)]) }
         return tc_er_declared_slots(program, cur)
@@ -78255,7 +78262,7 @@ fn tc_er_place_slots(program: Int, place: Int, owner: ErOwner, depth: Int, whole
     }
     let scrut = tc_local_binder.match_scrutinee.get(b) ?? -1
     if scrut >= 0 { return tc_er_place_slots(program, scrut, owner, depth + 1, whole, seen) }
-    if bk != NodeKind.LetBinding { return None }
+    if bk != NodeKind.LetBinding { return tc_er_acc_element_slots(program, cur, b, owner) }
     if node_target(b) != -1 || node_type_name(b) != "" { return tc_er_declared_slots(program, cur) }
     let init = node_value(b)
     if init < 0 { return None }
@@ -78555,6 +78562,40 @@ fn tc_er_is_plain_literal(v: Int) -> Bool ! TypeCheck.Resolve {
     true
 }
 
+// A name that a `let` takes out of a closure parameter with no written type, as the tuple
+// accumulator of a `fold`, is a parameter of that closure in all but form.
+fn tc_er_acc_element_slots(program: Int, place: Int, b: Int, owner: ErOwner) -> Option[List[List[Str]]] ! TypeCheck.Resolve, Diag.Report {
+    let n = node_count()
+    let mut i = 0
+    while i < n {
+        if node_kind(i) == NodeKind.LetBinding && node_elements(i) != -1 && tc_pattern_holds(node_elements(i), b) != 0 {
+            let v = node_value(i)
+            if v < 0 || node_kind(v) != NodeKind.Ident { return None }
+            let p = tc_ident_binder_node(v)
+            if p < 0 || node_kind(p) != NodeKind.Param || tc_er_param_closure(p) < 0 || !tc_closure_param_unwritten(p) { return None }
+            if !tc_er_is_new_list(place, [], owner, Set()) { return None }
+            return tc_er_declared_slots(program, place)
+        }
+        i = i + 1
+    }
+    None
+}
+
+// The values that accumulator `b` of a `fold` may be, or None when `b` is no accumulator.
+fn tc_er_fold_acc_sources(b: Int) -> Option[List[Int]] ! TypeCheck.Resolve {
+    let c = tc_er_param_closure(b)
+    if c < 0 || tc_param_index(c, b) != 0 { return None }
+    match tc_er_call_taking(c) {
+        Some((call, arg)) => {
+            if arg != 1 || node_kind(call) != NodeKind.MethodCall || node_method(call) != "fold" { return None }
+            let mut vals: List[Int] = [sublist_get(node_args(call), 0)]
+            tc_er_closure_results(c, vals)
+            Some(vals)
+        }
+        None => None
+    }
+}
+
 fn tc_er_places_slots(program: Int, exprs: List[Int], owner: ErOwner, depth: Int, whole: Bool, mut seen: Set[Int]) -> Option[List[List[Str]]] ! TypeCheck.Resolve, Diag.Report {
     let mut out: List[List[Str]] = []
     for e in exprs {
@@ -78589,13 +78630,15 @@ fn tc_er_declared_place_row(program: Int, place: Int) -> Option[List[Str]] ! Typ
     let t = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(place)))
     if t < 0 || tc_tid_is_no_info(t) != 0 { return None }
     let mut out: List[Str] = []
-    if !tc_er_collect_fn_rows(program, t, out, 0) { return None }
+    if !tc_er_collect_fn_rows(program, t, out, Set()) { return None }
     Some(out)
 }
 
-fn tc_er_collect_fn_rows(program: Int, t0: Int, mut out: List[Str], depth: Int) -> Bool ! TypeCheck.Resolve, Diag.Report {
+// `path` holds the types above `t0`. A type that comes back to itself adds no new row.
+fn tc_er_collect_fn_rows(program: Int, t0: Int, mut out: List[Str], mut path: Set[Int]) -> Bool ! TypeCheck.Resolve, Diag.Report {
     let t = resolve_alias_tid(tc_resolve(t0))
-    if t < 0 || depth > 8 || tc_tid_is_no_info(t) != 0 { return true }
+    if t < 0 || tc_tid_is_no_info(t) != 0 { return true }
+    if path.contains(t) { return true }
     if tc_tid_kind(t) == TyKind.Fn {
         let key = ty_pool.get(t).unwrap().row
         if tc_row_key_has_wild(key) {
@@ -78609,12 +78652,14 @@ fn tc_er_collect_fn_rows(program: Int, t0: Int, mut out: List[Str], depth: Int) 
         return true
     }
     if tc_slot_decl(t) >= 0 { tc_er_push_all(out, tc_slot_row_of_tid(t)) }
+    path.insert(t)
     let n = tc_tid_child_count(t)
     let mut i = 0
     while i < n {
-        if !tc_er_collect_fn_rows(program, tc_tid_child(t, i), out, depth + 1) { return false }
+        if !tc_er_collect_fn_rows(program, tc_tid_child(t, i), out, path) { return false }
         i = i + 1
     }
+    let _ = path.remove(t)
     true
 }
 
@@ -78673,12 +78718,128 @@ fn tc_er_callback_leaves_literal(program: Int, place: Int, v: Int, owner: ErOwne
     for r in roots {
         if !tc_er_node_within(c, r) { outside = true }
     }
-    if !outside { return false }
+    // A list with no written type takes no row from this write, so nothing else would judge it.
+    let unjudged = roots.any(fn(r) { !tc_er_node_within(c, r) && node_target(r) == -1 && node_type_name(r) == "" })
+    // A place that may be a list from elsewhere has a `_` of its own, so only a new list takes
+    // the item of a built-in callback.
+    let proved = !unjudged && !tc_er_literal_picks_row(program, b, c, roots, owner) && tc_er_is_new_list(place, [], owner, Set())
+    if !outside || proved { return false }
     let mut notes: List[Str] = []
     notes.push("`{node_name(v)}` is declared by a closure literal, where `_` means the row that the caller of the literal picks")
     notes.push("the place it is written into is declared outside that literal (§4.15.2)")
     tc_fr_error(v, "`{node_name(v)}` cannot leave the literal that declares it", "call `{node_name(v)}` in the literal, or return it", notes)
     true
+}
+
+// Whether value `v`, or the part of it at tuple indexes `path`, can only be a list that an empty
+// literal of this fn made. A step the walk cannot prove answers no.
+fn tc_er_is_new_list(v: Int, path: List[Int], owner: ErOwner, mut seen: Set[Str]) -> Bool ! TypeCheck.Resolve {
+    if v < 0 { return false }
+    // A value met again is the accumulator of a fold reading itself: its sources are being read.
+    let key = "{v}:{path.len()}:{path.fold(0, fn(a, i) { a * 64 + i })}"
+    if seen.contains(key) { return true }
+    seen.insert(key)
+    let k = node_kind(v)
+    if k == NodeKind.ListLit { return path.len() == 0 && (node_elements(v) == -1 || sublist_length(node_elements(v)) == 0) }
+    if k == NodeKind.Block { return tc_er_is_new_list(tc_arm_tail_value_node(v), path, owner, seen) }
+    if k == NodeKind.TupleLit {
+        let els = node_elements(v)
+        if path.len() == 0 || els == -1 || path.get(0).unwrap() >= sublist_length(els) { return false }
+        return tc_er_is_new_list(sublist_get(els, path.get(0).unwrap()), path.slice(1, path.len()), owner, seen)
+    }
+    if k == NodeKind.MethodCall {
+        let args = node_args(v)
+        if node_method(v) != "fold" || args == -1 || sublist_length(args) != 2 { return false }
+        let f = sublist_get(args, 1)
+        if node_kind(f) != NodeKind.Closure || !tc_er_only_builtins_run(f, owner) { return false }
+        let mut vals: List[Int] = [sublist_get(args, 0)]
+        tc_er_closure_results(f, vals)
+        return vals.all(fn(x) { tc_er_is_new_list(x, path, owner, seen) })
+    }
+    if k != NodeKind.Ident { return false }
+    let b = tc_ident_binder_node(v)
+    if b < 0 { return false }
+    if !tc_er_reassigns_new_lists(b, path, owner, seen) { return false }
+    let bk = node_kind(b)
+    if bk == NodeKind.LetBinding {
+        return node_elements(b) == -1 && tc_er_is_new_list(node_value(b), path, owner, seen)
+    }
+    if bk == NodeKind.Param {
+        let c = tc_er_param_closure(b)
+        if c < 0 || tc_param_index(c, b) != 0 { return false }
+        match tc_er_call_taking(c) {
+            Some((call, arg)) => return arg == 1 && node_kind(call) == NodeKind.MethodCall && tc_er_is_new_list(call, path, owner, seen)
+            None => return false
+        }
+    }
+    let n = node_count()
+    let mut i = 0
+    while i < n {
+        if node_kind(i) == NodeKind.LetBinding && node_elements(i) != -1 {
+            let mut at: List[Int] = []
+            if tc_er_pattern_path(node_elements(i), b, at) {
+                for j in path { at.push(j) }
+                return tc_er_is_new_list(node_value(i), at, owner, seen)
+            }
+        }
+        i = i + 1
+    }
+    false
+}
+
+// Whether each value assigned to binder `b` is a new list too.
+fn tc_er_reassigns_new_lists(b: Int, path: List[Int], owner: ErOwner, mut seen: Set[Str]) -> Bool ! TypeCheck.Resolve {
+    let n = node_count()
+    let mut i = 0
+    while i < n {
+        if node_kind(i) == NodeKind.Assignment {
+            let t = node_target(i)
+            if t >= 0 && node_kind(t) == NodeKind.Ident && tc_ident_binder_node(t) == b && !tc_er_is_new_list(node_value(i), path, owner, seen) { return false }
+        }
+        i = i + 1
+    }
+    true
+}
+
+// The tuple indexes that lead from pattern `pat` to the name `b`, added to `out`.
+fn tc_er_pattern_path(pat: Int, b: Int, mut out: List[Int]) -> Bool {
+    if pat == b { return true }
+    if node_kind(pat) != NodeKind.TuplePattern { return false }
+    let els = node_elements(pat)
+    let mut i = 0
+    while els != -1 && i < sublist_length(els) {
+        out.push(i)
+        if tc_er_pattern_path(sublist_get(els, i), b, out) { return true }
+        let _ = out.pop()
+        i = i + 1
+    }
+    false
+}
+
+// Whether the `_` of parameter `param` of closure `c` is picked by the caller of a literal that
+// `roots` are not all inside. A built-in method gives its callback the items of a value from
+// outside, so it picks no row (§4.15.2).
+fn tc_er_literal_picks_row(program: Int, param: Int, c: Int, roots: List[Int], owner: ErOwner) -> Bool ! TypeCheck.Resolve, Diag.Report {
+    if !tc_closure_param_unwritten(param) || !tc_er_only_builtins_run(c, owner) { return true }
+    let n = node_count()
+    let mut i = 0
+    while i < n {
+        // With no root found, the place is not proved to stay inside the literal.
+        if node_kind(i) == NodeKind.Closure && i != c && tc_er_node_within(i, c) && (roots.len() == 0 || !roots.all(fn(r) { tc_er_node_within(i, r) })) {
+            let ps = node_params(i)
+            let mut j = 0
+            while ps != -1 && j < sublist_length(ps) {
+                let q = sublist_get(ps, j)
+                // A row this walk cannot read counts as one that the caller picks.
+                let mut rows: List[Str] = []
+                let may_pick = !tc_er_collect_fn_rows(program, tc_lookup_node_tid(q), rows, Set()) || rows.contains("_")
+                if may_pick && (!tc_closure_param_unwritten(q) || !tc_er_only_builtins_run(i, owner)) { return true }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    false
 }
 
 fn tc_er_param_closure(param: Int) -> Int {
