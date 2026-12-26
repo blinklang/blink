@@ -1,0 +1,169 @@
+// The sealed traits BitAnd, BitOr, BitXor, Shl, Shr and BitNot back the bitwise operators as
+// Add to Neg back the arithmetic ones (sections/03_types.md 3.2, Bitwise operations). Each
+// bound licenses its own operator on a type parameter, and only the integer types satisfy it.
+
+import compile_test_helpers
+
+fn checked(tag: Str, src: Str) -> Str ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    compile_test_helpers.check_via_cli("{src}\nfn main() \{ io.println(\"x\") \}\n", "bitwise_bound_{tag}")
+}
+
+fn expect_error(tag: Str, src: Str, code: Str, words: List[Str]) ! IO, FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    let out = checked(tag, src)
+    for want in words.append([code]) {
+        if !out.contains(want) { io.println("FAIL[{tag}] want '{want}', got: {out}") }
+        assert(out.contains(want))
+    }
+}
+
+let ALL_SIX: Str = #"
+fn band[T: BitAnd](x: T, y: T) -> T { x & y }
+fn bor[T: BitOr](x: T, y: T) -> T { x | y }
+fn bxor[T: BitXor](x: T, y: T) -> T { x ^ y }
+fn left[T: Shl](x: T, n: U32) -> T { x << n }
+fn right[T: Shr](x: T, n: U32) -> T { x >> n }
+fn flip[T: BitNot](x: T) -> T { ~x }
+"#
+
+test "each bitwise bound runs its operator at each integer type" {
+    let run = compile_test_helpers.compile_and_run(ALL_SIX.concat(#"
+fn all[T: BitAnd + BitOr + BitXor + Shl + Shr + BitNot + Display](x: T, y: T) -> Str {
+    "{band(x, y)} {bor(x, y)} {bxor(x, y)} {left(x, 1)} {right(x, 2)} {flip(x)}"
+}
+fn main() {
+    let a: U8 = 122
+    let b: U16 = 65535
+    let c: U32 = 6
+    let d: U64 = 6
+    let e: I8 = -128
+    let f: I16 = -8
+    let g: I32 = -8
+    io.println(all(a, 15))
+    io.println(all(b, 15))
+    io.println(all(c, 3))
+    io.println(all(d, 3))
+    io.println(all(e, 1))
+    io.println(all(f, 1))
+    io.println(all(g, 1))
+    io.println(all(12, 10))
+    io.println("{left(a, 4)} {left(a, 4) == 160}")
+}
+"#), "bitwise_bound_runs")
+    assert_eq("{run.out}{run.err_out}".trim_right(), [
+        "10 127 117 244 30 133",
+        "15 65535 65520 65534 16383 0",
+        "2 7 5 12 1 4294967289",
+        "2 7 5 12 1 18446744073709551609",
+        "0 -127 -127 0 -32 127",
+        "0 -7 -7 -16 -2 7",
+        "0 -7 -7 -16 -2 7",
+        "8 14 6 24 3 -13",
+        "160 true",
+    ].join("\n"))
+}
+
+test "a bitwise bound is legal on an impl binder, a where clause and a supertrait" {
+    let run = compile_test_helpers.compile_and_run(#"
+type Reg[T] { v: T }
+trait Flags[T] { fn low(self, mask: T) -> T }
+impl[T] Flags[T] for Reg[T] where T: BitAnd { fn low(self, mask: T) -> T { self.v & mask } }
+trait Twice: Shl { fn twice(self) -> Self { self << 1 } }
+impl Twice for U8 {}
+fn again[T: Twice](x: T) -> T { x.twice() }
+fn main() {
+    let r: U8 = 200
+    io.println("{Reg { v: r }.low(15)} {again(r)}")
+}
+"#, "bitwise_bound_places")
+    assert_eq("{run.out}{run.err_out}".trim_right(), "8 144")
+}
+
+// The definition cannot judge a literal amount, since the width is the instance's.
+test "a literal amount past the width of the instance panics" {
+    let src = fn(call: Str) -> Str { "fn far[T: Shl](x: T) -> T \{ x << 40 \}\nfn main() \{\n    let a: U8 = 1\n    io.println(\"\{{call}\}\")\n\}\n" }
+    let wide = compile_test_helpers.compile_and_run(src("far(1)"), "bitwise_bound_literal_wide")
+    assert_eq(wide.out.trim_right(), "1099511627776")
+    let narrow = compile_test_helpers.compile_and_run(src("far(a)"), "bitwise_bound_literal_narrow")
+    assert(narrow.exit_code != 0)
+    assert(narrow.err_out.contains("out of range for U8"))
+}
+
+test "the width of the instance decides whether a literal amount is in range" {
+    for op in ["<<", ">>"] {
+        let bound = if op == "<<" { "Shl" } else { "Shr" }
+        let src = fn(ty: Str) -> Str { "fn by8[T: {bound}](x: T) -> T \{ x {op} 8 \}\nfn main() \{\n    let a: {ty} = 100\n    io.println(\"\{by8(a)\}\")\n\}\n" }
+        let narrow = compile_test_helpers.compile_and_run(src("U8"), "bitwise_bound_by8_u8")
+        assert(narrow.exit_code != 0)
+        assert(narrow.err_out.contains("shift amount out of range for U8 (must be 0..7)"))
+        let wide = compile_test_helpers.compile_and_run(src("U16"), "bitwise_bound_by8_u16")
+        assert_eq("{wide.out}{wide.err_out}".trim_right(), if op == "<<" { "25600" } else { "0" })
+    }
+}
+
+test "a narrow instance drops the bits above its width before a comparison reads them" {
+    let run = compile_test_helpers.compile_and_run(ALL_SIX.concat(#"
+fn shl_is[T: Shl + Eq](x: T, want: T) -> Bool { (x << 4) == want }
+fn not_is[T: BitNot + Eq](x: T, want: T) -> Bool { ~x == want }
+fn main() {
+    let a: U8 = 122
+    io.println("{shl_is(a, 160)} {not_is(a, 133)} {left(a, 4) == 160} {flip(a) == 133}")
+}
+"#), "bitwise_bound_narrow_compare")
+    assert_eq("{run.out}{run.err_out}".trim_right(), "true true true true")
+}
+
+test "an associated type takes a bitwise operator only as an integer" {
+    let head = "trait Src \{ type W\n fn get(self) -> Self.W \}\ntype R \{ v: U8 \}\nimpl Src for R \{ type W = U8\n fn get(self) -> U8 \{ self.v \} \}\n"
+    expect_error("assoc_open", "{head}fn f[S: Src](s: S) \{ let _ = s.get() & s.get() \}", "E0300", ["bitwise `&` is not defined on it"])
+    let run = compile_test_helpers.compile_and_run("{head}fn main() \{ let r = R \{ v: 122 \}\n io.println(\"\{r.get() << 4\} \{~r.get()\}\") \}\n", "bitwise_bound_assoc")
+    assert_eq("{run.out}{run.err_out}".trim_right(), "160 133")
+}
+
+test "an operator needs its own trait in the bound" {
+    expect_error("none", "fn f[T](x: T, y: T) -> T \{ x & y \}", "E0306", ["`&` needs `T: BitAnd`"])
+    expect_error("other", "fn f[T: BitAnd](x: T, y: T) -> T \{ x | y \}", "E0306", ["`|` needs `T: BitOr`"])
+    expect_error("xor", "fn f[T: BitOr](x: T, y: T) -> T \{ x ^ y \}", "E0306", ["`^` needs `T: BitXor`"])
+    expect_error("shr", "fn f[T: Shl](x: T) -> T \{ x >> 1 \}", "E0306", ["`>>` needs `T: Shr`"])
+    expect_error("shl_and", "fn f[T: Shl](x: T, y: T) -> T \{ x & y \}", "E0306", ["`&` needs `T: BitAnd`"])
+    expect_error("shl", "fn f[T: Shr](x: T) -> T \{ x << 1 \}", "E0306", ["`<<` needs `T: Shl`"])
+    expect_error("not", "fn f[T: Neg](x: T) -> T \{ ~x \}", "E0306", ["`~` needs `T: BitNot`"])
+    expect_error("add", "fn f[T: BitAnd](x: T, y: T) -> T \{ x + y \}", "E0306", ["`+` needs `T: Add`"])
+}
+
+test "a type that is not an integer does not satisfy a bitwise bound" {
+    for arg in ["1.5", "true", "\"a\""] {
+        expect_error("arg", "fn f[T: BitNot](x: T) -> T \{ ~x \}\nfn g() \{ let _ = f({arg}) \}", "E0306", ["BitNot", "integer types"])
+    }
+}
+
+test "an operator on Self needs its trait as a supertrait" {
+    expect_error("self_and", "trait A \{ fn a(self) -> Self \{ self & self \} \}", "E0305", ["BitAnd.bit_and", "integer types"])
+    expect_error("self_shl", "trait A \{ fn a(self) -> Self \{ self << 1 \} \}", "E0305", ["Shl.shl"])
+    expect_error("self_not", "trait A \{ fn a(self) -> Self \{ ~self \} \}", "E0305", ["BitNot.bit_not"])
+}
+
+test "the amount of a generic shift is a U32" {
+    expect_error("amount", "fn f[T: Shl](x: T, n: T) -> T \{ x << n \}", "E0300", ["amount must be U32"])
+}
+
+test "a trait that takes the name of a bitwise trait shadows it" {
+    let src = "trait Shl \{ fn shl(self, n: U32) -> Self \}\nfn f[T: Shl](x: T) -> T \{ x << 1 \}"
+    expect_error("shadow", src, "W1010", ["`<<`", "Shl (blink.core)"])
+    let aliased = checked("alias", "import blink.core.\{Shl as CoreShl\}\ntrait Shl \{ fn shl(self, n: U32) -> Self \}\nfn f[T: CoreShl](x: T) -> T \{ x << 1 \}")
+    assert(!aliased.contains("\"severity\":\"error\""))
+}
+
+test "a local trait of the same name keeps its own meaning" {
+    for name in ["BitAnd", "BitOr", "BitXor", "Shl", "Shr", "BitNot", "Add"] {
+        let decl = "trait {name} \{ fn go(self, n: Int) -> Int \}\nimpl {name} for Int \{ fn go(self, n: Int) -> Int \{ self + n \} \}\nfn f[T: {name}](x: T) -> Int \{ x.go(3) \}\n"
+        assert(checked("local", decl).contains("shadows compiler-known trait `{name}`"))
+        let run = compile_test_helpers.compile_and_run("{decl}fn main() \{ io.println(\"\{f(5)\}\") \}\n", "bitwise_bound_local")
+        assert_eq("{run.out}{run.err_out}".trim_right(), "8")
+    }
+}
+
+test "a user type gets the same refusal from each operator trait" {
+    for name in ["Add", "BitAnd", "BitOr", "BitXor", "Shl", "Shr", "BitNot"] {
+        expect_error("impl", "type M \{ v: Int \}\nimpl {name} for M \{ fn go(self) -> Self \{ self \} \}", "E0904", ["trait `{name}` is not defined"])
+    }
+}

@@ -1836,8 +1836,8 @@ fn tc_type_satisfies_trait(tname: Str, sname: Str, impls_sl: Int) -> Int {
         return 0
     }
     if tc_decl_derives(td, sname) != 0 { return 1 }
-    // Arithmetic traits are sealed to numerics; a user type can never satisfy one.
-    if is_arith_trait_name(sname) != 0 { return 0 }
+    // The operator traits are sealed to the numerics; a user type can never satisfy one.
+    if tc_is_sealed_operator_trait(sname) { return 0 }
     tc_impl_exists(impls_sl, sname, tname)
 }
 
@@ -2326,6 +2326,29 @@ fn tc_is_arith_trait(tr: Str) -> Bool {
     tr == "Add" || tr == "Sub" || tr == "Mul" || tr == "Div" || tr == "Rem" || tr == "Neg"
 }
 
+// The traits the bitwise operators desugar to (sections/03_types.md 3.2, Bitwise operations).
+fn tc_is_bitwise_trait(tr: Str) -> Bool {
+    tr == "BitAnd" || tr == "BitOr" || tr == "BitXor" || tr == "Shl" || tr == "Shr" || tr == "BitNot"
+}
+
+fn tc_is_sealed_operator_trait(tr: Str) -> Bool {
+    tc_is_arith_trait(tr) || tc_is_bitwise_trait(tr)
+}
+
+fn tc_operator_trait_family(tr: Str) -> Str {
+    if tc_is_bitwise_trait(tr) { "bitwise" } else { "arithmetic" }
+}
+
+// The built-in types that have the operator trait `tr`.
+fn tc_operator_trait_kind(tr: Str) -> Str {
+    if tc_is_bitwise_trait(tr) { "integer" } else { "numeric" }
+}
+
+fn tc_operator_seal_text(tr: Str) -> Str {
+    if tc_is_bitwise_trait(tr) { return "the bitwise traits (BitAnd/BitOr/BitXor/Shl/Shr/BitNot) are sealed to the built-in integer types" }
+    "the arithmetic traits (Add/Sub/Mul/Div/Rem/Neg) are sealed to the built-in numeric types"
+}
+
 // tc_type_satisfies_bound's answer read only from what impl registration recorded, so it
 // needs no effect and mono can ask it at an instance. Display is judged by tc_display_fact.
 // The overlap check and conversion selection read tc_bound_fact_parting_impls.
@@ -2381,8 +2404,9 @@ fn tc_supplied_fact(concrete_tid: Int, trait_name: Str) -> Int {
         return -1
     }
     // The arithmetic traits are sealed to the built-in numeric types (03_types.md:2011), so a
-    // concrete type satisfies one iff it is numeric.
+    // concrete type satisfies one iff it is numeric, and a bitwise one iff it is an integer.
     if tc_f32_lacks_arith_trait(trait_name, concrete_tid) { return -1 }
+    if tc_is_bitwise_trait(trait_name) { return if tc_has_bitwise_traits(concrete_tid) { 1 } else { -1 } }
     if is_arith_numeric_type(concrete_tid) != 0 { return 1 }
     -1
 }
@@ -9086,7 +9110,8 @@ fn tc_check_one_bound(on: Str, bounds: Str, concrete: Int, node: Int, sink: Str,
             return 1
         }
     }
-    let traits = ["Add", "Sub", "Mul", "Div", "Rem", "Neg", "Ord", "Hash", "Eq", "Debug", "Serialize", "Deserialize", "Clone"]
+    if bounds.byte_len() < 2 { return 0 }
+    let traits = tc_judged_core_traits()
     let mut i = 0
     while i < traits.len() {
         let tr = traits.get(i).unwrap()
@@ -9102,7 +9127,7 @@ fn tc_check_one_bound(on: Str, bounds: Str, concrete: Int, node: Int, sink: Str,
             let held = if at >= 0 && at != node && node_kind(at) == NodeKind.Ident { node_name(at) } else { "" }
             let same_type = tc_same_type_call_help(node, concrete)
             let help = if same_type != "" { same_type } else if tk_is_valueless_context(tc_tid_kind(tc_resolve(concrete))) { tc_context_bound_help(concrete, tr) } else if json { tc_json_refusal_help(leaf, tr, concrete, held) } else if fixes.len() > 0 { fixes.join("\n") } else {
-                "pass an argument whose type implements {tr}, or derive/implement {tr} for it; the arithmetic traits (Add/Sub/Mul/Div/Rem/Neg) are sealed to the built-in numeric types"
+                "pass an argument whose type implements {tr}, or derive/implement {tr} for it; {tc_operator_seal_text(tr)}"
             }
             let shown = tc_core_trait_shown(tr)
             let mut notes: List[Str] = []
@@ -9381,20 +9406,28 @@ fn tc_declared_bound_miss_at(carrier: Int, writer: Int, concrete: Int, binds: Ma
     tc_declared_user_miss(carrier, writer, concrete, binds)
 }
 
+// The compiler-known traits a declared bound is judged by, other than Display, which has a code
+// of its own.
+fn tc_judged_core_traits() -> List[Str] {
+    ["Add", "Sub", "Mul", "Div", "Rem", "Neg", "BitAnd", "BitOr", "BitXor", "Shl", "Shr", "BitNot",
+        "Ord", "Hash", "Eq", "Debug", "Serialize", "Deserialize", "Clone"]
+}
+
 // The first compiler-known bound on `carrier` that `concrete` misses, Display first.
 fn tc_declared_core_miss(carrier: Int, concrete: Int) -> DeclaredMiss ! TypeCheck.Resolve, Diag.Report {
     let bounds = tparam_node_bound_traits(carrier)
+    if bounds.byte_len() < 2 { return tc_no_declared_miss() }
     // A Display bound has a code of its own, wherever it is written (ERROR_CATALOG.md, E0523).
     if tc_pipe_has(bounds, "Display") != 0 {
         let leaf = tc_display_missing_leaf(concrete)
         if leaf >= 0 { return DeclaredMiss { trait_key: "Display", shown: "Display", has: "", help: "", notes: [], display_leaf: leaf } }
     }
-    for tr in ["Add", "Sub", "Mul", "Div", "Rem", "Neg", "Ord", "Hash", "Eq", "Debug", "Serialize", "Deserialize", "Clone"] {
+    for tr in tc_judged_core_traits() {
         if tc_pipe_has(bounds, tr) == 0 { continue }
         // An operand of type Never counts as numeric, since it never runs, but Never has no
-        // impl of an arithmetic trait (section 3.1).
-        let never_arith = type_kind(concrete) == TyKind.Never && tc_is_arith_trait(tr)
-        if !never_arith && tc_type_satisfies_bound(concrete, tr) != -1 { continue }
+        // impl of an operator's trait (section 3.1).
+        let never_operand = type_kind(concrete) == TyKind.Never && tc_is_sealed_operator_trait(tr)
+        if !never_operand && tc_type_satisfies_bound(concrete, tr) != -1 { continue }
         let path = tc_trait_need(concrete, tr, [])
         let leaf = if path.len() > 0 { path.get(path.len() - 1).unwrap() } else { -1 }
         let fixes = if leaf >= 0 { tc_trait_need_fixes(leaf, tc_need_fix_trait(path, tr)) } else { [] }
@@ -11043,7 +11076,7 @@ type TraitJudge {
     // From, Into or TryFrom: the identity From and an Into through a From have no impl block,
     // so tc_conversion_bound_answer judges whether the conversion exists.
     Conversion(conv: ConversionTrait)
-    // A std trait whose impls the compiler supplies (derives, Display, the arithmetic traits on
+    // A std trait whose impls the compiler supplies (derives, Display, the operator traits on
     // the numeric types), which tc_supplied_fact and tc_trait_need model.
     Supplied
     Impls
@@ -11052,7 +11085,7 @@ type TraitJudge {
 }
 
 fn tc_trait_judge(trait_name: Str, tr: Int) -> TraitJudge {
-    let supplied_name = trait_name == "Display" || tc_is_arith_trait(trait_name) || tc_trait_has_need_rule(trait_name)
+    let supplied_name = trait_name == "Display" || tc_is_sealed_operator_trait(trait_name) || tc_trait_has_need_rule(trait_name)
     if supplied_name && (tr == -1 || tc_decl_in_std(tr)) { return TraitJudge.Supplied }
     let row = tc_surface_row(trait_name, tr)
     if row.kinds.len() > 0 { return TraitJudge.Surface(row) }
@@ -18983,16 +19016,6 @@ fn resolve_type_ann(ann_node: Int) -> Int ! TypeCheck.Resolve, Diag.Report {
 // Bring a declaration's type parameters into scope for the span of its signature
 // and body resolution, and take them back out. Counted, so nested binders that
 // reuse a name restore the outer one on exit. Both are no-ops for a -1 sublist.
-// An arithmetic-family trait: one whose method is what an arithmetic operator
-// desugars to (Add=+, Sub=-, Mul=*, Div=/, Rem=%, Neg=unary -). Naming any of
-// these in a type parameter's bound licenses arithmetic on that parameter.
-fn is_arith_trait_name(n: Str) -> Int {
-    if n == "Add" || n == "Sub" || n == "Mul" || n == "Div" || n == "Rem" || n == "Neg" {
-        return 1
-    }
-    0
-}
-
 // A TypeParam / where-constraint node carries an arithmetic-family bound when any
 // of its bounds (stored in `elements`) names an arithmetic trait.
 // Push one bound frame per TypeParam / where-constraint node in `sl` — a frame for
@@ -19088,6 +19111,12 @@ fn builtin_trait_methods(name: Str) -> Str {
     if name == "Div" { return "|div|" }
     if name == "Rem" { return "|rem|" }
     if name == "Neg" { return "|neg|" }
+    if name == "BitAnd" { return "|bit_and|" }
+    if name == "BitOr" { return "|bit_or|" }
+    if name == "BitXor" { return "|bit_xor|" }
+    if name == "Shl" { return "|shl|" }
+    if name == "Shr" { return "|shr|" }
+    if name == "BitNot" { return "|bit_not|" }
     if name == "Display" { return "|fmt|display|" }
     if name == "Clone" { return "|clone|" }
     ""
@@ -19262,13 +19291,19 @@ fn tc_tparam_bound_methods(name: Str) -> Str {
     ""
 }
 
-// The arithmetic trait an operator desugars to (§3.6). Binary `-` maps to Sub, but
+// The trait an arithmetic or a bitwise operator desugars to (§3.6, §3.2). Binary `-` maps to Sub, but
 // unary `-` maps to Neg — they share the `-` spelling, so the caller says which.
-fn arith_backing_trait(op: Str, is_unary: Int) -> Str {
+fn operator_backing_trait(op: Str, is_unary: Int) -> Str {
     if op == "+" { return "Add" }
     if op == "*" { return "Mul" }
     if op == "/" { return "Div" }
     if op == "%" { return "Rem" }
+    if op == "&" { return "BitAnd" }
+    if op == "|" { return "BitOr" }
+    if op == "^" { return "BitXor" }
+    if op == "<<" { return "Shl" }
+    if op == ">>" { return "Shr" }
+    if op == "~" { return "BitNot" }
     if is_unary != 0 { return "Neg" }
     "Sub"
 }
@@ -19446,16 +19481,16 @@ fn tc_desugaring_forms_note(name: Str, home: Str) -> List[Str] {
 
 // The forms a desugaring writes with the compiler-known trait or type `tr`, which go on using
 // it in a module that shadows `tr` (sections/03 §3.4 Hygiene, and the Used by column of
-// Prelude Traits in sections/07). W1010 reads only this list; the arithmetic rows come from
-// arith_backing_trait, and the rest must change with the desugaring they name. `@derive` is
+// Prelude Traits in sections/07). W1010 reads only this list; the operator rows come from
+// operator_backing_trait, and the rest must change with the desugaring they name. `@derive` is
 // never one: its argument resolves by scope. A row with one form spells it in the singular,
 // since the note's verb agrees with the count.
 fn tc_desugaring_forms(tr: Str) -> List[Str] {
     let mut forms: List[Str] = []
-    for op in ["+", "-", "*", "/", "%"] {
-        if arith_backing_trait(op, 0) == tr { forms.push("`{op}`") }
+    for op in ["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "~"] {
+        if operator_backing_trait(op, 0) == tr { forms.push("`{op}`") }
     }
-    if arith_backing_trait("-", 1) == tr { forms.push("unary `-`") }
+    if operator_backing_trait("-", 1) == tr { forms.push("unary `-`") }
     match tr {
         "Eq" => ["`==`", "`!=`", "`assert_eq`", "`assert_ne`", "Map/Set keys"]
         "Ord" => ["`<`", "`>`", "`<=`", "`>=`"]
@@ -19481,11 +19516,17 @@ fn tc_desugaring_forms(tr: Str) -> List[Str] {
     }
 }
 
-fn arith_backing_method(op: Str, is_unary: Int) -> Str {
+fn operator_backing_method(op: Str, is_unary: Int) -> Str {
     if op == "+" { return "add" }
     if op == "*" { return "mul" }
     if op == "/" { return "div" }
     if op == "%" { return "rem" }
+    if op == "&" { return "bit_and" }
+    if op == "|" { return "bit_or" }
+    if op == "^" { return "bit_xor" }
+    if op == "<<" { return "shl" }
+    if op == ">>" { return "shr" }
+    if op == "~" { return "bit_not" }
     if is_unary != 0 { return "neg" }
     "sub"
 }
@@ -26525,10 +26566,19 @@ fn tc_check_trait_sig_ann(ann: Int, tr: Int, trait_name: Str, mname: Str, m: Int
 }
 
 // The traits the compiler reads by name whether or not a declaration of them is loaded: the
-// arithmetic traits and Iterator have none, and std.json declares Serialize and Deserialize,
+// operator traits and Iterator have none, and std.json declares Serialize and Deserialize,
 // which a program loads only when it names them.
 fn tc_undeclared_trait_names() -> List[Str] {
-    ["From", "TryFrom", "Into", "TryInto", "IntoIterator", "Add", "Sub", "Mul", "Div", "Rem", "Neg", "Serialize", "Deserialize", "Iterator"]
+    ["From", "TryFrom", "Into", "TryInto", "IntoIterator", "Add", "Sub", "Mul", "Div", "Rem", "Neg", "BitAnd", "BitOr", "BitXor", "Shl", "Shr", "BitNot", "Serialize", "Deserialize", "Iterator"]
+}
+
+// Whether tc_undeclared_trait_names has `name`, with no list built: each bound asks.
+fn tc_is_undeclared_trait_name(name: Str) -> Bool {
+    if tc_is_sealed_operator_trait(name) { return true }
+    match name {
+        "From" | "TryFrom" | "Into" | "TryInto" | "IntoIterator" | "Serialize" | "Deserialize" | "Iterator" => true
+        _ => false
+    }
 }
 
 fn tc_prelude_trait_names(traits_sl: Int) -> List[Str] {
@@ -27194,7 +27244,7 @@ fn tc_derive_fix_imports(trs: List[Str], tname: Str) -> Str {
 // one with no declaration. A user trait of the same name is keyed `Name@module`, but a user
 // trait no other declaration shares keeps its bare name, so a bare key alone proves nothing.
 fn tc_trait_is_compiler_known(key: Str) -> Bool {
-    if tc_undeclared_trait_names().contains(key) { return true }
+    if tc_is_undeclared_trait_name(key) { return true }
     let d = tc_trait_node_idx.get(key) ?? -1
     d != -1 && tc_trait_decl_is_prelude(d)
 }
@@ -29055,8 +29105,10 @@ fn validate_trait_impls_in_own_modules(program: Int) ! TypeCheck.Register, TypeC
                         let recv = tc_impl_recv_tids.get(im) ?? -1
                         let recv_s = if recv >= 0 { type_to_str(recv) } else { impl_type }
                         if tc_type_satisfies_trait(impl_type, sname, impls_sl) == 0 {
-                            let fix = if is_arith_trait_name(sname) != 0 {
-                                "{tc_trait_shown(sname)} is a sealed arithmetic trait — only built-in numeric types implement it, so no user type can satisfy `{tc_trait_shown(trait_name)}: {tc_trait_shown(sname)}`; implement `{tc_trait_shown(trait_name)}` only for a numeric type, or drop the `: {tc_trait_shown(sname)}` supertrait if `{tc_trait_shown(trait_name)}` does not need it"
+                            let fix = if tc_is_sealed_operator_trait(sname) {
+                                let family = tc_operator_trait_family(sname)
+                                let kind = tc_operator_trait_kind(sname)
+                                "{tc_trait_shown(sname)} is a sealed {family} trait — only built-in {kind} types implement it, so no user type can satisfy `{tc_trait_shown(trait_name)}: {tc_trait_shown(sname)}`; implement `{tc_trait_shown(trait_name)}` only for {if kind == "integer" { "an integer" } else { "a numeric" }} type, or drop the `: {tc_trait_shown(sname)}` supertrait if `{tc_trait_shown(trait_name)}` does not need it"
                             } else if tc_is_derivable_trait(sname) != 0 {
                                 "derive it: `@derive({tc_trait_shown(sname)})` on `{impl_type}`, or write `impl {tc_trait_shown(sname)} for {impl_type}`"
                             } else {
@@ -29852,7 +29904,7 @@ pub fn check_types(program: Int) -> Int ! State, TypeCheck, Diag.Report, IO.Epri
             }
             if is_sealed_builtin_trait(node_name(tr)) != 0 && !tc_decl_in_std(tr) {
                 diag_error_at("TraitContractSealedBuiltin", TRAIT_CONTRACT_907, "trait `{node_name(tr)}` is a sealed built-in trait and cannot be redefined", tr, "rename your trait, or define your own trait with the methods you need")
-            } else if !in_prelude && (prelude_traits.contains(node_name(tr)) || tc_undeclared_trait_names().contains(node_name(tr))) {
+            } else if !in_prelude && (prelude_traits.contains(node_name(tr)) || tc_is_undeclared_trait_name(node_name(tr))) {
                 tc_warn_shadowed_trait(tr)
             } else {
                 tc_warn_shadowed_type(tr)
@@ -43930,7 +43982,7 @@ fn nr_check_supertrait_ref(sup: Int) ! TypeCheck.Resolve, Diag.Report {
 // A compiler-known trait has nothing to import, except Serialize and Deserialize once std.json
 // is loaded: an import of them binds that declaration, and is used where a bound names it.
 fn tc_trait_has_nothing_to_import(name: Str) -> Bool {
-    if !tc_undeclared_trait_names().contains(name) { return false }
+    if !tc_is_undeclared_trait_name(name) { return false }
     tc_json_trait_method(name) == "" || !tc_trait_node_idx.contains(name)
 }
 
@@ -44411,7 +44463,7 @@ fn nr_check_where_subjects(im: Int) ! TypeCheck.Resolve, Diag.Report {
 // resolution.
 fn nr_bound_names_a_type(written: Str, trait_name: Str) -> Bool {
     if written.byte_index_of(".", 0).is_some() || is_trait_name(trait_name) != 0 { return false }
-    written == "Iterator" || (!tc_undeclared_trait_names().contains(trait_name) && tc_names_a_writable_type(written))
+    written == "Iterator" || (!tc_is_undeclared_trait_name(trait_name) && tc_names_a_writable_type(written))
 }
 
 // A name a program can write as a type: one the table of sections/07 §10.6 lists, or one a
@@ -44458,7 +44510,7 @@ fn nr_check_bound_args(bound: Int) ! TypeCheck.Resolve, Diag.Report {
     let written = node_name(bound)
     let trait_name = tc_bound_trait(bound)
     // A bound names a trait, so a name no trait declares gets the impl header's error.
-    let undeclared = tc_undeclared_trait_names().contains(trait_name)
+    let undeclared = tc_is_undeclared_trait_name(trait_name)
     if nr_bound_names_a_type(written, trait_name) {
         let (line, col) = tc_written_name_start(bound)
         let shown = if node_elements(bound) == -1 && written == "Iterator" { "Iterator[...]" } else { type_ann_text(bound) }
@@ -47603,58 +47655,73 @@ fn is_arith_numeric_type(tid: Int) -> Int {
     0
 }
 
+// The bitwise traits are sealed to the integer types. An unresolved type and Never pass for the
+// reasons is_arith_numeric_type gives.
+fn tc_has_bitwise_traits(tid: Int) -> Bool {
+    let k = type_kind(resolve_alias_tid(tid))
+    k == TyKind.Int || is_sized_int(k) || k == TyKind.Unknown || k == TyKind.Never
+}
+
 // The trait table of sections/03_types.md has no F32 row, and of the arithmetic traits only
 // Rem is unstated elsewhere, so `%` on an F32 is refused rather than given a meaning.
 fn tc_f32_lacks_arith_trait(trait_name: Str, tid: Int) -> Bool {
     trait_name == "Rem" && tid >= 0 && type_kind(resolve_alias_tid(tid)) == TyKind.F32
 }
 
+// The licence of an arithmetic or a bitwise operator on an operand of a type-parameter type: the
+// bound that names the operator's own trait. False when `tid` is no active type parameter, so
+// that nothing here can judge it.
+fn tc_judge_tparam_operand(op: Str, tid: Int, node: Int, is_unary: Int) -> Bool ! TypeCheck.Report, TypeCheck.Resolve, Diag.Report {
+    let tpname = type_to_str(tid)
+    let traits = tc_tparam_bound_traits(tpname)
+    // "" means `tpname` is not an active type parameter. `Self` is pushed as a
+    // frame in a trait default body, so this is only an unmodeled builtin lowered
+    // to a typevar — leave it alone, matching reject_unlicensed_comparison.
+    if traits == "" { return false }
+    let bt = operator_backing_trait(op, is_unary)
+    let bm = operator_backing_method(op, is_unary)
+    let family = tc_operator_trait_family(bt)
+    let kind = tc_operator_trait_kind(bt)
+    // Each operator is licensed only by its OWN backing trait (§3.6): `[T: Add]`
+    // licenses `+`, not `*` (which desugars to Mul). A licensed body checks under the
+    // bound and monomorphizes at a numeric type, since the operator traits are sealed.
+    if tc_pipe_has(traits, bt) != 0 { return true }
+    // `Self` in a trait default body: report against the trait definition with
+    // the sealed-operator diagnostic. Because the operator traits are sealed
+    // to the numerics, naming one as a supertrait is not an actionable repair, so
+    // the help does NOT suggest it (Q5=B) — it names the seal and the real options.
+    if tpname == "Self" {
+        diag_error_at("UnlicensedSelfOperation", UNLICENSED_SELF_OP,
+            "`{op}` on `Self` is not licensed by `{tc_self_now.trait_name}` (`{op}` desugars to {bt}.{bm}, but `{tc_self_now.trait_name}` does not require {bt})", node,
+            "{bt} is a sealed {family} trait — only built-in {kind} types implement it, so no user type could satisfy it; make this a required method (drop the default body) so each implementor defines it, or use a concrete {kind} type instead of `Self`")
+        return true
+    }
+    if tc_is_projection(tid) {
+        diag_error_at("TypeError", TYPE_ERROR, tc_projection_refusal(tid, "{family} `{op}` is not defined on it"), node, tc_projection_use_help(tpname, "use `{op}`"))
+        return true
+    }
+    if tc_report_shadowed_operator_bound(op, tpname, bt, bt, traits, node) { return true }
+    let sealed = tc_operator_seal_text(bt)
+    let tv = resolve_alias_tid(tid)
+    let help = if tc_shadowing_trait_key(bt, nr_current_module) == "" {
+        "{tc_add_to_binder_help(tv, bt)}; {sealed}"
+    } else {
+        "{tc_core_bound_fix(bt, tpname)}\n{sealed}"
+    }
+    tc_report_body_obligation(tv, bt, node,
+        "`{op}` needs `{tpname}: {bt}`, and `{tpname}` has no `{bt}` bound (`{op}` desugars to {bt}.{bm})",
+        help, tc_shadowed_trait_notes(bt), tc_bound_fix_name(bt))
+    true
+}
+
 fn reject_non_numeric_arith_operand(op: Str, tid: Int, node: Int, is_unary: Int) ! TypeCheck.Report, TypeCheck.Resolve, Diag.Report {
-    if tc_f32_lacks_arith_trait(arith_backing_trait(op, is_unary), tid) {
+    if tc_f32_lacks_arith_trait(operator_backing_trait(op, is_unary), tid) {
         tc_error_at("arithmetic `{op}` is not defined on F32: the spec gives F32 no Rem", node)
         return
     }
     if is_arith_numeric_type(tid) == 0 {
         if type_kind(resolve_alias_tid(tid)) == TyKind.Typevar {
-            let tpname = type_to_str(tid)
-            let traits = tc_tparam_bound_traits(tpname)
-            // "" means `tpname` is not an active type parameter. `Self` is pushed as a
-            // frame in a trait default body, so this is only an unmodeled builtin lowered
-            // to a typevar — leave it alone, matching reject_unlicensed_comparison.
-            if traits == "" { return }
-            let bt = arith_backing_trait(op, is_unary)
-            let bm = arith_backing_method(op, is_unary)
-            // Each operator is licensed only by its OWN backing trait (§3.6): `[T: Add]`
-            // licenses `+`, not `*` (which desugars to Mul). An arithmetic-family bound no
-            // longer blanket-licenses every arithmetic operator. A licensed body checks
-            // under the bound and monomorphizes at a numeric type (arithmetic traits are
-            // sealed to the numerics, 03_types.md:2011).
-            if tc_pipe_has(traits, bt) != 0 { return }
-            // `Self` in a trait default body: report against the trait definition with
-            // the sealed-arithmetic diagnostic. Because the arithmetic traits are sealed
-            // to the numerics, naming one as a supertrait is not an actionable repair, so
-            // the help does NOT suggest it (Q5=B) — it names the seal and the real options.
-            if tpname == "Self" {
-                diag_error_at("UnlicensedSelfOperation", UNLICENSED_SELF_OP,
-                    "`{op}` on `Self` is not licensed by `{tc_self_now.trait_name}` (`{op}` desugars to {bt}.{bm}, but `{tc_self_now.trait_name}` does not require {bt})", node,
-                    "{bt} is a sealed arithmetic trait — only built-in numeric types implement it, so no user type could satisfy it; make this a required method (drop the default body) so each implementor defines it, or use a concrete numeric type instead of `Self`")
-                return
-            }
-            if tc_is_projection(tid) {
-                diag_error_at("TypeError", TYPE_ERROR, tc_projection_refusal(tid, "arithmetic `{op}` is not defined on it"), node, tc_projection_use_help(tpname, "use `{op}`"))
-                return
-            }
-            if tc_report_shadowed_operator_bound(op, tpname, bt, bt, traits, node) { return }
-            let sealed = "the arithmetic traits (Add/Sub/Mul/Div/Rem/Neg) are sealed to the built-in numeric types"
-            let tv = resolve_alias_tid(tid)
-            let help = if tc_shadowing_trait_key(bt, nr_current_module) == "" {
-                "{tc_add_to_binder_help(tv, bt)}; {sealed}"
-            } else {
-                "{tc_core_bound_fix(bt, tpname)}\n{sealed}"
-            }
-            tc_report_body_obligation(tv, bt, node,
-                "`{op}` needs `{tpname}: {bt}`, and `{tpname}` has no `{bt}` bound (`{op}` desugars to {bt}.{bm})",
-                help, tc_shadowed_trait_notes(bt), tc_bound_fix_name(bt))
+            let _ = tc_judge_tparam_operand(op, tid, node, is_unary)
             return
         }
         tc_error_at("arithmetic `{op}` requires numeric operand, got {type_to_str(tid)}", node)
@@ -48665,7 +48732,7 @@ fn tc_bound_lists_known_or_unsigned(traits: Str) -> Bool {
         if t.is_empty() { continue }
         if tc_trait_key_poisoned(t) { return false }
         let listed = tc_trait_node_idx.contains(t) || !builtin_trait_methods(t).is_empty()
-        if !listed && !tc_undeclared_trait_names().contains(t) && !tc_derive_names().contains(t) { return false }
+        if !listed && !tc_is_undeclared_trait_name(t) && !tc_derive_names().contains(t) { return false }
         any = true
     }
     any
@@ -49775,9 +49842,9 @@ fn tc_trait_need_fixes(leaf: Int, ask: TcAsk) -> List[Str] {
     let tr = ask.tr
     let mut lines: List[Str] = []
     let k = type_kind(leaf)
-    // A trait with no derive can only be written, and an arithmetic one not even that.
+    // A trait with no derive can only be written, and an operator's not even that.
     if tc_trait_method(tr) == "" && tr != "Serialize" && tr != "Deserialize" && k != TyKind.Typevar {
-        if tc_is_arith_trait(tr) || ask.at_body_tparam { return lines }
+        if tc_is_sealed_operator_trait(tr) || ask.at_body_tparam { return lines }
         let row = tc_surface_row(tr, tc_trait_node_idx.get(tr) ?? -1)
         if row.kinds.len() > 0 {
             lines.push(tc_sealed_help("use a type that implements", ask.text, tc_trait_shown(tr), row))
@@ -50780,9 +50847,7 @@ fn tc_check_unary_operand(node: Int, op: Str, t: Int) ! TypeCheck.Resolve, TypeC
     // Unary minus desugars to Neg.neg, a sealed arithmetic trait (spec
     // sections/02_syntax.md:1046) — `-someStruct` / `-someOpaque` is not numeric.
     if op == "-" { reject_non_numeric_arith_operand(op, t, node, 1) }
-    if op == "~" && !tc_operand_type_pending(t) && !is_integer_type(t) {
-        tc_error_at_code("bitwise `~` requires integer operand, got {type_to_str(t)}", node, "TypeError", TYPE_ERROR, bitwise_operand_help(op, t))
-    }
+    if op == "~" { tc_require_integer_operand(op, t, node) }
 }
 
 // The operand checks of a compound assignment; see tc_check_arith_operands.
@@ -50919,13 +50984,21 @@ fn tc_f32_binding_help(node: Int, lt: Int, rt: Int) -> Str ! State {
     "let {m}{node_name(decl)}: F32 = {sign}{node_literal_spelling(lit)}"
 }
 
+// An operand of `& | ^ ~` or the left operand of `<< >>`: an integer, or a type parameter whose
+// bound names the operator's trait.
+fn tc_require_integer_operand(op: Str, t: Int, node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    if tc_operand_type_pending(t) || is_integer_type(t) { return }
+    if type_kind(resolve_alias_tid(t)) == TyKind.Typevar && tc_judge_tparam_operand(op, t, node, 0) { return }
+    let needs = if op == "<<" || op == ">>" { "shift `{op}` requires integer left operand" } else { "bitwise `{op}` requires integer operand" }
+    tc_error_at_code("{needs}, got {type_to_str(t)}", node, "TypeError", TYPE_ERROR, bitwise_operand_help(op, t))
+}
+
 // The operand checks of `& | ^`; see tc_check_arith_operands.
 fn tc_check_bitwise_operands(node: Int, op: Str, lt: Int, rt: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
-    if !tc_operand_type_pending(lt) && !is_integer_type(lt) {
-        tc_error_at_code("bitwise `{op}` requires integer operand, got {type_to_str(lt)}", node, "TypeError", TYPE_ERROR, bitwise_operand_help(op, lt))
-    }
-    if !tc_operand_type_pending(rt) && !is_integer_type(rt) {
-        tc_error_at_code("bitwise `{op}` requires integer operand, got {type_to_str(rt)}", node, "TypeError", TYPE_ERROR, bitwise_operand_help(op, rt))
+    tc_require_integer_operand(op, lt, node)
+    // As in tc_check_arith_operands: `self & self` must not report E0305 twice.
+    if type_kind(resolve_alias_tid(lt)) != TyKind.Typevar || type_to_str(lt) != "Self" {
+        tc_require_integer_operand(op, rt, node)
     }
     let lit_t = tc_operand_literal_type(node, lt, rt)
     if lit_t >= 0 { return lit_t }
@@ -50937,17 +51010,16 @@ fn tc_check_bitwise_operands(node: Int, op: Str, lt: Int, rt: Int) -> Int ! Type
 
 // The operand checks of `<< >>`; see tc_check_arith_operands.
 fn tc_check_shift_operands(node: Int, op: Str, lt: Int, rt: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
-    if !tc_operand_type_pending(lt) && !is_integer_type(lt) {
-        tc_error_at_code("shift `{op}` requires integer left operand, got {type_to_str(lt)}", node, "TypeError", TYPE_ERROR, bitwise_operand_help(op, lt))
-    }
+    tc_require_integer_operand(op, lt, node)
     let rhs = node_right(node)
     if !tc_operand_type_pending(rt) && is_shift_amount_type(rt, rhs) == 0 {
         tc_error_at("shift `{op}` amount must be U32, got {type_to_str(rt)}", node)
     }
 }
 
-// A literal amount must be below the width of the shifted type. Codegen guards no shift by a
-// literal amount (cg_expr.bl x_operator_needs_guard). The check reads the shift's final type:
+// A literal amount must be below the width of the shifted type. Codegen guards a shift by a
+// literal amount only at an instance of a type parameter that is too narrow for it
+// (cg_expr.bl x_operator_needs_guard). The check reads the shift's final type:
 // a literal tree that holds the shift takes its type after inference types the shift, and an
 // amount checked earlier would be checked against Int. An amount out of U32's range is E0318
 // at the literal already.

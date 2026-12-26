@@ -372,6 +372,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 ## What's New (unreleased)
 
+- **A bitwise operator works on a type parameter whose bound names its trait (section 3.2).** The traits are `BitAnd` (`&`), `BitOr` (`|`), `BitXor` (`^`), `Shl` (`<<`), `Shr` (`>>`) and `BitNot` (`~`): `fn low[T: BitAnd](x: T, mask: T) -> T { x & mask }`. Only the integer types have them, and each bound permits its own operator only. A shift by a literal that is too large for the type of one call panics at that call. The six names are now prelude names, so your own `trait Shl` still compiles and gives the warning W1010.
+
 - **`Bytes.from_list(xs)` and `b.to_list()` are built (section 3.2).** `Bytes.from_list([0, 255, 10])` makes a `Bytes` from a `List[U8]`, and `b.to_list()` gives the bytes back as a `List[U8]`. Each one copies: a later write to one value does not change the other. A literal element outside 0 to 255 is `E0318` at the element.
 
 - **`server.stop_on(ch)` stops an HTTP server from the program (section 4.4.2).** It returns a new `Server`. A value on `ch`, or its close, starts the same drain as SIGTERM. `ch` is a `Channel[T]` of any `T`, so `server.stop_on(trap.channel())` gives a server the signals of a trap. The server writes a line to stderr when a drain starts, at its deadline, and when it ends, with the counts of 408, 413 and 431 answers.
