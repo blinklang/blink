@@ -89,5 +89,21 @@ let d = Point { x: 1 }.m() + nope              // E0506 at `nope` only
 - Not a vote: the words of the note, and that the note comes after the help. AI/ML asked that the repair of the header comes first.
 - Not a vote: in `impl Self for Self`, a method that no trait and no body has is E0505 in the same run. The agreed list said that each miss waits, but it came before the vote on Q1, and the reason of that vote is the same here.
 - Not a vote: `impl From[Pont] for Point` holds back only a missing `From` impl for `Point`. This follows from the rule, as `List[Pont]` does.
-- Not decided here: which error has the note when the impl header has no error of its own (a poison alias, or a trait of a failed import), and whether the arguments of a held-back call are counted when the trait is unknown.
+- A later quick ballot decided the note when the header has no error of its own, as in `type Pt = Missing` with `impl Show for Pt` (**6-0**): it is on the error that made the compiler drop the impl.
+  - **Systems:** "It is the only error that is printed, and the use `3.show()` looks correct where it stands."
+  - **Web/Scripting:** "It is the only error that was printed, and its repair can remove the miss."
+  - **PLT:** "It is the only error on the screen, and it is the cause; with no note, nothing links it to `3.show()`."
+  - **DevOps:** "A hold-back with no note hides a fact from the user, and the note belongs to the line to fix."
+  - **AI/ML:** "The note belongs to the error whose repair brings the impl back."
+  - **Minimalism:** "One rule: the note is on the error that caused the impl to drop."
+- The same ballot decided the argument count when the trait is unknown, as in `Point { x: 1 }.show(1, 2)` with a body that has `show(self)` (**4-2 for no error, Systems and PLT dissented; then 6-0 for the error**): it is an error in the same run.
+  - **Systems:** "No name in the header alone repairs the call."
+  - **Web/Scripting:** "But an impl method must have the count of its trait method, and the body says `show(self)`, so a trait that takes two arguments makes the impl wrong too."
+  - **PLT:** "This is a proof from the impl body, not a guess about `Shwo`, and not a look at all traits: when the body has the method, its count is enough."
+  - **DevOps:** "The decided text already keeps a wrong count as an error of the same run, and `.zzz` has the same standard of proof."
+  - **AI/ML:** "The limit: report it only when the dropped body and each trait of the program that has `show` refuse the count."
+  - **Minimalism:** "Count against the methods that could answer the call: the impl body and each trait that has `show`, as for `.zzz`; if one accepts the count, hold the call."
+- Not a vote: PLT counts only the method in the body, and does not ask the other traits. The spec has the test of Systems, DevOps, AI/ML, Minimalism and Web/Scripting, which holds the call back when one trait accepts the count.
+- Not a vote: a call is held back when the method is not in the body. Systems and PLT wrote this in their reasons, and no seat wrote against it in the second vote.
+- Known cost of the count: if the body is the wrong part, the error is at a call that is right.
 - AI-first review (the moderator's score, not a vote): learnability passes, because the author sees fewer errors and learns nothing new. Consistency passes, because it is the poison rule for one more cause. Generability passes, because no program changes its meaning. Debuggability passes: one mistake gives one error, and the note says that the next run can show more. Token efficiency passes, because the output is shorter.

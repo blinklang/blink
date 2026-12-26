@@ -10318,6 +10318,26 @@ fn main() {
 }
 ```
 
+A wrong argument count is an error also when the trait is not known. The body of the impl shows a count, and an impl method has the count of its trait method. So a call that the body and each trait refuse is wrong for every name in the header:
+
+```blink pending
+trait Pair { fn both(self, a: Int) -> Int }
+type Point { x: Int }
+
+impl Trr for Point {                                   // error[UnknownTrait]
+    fn m(self) -> Int { 1 }
+    fn both(self) -> Int { 2 }
+}
+
+fn main() {
+    let a = Point { x: 1 }.m(1, 2)                     // error[TypeError] (E0300): `m` takes no argument after `self`
+    let b = Point { x: 1 }.both()                      // no error: the body has this count
+    let c = Point { x: 1 }.both(1)                     // no error: the trait `Pair` has this count
+}
+```
+
+The compiler reports the count only when the body of the impl and each trait of the program with that method refuse it. The error points at the method in the body as the source of the count. If the body does not have the method, the call is held back.
+
 **The type of the use.** An expression whose error is held back has the poison type (§6.3.5), also when the trait or the called function declares the result:
 
 ```blink pending
@@ -10333,7 +10353,7 @@ fn main() {
 }
 ```
 
-**The note.** The compiler holds an error back only when it prints the error that made it drop the impl. An error of the header then has a note, because the use can be in another file and does not name the impl:
+**The note.** The compiler holds an error back only when it prints the error that made it drop the impl. That error then has a note, because the use can be in another file and does not name the impl:
 
 ```
 error[SelfOutsideTraitOrImpl]: `Self` in an impl header
@@ -10350,6 +10370,18 @@ error[SelfOutsideTraitOrImpl]: `Self` in an impl header
 - It names the first use whose error was held back, in the byte order of the package-relative path and then by the position in the file.
 - If a use can miss two dropped impls, the error of each header has the note.
 - If no error was held back, there is no note.
+- If the header has no error of its own, the note is on the error that made the compiler drop the impl. Here that is the error at `Missing`:
+
+```blink pending
+trait Show { fn show(self) -> Int }
+type Pt = Missing                                      // error[UnknownType] (E0507), with the note
+impl Show for Pt { fn show(self) -> Int { 1 } }        // no error here: `Pt` has the poison type
+
+fn main() {
+    let n = 3.show()                                   // no error in this run
+}
+```
+
 - The note comes after the help, because the repair of the header comes first. In `--json` it is a note of the same diagnostic, not a second one.
 
 #### Why Traits Over Inheritance
