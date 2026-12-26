@@ -14,6 +14,13 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
   To fix it, write the type of the parameter: `fn(o: U8?) { o ?? 200 }`. For a `Result`, use a `match`.
 
+- **An impl on a built-in type needs each supertrait on that type, else `E0911 MissingSupertraitImpl` (section 3.6).** Before, `trait Big: Ord` with `impl Big for Bytes` passed `blink check`, and some such programs stopped with an internal compiler error. The same now holds for `Display`, the operator traits, the method-surface traits and the conversion traits. A generic bound follows: `T: Neg` at an unsigned type is an error. Remove the impl, or drop the supertrait if the trait does not need it:
+
+  ```blink fragment
+  trait Flip: Neg {}
+  impl Flip for Str {}      // E0911 -- Str has no Neg
+  ```
+
 - **A variant with the name of its own enum is `E0518 NameCollision` (section 3.4).** To wrap one value, use a one-field struct. An enum with several variants keeps them: rename the one that has the enum's name.
 
   Before:

@@ -1868,8 +1868,19 @@ fn tc_impl_super_shown(im: Int, trait_name: Str, sname: Str) -> SuperShown ! Typ
     let where_sl = node_impl_where_bounds(im)
     tc_push_tparam_scope(binders_sl)
     tc_push_where_frames(where_sl)
+    // A built-in receiver has no declaration, so the name check of E0911 passed it unjudged.
+    let builtin = (tc_type_decl_nodes.get(tc_impl_target_name(im)) ?? -1) == -1
+    // `Never` has the closed list of §3.2 and no more, so there a name that no trait declares is a
+    // lack too.
+    let supplied = match tc_trait_judge(sname, tc_trait_node_idx.get(sname) ?? -1) {
+        Supplied => true
+        Undeclared => type_kind(resolve_alias_tid(recv)) == TyKind.Never
+        _ => false
+    }
     let shown = if tc_trait_has_need_rule(sname) && tc_trait_is_compiler_known(sname) {
         tc_super_need_shown(recv, sname)
+    } else if builtin && supplied {
+        tc_super_supplied_shown(tc_trait_shown(trait_name), recv, sname)
     } else if sup == -1 {
         tc_super_shown_none()
     } else {
@@ -1893,18 +1904,70 @@ fn tc_super_impls_shown(im: Int, tr: Int, sup: Int, recv: Int, sname: Str) -> Su
             Some(a) => a
             None => { continue }
         }
-        if !tc_trait_judged_by_impls(at.trait_name, tc_trait_node_idx.get(at.trait_name) ?? -1) { continue }
+        // A built-in receiver has no declaration, so the name check before this one passed it
+        // unjudged: a surface or conversion supertrait is judged here.
+        let builtin = (tc_type_decl_nodes.get(tc_impl_target_name(im)) ?? -1) == -1
+        if !builtin && !tc_trait_judged_by_impls(at.trait_name, tc_trait_node_idx.get(at.trait_name) ?? -1) { continue }
         match tc_bound_holds(at, recv, true, []) {
             No(m) => {
-                let s = tc_trait_shown(sname)
+                let s = tc_super_trait_at(sname, at.want)
                 let r = type_to_str(recv)
-                shown.help = if !tc_bound_miss_blocked(m) { "write `impl {s} for {r}`" } else if tc_tid_holds_typevar(recv) { "the impl of {s} for {r} needs a bound that this impl does not write; write it on this impl too" } else { "a bound on the impl of {s} for {r} does not hold at {r}" }
+                shown.help = if !tc_bound_miss_blocked(m) && !tc_super_impl_writable(im, at, recv) { "`{r}` has no impl of `{s}`, and this program cannot write one; drop the supertrait if `{tc_trait_shown(node_name(tr))}` does not need it" } else if !tc_bound_miss_blocked(m) { "write `impl {s} for {r}`" } else if tc_tid_holds_typevar(recv) { "the impl of {s} for {r} needs a bound that this impl does not write; write it on this impl too" } else { "a bound on the impl of {s} for {r} does not hold at {r}" }
                 break
             }
             _ => {}
         }
         shown = tc_super_impl_binder_miss(recv, sname)
         if shown.misses.len() > 0 { break }
+    }
+    shown
+}
+
+// The trait `sname` at its arguments, as a header writes it.
+fn tc_super_trait_at(sname: Str, want: List[Int]) -> Str {
+    let s = tc_trait_shown(sname)
+    if want.len() == 0 { return s }
+    let args = want.map(fn(t) { type_to_str(t) })
+    "{s}[{args.join(", ")}]"
+}
+
+// Whether the package of impl `im` may write the impl of the supertrait `at` for `recv`: a
+// method-surface trait is sealed, and the orphan rule wants the trait, the type or a type
+// argument to be of that package.
+fn tc_super_impl_writable(im: Int, at: BoundAtUse, recv: Int) -> Bool ! State {
+    match at.judge {
+        Surface(_) => { return false }
+        _ => {}
+    }
+    // No program writes `Into` or `TryInto`: the `From` impl of the other type answers them.
+    if tc_mirror_impl_trait(at.trait_name) != "" { return false }
+    let here = tc_module_package(node_module(im))
+    if tc_trait_package(at.trait_name) == here || tc_tid_names_package(recv, here) { return true }
+    for t in at.want {
+        if tc_tid_names_package(t, here) { return true }
+    }
+    false
+}
+
+// A trait whose impls the compiler supplies, at a built-in receiver (the built-in trait table,
+// sections/03_types.md §3.6).
+fn tc_super_supplied_shown(sub: Str, recv: Int, sname: Str) -> SuperShown ! TypeCheck.Resolve, Diag.Report {
+    let mut shown = tc_super_shown_none()
+    // `Never` has the seven prelude impls (§3.2), of which only `Display` is judged here, and
+    // the table gives F32 a `Rem` that a `%` operand does not have yet.
+    let k = type_kind(resolve_alias_tid(recv))
+    let has = if k == TyKind.Never {
+        sname == "Display"
+    } else {
+        (k == TyKind.F32 && sname == "Rem") || tc_type_satisfies_bound(recv, sname) != -1
+    }
+    if has { return shown }
+    let s = tc_trait_shown(sname)
+    let r = type_to_str(recv)
+    shown.help = if tc_is_sealed_operator_trait(sname) {
+        "{s} is a sealed {tc_operator_trait_family(sname)} trait and `{r}` does not have it; implement `{sub}` only for a type that does, or drop the `: {s}` supertrait if `{sub}` does not need it"
+    } else {
+        "`{r}` has no `{s}`; drop the `: {s}` supertrait if `{sub}` does not need it"
     }
     shown
 }
@@ -2421,6 +2484,7 @@ fn tc_supplied_fact(concrete_tid: Int, trait_name: Str) -> Int {
     // The arithmetic traits are sealed to the built-in numeric types (03_types.md:2011), so a
     // concrete type satisfies one iff it is numeric, and a bitwise one iff it is an integer.
     if tc_f32_lacks_arith_trait(trait_name, concrete_tid) { return -1 }
+    if trait_name == "Neg" && tc_is_unsigned_int(concrete_tid) { return -1 }
     if tc_is_bitwise_trait(trait_name) { return if tc_has_bitwise_traits(concrete_tid) { 1 } else { -1 } }
     if is_arith_numeric_type(concrete_tid) != 0 { return 1 }
     -1
@@ -48224,6 +48288,13 @@ fn tc_has_bitwise_traits(tid: Int) -> Bool {
 
 // The trait table of sections/03_types.md has no F32 row, and of the arithmetic traits only
 // Rem is unstated elsewhere, so `%` on an F32 is refused rather than given a meaning.
+// Unsigned types have no `Neg` (sections/03_types.md §3.6, built-in trait table).
+fn tc_is_unsigned_int(tid: Int) -> Bool {
+    if tid < 0 { return false }
+    let k = type_kind(resolve_alias_tid(tid))
+    k == TyKind.U8 || k == TyKind.U16 || k == TyKind.U32 || k == TyKind.U64
+}
+
 fn tc_f32_lacks_arith_trait(trait_name: Str, tid: Int) -> Bool {
     trait_name == "Rem" && tid >= 0 && type_kind(resolve_alias_tid(tid)) == TyKind.F32
 }
