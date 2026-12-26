@@ -5,6 +5,25 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 ## Breaking Changes (unreleased)
 
 - **A type parameter that several values give takes the rows of all of them (section 4.15.1).** This holds for the arguments of a call and for the fields of a struct literal. A call of the result is charged every effect that one of the values can have. A parameter of the result takes only the effects that each of the values takes. `blink check` now refuses programs that ran an effect from a function with a pure type. Declare the effect on the function that makes the call, or pass only values that are pure.
+
+  Because a parameter takes only what each value takes, `pick0(t1, t0)(say)` is `E0574` when `t1` takes `fn() -> Int ! IO.Print`, `t0` takes `fn() -> Int`, and `say` prints, although `pick0` gives back `t1`. Give each value a parameter that takes the effect:
+
+  ```blink
+  fn say() -> Int ! IO.Print {
+      io.println("say")
+      1
+  }
+
+  fn pick0[T](a: T, _b: T) -> T { a }
+
+  fn t1(f: fn() -> Int ! IO.Print) -> Int ! IO.Print { f() }
+
+  fn t0(f: fn() -> Int ! IO.Print) -> Int ! IO.Print { f() }    // was: fn() -> Int
+
+  fn main() ! IO.Print {
+      let _n = pick0(t1, t0)(say)
+  }
+  ```
 - **Some closure parameters need a written type (section 4.15.1).** A closure parameter with no written type, in a callback to a generic function, can get a row that the compiler cannot read before it reads the body. `blink check` then refuses a program that it passed before. When the closure gives a slot type back, as `app(Hold { f: say }, fn(x) { if true { x } else { x } })`, write the row on the parameter:
 
   ```blink
@@ -27,7 +46,9 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   }
   ```
 
-  If the closure body calls the field, `app` also needs `! _` on itself and on `k`. A second shape says "needs effect `?`": the parameter is a producer, as `hof(fn() { [quiet] }, fn(f) { let b = f()  let y = b  run_all(y)  y })`. Write `fn(f: fn() -> List[fn() -> Int])`. Write that pure type only when every value is pure: the compiler does not yet check a written pure row against the value that the producer gives, and an effect can then run undeclared.
+  If the closure body calls the field, `app` also needs `! _` on itself and on `k`. A second shape says "needs effect `?`": the parameter is a producer, as `hof(fn() { [quiet] }, fn(f) { let b = f()  let y = b  run_all(y)  y })`. Write `fn(f: fn() -> List[fn() -> Int])`.
+
+  The same applies when the parameter holds fn values in a container or in a mixed `if`, and the result goes directly to a `! _` function, as `take(r1(Some(p), fn(a) { a }).unwrap())`. Write the type of the result in a `let`: `let h: Option[fn() -> Int] = r1(Some(p), fn(a) { a })`.
 
 - **A C compiler that cannot start, or that a signal ends, is `CCompilerDidNotRun` (E0860) with exit 1 (section 6.7.3).** Before, `blink build`, `blink run` and `blink test` gave `GeneratedCDidNotCompile` (I0017) with exit 101 and called it a compiler bug, or `LinkFailed` (E0857) or `NativeDependencyBuildFailed` (E0858) when the link or a native dependency stopped so. A missing `cc`, or `zig` for `--target`, is now reported once, before any unit compiles. The help says to install the tool, or to check the memory of the host. A build of one C unit no longer passes after a signal ended its compile: before, the link compiled the C again. A C compiler that runs and exits non-zero, with any status, gives the same error as before. A script that reads exit 101 for a missing or killed C compiler must read the code E0860 and exit 1.
 

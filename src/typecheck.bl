@@ -9298,7 +9298,7 @@ fn build_typevar_binds(sig: Int, args_sl: Int, arg_tids: List[Int], self_offset:
         }
         i = i + 1
     }
-    tc_join_givers(sig, args_sl, arg_tids, self_offset, binds)
+    let _ = tc_join_givers(sig, args_sl, arg_tids, self_offset, binds)
     binds
 }
 
@@ -9344,23 +9344,57 @@ fn tc_collect_givers(ptid: Int, atid: Int, mut givers: Map[Str, List[Int]], mut 
 
 // The values a result can be: a branch has no type of its own, so its tails do. False when
 // one of them has no type to read.
-fn tc_push_typed_tails(n: Int, mut out: List[Int]) -> Bool {
-    if tc_lookup_node_tid(n) >= 0 {
+fn tc_push_typed_tails(v: Int, n: Int, mut out: List[Int]) -> Bool ! TypeCheck.Resolve {
+    if tc_lookup_node_tid(n) >= 0 || tc_names_top_fn_in_closure(v, n) {
         out.push(n)
         return true
     }
     let parts = tc_expected_parts(n, 0)
     let mut all = parts.len() > 0
     for p in parts {
-        if !tc_push_typed_tails(p.value, out) { all = false }
+        if !tc_push_typed_tails(v, p.value, out) { all = false }
     }
     all
 }
 
+// Whether result `r` of closure literal `v` names a top-level fn, past the closure's parameters
+// and the names that its body binds.
+fn tc_names_top_fn_in_closure(v: Int, r: Int) -> Bool ! TypeCheck.Resolve {
+    if node_kind(r) != NodeKind.Ident || nr_top_index(node_name(r)) == -1 { return false }
+    let ps = node_params(v)
+    for i in 0..sublist_length(ps) {
+        if node_name(sublist_get(ps, i)) == node_name(r) { return false }
+    }
+    let mut bound: List[Str] = []
+    tc_note_bound_names(node_body(v), bound)
+    !bound.contains(node_name(r))
+}
+
+fn tc_note_typevar_keys(t: Int, mut out: List[Str], depth: Int) {
+    if t < 0 || t >= ty_pool.len() || depth > 16 { return }
+    let e = ty_pool.get(t).unwrap()
+    if e.kind == TyKind.Typevar {
+        out.push(tc_binder_key(e.inner1, e.name))
+        return
+    }
+    for i in 0..tc_tid_child_count(t) {
+        tc_note_typevar_keys(tc_tid_child(t, i), out, depth + 1)
+    }
+}
+
+// The type parameters that closure literal `v`, given to parameter type `ptid`, gives with its
+// results: a closure for a fn type gives only what the result of that type names.
+fn tc_closure_given_keys(ptid: Int) -> List[Str] {
+    let mut keys: List[Str] = []
+    tc_note_typevar_keys(if tc_tid_kind(ptid) == TyKind.Fn { tc_tid_child(ptid, 0) } else { ptid }, keys, 0)
+    keys
+}
+
 // The one place where all the givers of a call have joined: a type parameter that several
 // values give takes the union of the rows of their fn types (§4.15.1), in any argument order.
-fn tc_join_givers(sig: Int, args_sl: Int, arg_tids: List[Int], self_offset: Int, mut binds: Map[Str, Int]) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+fn tc_join_givers(sig: Int, args_sl: Int, arg_tids: List[Int], self_offset: Int, mut binds: Map[Str, Int]) -> List[Str] ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     let fs = fnsig_pool.get(sig).unwrap()
+    let mut unread: List[Str] = []
     let mut givers: Map[Str, List[Int]] = Map()
     let mut names: Map[Str, Str] = Map()
     for i in 0..arg_tids.len() {
@@ -9383,10 +9417,15 @@ fn tc_join_givers(sig: Int, args_sl: Int, arg_tids: List[Int], self_offset: Int,
         let mut leaves: List[Int] = []
         for r in results {
             // A join without one of the results can take away a row that the call already has.
-            if !tc_push_typed_tails(r, leaves) { return }
+            if !tc_push_typed_tails(v, r, leaves) {
+                for k in tc_closure_given_keys(ptid) { unread.push(k) }
+            }
         }
         for r in leaves {
-            let t = tc_lookup_node_tid(r)
+            let mut t = tc_lookup_node_tid(r)
+            // The body is not walked yet. A top-level fn has its type without the walk.
+            if t < 0 && tc_names_top_fn_in_closure(v, r) { t = tc_infer_unhinted(r) }
+            if t < 0 { continue }
             if formal_fn {
                 tc_collect_givers(tc_tid_child(ptid, 0), t, givers, names)
             } else {
@@ -9394,19 +9433,28 @@ fn tc_join_givers(sig: Int, args_sl: Int, arg_tids: List[Int], self_offset: Int,
             }
         }
     }
-    tc_bind_joined_givers(givers, names, binds)
+    tc_bind_joined_givers(givers, names, unread, binds)
 }
 
 // Each type parameter that a fn value gives takes the union of the rows of its givers.
-fn tc_bind_joined_givers(givers: Map[Str, List[Int]], names: Map[Str, Str], mut binds: Map[Str, Int]) ! TypeCheck.Resolve {
+fn tc_bind_joined_givers(givers: Map[Str, List[Int]], names: Map[Str, Str], mut unjoined: List[Str], mut binds: Map[Str, Int]) -> List[Str] ! TypeCheck.Resolve {
     for (key, ts) in givers {
+        if unjoined.contains(key) { continue }
         // A value such as `None` holds no fn type, so it must not be the one the join starts from.
         let held = ts.filter(fn(t: Int) -> Bool { tc_fr_holds_fn(t, 0) })
         if held.is_empty() { continue }
+        // A union with a row that is not known can take away what the first value bounds, so
+        // the call keeps the type that it has.
+        let first = tc_resolve(held.get(0).unwrap())
+        if held.any(fn(t: Int) -> Bool { tc_resolve(t) != first }) && held.any(fn(t: Int) -> Bool { tc_fr_has_unknown_row(t, 0) }) {
+            unjoined.push(key)
+            continue
+        }
         let joined = tc_fr_join(held)
         binds.insert(key, joined)
         binds.insert(names.get(key).unwrap(), joined)
     }
+    unjoined
 }
 
 // The argument tids for a call no signature check reads, each argument inferred once.
@@ -15413,7 +15461,17 @@ fn tc_check_arg_types_with_binds(fn_name: Str, sig: Int, args_sl: Int, self_offs
             // the metavariables in the formal.
             // A later argument can add to the rows that the earlier ones gave, so they are unknown
             // until all are read (tc_note_joined_flows).
-            let concrete = if seen.len() == 0 { tc_no_binds } else { tc_unknown_row_binds(tc_concrete_binds(seen)) }
+            // A local whose type is still open, and what a call gives, take their rows from
+            // here and keep them, so they get the known ones.
+            let value = if node_kind(arg_node) == NodeKind.NamedArg { node_value(arg_node) } else { arg_node }
+            let open = node_kind(value) == NodeKind.Ident && tc_tid_has_unbound_metavar(nr_get_type(node_name(value))) != 0
+            let concrete = if seen.len() == 0 {
+                tc_no_binds
+            } else if open || tc_value_holds_call(value, 0) {
+                tc_concrete_binds(seen)
+            } else {
+                tc_unknown_row_binds(tc_concrete_binds(seen))
+            }
             let bound = substitute_typevar_tid(formal, binds)
             let mut ptid = substitute_typevar_tid(bound, concrete)
             // A closure literal takes its parameter types from here, so they need the rows the
@@ -15421,7 +15479,7 @@ fn tc_check_arg_types_with_binds(fn_name: Str, sig: Int, args_sl: Int, self_offs
             let v = if node_kind(arg_node) == NodeKind.NamedArg { node_value(arg_node) } else { arg_node }
             if seen.len() > 0 && node_kind(v) == NodeKind.Closure && tc_formal_takes_typevar(bound) {
                 let mut given = tc_concrete_binds(seen)
-                tc_join_givers(sig, args_sl, tids, self_offset, given)
+                let _ = tc_join_givers(sig, args_sl, tids, self_offset, given)
                 let result = substitute_typevar_tid(tc_tid_child(bound, 0), concrete)
                 ptid = tc_fn_type_with_result(substitute_typevar_tid(bound, given), result)
             }
@@ -15466,6 +15524,21 @@ fn tc_check_arg_types_with_binds(fn_name: Str, sig: Int, args_sl: Int, self_offs
     tids
 }
 
+fn tc_value_holds_call(n: Int, depth: Int) -> Bool {
+    if node_kind(n) == NodeKind.Call || node_kind(n) == NodeKind.MethodCall { return true }
+    // A closure literal gets its parameter types below.
+    if node_kind(n) == NodeKind.Closure { return false }
+    let k = node_kind(n)
+    if (k == NodeKind.ListLit || k == NodeKind.TupleLit) && node_elements(n) != -1 {
+        let elems = node_elements(n)
+        for i in 0..sublist_length(elems) {
+            if tc_value_holds_call(sublist_get(elems, i), depth + 1) { return true }
+        }
+        return false
+    }
+    depth < 16 && tc_expected_parts(n, 0).any(fn(p) { tc_value_holds_call(p.value, depth + 1) })
+}
+
 fn tc_formal_takes_typevar(formal: Int) -> Bool {
     if tc_tid_kind(formal) != TyKind.Fn { return false }
     for i in 1..tc_tid_child_count(formal) {
@@ -15486,7 +15559,7 @@ fn tc_note_joined_flows(fn_name: Str, sig: Int, args_sl: Int, tids: List[Int], s
     let fs = fnsig_pool.get(sig).unwrap()
     if fs.type_params_count == 0 && seen.len() == 0 { return }
     let mut all = tc_concrete_binds(seen)
-    tc_join_givers(sig, args_sl, tids, self_offset, all)
+    let unjoined = tc_join_givers(sig, args_sl, tids, self_offset, all)
     for i in 0..tids.len() {
         let pidx = tc_arg_param_index(args_sl, i, fs.params_start, fs.params_count, self_offset)
         if pidx < 0 || pidx >= fs.params_count { continue }
@@ -15494,9 +15567,10 @@ fn tc_note_joined_flows(fn_name: Str, sig: Int, args_sl: Int, tids: List[Int], s
         let arg = sublist_get(args_sl, i)
         if !tc_fr_holds_fn(formal, 0) || tc_is_default_fill(arg) { continue }
         // A closure literal that only gives a type parameter has one result's row in its own
-        // type, so it is not held against the union of all of them.
+        // type, so it is not held against the union of all of them. A type parameter that did not
+        // join has no union, so a closure that gives it is held to the type the others give.
         let v = if node_kind(arg) == NodeKind.NamedArg { node_value(arg) } else { arg }
-        if node_kind(v) == NodeKind.Closure && !tc_formal_takes_typevar(formal) { continue }
+        if node_kind(v) == NodeKind.Closure && !tc_formal_takes_typevar(formal) && !tc_closure_given_keys(formal).any(fn(k) { unjoined.contains(k) }) { continue }
         let ptid = substitute_typevar_tid(substitute_typevar_tid(formal, outer), all)
         if tc_tid_is_no_info(ptid) == 0 {
             tc_note_fn_row_flow(arg, ptid, tc_fr_arg_slot(fn_name, fs.decl, pidx))
@@ -23308,7 +23382,7 @@ fn tc_bind_struct_lit_fields(stid: Int, bare: Str, flds_sl: Int, tparams_sl: Int
         let ftid = tc_bind_struct_lit_field(stid, bare, f, declared, binds)
         tc_collect_givers(declared, ftid, givers, names)
     }
-    tc_bind_joined_givers(givers, names, binds)
+    let _ = tc_bind_joined_givers(givers, names, [], binds)
 }
 
 // Each typevar in `tid` that `binds` has no entry for gets a fresh metavariable, under both

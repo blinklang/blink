@@ -10553,7 +10553,7 @@ fn main() {
 
 A closure literal is a callback like any other when it has no parameter, or when each parameter has a written type. A parameter with no written type gets its type before the compiler reads the body. When that type is `T`, it comes from the expected type of the call, or else from the other arguments. The body does not widen it:
 
-```blink pending
+```blink
 type Loud = fn() -> Int ! IO.Print
 
 fn one() -> Int { 1 }
