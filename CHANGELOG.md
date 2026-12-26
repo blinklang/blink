@@ -558,6 +558,17 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   - `W0701` finds only a function whose block has a call with `Arena` in its row. It says nothing of a function such as `fn width(n: Int) -> Int ! Arena { with arena { ["a_{n}"].len() } }`, where `! Arena` adds nothing too.
   - The warning `ArenaCoversNothing` of section 5.2.1 is not in the compiler yet. A `with arena { }` block that covers no value gives no warning.
 
+- **A pointer from `ffi.scope()` may not leave a `with` that also opens an arena (section 9.1.1).** This block passed `blink check`, and so did the same block with the two items in the other order:
+
+  ```blink fragment
+  let p = with arena, ffi.scope() as s {
+      let p: Ptr[Pollfd] = s.alloc()
+      p
+  }
+  ```
+
+  The pointer then named freed memory. It is now `E0601 PtrEscapesFfiScope`, as it already was with no `arena` in the list. Use `s.take(p)` to detach the pointer first.
+
 - **`Clone.clone(xs)` on a list literal of structs is charged the row of the closures in `xs` (section 4.15.5).** With `let xs = [Hold { f: fn() { } }, Hold { f: leak }]`, where `leak` performs `IO.Print`, a call of any item of `Clone.clone(xs)`, the pure one too, is now E0500 in a fn that does not declare `IO.Print`, as the same call on `xs` already is.
 
 - **Method syntax no longer calls a function that takes no `self` (section 2.12.3).** `b.mk()` called an associated function such as `fn mk(s: Self) -> Int` with `b` as its first argument. It is now E0505, on a concrete type, a builtin type and a type parameter. Write the call on the type: `Bx.mk(b)`, or `T.mk(b)` for a type parameter. A function with no `self` also no longer makes a method of the same name in another trait ambiguous. `Bx.mk(b)` is likewise no longer ambiguous when another trait gives `Bx` a method `mk`. A trait function with no `self` no longer replaces a built-in method of its name: `e.to_int()` on an enum is the built-in one. A method that writes the type of its receiver (`fn same(self: Self, ..)`) is a method in every call form: `Same.same(x, y)` compiles, and `Box.same(x, y)` is E0567.
