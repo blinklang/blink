@@ -655,7 +655,7 @@ trait StringBuildOps {
 
 #### §3.2.2 Collection Methods
 
-`List[T]`, `Map[K, V]`, and `Set[T]` are built-in collection types with method surfaces organized across four traits: `Sized` (shared, §3.2.1), `Contains[T]` (shared), and per-type operation traits (`ListOps[T]`, `MapOps[K, V]`, `SetOps[T]`). The lazy adapters on `Iterator` (`.map()`, `.filter()`, `.collect()`, etc.) are default methods there (§3c.1). `ListOps` and `MapOps` have their own eager adapters, listed below.
+`List[T]`, `Map[K, V]`, and `Set[T]` are built-in collection types with method surfaces organized across four traits: `Sized` (shared, §3.2.1), `Contains[T]` (shared), and per-type operation traits (`ListOps[T]`, `MapOps[K: Hash, V]`, `SetOps[T: Hash]`). The lazy adapters on `Iterator` (`.map()`, `.filter()`, `.collect()`, etc.) are default methods there (§3c.1). `ListOps` and `MapOps` have their own eager adapters, listed below.
 
 ##### Construction and Mutability
 
@@ -948,8 +948,8 @@ There is no `for_each` method on `List`. A `for` loop is the one way to run code
 
 ##### The `MapOps` Trait
 
-```blink
-trait MapOps[K, V] {
+```blink pending
+trait MapOps[K: Hash, V] {
     // Access
     fn get(self, key: K) -> Option[V]
     fn keys(self) -> List[K]
@@ -1031,8 +1031,8 @@ let merged = base.merge(overrides)
 
 ##### The `SetOps` Trait
 
-```blink
-trait SetOps[T] {
+```blink pending
+trait SetOps[T: Hash] {
     // Mutation (requires let mut)
     fn insert(self, value: T) -> Bool
     fn remove(self, value: T) -> Bool
@@ -1079,8 +1079,8 @@ These are the **built-in method-surface traits** — the traits that host the me
 | `StrOps` | Str | string methods (`char_at`, `byte_at`, `contains`, `split`, `to_upper`, `trim`, `replace`, …) | Yes |
 | `BytesOps` | Bytes | byte methods (`push`, `get`, `slice`, `to_str`, `to_hex`, `read_u32_be`, …) | Yes |
 | `ListOps[T]` | List | 25 methods | Yes |
-| `MapOps[K, V]` | Map | 12 methods | Yes |
-| `SetOps[T]` | Set | 3 methods | Yes |
+| `MapOps[K: Hash, V]` | Map | 12 methods | Yes |
+| `SetOps[T: Hash]` | Set | 3 methods | Yes |
 | `IntoIterator[T]` | List, Map, Set, Str, Range, Channel | `into_iter` | Yes (§3c.1) |
 | `Joinable` | List[Str] | `join` | Yes (§3.2.1) |
 | `StringBuildOps` | StringBuilder | `write`, `write_char`, `to_str`, `len`, `capacity`, `clear` | Yes |
@@ -6501,6 +6501,7 @@ A `Map` or `Set` made from other values is built by inserts in this order:
 
 - **A fn or an impl:** the bound goes on the binder of the parameter, on the fn (`fn f[T: Hash]`) or on the impl (`impl[T: Hash] Cnt for Box[T]`).
 - **A trait method:** the bound goes on the trait method (`fn m[U: Hash](self, u: U) -> Int`). An impl method repeats it (§3.6 *Method Type Parameters*). A caller that holds only `X: Tr` then sees the bound in the trait signature, so a call through the trait is checked against it.
+- **A trait:** a key that uses the trait's own parameter needs the bound on the trait (`trait Store[K: Hash]`, *Bounds on a Trait Declaration*). A key that uses `Self` needs `Hash` as a supertrait (`trait Foo: Hash`).
 - **A call:** a caller that passes a type with no `Hash` impl for a `T: Hash` parameter gets the unmet-bound error at the call (E0306), not E1400.
 
 ```blink
@@ -6556,10 +6557,11 @@ impl Cnt for Foo {
 
 **A type parameter as a key or element in a written type.** `Map` and `Set` act as if their declarations were `type Map[K: Hash, V]` and `type Set[T: Hash]`. A written type is under that bound as a written type is under any bound on a type declaration (§3.6 *Bounds on a Type Declaration*). The compiler never adds a bound for the user (*No implied bounds*). So a `Map` key or a `Set` element that a program writes in a type must be hashable under the `Hash` bounds that the program writes. `blink check` reports it at the type, and no body or call is needed.
 
-- **Where.** A parameter type, a return type, a field type, an enum payload, the target of a type alias, a type inside a `fn` type, a local annotation, an `impl` header, a parameter or return type of a trait method, and a type argument nested in any of these.
+- **Where.** A parameter type, a return type, a field type, an enum payload, the target of a type alias, a type inside a `fn` type, a local annotation, an `impl` header, a parameter or return type of a trait method, a type argument in a supertrait clause, in a bound or in a `where` clause (`trait S1[K]: Base[Map[K, Int]]`), and a type argument nested in any of these.
 - **A concrete key.** A key with no `Hash` impl (`Map[Float, Int]`, `Set[List[Int]]`) is E1400 at the key in each of these places (*Float keys*, *Non-hashable keys and elements in general*).
-- **A type parameter.** A type parameter with no `Hash` bound, or a key that holds one, is E1400 at the key. The help is a machine-applicable fix that adds `: Hash` to the exact binder of that parameter: the fn, the impl, the trait method, the type declaration or the alias.
-- **The count of reports.** One declaration gives one E1400 for each binder. The error is at the first keyed use of the binder in source order. Each other keyed use of that binder in the same declaration is a label on that error.
+- **A type parameter.** A type parameter with no `Hash` bound, or a key that holds one, is E1400 at the key. The help is a machine-applicable fix that adds `: Hash` to the exact binder of that parameter: the fn, the impl, the trait, the trait method, the type declaration or the alias.
+- **`Self`.** In a trait, `Self` is a type parameter whose bounds are the trait itself and its supertraits. `Set[Self]` in a trait with no `Hash` supertrait is E1400 at `Self`, in a signature and in a default body, and the fix adds the supertrait: `trait Foo: Hash`.
+- **The count of reports.** One declaration gives one E1400 for each binder, and `Self` counts as one binder. The error is at the first keyed use of the binder in source order. Each other keyed use of that binder in the same declaration is a label on that error.
 - **A type that holds the key.** It writes the bound: `type Bag[T: Hash] { s: Set[T] }`. A type that does not write it is E1400 at the field, and the compiler does not give its `T` a `Hash` bound from the field. The bound of `Bag` is a bound that the declaration wrote, so `Bag[Float]` is E0306 at `Float`, and `fn f[U](b: Bag[U])` is E0306 at `U` until `f` writes `U: Hash`.
 
 ```blink
@@ -6724,7 +6726,7 @@ Flipping a sealed default to open is non-breaking and requires no migration.
 
 `Self` is a built-in type alias that refers to the implementing type. It is valid in exactly two contexts:
 
-1. **Trait declarations** — `Self` refers to whichever type will implement the trait. The whole declaration is in scope, header included: a supertrait clause and a `where` clause can write `Self`.
+1. **Trait declarations** — `Self` refers to whichever type will implement the trait. The whole declaration is in scope, header included: a supertrait clause and a bound on a type parameter can write `Self`.
 2. **`impl` bodies** — `Self` refers to the type being implemented. The `Self` of an impl binds at the `{` of its body. The impl header is outside the body (see *`Self` in an impl header* below). In an impl body, `Self` names the target type in every position, a value path and a pattern too (see *`Self` as the head of a value path or a pattern* below).
 
 Outside these contexts, `Self` is a compile error.
@@ -6788,7 +6790,22 @@ error[SelfOutsideTraitOrImpl]: `Self` in an impl header
 
 For a type argument the help writes the type argument (`From[Point]`). For a `where` clause the help writes the clause again: `where Point: Eq`, or a bound on a binder such as `where T: Eq`. The spec fixes this content, not the wording.
 
-The rule is for impl headers only. A trait declaration binds `Self` itself, so its own header keeps `Self`: a supertrait clause and a `where` clause of a trait can write it.
+The rule is for impl headers only. A trait declaration binds `Self` itself, so its own header keeps `Self`. A supertrait clause can write it:
+
+```blink
+trait Same[T] { fn same(self, o: T) -> Bool }
+trait Pair: Same[Self] { fn left(self) -> Int }        // OK: each type that implements `Pair` implements `Same` for itself
+
+type P { a: Int }
+impl Same[P] for P { fn same(self, o: P) -> Bool { self.a == o.a } }
+impl Pair for P { fn left(self) -> Int { self.a } }
+```
+
+A bound on a type parameter of the trait can write it too (*Bounds on a Trait Declaration*):
+
+```blink pending
+trait Conv[X: From[Self]] { fn conv(self) -> X }       // OK: `X` has a conversion from the type that implements `Conv`
+```
 
 **`self` is sugar for `self: Self`.** The first parameter of a trait method can be written as bare `self`, which desugars to `self: Self`. Method-call syntax (`x.method()`) requires the first parameter to be literally `self` — a method with `self` renamed (e.g., `this: Self`) is callable only via qualified syntax `Trait.method(this)`.
 
@@ -8780,6 +8797,146 @@ fn j[U](u: U) -> Int {
 }
 ```
 
+#### Bounds on a Trait Declaration
+
+A type parameter of a trait takes bounds in its binder, as a type parameter of a type does: `trait Store[K: Hash]`. The rules there on a failed bound and on implied bounds hold for `Store[X]` as they hold for `S[X]`.
+
+- **In the trait.** Each signature and each default body has the bound. A trait that needs the bound and does not write it is an error in the trait, with no impl and no call: E1400 for a key, E0306 for a type with a bound (E0523 for a `Display` bound).
+- **At each use.** The compiler checks the bound at each place where a program writes `Store[X]`: an `impl` header, a bound on a binder, a supertrait clause, the `where` clause of an impl and the head of a qualified call (`(Store[Float] for F).all()`). A failed bound is E0306 at `X`, or E0523 for a `Display` bound.
+- **No implied bounds.** `S: Store[K]` does not give `K` the `Hash` bound. The function, impl, type or trait that writes `Store[K]` writes `K: Hash` itself. The fix is machine-applicable at each of these binders.
+- **One missing bound, one error.** When a declaration has an E0306 for a missing `Hash` bound on `K`, a key that holds `K` in the same declaration gets no E1400.
+
+```blink pending
+trait Bad[K] { fn all(self) -> Map[K, Int] }                 // error[MapKeyNotHashable] (E1400) at `K`: write `trait Bad[K: Hash]`
+
+trait Store[K: Hash] {
+    fn all(self) -> Map[K, Int]                              // OK
+    fn one(self, k: K) -> Map[K, Int] {                      // OK: the default body has `K: Hash`
+        let mut m: Map[K, Int] = Map.new()
+        m.insert(k, 1)
+        m
+    }
+}
+
+type Mem[K: Hash] { m: Map[K, Int] }
+type Plain[K] { k: K }
+type F { x: Int }
+
+impl[K: Hash] Store[K] for Mem[K] { fn all(self) -> Map[K, Int] { self.m } }   // OK
+impl[K] Store[K] for Plain[K] { fn all(self) -> Map[K, Int] { Map.new() } }    // error[TraitBoundNotSatisfied] (E0306) at `K` in `Store[K]`, and no E1400: write `impl[K: Hash]`
+impl Store[Float] for F { fn all(self) -> Map[Float, Int] { Map.new() } }          // E0306 at `Float` in the header, and E1400 at the key `Float`
+
+fn size[K, S: Store[K]](s: S) -> Int { s.all().len() }            // E0306 at `K` in `Store[K]`, although `size` uses no key
+fn size_ok[K: Hash, S: Store[K]](s: S) -> Int { s.all().len() }   // OK
+fn flt[S: Store[Float]](s: S) -> Int { 0 }                        // E0306 at `Float`
+
+trait SubStore[K]: Store[K] { }                              // E0306 at `K` in `Store[K]`
+trait SubStoreOk[K: Hash]: Store[K] { }                      // OK
+trait FltStore: Store[Float] { }                             // E0306 at `Float`
+type Cache[K, S: Store[K]] { k: K, s: S }                    // E0306 at `K` in `Store[K]`
+
+trait Len { fn len_of(self) -> Int }
+type Box2[S] { s: S }
+impl[S] Len for Box2[S] where S: Store[Float] { fn len_of(self) -> Int { 0 } }   // E0306 at `Float`
+```
+
+The header check does not depend on what the impl writes. An impl that writes no method, and takes each default body, gets the same error:
+
+```blink pending
+trait Keep[K: Hash] {
+    fn keep(self, k: K) -> Int {
+        let mut m: Map[K, Int] = Map.new()
+        m.insert(k, 1)
+        m.len()
+    }
+}
+
+type F { x: Int }
+impl Keep[Str] for F { }                // OK
+impl Keep[Float] for F { }              // error[TraitBoundNotSatisfied] (E0306) at `Float`
+```
+
+The bound can be any trait. `Self` has no binder: its bounds are the trait itself and its supertraits:
+
+```blink pending
+trait Tr { fn m(self) -> Int }
+type S[T: Tr] { v: T }
+
+trait Foo[X] { fn g(self) -> S[X] }           // error[TraitBoundNotSatisfied] (E0306) at `X`: write `trait Foo[X: Tr]`
+trait FooOk[X: Tr] { fn g(self) -> S[X] }     // OK
+
+trait Same { fn m2(self) -> SameBox[Self] }   // OK: in `Same`, `Self` implements `Same`
+type SameBox[T: Same] { v: T }
+
+type NoText { x: Int }
+trait Show2[X: Display] { fn show2(self, x: X) -> Str { "{x}" } }
+impl Show2[NoText] for NoText { }             // error[MissingDisplayImpl] (E0523) at `NoText` in `Show2[NoText]`
+
+trait Group { fn all(self) -> Set[Self] }           // error[MapKeyNotHashable] (E1400) at `Self`: write `trait Group: Hash`
+trait GroupOk: Hash { fn all(self) -> Set[Self] }   // OK
+trait Two { fn a(self) -> Set[Self]                 // E1400 at `Self`: one error, and the other use is a label
+    fn b(self) -> Set[Self] }
+trait Own { fn n(self) -> Int {                     // E1400 at `Self` in `Set[Self]`: a default body is under the rule too
+    let mut s: Set[Self] = Set.new()
+    s.insert(self)
+    s.len()
+} }
+```
+
+A bound on a trait is a duty for each impl and each generic caller, also for those that use no key. Each type that implements `GroupOk` must also have an impl of `Hash` (E0911). So write the bound only when the trait itself needs it. When one method needs it, put that method in a second trait:
+
+```blink pending
+trait Items[K] {
+    fn count(self) -> Int
+    fn first(self) -> Option[K]
+}
+
+trait Index[K: Hash]: Items[K] {              // OK: `Items` has no bound
+    fn all(self) -> Map[K, Int]
+}
+
+type F { x: Float }
+impl Items[Float] for F {                     // OK: `Float` needs no `Hash` here
+    fn count(self) -> Int { 1 }
+    fn first(self) -> Option[Float] { Some(self.x) }
+}
+```
+
+**The diagnostic.** The E0306 has the `note:` that names the trait and the place of its bound:
+
+```
+error[TraitBoundNotSatisfied]: `K` does not satisfy the Hash bound on type parameter K of Store: `K` has no Hash bound
+  --> a.bl:3:21
+  |
+3 | fn size[K, S: Store[K]](s: S) -> Int { s.all().len() }
+  |                     ^
+  |
+  = note: `Store` declares `K: Hash` at a.bl:1:13
+  = help: write the bound on the binder: `fn size[K: Hash, S: Store[K]]`
+```
+
+**No `where` clause.** A trait has no `where` clause. A bound on `Self` is a supertrait, and a bound on a type parameter goes on its binder. The clause gives one error, at `where`, and its help shows the form to write:
+
+```
+error[UnexpectedToken]: a trait has no `where` clause
+  --> a.bl:1:11
+  |
+1 | trait Foo where Self: Hash { fn g(self) -> Int }
+  |           ^^^^^
+  |
+  = help: write the bound as a supertrait: `trait Foo: Hash`
+```
+
+For `trait Store[K] where K: Hash`, the help shows `trait Store[K: Hash]`. A condition on another type, such as `where List[K]: Tr`, has no form on a trait, and the help shows the two forms above.
+
+```blink
+trait Foo where Self: Hash { fn g(self) -> Int }     // error[UnexpectedToken] at `where`: write `trait Foo: Hash`
+```
+
+```blink
+trait Store[K] where K: Hash { fn g(self) -> Int }   // error[UnexpectedToken] at `where`: write `trait Store[K: Hash]`
+```
+
 #### Why Traits Over Inheritance
 
 Inheritance creates vertical hierarchies. Understanding a method call requires traversing the class tree upward through potentially dozens of files. This is anti-locality at its worst -- a single method dispatch can depend on code scattered across an entire codebase.
@@ -9043,7 +9200,7 @@ error[MissingSupertraitImpl]: impl Ord for H[T] requires H[T] to also implement 
 
 The help is machine-applicable. It adds only the bounds that the impl's own bounds do not already give, in the form the impl already uses: `: Eq` after a bare parameter, ` + Eq` on a bound list, or an item in the `where` clause. If the receiver type has no impl of the supertrait at all, the help is to derive it or to write it (`@derive(Eq)` on the type, or a hand-written `impl Eq`).
 
-**No implied bounds.** The compiler never adds a bound that the user did not write. `impl[T] Ord for H[T]` does not mean `impl[T: Eq] Ord for H[T]`. A polymorphic impl varies behavior only through the bounds it writes. The same holds for a bound written on a type declaration: `fn f[U](s: S[U])` with `type S[T: Tr]` is E0306 until the function writes `fn f[U: Tr]`, and `s.v.m()` gets no method from the bound of `S` (*Bounds on a Type Declaration*). The same holds for a key: `type Bag[T] { s: Set[T] }` does not mean `type Bag[T: Hash]`. It is E1400 at the field until `Bag` writes `T: Hash` (*Hash Contract and Seeding*).
+**No implied bounds.** The compiler never adds a bound that the user did not write. `impl[T] Ord for H[T]` does not mean `impl[T: Eq] Ord for H[T]`. A polymorphic impl varies behavior only through the bounds it writes. The same holds for a bound written on a type declaration: `fn f[U](s: S[U])` with `type S[T: Tr]` is E0306 until the function writes `fn f[U: Tr]`, and `s.v.m()` gets no method from the bound of `S` (*Bounds on a Type Declaration*). The same holds for a key: `type Bag[T] { s: Set[T] }` does not mean `type Bag[T: Hash]`. It is E1400 at the field until `Bag` writes `T: Hash` (*Hash Contract and Seeding*). The same holds for a trait: `fn f[K, S: Store[K]]` with `trait Store[K: Hash]` is E0306 until `f` writes `K: Hash` (*Bounds on a Trait Declaration*).
 
 **A derived supertrait impl.** The supertrait impl can come from `@derive`. The rule, the code, the message and the help are the same as for a hand-written pair, and a label or note points at the `@derive(...)` attribute. With `@derive(Eq)` on `H[T]`, the hand-written `impl[T] Ord for H[T]` is E0911, and the help is `impl[T: Eq] Ord for H[T]`. For the bounds of a derived impl, see *Supertrait Auto-Derivation*.
 
