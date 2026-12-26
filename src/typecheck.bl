@@ -77092,13 +77092,135 @@ fn tc_er_slot_arg_rows(program: Int, node: Int, decl: Int, owner: ErOwner, mut m
                 tc_er_push_all(out, tc_er_slot_field_row(program, v, "", owner, memo))
             } else if tc_er_bound_runs_slot(p, tparams, binds) {
                 tc_er_push_all(out, tc_er_held_row(program, v, owner, memo))
-            } else if node_type_ann(p) != -1 && tc_ann_row_wild_site(node_type_ann(p)) != -1 {
+            } else if tc_er_param_is_middleware(p, decl, v, owner) {
                 tc_er_push_all(out, tc_er_middleware_row(program, v, owner, memo))
             }
         }
         i = i + 1
     }
     out
+}
+
+// Whether the call must count what a value given to param `p` of `decl` gives back: `p` states a
+// `_` there, or `decl` or the body of `v` may run it. The own row of a callback states none of
+// them: tc_tm_wild_fn_args gives that row, and it is the row of the value's body alone.
+fn tc_er_param_is_middleware(p: Int, decl: Int, v: Int, owner: ErOwner) -> Bool ! TypeCheck.Resolve {
+    let ann = node_type_ann(p)
+    if ann == -1 || tc_ann_row_wild_site(ann) == -1 { return false }
+    if node_name(ann) != "Fn" { return true }
+    let parts = node_elements(ann)
+    let mut i = 0
+    while parts != -1 && i < sublist_length(parts) {
+        if tc_ann_row_wild_site(sublist_get(parts, i)) != -1 { return true }
+        i = i + 1
+    }
+    if tc_ann_row_wild_site(node_type_ann(ann)) != -1 || !tc_er_only_hands_back(decl, node_name(p), tc_er_carried_tparam(decl, ann)) { return true }
+    let mut leaves: List[Int] = []
+    let values = tc_tm_value_walk([v], owner.assigns, leaves)
+    for c in values {
+        if node_kind(c) != NodeKind.Closure || !tc_er_gives_only_its_args(c) { return true }
+    }
+    values.len() == 0 || leaves.len() > 0
+}
+
+// Whether closure `c` can give back only what it was given: each value in its body is a param or
+// a block. A call in the body has no row that the body's own check sees, an operator or a method
+// can be one, and any other form can name a fn that did not come in as an argument.
+fn tc_er_gives_only_its_args(c: Int) -> Bool ! State {
+    let mut own: List[Str] = []
+    let params = node_params(c)
+    if params != -1 {
+        for i in 0..sublist_length(params) { own.push(node_name(sublist_get(params, i))) }
+    }
+    let mut todo: List[Int] = [node_body(c)]
+    while todo.len() > 0 {
+        let x = todo.pop().unwrap()
+        if x < 0 { continue }
+        let k = node_kind(x)
+        if k == NodeKind.Ident {
+            if !own.contains(node_name(x)) { return false }
+        } else if k != NodeKind.Block && k != NodeKind.ExprStmt {
+            return false
+        }
+        node_push_value_child_ids(x, todo)
+    }
+    true
+}
+
+// Whether annotation `ann` is one of type parameters `tparams`, with no argument.
+fn tc_er_is_bare_type_param(ann: Int, tparams: Int) -> Bool ! State {
+    if ann == -1 || tparams == -1 || node_elements(ann) != -1 { return false }
+    for i in 0..sublist_length(tparams) {
+        if node_name(sublist_get(tparams, i)) == node_name(ann) { return true }
+    }
+    false
+}
+
+// Whether a param of `decl` other than `p` and callback `name` names type `tparam`.
+fn tc_er_other_param_names(decl: Int, p: Int, name: Str, tparam: Str) -> Bool {
+    let params = node_params(decl)
+    for i in 0..sublist_length(params) {
+        let q = sublist_get(params, i)
+        if q != p && node_name(q) != name && tc_er_ann_mentions(node_type_ann(q), tparam) { return true }
+    }
+    false
+}
+
+// The type parameter that callback `cb` takes and gives back and that `decl` gives back, or "".
+// The row of a value reaches the result of the call only through the type that holds it.
+fn tc_er_carried_tparam(decl: Int, cb: Int) -> Str {
+    let out = node_type_ann(cb)
+    if !tc_er_is_bare_type_param(out, node_type_params(decl)) { return "" }
+    let name = node_name(out)
+    let ret = node_type_ann(decl)
+    if ret == -1 || node_name(ret) != name || node_elements(ret) != -1 { return "" }
+    let parts = node_elements(cb)
+    let mut i = 0
+    while parts != -1 && i < sublist_length(parts) {
+        let part = sublist_get(parts, i)
+        if node_name(part) != name || node_elements(part) != -1 { return "" }
+        i = i + 1
+    }
+    name
+}
+
+// Whether all that `decl` can hand to callback `name` is what the caller gave for the one param
+// of the type that goes through the callback to the result, whose check the caller's own value
+// decides: its body is one call of the callback on that param alone. A written param type can
+// carry a row that no check of the call reads, and the row of a type parameter is the union of
+// all the values that give it one, so the param counts only when no other param names its type.
+// A trait method does not count: an impl can have another body.
+fn tc_er_only_hands_back(decl: Int, name: Str, tparam: Str) -> Bool ! State {
+    let body = node_body(decl)
+    if body < 0 || tc_decl_is_trait_method(decl) { return false }
+    let tail = tc_arm_tail_value_node(body)
+    if tail < 0 || node_kind(tail) != NodeKind.Call { return false }
+    let head = node_left(tail)
+    if head < 0 || node_kind(head) != NodeKind.Ident || node_name(head) != name { return false }
+    let mut own: List[Str] = []
+    let params = node_params(decl)
+    if params != -1 {
+        for i in 0..sublist_length(params) {
+            let p = sublist_get(params, i)
+            let ann = node_type_ann(p)
+            if tparam != "" && ann != -1 && node_name(ann) == tparam && node_elements(ann) == -1 && !tc_er_other_param_names(decl, p, name, tparam) {
+                own.push(node_name(p))
+            }
+        }
+    }
+    let mut todo: List[Int] = [body]
+    while todo.len() > 0 {
+        let x = todo.pop().unwrap()
+        if x < 0 || x == head { continue }
+        let k = node_kind(x)
+        if k == NodeKind.Ident {
+            if node_name(x) == name || !own.contains(node_name(x)) { return false }
+        } else if x != tail && k != NodeKind.Block && k != NodeKind.ExprStmt {
+            return false
+        }
+        node_push_value_child_ids(x, todo)
+    }
+    true
 }
 
 // The values a fold with a closure callback can give back, or None for another callback.
