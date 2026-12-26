@@ -595,6 +595,8 @@ static void blink_panic_text_copy(char* buf, const char* msg) {
     memcpy(buf + head + 3, end, tail + 1);
 }
 BLINK_RT_FN void __blink_panic_dispatch(const char* msg) {
+    /* The call that panics can have the arena set, and code that catches the panic runs on. */
+    __blink_current_arena = NULL;
     int reraised = __blink_panic_reraise_next;
     __blink_panic_reraise_next = 0;
     if (__builtin_expect(__blink_in_cleanup_drain, 0)) {
@@ -2506,6 +2508,8 @@ BLINK_RT_FN blink_set* blink_set_union(const blink_set* a, const blink_set* b);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN blink_set* blink_set_union(const blink_set* a, const blink_set* b) {
     blink_set* result = blink_set_new(a->kops);
+    /* The hash of an element can be code of the program, whose own values are not this set's. */
+    __blink_current_arena = NULL;
     size_t stride = blink_kops_stride(a->kops);
     for (int64_t i = 0; i < a->cap; i++) {
         if (a->states[i] == 1) blink_set_insert(result, blink_set_item_slot(a, i, stride));
@@ -3708,7 +3712,7 @@ BLINK_RT_FN void blink_sb_write_bool(blink_sb* sb, int val) {
 BLINK_RT_FN const char* blink_sb_to_str(const blink_sb* sb);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN const char* blink_sb_to_str(const blink_sb* sb) {
-    char* s = blink_str_alloc_gc(sb->len);
+    char* s = blink_str_alloc(sb->len);
     memcpy(s, sb->data, (size_t)sb->len);
     blink_str_count_and_set_cps(s);
     return s;
@@ -4289,6 +4293,7 @@ BLINK_RT_FN void __blink_panic_hook_run(const char* what, const char* file, int6
 BLINK_RT_FN void __blink_panic_dispatch_at(const char* what, const char* file, int64_t line);
 #ifndef BLINK_RUNTIME_DECLS_ONLY
 BLINK_RT_FN void __blink_panic_dispatch_at(const char* what, const char* file, int64_t line) {
+    __blink_current_arena = NULL;
     __blink_panic_hook_run(what, file, line);
     const char* place = line <= 0 ? blink_str_format("%s:<synthesized>", file)
                                   : blink_str_format("%s:%lld", file, (long long)line);

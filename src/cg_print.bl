@@ -255,17 +255,14 @@ fn args_text(id: Int, first: Int) -> Str ! Diag.Report {
     parts.join(", ")
 }
 
-// The runtime calls that allocate in the target and run no code of the program. A site that
-// lowers to anything else stays on the heap.
-pub fn print_takes_open_arena(id: Int) -> Bool ! State {
+// Whether the whole of `id` can run with the target set. `by_call` says that the method it came
+// from runs no code of the program. A site that lowers to anything else stays on the heap.
+pub fn print_takes_open_arena(id: Int, by_call: Bool) -> Bool ! State {
     match ir_kind(id) {
         IrKind.ContainerNew => true
         IrKind.CallRuntime | IrKind.CallDirect => match ir_c_name(id) {
-            "blink_str_format" | "blink_str_concat" | "blink_str_cp_substring" | "blink_str_byte_slice" => true
-            "blink_char_to_str" | "blink_sb_to_str" | "blink_sb_new" | "blink_sb_with_capacity" => true
-            "blink_bytes_new" | "blink_bytes_zeroed" | "blink_bytes_from_str" | "blink_bytes_from_list" => true
-            "blink_list_with_capacity" | "blink_list_with_capacity_atomic" => true
-            _ => false
+            "blink_str_format" => true
+            _ => by_call
         }
         _ => false
     }
@@ -282,11 +279,21 @@ fn in_arena(arena: Str, call: Str) -> Str {
     "(\{ __blink_current_arena = {target}; __auto_type {made} = {call}; __blink_current_arena = NULL; {made}; \})"
 }
 
-// An argument can allocate too, so each one runs before the target is set.
+// An argument can allocate too, so each one runs before the target is set. A lent argument goes
+// back to its place after the call, as in `call_direct_text`.
 fn arena_call_text(id: Int) -> Str ! Diag.Report {
     let mut steps: List[Str] = []
+    let mut ends: List[Str] = []
     let mut args: List[Str] = []
     for kid in ir_kids(id) {
+        if ir_kind(kid) == IrKind.Lend {
+            let place = print_expr(ir_kid(kid, 0))
+            let held = em_temp("_l")
+            steps.push("{ir_c_spelling(kid)} {held} = {ir_c_name(kid)}({place}); ")
+            ends.push("{ir_end_symbol(kid)}({held}); ")
+            args.push(held)
+            continue
+        }
         let text = print_expr(kid)
         if is_name(kid) || ir_kind(kid) == IrKind.Const {
             args.push(text)
@@ -298,7 +305,9 @@ fn arena_call_text(id: Int) -> Str ! Diag.Report {
     }
     let call = in_arena(ir_call_arena(id), "{ir_c_name(id)}({args.join(", ")})")
     if steps.is_empty() { return call }
-    "(\{ {steps.join("")}{call}; \})"
+    if ends.is_empty() { return "(\{ {steps.join("")}{call}; \})" }
+    let answer = em_temp("_r")
+    "(\{ {steps.join("")}__auto_type {answer} = {call}; {ends.join("")}{answer}; \})"
 }
 
 // A call that lends keeps each lent argument in a temporary, because the callee can give the

@@ -16,7 +16,7 @@ import arena_flow.{
 }
 import arena_value.{args_by_param, has_body, impl_of, is_foreign, is_plain_kind, is_text_or_struct_of_it, is_replaced, left_behind_in, never_changes, node_type_at, takes_a_place}
 import ast.{NodeKind, node_kind_name}
-import builtin_methods.{BuiltinMethod, ReceiverReach, ResultArgs, ResultMemory, builtin_result, builtin_runs_literal_now}
+import builtin_methods.{BuiltinCompares, BuiltinMaker, BuiltinMethod, ReceiverReach, ResultArgs, ResultMemory, StdTraitMethod, builtin_compares, builtin_maker, builtin_result, builtin_runs_literal_now}
 import layout.{Slot, SlotForm, current_inst, field_layout_of, record_makes_box, variant_makes_box}
 import mono.{instance_for_call, instance_of_poly_method, instances}
 import parser.{
@@ -26,9 +26,9 @@ import parser.{
     node_scrutinee, node_stmts, node_target, node_then_body, node_value, node_value_child_ids,
 }
 import typecheck.{
-    BuiltinFn, Decl, TyKind, tc_call_decl_node, tc_call_performs_op, tc_call_row_has, tc_decl_is_trait_method, tc_decl_of, tc_decl_param_tid, tc_decl_ret_tid, tc_decl_row_has, tc_ident_binder_node, tc_is_builtin_head_call, tc_is_panic_hook_item,
-    tc_resolve, tc_tid_child, tc_tid_child_count, tc_tid_self_reach,
-    tc_tid_kind, tc_with_item_methods,
+    BuiltinFn, Decl, TyKind, tc_arg_value_at, tc_call_decl_node, tc_call_performs_op, tc_call_row_has, tc_declared_field_tids, tc_decl_is_trait_method, tc_decl_of, tc_decl_param_tid, tc_decl_ret_tid, tc_decl_row_has, tc_ident_binder_node, tc_is_builtin_head_call, tc_is_panic_hook_item, tc_member_tid_at_instance,
+    tc_resolve, tc_std_trait_method_id, tc_tid_child, tc_tid_child_count, tc_tid_self_reach,
+    tc_tid_kind, tc_type_derives, tc_with_item_methods, tc_written_impl_holds,
 }
 
 // The class of every value that can get out of the block.
@@ -1240,10 +1240,10 @@ fn visit_call(node: Int, counts: Bool, mut w: Walk) -> Int {
             let class = visit_builtin(node, id, counts, w)
             let known = !w.sites.is_empty() && w.sites.len() > before && w.sites.last().unwrap().node == node
             if !counts || known || !method_allocates(id) { return class }
-            // A method of std makes this value on the heap.
+            // The new value is not one that the method was given, so the caller can still place it.
             let made = fresh(w)
             unite(made, class, w)
-            push_site(node, made, false, w)
+            push_site(node, made, is_made_by_call(id), w)
             return made
         }
         None => {}
@@ -1269,7 +1269,30 @@ fn visit_call(node: Int, counts: Bool, mut w: Walk) -> Int {
         }
         _ => {}
     }
+    if calls_scalar_text(node) {
+        let first = tc_arg_value_at(node_args(node), 0)
+        let obj = if first == -1 { node_obj(node) } else { first }
+        if is_scalar(kind_here(obj, w)) {
+            let _ = visit(obj, counts, w)
+            return site(node, fresh(w), counts, w)
+        }
+    }
     visit_unknown_call(node, counts, w)
+}
+
+// Whether `node` calls a method that writes a value as text. The compiler answers it for a
+// scalar, in either spelling: `n.display()` or `Display.display(n)`.
+fn calls_scalar_text(node: Int) -> Bool ! State {
+    let decl = tc_call_decl_node(node)
+    if decl < 0 { return false }
+    match tc_std_trait_method_id(decl) {
+        Some(StdTraitMethod.Display) | Some(StdTraitMethod.Debug) => true
+        _ => false
+    }
+}
+
+fn is_scalar(k: TyKind) -> Bool {
+    k == TyKind.Int || k == TyKind.Float || k == TyKind.Char
 }
 
 // The body of the function, or the handler that runs, can keep each argument.
@@ -1375,7 +1398,7 @@ fn visit_builtin(node: Int, id: BuiltinMethod, counts: Bool, mut w: Walk) -> Int
         let last = args.get(args.len() - 1).unwrap()
         let k = kind_here(node_obj(node), w)
         // A map hashes its keys, which can run code of the program.
-        let known = k == TyKind.List || k == TyKind.Option || k == TyKind.Result || k == TyKind.Iterator || (k == TyKind.Map && all_builtin([node_obj(node)], w))
+        let known = k == TyKind.List || k == TyKind.Option || k == TyKind.Result || k == TyKind.Iterator || (k == TyKind.Map && keeps_to_itself(id, node_obj(node), w))
         if known && node_kind(last) == NodeKind.Closure { return visit_with_literal(node, id, last, counts, w) }
     }
     visit_method(node, id, counts, w)
@@ -1468,37 +1491,102 @@ fn reads_other_local(node: Int, own: Set[Int]) -> Bool {
     false
 }
 
+// Whether the result of a method is a new value.
 fn method_allocates(id: BuiltinMethod) -> Bool {
-    match builtin_result(id).memory {
-        ResultMemory.OnHeap | ResultMemory.Built | ResultMemory.BuiltOfBuilt | ResultMemory.BuiltOfUnknown | ResultMemory.HoldsBuilt => true
-        ResultMemory.NoMemory | ResultMemory.Given | ResultMemory.HeapOrReceiver | ResultMemory.Unknown => false
+    match builtin_maker(id) {
+        BuiltinMaker.Nothing | BuiltinMaker.NotCovered => false
+        BuiltinMaker.ByCall => true
+        BuiltinMaker.ByBody => match builtin_result(id).memory {
+            ResultMemory.NoMemory | ResultMemory.Given => false
+            _ => true
+        }
     }
+}
+
+fn is_made_by_call(id: BuiltinMethod) -> Bool {
+    match builtin_maker(id) {
+        BuiltinMaker.ByCall => true
+        _ => false
+    }
+}
+
+// Whether `node` calls a method that makes its value in the arena that its caller sets. The judge
+// gives a site to a text method of a scalar only.
+pub fn call_makes_in_arena(node: Int) -> Bool ! State {
+    match builtin_method_of(node) {
+        Some(id) => is_made_by_call(id)
+        None => calls_scalar_text(node)
+    }
+}
+
+// A method that runs no code of the program and keeps nothing, so what goes in can come out only
+// in the result.
+fn visit_made_by_call(node: Int, id: BuiltinMethod, counts: Bool, mut w: Walk) -> Int {
+    let answer = fresh(w)
+    let shape = builtin_result(id)
+    let keeps_all = kind_here(node, w) == TyKind.Iterator
+    if !tc_is_builtin_head_call(node) {
+        let obj = node_obj(node)
+        let source = visit(obj, counts, w)
+        let reached = match shape.receiver {
+            ReceiverReach.Untaken => false
+            _ => true
+        }
+        let given_back = match shape.memory {
+            // A cut at no text puts the receiver itself in the list.
+            ResultMemory.HeapOrReceiver | ResultMemory.BuiltOfUnknown | ResultMemory.BuiltOfBuilt => true
+            _ => false
+        }
+        if keeps_all || given_back || (reached && parts_hold_memory(obj, w)) { flow_into(answer, source, obj, w) }
+    }
+    let zips = match shape.receiver {
+        ReceiverReach.TakenZipped => true
+        _ => false
+    }
+    let whole = match shape.args {
+        ResultArgs.FirstWhole => true
+        _ => false
+    }
+    for arg in items(node_args(node)) {
+        let value = visit(arg, counts, w)
+        if keeps_all || ((zips || whole) && parts_hold_memory(arg, w)) { flow_into(answer, value, arg, w) }
+    }
+    site(node, answer, counts, w)
+}
+
+// `answer` holds what `node`, of class `source`, is or holds.
+fn flow_into(answer: Int, source: Int, node: Int, mut w: Walk) {
+    let tid = node_type(node, w)
+    if parts_never_change(node, w) || (tid >= 0 && never_changes(tc_resolve(tid))) {
+        note_read(answer, source, w)
+    } else {
+        unite(source, answer, w)
+    }
+}
+
+fn parts_hold_memory(node: Int, w: Walk) -> Bool {
+    if !is_builtin_holder(kind_here(node, w)) { return true }
+    let tid = tc_resolve(node_type(node, w))
+    for i in 0..tc_tid_child_count(tid) {
+        let mut seen: Map[Int, Bool] = Map()
+        if memory_walk(tc_resolve(tc_tid_child(tid, i)), seen) { return true }
+    }
+    tc_tid_child_count(tid) == 0
+}
+
+fn takes_a_literal(args: List[Int], w: Walk) -> Bool {
+    for arg in args { if kind_here(arg, w) == TyKind.Fn { return true } }
+    false
 }
 
 fn visit_method(node: Int, id: BuiltinMethod, counts: Bool, mut w: Walk) -> Int {
     let args = items(node_args(node))
     let head = tc_is_builtin_head_call(node)
     let obj = node_obj(node)
+    if is_made_by_call(id) && !takes_a_literal(args, w) { return visit_made_by_call(node, id, counts, w) }
     if !head && !keeps_to_itself(id, obj, w) { return visit_unknown_call(node, counts, w) }
     for arg in args {
         if !may_go_in(kind_here(arg, w)) { return visit_unknown_call(node, counts, w) }
-    }
-    let new_text = match id {
-        BuiltinMethod.StrConcat | BuiltinMethod.StrSubstring | BuiltinMethod.StrByteSlice | BuiltinMethod.CharToStr => true
-        BuiltinMethod.StringBuilderNew | BuiltinMethod.StringBuilderWithCapacity => true
-        BuiltinMethod.StringBuilderToStr | BuiltinMethod.BytesFromList => true
-        BuiltinMethod.BytesNew | BuiltinMethod.BytesZeroed | BuiltinMethod.BytesFromStr => true
-        _ => false
-    }
-    if new_text {
-        if !head { let _ = visit(obj, counts, w) }
-        for arg in args { let _ = visit(arg, counts, w) }
-        return site(node, fresh(w), counts, w)
-    }
-    if id == BuiltinMethod.ListJoin {
-        let _ = visit(obj, counts, w)
-        for arg in args { let _ = visit(arg, counts, w) }
-        return fresh(w)
     }
     let class = if head { fresh(w) } else { visit(obj, counts, w) }
     if class_is_read_only(id) {
@@ -1530,17 +1618,36 @@ fn keeps_to_itself(id: BuiltinMethod, obj: Int, w: Walk) -> Bool {
     if tid < 0 { return false }
     // A chain runs its literals here, and each of them was judged where it was written.
     if tc_tid_kind(tc_resolve(tid)) == TyKind.Iterator { return id == BuiltinMethod.IteratorCollect || id == BuiltinMethod.IteratorCount }
-    if id == BuiltinMethod.TemplateParts || id == BuiltinMethod.TemplateValues { return true }
     if !may_go_in(tc_tid_kind(tc_resolve(tid))) { return false }
     if only_builtin(tc_resolve(tid)) { return true }
-    // These move an item and compare or copy none.
-    match id {
-        BuiltinMethod.ListPush | BuiltinMethod.ListGet | BuiltinMethod.ListLen | BuiltinMethod.ListIsEmpty | BuiltinMethod.ListLast => true
-        BuiltinMethod.ListSet | BuiltinMethod.ListPop | BuiltinMethod.ListClear | BuiltinMethod.ListInsert => true
-        BuiltinMethod.OptionUnwrap | BuiltinMethod.OptionIsSome | BuiltinMethod.OptionIsNone => true
-        BuiltinMethod.ResultUnwrap | BuiltinMethod.ResultUnwrapErr | BuiltinMethod.ResultIsOk | BuiltinMethod.ResultIsErr => true
-        _ => false
+    let first = if tc_tid_child_count(tc_resolve(tid)) == 0 { -1 } else { tc_resolve(tc_tid_child(tc_resolve(tid), 0)) }
+    match builtin_compares(id) {
+        BuiltinCompares.NoPart => true
+        BuiltinCompares.Keys => compares_by_derive(first, true, Set())
+        BuiltinCompares.Items => compares_by_derive(first, false, Set())
+        BuiltinCompares.EachPart => false
     }
+}
+
+// Whether `eq` of the type, and `hash` when `hashed`, run no body that the program wrote.
+fn compares_by_derive(tid: Int, hashed: Bool, mut seen: Set[Int]) -> Bool {
+    if tid < 0 { return false }
+    let k = tc_tid_kind(tid)
+    if only_builtin(tid) || seen.contains(tid) { return true }
+    seen.insert(tid)
+    if is_builtin_holder(k) {
+        for i in 0..tc_tid_child_count(tid) {
+            if !compares_by_derive(tc_resolve(tc_tid_child(tid, i)), hashed, seen) { return false }
+        }
+        return true
+    }
+    if k != TyKind.Struct && k != TyKind.Enum { return false }
+    if !tc_type_derives(tid, StdTraitMethod.Eq) || tc_written_impl_holds(tid, "Eq", "eq") { return false }
+    if hashed && (!tc_type_derives(tid, StdTraitMethod.Hash) || tc_written_impl_holds(tid, "Hash", "hash")) { return false }
+    for f in tc_declared_field_tids(tid) {
+        if !compares_by_derive(tc_resolve(tc_member_tid_at_instance(f, tid)), hashed, seen) { return false }
+    }
+    true
 }
 
 // ── Types ───────────────────────────────────────────────────────────
