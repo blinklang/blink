@@ -59,7 +59,7 @@ All decided through independent design and cross-team voting. None are revisitab
 | Visibility | `pub` keyword | Public items use `pub`. Everything else is module-private. See [2.12](#212-visibility). |
 | Scoped resources | `with expr as name { }` | Deterministic resource cleanup. `Closeable` trait + LIFO close order. Reuses `with` from effect handlers; the type of the item disambiguates, and `as` only binds a name. 3-0 over `defer`. |
 | Constants | `const NAME = expr` | Compile-time constants. Distinct from `let` (runtime). Literals + arithmetic + boolean ops + references to other consts. See [2.21](#221-const-declarations). |
-| Tests | `test "name" { }` | First-class syntax. A test block is a root: it holds the built-in effects, `State` and `Async` (a user-declared effect needs `with`). Four built-in assertions. `panic()`, `todo()` and `unreachable()` diverge. Module-scoped tests access private items. `@tags(...)` for filtering. See [2.20](#220-test-blocks). |
+| Tests | `test "name" { }` | First-class syntax. A test block is a root: it holds the built-in effects, `State`, `Async` and `Arena` (a user-declared effect needs `with`). Four built-in assertions. `panic()`, `todo()` and `unreachable()` diverge. Module-scoped tests access private items. `@tags(...)` for filtering. See [2.20](#220-test-blocks). |
 | Spread/rest operator | `..` | General spread/rest sigil. Patterns: `{ name, .. }`, `[first, ..]` (ignore rest). Construction: `{ field: val, ..source }` (copy rest), `[..list1, x, ..list2]` (list spread). See [2.16](#216-spread--rest-operator-). |
 
 **Local bindings.** These forms bind a name in a local scope:
@@ -881,7 +881,7 @@ A caught panic can leave the state of the handler half changed, if the op change
 
 #### Closures and Scoped Resources
 
-Closure captures compose with `Closeable` and arena escape rules. A closure that captures a `Closeable` binding cannot escape the `with...as` scope — this is already enforced by E0601:
+Closure captures compose with the `Closeable` escape rules. A closure that captures a `Closeable` binding cannot escape the `with...as` scope — this is already enforced by E0601:
 
 ```blink
 with fs.open("data.txt")? as file {
@@ -893,7 +893,18 @@ with fs.open("data.txt")? as file {
 }
 ```
 
-Same logic applies to arena-allocated values — closures capturing arena bindings cannot escape the arena scope (E0700).
+An arena sets no such limit. A closure that captures a value made in a `with arena { }` block may leave the block, and the value stays valid (§5.2.1 *The value of the block*):
+
+```blink
+fn main() {
+    let n = 7
+    let show = with arena {
+        let xs = ["a_{n}"]
+        fn() { xs.join(",") }
+    }
+    io.println(show())    // a_7
+}
+```
 
 #### Capture Rules Summary
 
@@ -906,7 +917,7 @@ Same logic applies to arena-allocated values — closures capturing arena bindin
 - An `async.spawn` with no `async.scope` written around it in the same function is compile error E0652, also in a closure. A closure that spawns after its scope has ended, or in another task, panics (§4.13 *The owner of a task*)
 - `async.spawn` freezes each shared cell its captures reach until the spawner joins the task; a write to a frozen cell panics
 - A handler in force at an `async.spawn` site whose captures reach a shared cell is homed: its ops run on the task that ran its `with`
-- `Closeable`/arena captures: existing escape rules (E0601/E0700) apply transitively through closures
+- `Closeable` captures: the escape rule (E0601) applies transitively through closures
 - Capture mode is not part of the function type
 
 **Panel vote:** Shared reference 3-2 (PLT/AI/DevOps for shared; Sys/Web for by-value). No explicit syntax 4-1 (DevOps dissented for `move`). Spawn restriction 3-2 (PLT/DevOps/AI for compile error; Sys/Web for auto-copy). See [DECISIONS.md](../DECISIONS.md). Shared cells in a spawned task: freeze until join 4-2 (Web/AI for a copy at spawn); `SpawnCaptureMutAlias` warning 4-2 (Sys/DevOps for an error); copy at `ch.send` 5-1; E0650 help 5-1. See [decisions/spawn-shared-cell-freeze.md](../decisions/spawn-shared-cell-freeze.md). `Channel[T]` and `Handle[T]` are synchronized objects 6-0; homed handlers 6-0; an await-shape cycle on a homed handler panics 3-3, user tiebreak (PLT/Min/AI for a stated deadlock). See [decisions/channel-handle-synchronized-objects.md](../decisions/channel-handle-synchronized-objects.md).
@@ -2464,7 +2475,7 @@ A program from `blink build` has no test runner. `./app --test` runs `main`, and
 
 #### Effect Model: A Test Block Is a Root
 
-A test block is a root, as `main` is (§4.6). A root holds the effects that the runtime installs a handler for, plus `State` and `Async`, which have no handler (§4.16.1, §4.13). A test block holds every built-in effect that `main`'s root holds, plus `State` and `Async`. A test needs no `with` for a built-in effect, and it needs no effect row: a test has no caller, so no row would bind anyone.
+A test block is a root, as `main` is (§4.6). A root holds the effects that the runtime installs a handler for, plus `State`, `Async` and `Arena`, which have no handler (§4.16.1, §4.13, §5.2.1). A test block holds every built-in effect that `main`'s root holds, plus `State`, `Async` and `Arena`. A test needs no `with` for a built-in effect, and it needs no effect row: a test has no caller, so no row would bind anyone.
 
 A user-declared effect has no root handler at either root (§4.12). A user-declared effect that reaches a test block with no `with` that discharges it is `UnhandledEffect` (E0539). `main` follows the same rule (§4.6 *Unhandled user effects*).
 
@@ -3883,7 +3894,7 @@ Doc-tests verify that documentation stays in sync with implementation. They are 
 
 - `test` is a keyword — first-class syntax, not a macro or library
 - Test names are static `Str` literals (no interpolation)
-- A test block is a root, as `main` is: it holds every built-in effect that `main` holds, plus `State` and `Async`. A `with` in the test body overrides a root handler. A user-declared effect needs a `with` (E0539)
+- A test block is a root, as `main` is: it holds every built-in effect that `main` holds, plus `State`, `Async` and `Arena`. A `with` in the test body overrides a root handler. A user-declared effect needs a `with` (E0539)
 - `?` operator is valid inside a test body — the body is implicitly elaborated to `Result[(), TestError]`. `TestError` is sealed; `Display[E]` is required at each `?` site. No annotation form (`test "name" -> Result[...] { }`) exists or will be added
 - Four built-in assertions: `assert`, `assert_eq`, `assert_ne`, `assert_matches`
 - All assertions accept an optional trailing `Str` message for context

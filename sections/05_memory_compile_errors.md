@@ -37,225 +37,377 @@ No annotation on `summary`. No `Box`, `Rc`, `Arc`. No `&'a`. It just works.
 For hot paths where GC pressure is measurable and problematic, Blink provides arena allocation as an effect:
 
 ```blink
+type Item { name: Str, score: Int }
+type Summary { count: Int, best: Str }
+
 fn process_batch(items: List[Item]) -> Summary ! Arena {
-    // All allocations inside this function use the arena.
-    // The arena is freed in one shot when the effect handler scope ends.
-    let transformed = items.map(fn(i) { transform(i) })
-    let filtered = transformed.filter(fn(t) { t.score > threshold })
-    summarize(filtered)
+    // The memory for these lists comes from the arena of the caller.
+    let good = items.filter(fn(i) { i.score > 10 })
+    let names = good.map(fn(i) { "{i.name}: {i.score}" })
+    Summary { count: names.len(), best: names.get(0) ?? "none" }
 }
 
 fn main() {
-    let items = load_items()
-    // The `with arena` handler creates the arena and frees it on scope exit.
+    let items = [Item { name: "a", score: 12 }, Item { name: "b", score: 3 }]
     let summary = with arena {
         process_batch(items)
-    }
-    io.println(summary.display())
+    }                                               // the lists are freed here
+    io.println("{summary.count} {summary.best}")    // 1 a: 12
 }
 ```
 
-Arena rules:
+An arena is a choice about memory, not about meaning:
 
-- Arena-allocated values **cannot escape** their arena scope. The compiler enforces this statically.
-- If a value must outlive the arena, it is automatically promoted to the GC heap at the handler boundary (the return value of the `with arena` block).
-- Arena allocation is a **local decision**. It does not infect calling code with annotations. The caller sees `process_batch` returns `Summary` -- it doesn't care how memory was managed internally.
+- **An arena refuses no program and changes no result.** The program gives the same values, and prints the same text, as when the `}` frees nothing. Only `--strict`, which makes each warning an error, refuses a program because of W0711. A value made in the block stays valid for as long as the program can reach it. Only the counters of `std.arena` can differ, because they report memory.
+- **The block frees each value that it covers at its `}`**, except the value of the block. §5.2.1 says which values the block covers.
+- **The compiler warns unless it can show that the `}` frees each of these values** (`ArenaValueKept`, W0711). The garbage collector frees the others later. No program can read freed memory. A free that comes too soon is a compiler bug.
+- Arena allocation is a **local decision**. The caller of a function that holds a `with arena { }` block sees no arena in its signature.
 
-```blink
-fn bad_example() -> List[Item] ! Arena {
-    let temp = Item.new("ephemeral")
-    [temp]  // OK: the list is the return value, promoted to GC heap at handler boundary
-}
-
-fn worse_example() ! Arena {
-    let leaked = Item.new("trouble")
-    some_global_cache.store(leaked)
-    // COMPILE ERROR: arena-allocated value `leaked` escapes via `some_global_cache`
-}
-```
-
-```
-error[ArenaValueEscapes]: arena-scoped value escapes
- --> batch.bl:3:5
-  |
-3 |     some_global_cache.store(leaked)
-  |                             ^^^^^^ `leaked` is arena-allocated and cannot escape
-  |
-  = note: arena values are freed when the arena scope exits
-  = fix: remove `! Arena` and let the value live outside the arena, or copy the value explicitly:
-  |
-3 |     some_global_cache.store(leaked.clone())
-  |                                   ++++++++
-```
+So an arena can cost you speed, never a correct result. A value with a warning gives no speed gain. A small edit can add a warning, and the warning is the only sign.
 
 #### 5.2.1 Arena Semantics
 
-This subsection fixes four semantic points of the arena effect: return-value promotion, escape classification, handler behavior, and nesting. See the [Arena Allocation Semantics deliberation](../decisions/arena-allocation-semantics.md) for rationale.
+See the [Arena Arguments deliberation](../decisions/arena-argument-escape.md) for rationale.
 
-##### Promotion
+##### What the block covers
 
-A value that crosses a `with arena { }` boundary is copied out of the arena. The copy is deep: the copy of a value includes everything the value refers to (struct fields, list elements, map entries). The copy goes into the nearest enclosing arena. If no arena is active, it goes into the garbage-collected heap.
+A `with arena { }` block covers:
 
-A type that contains a cycle, directly or through other types, cannot cross an arena boundary. The compiler rejects it with E0701, for example ``error[ArenaTypeContainsCycle]: `Node` leaves the arena, and `Node` holds a value of its own type``.
+- each value that the text between its braces makes: with a literal, with text interpolation, or with a built-in operation. The built-in operations are the constructors and methods of the built-in types, such as `items.map(f)`, `it.collect()`, `Bytes.new(8)` and `Map()`;
+- each value that a call in this text makes, when the row of the call has `Arena`. The body of the called function then counts as text of the block while it runs. The row at the call decides, the same row that E0500 reads, also when the call goes through a parameter or a name. A function literal that is written in a block is the exception (see below).
 
-When the type of a crossing value holds no type parameter, the rule is judged once, in the body. When it holds a type parameter, the rule is judged on each instance (§3.6 *Rules judged on each instance*), and the error points at the call that gives the type parameter a type with a cycle. The rule is the same for the value of the block, for a value whose type holds `T`, and for each capture of a closure that leaves the block. `blink check` and `blink build` give the same verdict.
+It does not cover:
+
+- a value that the body of a called function makes, when the row of the call has no `Arena`. A built-in operation, and a function literal that is written in the block, follow the first rule above;
+- a value that an effect operation makes, such as the result of `fs.read(path)`. The body of a handler operation does not count as text of the block, also when the handler is written in the block. A value of the block that such a body returns stays covered;
+- a synchronized object (§3.6), such as a channel, and the copy that `ch.send` makes for it (§4.13).
+
+These lists say what the block frees, not which calls are legal. An `! Arena` call in the body of a handler operation is legal when the block is around the `with` that installs the handler (§4.7.1, *The clause row*).
+
+A `Str` literal with no interpolation, such as `"done"`, and a function literal that captures nothing make no value. A module-level name is not a capture.
+
+The body of a function literal is part of the text around it, not of the text that calls it, whatever the row of the call is. It belongs to the innermost block around the literal, wherever and whenever it runs. With no block around it, it is part of the body of the function around it while a block covers that body. In each other case the row at the call decides, as for a named function. A literal with no written row has the row of its body. The body of a handler operation is different: it does not count as text of the block, so `src.rows()` in the second example below gives no warning.
 
 ```blink
-type Node { v: Int, next: Option[Node] }
-type Pair { a: Int, b: Int }
+let mut log: List[List[Str]] = []
+
+fn note(n: Int) { log.push(["n_{n}"]) }
+
+fn build(n: Int) -> List[Str] ! Arena { ["r_{n}"] }
+
+fn main() {
+    let items = [1, 2, 3]
+    let k = with arena {
+        note(7)                                     // not covered: `note` has no `! Arena`
+        let rows = build(7)                         // covered: freed at the `}`
+        let names = items.map(fn(i) { "{i}_x" })    // the strings are covered too
+        rows.len() + names.len()
+    }
+    io.println("{k} {log.len()}")                   // 4 1
+}
+```
+
+The types at the line show if a call is covered. `lens` below has the row of its callback, so the list that it makes is covered in one call and not in the other:
+
+```blink pending
+effect Src {
+    effect Get {
+        fn rows() -> List[Str]
+    }
+}
+
+let mut hooks: List[fn() -> Int] = []
+let mut groups: List[List[Str]] = []
+let mut sums: List[List[Int]] = []
+
+fn build(n: Int) -> List[Str] ! Arena { ["r_{n}"] }
+
+fn lens(f: fn() -> List[Str] ! _) -> List[Int] ! _ { [f().len()] }
+
+fn main() {
+    let n = 7
+    let f: fn() -> List[Str] ! Arena = fn() { ["a_{n}"] }
+    with arena {
+        let xs = ["x_{n}"]
+        hooks.push(fn() { 1 })                // no warning: the literal captures nothing
+        hooks.push(fn() { xs.len() })         // warning W0711: `hooks` keeps `xs`
+        groups.push(f())                      // warning W0711: the row of the call has `Arena`
+        sums.push(lens(fn() { build(7) }))    // warning W0711: the row of this call has `Arena`
+        sums.push(lens(fn() { ["p"] }))       // no warning: the row of this call is empty
+        with handler Src.Get { fn rows() -> List[Str] { ["h_{n}"] } } {
+            groups.push(src.rows())           // no warning: the result of an effect operation
+        }
+    }
+    io.println("{hooks.len()} {groups.len()} {sums.len()}")    // 2 2 2
+}
+```
+
+The garbage collector frees a value that no block covers, and there is no warning for it. So a block that does all its work through calls without `Arena` in their row gives no speed gain, and no warning says so.
+
+A block does not change the row of a literal. A closure is charged where it is called (§4.15.4), and that can be after the `}`:
+
+```blink
+fn build(n: Int) -> List[Str] ! Arena { ["r_{n}"] }
+
+fn late() -> fn() -> List[Str] {
+    with arena { fn() { build(7) } }    // error[EffectMismatchInFnType]: the row of the literal has `Arena`
+}
+
+fn own() -> fn() -> List[Str] {
+    fn() { with arena { build(7) } }    // OK: the call runs in the block
+}
+
+fn main() {
+    io.println("{late()().len()} {own()().len()}")
+}
+```
+
+##### A value that leaves the block
+
+A program may keep a value made in the block in any place: module state, an older list, a closure, a handler, a task. Each line below is legal.
+
+```blink pending
+let mut groups: List[List[Str]] = []
+let mut calls = 0
+
+fn keep(xs: List[Str]) { groups.push(xs) }
+
+fn total(xs: List[Str]) -> Int {
+    calls = calls + 1
+    xs.len()
+}
+
+fn size(xs: List[Str]) -> Int { xs.len() }
+
+fn main() {
+    let mut names: List[Str] = []
+    let n = 7
+    let k = with arena {
+        let xs = ["a_{n}"]
+        keep(xs)                 // warning W0711: `groups` keeps `xs`
+        groups.push(xs)          // warning W0711: `groups` keeps `xs`
+        names.push("b_{n}")      // no warning: `names` has its own copy of the `Str`
+        io.println("c_{n}")      // no warning: a `Str`
+        total(xs) + size(xs)
+    }
+    io.println("{k} {groups.len()} {names.get(0).unwrap()} {calls}")    // 2 2 b_7 1, after the line c_7
+}
+```
+
+The warning names the value and the place that can keep it:
+
+```
+warning[ArenaValueKept]: `xs` is not freed at the end of the arena
+  --> main.bl:18:9
+   |
+18 |         keep(xs)
+   |         ^^^^^^^^ `keep` can keep `xs` in module state
+   |
+   = note: `xs` stays valid; the garbage collector frees it later
+   = help: call `keep` after the block, with the value of the block
+```
+
+**The compiler warns unless it can show that the `}` frees each covered value, except the value of the block.** So no warning means that the `}` frees each of them. This promise also counts the warnings in the bodies of the functions that the block covers, also those that `@allow(ArenaValueKept)` hides.
+
+- The spec does not fix which lines get the warning. The compiler may warn at a call that keeps nothing, such as `total(xs)`, when it cannot show this. A better compiler gives fewer warnings.
+- The value of the block gives no warning, also when the block stores it in an older place. With a block around it, that outer block then covers it (*Nesting* below).
+- A `Str`, a number, or a struct of these gives no warning, also as an argument of a call or of an effect operation: each place that keeps it after the `}` has its own copy. One that a closure or a task makes after the `}` is not such a copy, so it can give a warning.
+- A warning never changes what the program does. `blink check` and `blink build` give the same warnings. With `--strict`, W0711 is an error, as each warning is (§6.7.4), so a program can pass with one compiler and fail with another.
+
+A task can run after the `}`. Then the `}` cannot free what the task makes:
+
+```blink
+fn build(n: Int) -> List[Str] ! Arena { ["r_{n}"] }
+
+fn main() {
+    async.scope {
+        with arena {
+            let _ = async.spawn(fn() { io.println("{build(7).len()}") })    // warning W0711
+        }
+        io.println("after block")
+    }
+}
+```
+
+The program prints `after block` and `1`. To free the list early, put a `with arena { }` block in the body of the task, or put the `async.scope` in the block.
+
+A function that the block gets as a parameter can keep its argument too, and the program is legal:
+
+```blink pending
+type Req { path: Str, headers: Map[Str, Str] }
+
+fn serve(n: Int, handle: fn(Req) -> Str) -> Str {
+    with arena {
+        let mut h: Map[Str, Str] = Map()
+        h.insert("id", "r_{n}")
+        handle(Req { path: "/a", headers: h })
+    }
+}
+
+fn main() {
+    io.println(serve(7, fn(r) { r.headers.get("id") ?? "none" }))    // r_7
+}
+```
+
+##### The value of the block
+
+The value of the block is the value of its last expression, the same as for each block. A value that leaves with `return` or `?` counts as the value of the block too. An arena makes no second list: a list that the value holds twice stays one list, and an older list stays that list:
+
+```blink
+fn pick(older: List[Str]) -> List[Str] {
+    with arena { return older }
+}
+
+fn main() {
+    let n = 7
+    let twice = with arena {
+        let a = ["a_{n}"]
+        [a, a]
+    }
+    let mut first = twice.get(0).unwrap()
+    first.push("b")
+    io.println("{twice.get(1).unwrap().len()}")    // 2
+
+    let older = ["a"]
+    let mut same = pick(older)
+    same.push("b")
+    io.println("{older.len()}")                    // 2
+}
+```
+
+The value can have any type. A type that holds itself is legal, and so is a type parameter, a closure and a closure that another function made:
+
+```blink pending
+type Node { v: Int, kids: List[Node] }
+
+fn parse(n: Int) -> Node {
+    Node { v: n, kids: [Node { v: n + 1, kids: [] }] }
+}
 
 fn keep[T](mk: fn() -> T) -> T {
     with arena { mk() }
 }
 
-fn wrap[T](mk: fn() -> T) -> T {
-    keep(mk)
+fn main() {
+    let tree = with arena { parse(7) }
+    io.println("{tree.v} {tree.kids.len()}")    // 7 1
+    io.println("{keep(fn() { parse(8) }).v}")   // 8
 }
+```
 
-fn list_of[T](x: T) -> List[T] {
-    with arena { [x] }
-}
+A closure may be the value too. What it captures, and what its body makes when it runs later, belongs to the value:
 
-fn later[T](x: T) -> fn() -> T {
+```blink
+fn first(n: Int) -> List[Str] {
     with arena {
-        let f = fn() { x }
-        f
+        let xs = ["a_{n}"]
+        return xs
     }
 }
 
-fn local() -> Node {
-    with arena { Node { v: 1, next: None } }                // E0701 here, in the body: the type holds no type parameter
+fn main() {
+    let n = 7
+    let show = with arena {
+        let xs = ["b_{n}"]
+        fn() { xs.join(",") }
+    }
+    io.println("{first(n).join(",")} {show()}")    // a_7 b_7
 }
+```
+
+##### `! Arena` functions
+
+`! Arena` on a function says that it may take memory from the arena of its caller. A caller calls it in a `with arena { }` block, or declares `! Arena` itself. The two roots, `main` and a test block, may call it with no block (§4.6); its values are then ordinary garbage-collected values. Any other call is `error[UndeclaredEffect]` (E0500):
+
+```blink
+fn build(n: Int) -> List[Str] ! Arena { ["r_{n}"] }
+
+fn helper() -> Int { build(7).len() }              // error[UndeclaredEffect]: `helper` does not declare `! Arena`
+
+fn count() -> Int { with arena { build(7).len() } }    // OK: the block ends the need
 
 fn main() {
-    let p = keep(fn() { Pair { a: 1, b: 2 } })              // ok
-    let k = keep(fn() { 7 })                                // ok
-    let n = wrap(fn() { Node { v: 1, next: None } })        // E0701 here
-    let xs = list_of(Node { v: 2, next: None })             // E0701 here: `List[Node]` leaves the arena
-    let f = later(Node { v: 3, next: None })                // E0701 here, with a note at the closure that captures `x`
+    io.println("{build(7).len()}")                 // OK: `main` is a root. No arena, so no speed gain
 }
 ```
 
-The error for `n`, from both `blink check` and `blink build`, with exit code `1`:
+`! Arena` is a marker effect. It does not select a handler.
 
+An `! Arena` function may keep a value too. The warning is then at the call or in the body of the function. In the body, the author of the block does not see it. So a function from another package, or one with `@allow(ArenaValueKept)`, can take away the speed gain with no sign at the block.
+
+```blink
+fn add_row(mut rows: List[List[Str]], n: Int) ! Arena { rows.push(["r_{n}"]) }
+
+fn main() {
+    let mut older: List[List[Str]] = []
+    let k = with arena {
+        let mut fresh: List[List[Str]] = []
+        add_row(fresh, 7)        // the list is freed at the `}`
+        add_row(older, 8)        // `older` keeps the list
+        fresh.len()
+    }
+    io.println("{k} {older.len()}")    // 1 1
+}
 ```
-error[ArenaTypeContainsCycle]: `Node` leaves the arena as `T`, and `Node` holds a value of its own type
-  --> main.bl:30:13
-   |
-30 |     let n = wrap(fn() { Node { v: 1, next: None } })
-   |             ^
-  note: required by `keep[T]`, called at main.bl:9:5
-  note: `T` leaves the arena in `keep`, at main.bl:5:18
-  note: `Node` holds itself through field `next: Option[Node]`
-  help: build this value outside the `with arena { }` block, or return a part of it whose type does not hold itself
-```
 
-##### Escape rule
-
-An allocation site inside an `! Arena` function is classified as either **promoted** or **escaped**:
-
-- **Promoted** — the value flows (possibly through `if` / `match` / early `return`) to the block's result expression. The value is copied out of the arena at the boundary.
-- **Escaped** — the value flows anywhere else: captured by a closure that outlives the block, stored into a field of a non-arena-local struct, passed as an argument to a function whose parameter is not itself arena-local, or written to a module-level `let mut`. These sites produce `error[E0700]: ArenaValueEscapes` at compile time.
-
-"Arena-local parameter" is inferred from the callee's signature: an `! Arena` function's parameters are arena-transparent for the caller's escape analysis. No region-variable annotations are required or accepted.
+The counters of `std.arena` tell a program how much memory the arena holds. They are the only way to see an arena from a program. A function that reads them has `! Arena` in its row, and the numbers can change with the compiler.
 
 ##### Handler behavior
 
-`with arena { body }` is a keyword item with its own typing rule for promotion and escape (this section). It runs in order like a scoped value (§4.7.2) whose `Context` is `()`. `arena` is a keyword form, not a value that a program can store and enter again. On entry, it makes a new arena the active arena. On exit, it makes the previous arena active again and destroys the new arena. Commit and rollback exits behave the same way: the life of the arena does not depend on `ok`.
+`with arena { body }` is a keyword item. It runs in order like a scoped value (§4.7.2) whose `Context` is `()`. `arena` is a keyword form, not a value that a program can store and enter again. The arena ends at the `}` in the same way for a commit exit and a rollback exit.
 
-Arena enter and exit events appear in `--blink-trace` and `--trace` output, as for every other block-scoped construct. `! Arena` on a function signature is a *marker* effect. The escape check uses it. It does not select a handler.
+In `with h1, arena, h2 { body }`, the items enter from left to right and exit from right to left, as in each `with` (§4.7.2). `with arena, h2 { body }` means `with arena { with h2 { body } }`, so `h2` is in the text of the block. A value from `body` is valid in each `exit`. A `Closeable` item follows the rules of §5.5, with or without an arena in the list.
+
+Arena enter and exit events appear in `--blink-trace` and `--trace` output, as for every other block-scoped construct.
 
 ##### Nesting
 
-Nested `with arena { }` blocks create independent arenas. An inner block's allocations are freed when the inner block exits; the outer arena is untouched.
+Each `with arena { }` block is its own arena. The inner block frees the values that it covers at its own `}`. Its value belongs to the outer block from then on, as if the outer block had made it:
 
 ```blink
 fn main() {
-    with arena {
-        let outer_work = build_tree()
-        let summary = with arena {
-            // inner arena: freed when this block exits
-            let temps = compute_temporaries()
-            summarize(temps)  // promoted into the OUTER arena at this `}`
-        }
-        use_summary(summary)  // `summary` lives in the outer arena
-    }  // outer arena freed here; `build_tree` + promoted `summary` both gone
+    let n = 7
+    let r = with arena {
+        let words = ["a_{n}", "b_{n}"]
+        let long = with arena {
+            let scratch = words.map(fn(w) { "{w}_x" })
+            scratch.filter(fn(w) { w.len() > 3 })
+        }                                  // `scratch` is freed here
+        long.len() + words.len()
+    }                                      // `words` and `long` are freed here
+    io.println("{r}")                      // 4
 }
 ```
 
-The nearest enclosing arena is the promotion target. A value promoted from the outermost `with arena` block goes into the garbage-collected heap.
+A literal that is written in the outer block belongs to the outer block, also when the inner block calls it:
 
-##### Error codes
+```blink pending
+fn build(n: Int) -> List[Str] ! Arena { ["r_{n}"] }
 
-- `E0700 ArenaValueEscapes` — an allocation site reaches a non-return position (closure capture, field store on non-arena target, argument to a non-arena-local parameter, module-level `let mut` assignment). The message prints the resolved promotion target: `would be promoted into: outer arena` when the escaping block is nested inside another `with arena`, otherwise `would be promoted into: GC heap`.
-- `E0701 ArenaTypeContainsCycle` — a type crossing a `with arena { }` boundary contains a cycle (directly or transitively). This covers the value of the block, a value whose type holds a type parameter (judged on each instance, §3.6 *Rules judged on each instance*) and each capture of a closure that leaves the block. Break the cycle or allocate the cyclic value on the GC heap outside the arena.
-- `E0702a ArenaClosureTailNonLiteral` — the tail evaluates to a closure whose origin isn't a closure literal bound in this block (e.g. returned from a call, or reassigned through a variable). Fix: construct the closure outside the `with arena { }` block, or bind it via `let f = fn(…) { … }` immediately inside the block.
-- `E0702d ArenaClosureUnsupportedCapture` — a closure-tail capture is of a kind that cannot be copied out of the arena. Fix: construct the closure outside the arena block.
+fn main() {
+    with arena {
+        let mut rows: List[List[Str]] = []
+        let add = fn(n: Int) { rows.push(build(n)) }
+        with arena { add(7) }              // the inner block covers nothing here
+        io.println("{rows.get(0).unwrap().get(0).unwrap()}")    // r_7
+    }                                      // `rows` and its list are freed here
+}
+```
 
 ##### Warning codes
 
-- `W0701 ArenaEffectRedundant` — a function declares `! Arena` but every Arena-effectful call in its body is already contained inside a `with arena { }` block. Because `with arena { }` is the escape boundary for the `! Arena` marker, the outer annotation adds no information. Fix: drop the `! Arena` from the function signature.
+- `W0711 ArenaValueKept` — the compiler cannot show that the `}` of a `with arena { }` block frees a value that the block covers. Fix: make the value the value of the block and store it after the block. For a task, put the block in the body of the task. If you must keep the value, no change is needed: the program is correct.
+- `W0701 ArenaEffectRedundant` — a function declares `! Arena` and holds a `with arena { }` block, and nothing outside the block makes a value that an arena can hold or makes a call with `Arena` in its row. The block ends the need, so the declaration adds nothing. Fix: remove `! Arena` from the signature. A function that uses `! Arena` only for its own literals, such as `build` above, gets no warning.
 
-##### Expression-form semantics
+```blink
+fn width(n: Int) -> Int ! Arena {          // warning W0701: the block ends the need
+    with arena { ["a_{n}"].len() }
+}
 
-The seven points below fix how `with arena { body }` behaves as an expression,
-how early exits interact with promotion, and how the promotion target is
-discovered. See [Arena Expression-Form Semantics](../decisions/arena-expression-form-semantics.md).
-
-**1. Tail-return semantics.** `with arena { body }` evaluates to the value of
-`body`'s tail expression, deep-copied into the
-target at the closing `}`. A block whose last statement is `let x =
-...; x` yields `x`. A block with a statement-only tail (type `()`) yields `()`
-and promotion is a no-op. Tail position propagates through `if`/`match` arms;
-all branches must be tail.
-
-**2. Early return and `?`.** `return expr` or `expr?` inside `with arena { }`
-promotes `expr` into the **nearest enclosing arena, else the caller-site
-target, else the GC heap**, runs `arena.exit(false)` (which destroys the
-inner arena), then propagates the return/error. The target is identical to
-what would apply to the block's tail value at that program point.
-
-**3. Handler composition order.** `with h1, arena, h2 { body }` runs:
-
-1. `h1.enter()`, `arena.enter()` (which records the promotion target),
-   `h2.enter()`
-2. `body`, producing `tail` in the inner arena
-3. `h2.exit(ok)` (inner arena still live)
-4. Promotion of `tail` into the target recorded at `arena.enter()`
-5. `arena.exit(ok)` — makes the previous arena active again and destroys the
-   inner arena
-6. `h1.exit(ok)` (post-promotion; can observe the promoted value)
-
-Non-arena handlers **right** of `arena` in the `with` clause observe
-pre-promotion state; handlers **left** observe post-promotion state.
-
-Run `blink llms --topic arena` for a worked handler-composition timeline example.
-
-**4. Promotion target.** The promotion target of a `with arena { }` is the
-nearest enclosing arena at the moment the block starts. If no arena is active
-then, the target is the garbage-collected heap.
-
-**5. Escape boundary for `! Arena`.** `with arena { }` is the **escape
-boundary** for the `! Arena` marker effect: an `! Arena` callee invoked inside
-a `with arena { body }` does not cause the enclosing function to require
-`! Arena` on its signature. Conversely, any `! Arena` callee invoked outside
-such a block requires the enclosing function to carry `! Arena`. `! Arena`
-remains a marker effect: it drives the escape check only.
-
-**6. Resources in the same `with` clause.** `with arena, file = open(...)? as
-file { body }` runs `body` with both `file` open and the arena active, then
-evaluates the tail, promotes it, then runs LIFO cleanup of non-arena
-resources, and finally runs `arena.exit`. The tail expression may reference
-resource-backed memory during promotion. However, the **promoted value must
-not retain references into any `Closeable`'s buffers** — such capture is
-E0700 (value escapes into a non-promotable reference).
-
-**7. Nested closure captures in promoted tails.** A closure-typed tail of
-`with arena { expr }` is promoted together with all of its captures. This
-includes captured closures, to any depth. There is no restriction on what a
-captured closure may itself capture: primitive, struct, list, map, mut cell,
-or nested closure. See
-[arena-nested-closure-capture-promotion](../decisions/arena-nested-closure-capture-promotion.md).
+fn main() {
+    io.println("{with arena { width(7) }}")    // 1
+}
+```
 
 ### 5.5 Deterministic Resource Cleanup: `Closeable` + `with...as`
 
@@ -401,7 +553,7 @@ error[CloseableEscapesScope]: `Closeable` value escapes `with...as` scope
   |                     ++++++++++++++
 ```
 
-Analogous to arena escape (E0700 in section 5.2). A `Closeable` binding cannot be returned from its `with` block or stored anywhere that outlives the block.
+A `Closeable` binding cannot be returned from its `with` block or stored anywhere that outlives the block.
 
 **E0602: closeable stored in field or collection**
 

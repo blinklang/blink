@@ -763,7 +763,7 @@ fn read_into(fd: Int, buf: Bytes, max: Int) -> Result[Int, Errno] ! FS.Read {
 
 A binding that reads `errno` in a separate call is not `! ()`. Fix it as the next subsection says.
 
-**Other bindings that are `! ()`.** An allocator that reads the current arena only to choose where to place a value is `! ()`: placement does not change the value (§5.2). `free(p)` is `! ()`: the write goes through its argument.
+**Other bindings that are `! ()`.** An allocator that reads the current arena only to choose where to place a value is `! ()`: placement does not change the value (§5.2). The row says nothing about which arena covers the value; §5.2.1 does. `free(p)` is `! ()`: the write goes through its argument.
 
 **The row decides if a call is a wait.** A call of an `@ffi` fn whose row is not `! ()` is a foreign wait (§4.13 *A task that waits does not stop other tasks*): while it runs, other tasks go on running. The start of the call is a stop point, and a call that has started runs to its end (§4.13 *Where a stopped task stops*). A call with the row `! ()` is not a wait. It runs as Blink code runs, so a slow `! ()` call holds its task's place as a loop of Blink code does. A call that can block on the world reads hidden state, so it is never `! ()`:
 
@@ -2892,7 +2892,7 @@ let hostname = buf.to_str() ?? "unknown"
 
 Decided by panel deliberation [`ffi-scope-tag-inference`](../decisions/ffi-scope-tag-inference.md).
 
-The compiler gives each value that can carry a pointer a **scope tag**: the `ffi.scope` block whose exit frees the memory, or **unscoped** when no block frees it. The compiler infers every tag. Blink has no syntax to write a tag — not in a type, not in a signature, not anywhere. This is the same rule as for arena-local parameters (§5.2.1): no region-variable annotations are required or accepted.
+The compiler gives each value that can carry a pointer a **scope tag**: the `ffi.scope` block whose exit frees the memory, or **unscoped** when no block frees it. The compiler infers every tag. Blink has no syntax to write a tag — not in a type, not in a signature, not anywhere. No region-variable annotations are required or accepted.
 
 **Notation.** In this spec, `Ptr[T]^σ` and `Buf[T]^σ` are meta-notation for "a `Ptr[T]` (or `Buf[T]`) whose scope tag is σ". They are not source syntax: in source, `^` is only bitwise XOR. Hover and diagnostics print a tag as `(scope: outer)`, never as `^σ`.
 

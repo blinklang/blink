@@ -530,7 +530,7 @@ fn main() ! IO {
 | `Crypto` / `Crypto.*` | `crypto` | `crypto.random_bytes(Int)` (§4.4.12). `Crypto.Hash`, `Crypto.Sign`, `Crypto.Encrypt` and `Crypto.Decrypt` have no operations in v1. A digest is the pure `Sha256.of` or `Sha512.of` in `std.digest`, a MAC is in `std.mac` and a password hash is in `std.password` (§3.2.3); none of them needs an effect |
 | `Process` / `Process.*` | `process` | `process.run(...)`, `process.spawn(...)`, `process.wait(...)`, `process.signal(...)`, `process.trap(...)`, `process.exec(...)`, `process.can_limit(...)` (§4.4.8) |
 
-`State` and `Async` have no handle. `async.spawn` and `async.scope` are core concurrency forms, not handle ops (see *Compiler-known names that are not handles* below, and §4.13).
+`State`, `Async` and `Arena` have no handle. `async.spawn` and `async.scope` are core concurrency forms, not handle ops (see *Compiler-known names that are not handles* below, and §4.13).
 
 The handle is always the lowercase form of the top-level effect name. Sub-effects do not create separate handles -- they control which *methods* on the handle are available. Declaring `! FS.Read` gives you the `fs` handle, but only `fs.read(...)`, `fs.list_dir(...)` and `fs.stat(...)` compile. Calling `fs.write(...)` with only `FS.Read` declared is a compile error:
 
@@ -6284,9 +6284,9 @@ This is the one normative statement of these rules. §9.1 (*The Effect Row*, *`@
 
 ### 4.6 Effects on `main`
 
-`main` is the root of the capability tree. It implicitly holds all effects. The root has a handler for each built-in effect (§4.3) except `State` and `Async`, and those are the capabilities `main` holds. `main` also holds `State` and `Async`, which have no handler (§4.16.1, §4.13). A user-declared effect has no root handler (§4.12): `main` must discharge it with `with`, or the program does not compile (see *Unhandled user effects* below). For `Crypto.Random` the root handler is the only handler (§4.4.12).
+`main` is the root of the capability tree. It implicitly holds all effects. The root has a handler for each built-in effect (§4.3) except `State`, `Async` and `Arena`, and those are the capabilities `main` holds. `main` also holds `State`, `Async` and `Arena`, which have no handler (§4.16.1, §4.13, §5.2.1). A user-declared effect has no root handler (§4.12): `main` must discharge it with `with`, or the program does not compile (see *Unhandled user effects* below). For `Crypto.Random` the root handler is the only handler (§4.4.12).
 
-**A root holds the effects that the runtime installs a handler for, plus `State` and `Async`.** `main` is a root. A test block (§2.20) is the other root. A test block holds every built-in effect that `main`'s root holds, plus `State` and `Async`, so a test needs no `with` and no effect row for a built-in effect. The runner's seeded `Rand` handler (§8.10.4) is the root `Rand` handler of a test. A `with` in the body of `main` or of a test overrides a root handler for the calls in its block.
+**A root holds the effects that the runtime installs a handler for, plus `State`, `Async` and `Arena`.** `main` is a root. A test block (§2.20) is the other root. A test block holds every built-in effect that `main`'s root holds, plus `State`, `Async` and `Arena`, so a test needs no `with` and no effect row for a built-in effect. The runner's seeded `Rand` handler (§8.10.4) is the root `Rand` handler of a test. A `with` in the body of `main` or of a test overrides a root handler for the calls in its block.
 
 ```blink
 fn main() {
@@ -8332,7 +8332,7 @@ Only the declaration changes. Functions can then narrow their rows to `! Store.R
 
 **Standard library handlers:**
 
-The standard library ships default handlers for built-in effects (real filesystem, real network). It ships no database driver: a driver for `DB` comes from a package (§4.7.2). `State` and `Async` are the exceptions: they have no handler, and the roots hold them (§4.16.1, §4.13). `main` and each test block hold the built-in effects, so neither needs a `with` for one (§4.6, §2.20). User-defined effects have no default handler -- you must provide one. This is intentional: the compiler forces you to explicitly wire up your domain effects, making the architecture visible. A user-defined effect that reaches `main` or a test block with no `with` that discharges it is `UnhandledEffect` (E0539, §4.6 *Unhandled user effects*). No operation answers a default value: an operation that finds no handler at run time panics (§4.7.1 *Completeness and auto-delegation*).
+The standard library ships default handlers for built-in effects (real filesystem, real network). It ships no database driver: a driver for `DB` comes from a package (§4.7.2). `State`, `Async` and `Arena` are the exceptions: they have no handler, and the roots hold them (§4.16.1, §4.13, §5.2.1). `main` and each test block hold the built-in effects, so neither needs a `with` for one (§4.6, §2.20). User-defined effects have no default handler -- you must provide one. This is intentional: the compiler forces you to explicitly wire up your domain effects, making the architecture visible. A user-defined effect that reaches `main` or a test block with no `with` that discharges it is `UnhandledEffect` (E0539, §4.6 *Unhandled user effects*). No operation answers a default value: an operation that finds no handler at run time panics (§4.7.1 *Completeness and auto-delegation*).
 
 ```blink
 fn main() {
