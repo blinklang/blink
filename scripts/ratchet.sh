@@ -121,6 +121,7 @@
 #                            the form for these, so the count only goes down, to 0
 #
 #   fixed_paths_in_tests
+#   test_ports_in_two_files
 #                            a fixed `/tmp/<name>` path, or a `~/.blink` or
 #                            `$HOME/.blink` path, in a tests/*.bl file; absolute
 #                            zero gate. Two runs at once (two worktrees, or the
@@ -312,6 +313,14 @@ fixed_path_uses() {
     "$1/tests" 2>/dev/null | wc -l | tr -d ' '
 }
 
+# Ports 29800 to 29999 that more than one test file names. Two files of one run that
+# bind the same port send their requests to the wrong server.
+shared_test_ports() {
+  [ -d "$1/tests" ] || { echo 0; return; }
+  rg -o --no-line-number --with-filename -g '*.bl' '\b29[89][0-9]{2}\b' "$1/tests" 2>/dev/null |
+    sort -u | sed 's/.*://' | sort | uniq -d | wc -l | tr -d ' '
+}
+
 SPEC_TYPES=sections/07_trust_modules_metadata.md
 
 # First-column names of the closed table, one per line, without backticks or `[...]`.
@@ -392,6 +401,7 @@ str_len_in_byte_args $(len_in_byte_args "$root")
 primitive_type_names_outside_spec $(primitive_names_outside_spec "$root")
 repo_tmp_in_tests_and_scripts $(repo_tmp_uses "$root")
 fixed_paths_in_tests $(fixed_path_uses "$root")
+test_ports_in_two_files $(shared_test_ports "$root")
 lib_std_ffi_bridge_decls $(cnt '^@ffi\("(__)?blink(rt)?_' "$root/lib/std/*.bl")
 ROWS
 }
@@ -510,7 +520,7 @@ printf '%s\n' "$rows_now" | while read -r name now; do
   # Absolute zero gates: an id means nothing to another reader or to training
   # data, and a swallowed decline is a wrong answer waiting to be found.
   case "$name" in
-    br_ids_in_source|br_ids_in_tests|layout_decline_unhandled|node_pool_writes|str_substring_callers|str_len_in_byte_args|primitive_type_names_outside_spec|repo_tmp_in_tests_and_scripts|fixed_paths_in_tests)
+    br_ids_in_source|br_ids_in_tests|layout_decline_unhandled|node_pool_writes|str_substring_callers|str_len_in_byte_args|primitive_type_names_outside_spec|repo_tmp_in_tests_and_scripts|fixed_paths_in_tests|test_ports_in_two_files)
       [ "$now" -gt 0 ] && mark="$mark NONZERO(must-be-zero)" ;;
   esac
   printf '%-26s %8s %8s %8s%s\n' "$name" "$base" "$h1" "$now" "$mark"

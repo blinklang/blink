@@ -633,6 +633,33 @@ check_fixed_path fixed-stem-tail 'let p = "/tmp/zz_asserteq_{stem}.bl"' fail
 check_fixed_path fixed-src-in-command 'let c = "cp /tmp/fixed {dir}/"' fail
 check_fixed_path pid-in-tail 'let p = "/tmp/bsk_{env.pid()}/sock"' pass
 check_fixed_path file-url-pid 'let u = "file:///tmp/bsk_{env.pid()}/lib"' pass
+
+# test_ports_in_two_files is an absolute zero gate: a port that two test files name fails
+# on that row; a port that one file names twice does not.
+check_test_port() {
+  label="$1"; second="$2"; want="$3"
+  d="$WORK/testport_$label"
+  rm -rf "$d"
+  cp -r "$BASE" "$d"
+  mkdir -p "$d/tests"
+  printf '%s\n' 'let a = tcp_listen("127.0.0.1", 29801)' 'let b = tcp_connect("127.0.0.1", 29801)' > "$d/tests/test_port_a.bl"
+  printf '%s\n' "$second" > "$d/tests/test_port_b.bl"
+  out=$(RATCHET_SRC_DIR="$d" RATCHET_BASELINE="$BASELINE" RATCHET_HEAD1_DIR="$BASE" ./scripts/ratchet.sh 2>&1)
+  got=pass
+  printf '%s\n' "$out" | rg -q '^test_ports_in_two_files .*NONZERO' && got=fail
+  if ! printf '%s\n' "$out" | rg -q '^test_ports_in_two_files '; then got=absent; fi
+  if [ "$got" = "$want" ]; then
+    echo "PASS test_port-$label"
+  else
+    echo "FAIL test_port-$label: wanted $want, got $got"
+    printf '%s\n' "$out"
+    fail=1
+  fi
+}
+
+check_test_port shared 'let l = tcp_listen("127.0.0.1", 29801)' fail
+check_test_port shared-in-url 'let r = "http://127.0.0.1:29801/"' fail
+check_test_port own 'let l = tcp_listen("127.0.0.1", 29802)' pass
 check_pool_write parser-column-field src/parser.bl 'fn scratch() { columns.child_slots = [] }'
 check_pool_write parser-column-whole src/parser.bl 'fn scratch() { columns = NodeColumns { kinds: [], child_at: [], child_slots: [] } }'
 
