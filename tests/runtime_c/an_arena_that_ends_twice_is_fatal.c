@@ -17,8 +17,8 @@ static void expect(const char* what, int64_t got, int64_t want) {
 }
 
 static void end_innermost(int destroy) {
-    blink_arena_t* a = __blink_current_arena;
-    __blink_current_arena = a->parent;
+    blink_arena_t* a = __blink_open_arena;
+    __blink_open_arena = a->parent;
     if (destroy) blink_arena_destroy(a);
     blink_arena_ended();
 }
@@ -26,22 +26,22 @@ static void end_innermost(int destroy) {
 int main(void) {
     GC_INIT();
     expect("a store on the heap with no arena open keeps", blink_rehome_keeps(NULL), 1);
-    __blink_current_arena = blink_arena_create(0);
+    __blink_open_arena = blink_arena_create(0);
     expect("one open", blink_arena_open_count(), 1);
-    blink_arena_t* outer = __blink_current_arena;
-    __blink_current_arena = blink_arena_create(0);
+    blink_arena_t* outer = __blink_open_arena;
+    __blink_open_arena = blink_arena_create(0);
     expect("two open", blink_arena_open_count(), 2);
-    expect("a store in the innermost arena keeps", blink_rehome_keeps(__blink_current_arena), 1);
+    expect("a store in the innermost arena keeps", blink_rehome_keeps(__blink_open_arena), 1);
     expect("a store in the outer arena copies", blink_rehome_keeps(outer), 0);
 
     /* What a task sees that runs inline on this thread. */
-    blink_arena_t* waiter = __blink_current_arena;
-    __blink_current_arena = NULL;
+    blink_arena_t* waiter = __blink_open_arena;
+    __blink_open_arena = NULL;
     expect("an inline task's store on the heap copies", blink_rehome_keeps(NULL), 0);
-    __blink_current_arena = blink_arena_create(0);
-    expect("an inline task's store in its own arena copies", blink_rehome_keeps(__blink_current_arena), 0);
+    __blink_open_arena = blink_arena_create(0);
+    expect("an inline task's store in its own arena copies", blink_rehome_keeps(__blink_open_arena), 0);
     end_innermost(1);
-    __blink_current_arena = waiter;
+    __blink_open_arena = waiter;
 
     end_innermost(0);
     expect("one open after a panic left the inner one", blink_arena_open_count(), 1);
@@ -50,7 +50,7 @@ int main(void) {
     expect("none open", blink_arena_open_count(), 0);
 
     /* A box is kept only in the used part of the newest chunk of the home. */
-    blink_arena_t* home = __blink_current_arena = blink_arena_create(0);
+    blink_arena_t* home = __blink_open_arena = blink_arena_create(0);
     char* box = (char*)blink_arena_alloc(home, 32);
     blink_arena_chunk* first = home->head;
     expect("a box in the newest chunk is kept", blink_rehome_home_has(home, box), 1);
@@ -69,7 +69,7 @@ int main(void) {
 
     /* `home` is the innermost arena and the only open one, so the count alone keeps a box. */
     expect("a box in an older chunk stays", blink_rehome_stays(home, box), 1);
-    blink_arena_t* later = __blink_current_arena = blink_arena_create(0);
+    blink_arena_t* later = __blink_open_arena = blink_arena_create(0);
     expect("a box in the newest chunk of an outer home stays", blink_rehome_stays(home, blink_arena_alloc(home, 32)), 1);
     expect("a box in an older chunk of an outer home is copied", blink_rehome_stays(home, box), 0);
     expect("a box of the inner arena is copied", blink_rehome_stays(home, blink_arena_alloc(later, 32)), 0);
