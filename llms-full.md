@@ -297,6 +297,8 @@ import legacy.auth as la         // qualifier alias: la.login(), and `auth` is n
 import db.conn as dbc.{Connection}    // binds `dbc` and `Connection`
 ```
 
+A diagnostic writes `Box (a.deep)` for a type that the site cannot see as `Box`. This is not source: import the type to name it.
+
 Files are modules. `pub` marks items visible to importers. `import` brings `pub` items into scope.
 A file's module name comes from its path under `src/` (`src/auth/token.bl` is `auth.token`). The file that declares `fn main` follows the same rule: `blink run src/main.bl` runs the module `main`, and a sibling can `import main` and call `main.shared()`. The package entry is `src/<name>.bl`, where `<name>` is the last segment of `[package].name`. A file is one module however the build reaches it. A file outside `src/` (a script, `tests/`, `examples/`) has no module name, and no file can import it.
 

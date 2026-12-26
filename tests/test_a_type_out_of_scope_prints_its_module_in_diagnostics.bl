@@ -1,0 +1,337 @@
+// A diagnostic prints a type bare when its bare name means that type where the diagnostic
+// points, and as `Name (module)` when it does not. Two types of one name in one message both
+// carry their module, at every depth (sections/07_trust_modules_metadata.md §10.6, *Names in
+// Diagnostics*).
+
+import std.process.{ProcessResult}
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/out_of_scope_type_names"
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn check(name: Str, files: List[(Str, Str)]) -> Str ! FS.Write, Process.Spawn {
+    let dir = "{DIR}/{name}"
+    let _ = sh("mkdir -p {dir}/src/a")
+    fs.write("{dir}/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap()
+    for (path, src) in files {
+        fs.write("{dir}/src/{path}", src).unwrap()
+    }
+    let r = sh("B=$(pwd)/build/blink; cd {dir} && timeout 120 $B check src/main.bl < /dev/null 2>&1")
+    let _ = sh("rm -rf {dir}")
+    r.out
+}
+
+fn assert_says(out: Str, rows: List[Str]) ! IO.Eprint {
+    let mut missing: List[Str] = []
+    for row in rows {
+        if !out.contains(row) { missing.push(row) }
+    }
+    if missing.len() > 0 { io.eprintln(out) }
+    assert_eq(missing.join("\n"), "")
+}
+
+fn deep_src() -> Str {
+    [
+        "pub type Box \{",
+        "    v: Int",
+        "}",
+        "",
+        "pub fn mk() -> Box \{",
+        "    Box \{ v: 1 }",
+        "}",
+        "",
+        "pub fn grow(b: Box, n: Int) -> Box \{",
+        "    Box \{ v: b.v + n }",
+        "}",
+        "",
+    ].join("\n")
+}
+
+fn b_src() -> Str {
+    [
+        "pub type Box \{",
+        "    w: Int",
+        "}",
+        "",
+        "pub fn mk() -> Box \{",
+        "    Box \{ w: 1 }",
+        "}",
+        "",
+    ].join("\n")
+}
+
+fn main_src() -> Str {
+    [
+        "import a.deep",
+        "import b",
+        "",
+        "type Box \{",
+        "    z: Int",
+        "}",
+        "",
+        "fn apply(f: fn() -> Int) -> Int \{",
+        "    f()",
+        "}",
+        "",
+        "fn swap(x: deep.Box) -> b.Box \{",
+        "    b.mk()",
+        "}",
+        "",
+        "fn main() ! IO \{",
+        "    let x = deep.mk()",
+        "    io.println(\"\{x.zzz}\")",
+        "    let q: Box = b.mk()",
+        "    let r = Box \{ z: 1 }",
+        "    io.println(\"\{r.nope}\")",
+        "    let l: List[Int] = [deep.mk()]",
+        "    let o: Option[b.Box] = Some(deep.mk())",
+        "    let g: Int = swap",
+        "    let y = deep.grow(x, \"two\")",
+        "    let n = apply(deep.mk)",
+        "    x.frob()",
+        "}",
+        "",
+    ].join("\n")
+}
+
+test "each line of the three-module program of section 10.6 names its types as the spec shows" {
+    let out = check("three", [("a/deep.bl", deep_src()), ("b.bl", b_src()), ("main.bl", main_src())])
+    assert_says(out, [
+        #"`Box (a.deep)` has no field `zzz`"#,
+        #"variable `q`: declared type Box (main) but got Box (b)"#,
+        #"`Box` has no field `nope`"#,
+        #"variable `l`: declared type List[Int] but got List[Box (a.deep)]"#,
+        #"variable `o`: declared type Option[Box (b)] but got Option[Box (a.deep)]"#,
+        #"variable `g`: declared type Int but got Fn(Box (a.deep)) -> Box (b)"#,
+        #"argument 2 of `deep.grow` expects Int, got Str"#,
+        #"argument 1 of `apply` expects Fn() -> Int, got Fn() -> Box (a.deep)"#,
+        #"`.frob` on type Box (a.deep)"#,
+    ])
+}
+
+fn lone_src() -> Str {
+    [
+        "import a.deep",
+        "",
+        "fn main() ! IO \{",
+        "    let x = deep.mk()",
+        "    io.println(\"\{x.zzz}\")",
+        "    let n: Int = deep.mk()",
+        "}",
+        "",
+    ].join("\n")
+}
+
+fn imported_src() -> Str {
+    [
+        "import a.deep",
+        "import a.deep.\{Box}",
+        "",
+        "fn main() ! IO \{",
+        "    let x = deep.mk()",
+        "    io.println(\"\{x.zzz}\")",
+        "    let n: Int = deep.mk()",
+        "}",
+        "",
+    ].join("\n")
+}
+
+test "a type with no namesake carries its module where its bare name means nothing" {
+    let out = check("lone", [("a/deep.bl", deep_src()), ("main.bl", lone_src())])
+    assert_says(out, [#"`Box (a.deep)` has no field `zzz`"#, "declared type Int but got Box (a.deep)"])
+}
+
+test "an imported bare name prints bare" {
+    let out = check("imported", [("a/deep.bl", deep_src()), ("main.bl", imported_src())])
+    assert_says(out, ["`Box` has no field `zzz`", "declared type Int but got Box\n"])
+}
+
+fn std_src() -> Str {
+    [
+        "import std.net_tcp.\{TcpListener}",
+        "",
+        "type Ordering \{",
+        "    n: Int",
+        "}",
+        "",
+        "fn main() ! IO, Net.Connect \{",
+        "    let n: Int = net.get(\"https://example.com\")",
+        "    let o: Ordering = 1.cmp(2)",
+        "}",
+        "",
+    ].join("\n")
+}
+
+test "a std type prints its home module" {
+    let out = check("std", [("main.bl", std_src())])
+    assert_says(out, [
+        "declared type Int but got Result[Response (std.http), NetError (std.net)]",
+        "declared type Ordering (main) but got Ordering (blink.core)",
+    ])
+}
+
+fn child_src() -> Str {
+    [
+        "fn main() ! IO, Process.Spawn \{",
+        "    let c = process.spawn(\"true\", []).unwrap()",
+        "    c.kill()",
+        "\}",
+        "",
+    ].join("\n")
+}
+
+test "a removed method keeps its help on a type the file does not import" {
+    let out = check("child", [("main.bl", child_src())])
+    assert_says(out, [
+        #"on type Child (std.process)"#,
+        #"`kill` was removed; call `process.signal(child, "#,
+    ])
+}
+
+fn display_src() -> Str {
+    [
+        "import a.deep",
+        "",
+        "fn main() ! IO \{",
+        "    io.println(\"\{deep.mk()\}\")",
+        "    io.println(deep.mk().display())",
+        "\}",
+        "",
+    ].join("\n")
+}
+
+test "code that a help tells the user to write carries no module suffix" {
+    let out = check("display", [("a/deep.bl", deep_src()), ("main.bl", display_src())])
+    assert_says(out, [
+        #"implement `Display` for `Box (a.deep)` with an `impl Display for Box` block"#,
+        #"add an `impl Display for Box` (with"#,
+    ])
+}
+
+fn date_src() -> Str {
+    [
+        "type Date \{",
+        "    n: Int",
+        "\}",
+        "",
+        "fn main() ! Time \{",
+        "    let n: Int = time.read().date()",
+        "    let d: Date = time.read().date()",
+        "\}",
+        "",
+    ].join("\n")
+}
+
+test "a prelude type that a user type hides prints its home module" {
+    let out = check("date", [("main.bl", date_src())])
+    assert_says(out, [
+        #"variable `n`: declared type Int but got Date (std.time)"#,
+        #"variable `d`: declared type Date (main) but got Date (std.time)"#,
+    ])
+}
+
+fn list_src() -> Str {
+    [
+        "type List \{",
+        "    n: Int",
+        "\}",
+        "",
+        "fn main() \{",
+        "    let y: Int = \"a\".split(\",\")",
+        "\}",
+        "",
+    ].join("\n")
+}
+
+test "a lone built-in type that a user type hides prints its home module" {
+    let out = check("list", [("main.bl", list_src())])
+    assert_says(out, [
+        #"declared type Int but got List[Str] (blink.core)"#,
+    ])
+}
+
+fn clause_src() -> Str {
+    [
+        "import a.deep",
+        "",
+        "type Box \{",
+        "    z: Int",
+        "\}",
+        "",
+        "effect Store \{",
+        "    effect Put \{",
+        "        fn put(b: deep.Box) -> Int",
+        "        fn get() -> deep.Box",
+        "    \}",
+        "\}",
+        "",
+        "fn main() ! IO \{",
+        "    with handler Store \{",
+        "        fn put(b: Box) -> Int \{ 1 \}",
+        "        fn get() -> Box \{ Box \{ z: 1 \} \}",
+        "    \} \{",
+        "        io.println(\"\")",
+        "    \}",
+        "\}",
+        "",
+    ].join("\n")
+}
+
+test "both sides of a handler clause mismatch carry their module" {
+    let out = check("clause", [("a/deep.bl", deep_src()), ("main.bl", clause_src())])
+    assert_says(out, [
+        #"is `Box (main)`, but `Store.put` takes `Box (a.deep)`"#,
+        #"returns `Box (main)`, but `Store.get` returns `Box (a.deep)`"#,
+    ])
+}
+
+fn late_src() -> Str {
+    [
+        "type W \{",
+        "    n: Int",
+        "\}",
+        "",
+        "fn g(w: W) -> Int \{",
+        "    w.n",
+        "\}",
+        "",
+        "fn main() \{",
+        "    let w = None.into()",
+        "    let n = g(w)",
+        "\}",
+        "",
+    ].join("\n")
+}
+
+test "a judgment made after the body names a type of the entry without its module" {
+    let out = check("late", [("main.bl", late_src())])
+    assert_says(out, [#"there is no `impl From[Option[T]] for W`"#])
+    assert(!out.contains("(main)"), out)
+}
+
+fn into_src() -> Str {
+    [
+        "import a.deep",
+        "",
+        "type Box \{",
+        "    z: Int",
+        "\}",
+        "",
+        "fn main() \{",
+        "    let b: Box = deep.mk().into()",
+        "    let c = Box.from(deep.mk())",
+        "\}",
+        "",
+    ].join("\n")
+}
+
+test "a refused conversion names its source and target together" {
+    let out = check("into", [("a/deep.bl", deep_src()), ("main.bl", into_src())])
+    assert_says(out, [
+        #"Box (a.deep) does not convert to Box (main): there is no `From` impl from Box (a.deep) to Box (main)"#,
+    ])
+    assert_eq(out.split("Box (a.deep) does not convert to Box (main)").len(), 3, out)
+}
