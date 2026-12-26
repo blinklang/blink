@@ -4076,7 +4076,7 @@ fn swap2[A, B](a: A, b: B, n: Int) -> Int {
 }
 ```
 
-A self-call whose type argument grows is E0324 (§3.4 *Limit on Generic Instances*). No type parameter is fixed to the one of the enclosing fn.
+A self-call that gives a type parameter back to itself in a larger type is E0324 (§3.4 *Limit on Generic Instances*). No type parameter is fixed to the one of the enclosing fn.
 
 A self-call has no special source for a type parameter. If no argument, no expected type and no written list fixes a type parameter, the call is `error[CannotInferType]` (E0301), as a call to another fn is. The help writes the list with the exact count, and that list is a repair that compiles:
 
@@ -4899,30 +4899,34 @@ type Tree {
 
 The JSON data model is `JsonValue` in `std.json` (§3.6.2), not a user declaration.
 
-A recursive type holds itself at its own type arguments. A type that holds itself at a larger type argument, such as `type P[T] { Leaf(v: T), Node(p: P[(T, T)]) }`, is E0324 (§3.4 *Limit on Generic Instances*).
+A recursive type holds itself at its own type arguments. A type that gives its own type parameter back to itself in a larger type, such as `type P[T] { Leaf(v: T), Node(p: P[(T, T)]) }`, is E0324 (§3.4 *Limit on Generic Instances*).
 
 #### Limit on Generic Instances
 
-The compiler builds one copy of a generic function, method or type for each list of type arguments that the program uses. A generic that needs a copy at a larger type argument than its own needs a still larger copy after that, and the copies have no end. Two rules stop this. A check of the declarations rejects a cycle in which a type argument grows: `error[InstantiationCycle]` (E0324). A fixed budget stops each other program that needs too many copies: `error[InstanceLimit]` (E0325). `blink check`, the LSP and the daemon report both errors, and none of them hangs or runs out of memory (§6.7).
+The compiler builds one copy of a generic function, method or type for each list of type arguments that the program uses. A generic that gives its own type parameter back to itself in a larger type needs a larger copy each time, and the copies have no end. Two rules stop this. A check of the declarations rejects a cycle in which a type parameter comes back to itself in a larger type: `error[InstantiationCycle]` (E0324). A fixed budget stops each other program that needs too many copies: `error[InstanceLimit]` (E0325). `blink check`, the LSP and the daemon report both errors, and none of them hangs or runs out of memory (§6.7).
 
 Both errors follow §8.16.1 *Rollout of a new error*.
 
-**Growth in a cycle (E0324).** Each use of a generic declaration `G` inside a declaration `D` is an **edge** from `D` to `G`. The edge sends each type parameter of `G` to a type argument, written or inferred. These uses are edges:
+**Growth in a cycle (E0324).** The check follows each type parameter. A use of a generic declaration `G` inside a declaration `D` gives each type parameter of `G` a type argument, written or inferred. When the type argument for `U` of `G` holds the type parameter `T` of `D`, the use makes an **edge** from `T` to `U`. A method has the type parameters of its impl as its own. These uses make edges:
 
 - a call of a generic fn, with a written or an inferred type-argument list;
 - a generic fn named as a value (§3.4 *Explicit Type Application*);
 - a field type or a variant payload type of a generic type;
 - a method call whose impl the receiver type fixes.
 
-A method call on a value whose type is a type parameter, through a bound (`x.m()` with `x: T`), is not an edge. The impl is not known until `T` has a type, and a declaration check does not look there. Growth through a bound is stopped by the budget below.
+A method call on a value whose type is a type parameter, through a bound (`x.m()` with `x: T`), makes no edge. The impl is not known until `T` has a type, and a declaration check does not look there. Growth of copies through a bound is stopped by the budget below. A proof of a bound that does not end makes no copy, and it is E0306 (§3.6 *Trait Bounds*).
 
-An edge **grows** when its type argument holds a type parameter of `D` inside a type constructor, as in `List[T]`, `(T, T)`, `Option[T]` or `Box[T]`. A type argument that is a type parameter alone does not grow: `T`, or another parameter of `D` (a swap). A cycle of edges with at least one growing edge is E0324. A cycle that goes through type aliases only, such as `type G[T] = G[List[T]]`, is not a cycle of edges: an alias creates no type, and it is E0327 (§3.4 *Newtypes*).
+An edge **grows** when the type argument holds `T` inside a type constructor, as in `List[T]`, `(T, T)`, `Option[T]` or `Box[T]`. When the type argument is `T` itself, the edge does not grow. A cycle of edges with at least one growing edge is E0324: a type parameter comes back to itself in a larger type, so the copies have no end.
+
+A type argument that holds no type parameter makes no edge. `Int` and `List[Int]` are the same type in each copy. `S.Out` and `Box[S.Out]` make no edge either: the type behind `S.Out` is not known until `S` has a type, and it can be smaller than `S`. `(S, S.Out)` holds `S` itself, so it makes an edge, and the edge grows.
+
+A cycle that goes through type aliases only, such as `type G[T] = G[List[T]]`, is not a cycle of edges: an alias creates no type, and it is E0327 (§3.4 *Newtypes*).
 
 The check reads declarations only:
 
 - The value of `n` plays no part. `if false { r[List[T]](...) }` gives the same verdict as the code without the `if`.
 - A declaration that nothing uses is checked in the same way. A library with no `main` gets the error.
-- A type that holds itself at a larger type argument is the same case, also behind a `List`. No boxed form makes it legal.
+- A type that gives its own type parameter back to itself in a larger type is the same case, also behind a `List`. No boxed form makes it legal.
 
 ```blink
 fn r[T](x: T, n: Int) -> Int {
@@ -4956,13 +4960,39 @@ impl[T] Deep for Box[T] {
 
 fn swap[A, B](a: A, b: B, n: Int) -> Int {
     if n == 0 { return 0 }
-    swap(b, a, n - 1)            // ok: `A` becomes `B` and `B` becomes `A`; no type grows
+    swap(b, a, n - 1)            // ok: `A` goes to `B` and `B` goes to `A`; no type grows
+}
+
+fn turn[A, B](a: A, b: B, n: Int) -> Int {
+    if n == 0 { return 0 }
+    turn(b, [a], n - 1)          // error[InstantiationCycle] (E0324): `A` goes to `B` in `List[A]`, and `B` goes to `A`
+}
+```
+
+Two functions that call each other are legal when no type parameter comes back to itself in a larger type:
+
+```blink pending
+fn c[T](x: T, n: Int) -> Int { if n == 0 { 0 } else { d(1, n - 1) } }      // ok: `Int` holds no type parameter
+fn d[U](y: U, n: Int) -> Int { if n == 0 { 0 } else { c([y], n - 1) } }    // ok: `U` goes to `T`, and `T` goes nowhere
+
+fn e[A, B](a: A, b: B, n: Int) -> Int {
+    if n == 0 { 0 } else { e(1, [a], n - 1) }                              // ok: `A` goes to `B`, and `B` goes nowhere
+}
+
+type F[T] { v: T, next: List[G[Int]] }                                     // ok: `F[Str]` needs `G[Int]`, `F[List[Int]]`
+type G[U] { w: U, back: List[F[List[U]]] }                                 //   and no more
+
+fn main() {
+    io.println("{c(true, 5)}")                                             // 0: copies `c[Bool]`, `d[Int]`, `c[List[Int]]`
+    io.println("{e(true, "s", 5)}")                                        // 0
+    let f = F { v: "s", next: [] }
+    io.println(f.v)                                                        // s
 }
 ```
 
 E0324 and E0325 run only when the front end finds no error. A file with a type error shows that error first, and the cycle error shows after the type errors are fixed.
 
-One error is reported for each cycle. The span is one growing edge of the cycle. The note lists the whole chain, one line for each edge, with the declaration, the parameter and what it becomes. When a cycle has two growing edges, the span shows one and the note names both. A test of the compiler fixes which edge the span shows. The `--json` form of the error carries the edge list: for each edge, `decl`, `param`, `becomes` and `span`.
+One error is reported for each cycle. Cycles that share a declaration, directly or through another cycle, give one error together: `f([a], [b], n - 1)` in `fn f[A, B]` is one error, and so is `a` with one cycle through `b` and one through `c`. The span is one growing edge of one of the cycles. The note lists the whole chain of that cycle, one line for each edge, with the declaration, the parameter, what it becomes, and the parameter that it goes to. For `turn` above, the lines are "`A` of `turn` becomes `List[A]` for `B`" and "`B` of `turn` becomes `B` for `A`". Each other growing edge has a line that starts with "also", with its place in the source. A test of the compiler fixes which edge the span shows. The `--json` form of the error carries the edge list: for each edge, `decl`, `param`, `becomes`, `to` and `span`. `param` is the parameter of `decl` that the edge starts at, and `to` is the parameter that it goes to. The first edge of `turn` has `"param":"A","becomes":"List[A]","to":"B"`.
 
 The help gives a repair, as text only. No repair is machine-applicable. A type argument that must grow needs a recursive type in its place:
 
@@ -4987,7 +5017,7 @@ The total weight of all instances of the program may not pass 2^20, which is 1,0
 - The compiler adds the size of a type to the total before it builds the text or the C name of the type. A program over the budget stops with E0325. It does not run out of memory.
 - The total is for the whole program. A change in one function can reach the limit through an instance that another function needs.
 - The value of `n` plays no part. The compiler builds one copy for each type, and it does not read the code that ends the recursion at run time.
-- A cycle that grows only through a bound (`x.m()` with `x: T`) is E0325, because E0324 does not see it.
+- A cycle that grows and comes back only through a bound (`x.m()` with `x: T`), an associated type (`S.Out`) or both is E0325, because E0324 does not see it.
 - A finite program that has many instances is legal when its total is under the budget. The first two programs below use a call on a bound, and both compile and print `7`. The third program has no end, and it is E0325.
 
 ```blink
@@ -4997,7 +5027,7 @@ type Wrap[T] { v: T }
 fn f[T: Foo](x: T) -> Int { x.foo() }
 impl[U] Foo for Box[U] { fn foo(self) -> Int { f(Wrap { v: self }) } }
 impl[U] Foo for Wrap[U] { fn foo(self) -> Int { 7 } }
-fn main() { io.println("{f(Box { v: 1 })}") }   // ok: prints 7; the call `x.foo()` on a bound is not an edge
+fn main() { io.println("{f(Box { v: 1 })}") }   // ok: prints 7; the call `x.foo()` on a bound makes no edge
 ```
 
 ```blink
@@ -5025,27 +5055,108 @@ fn main() { io.println("{h(Box { v: 1 }, 2)}") }
 
 The third program ends at run time, but the compiler does not read `n`. `h` is called at `Box[Int]`, then at `Box[Box[Int]]`, and so on without end.
 
+With an associated type, the impls decide whether the types grow. `w` below is legal alone, and this program needs two copies of it, `w[P]` and `w[Box[P]]`. `half` and `rest` are `w` in two parts, and the answer is the same. `half2` and `rest2` also pass a value on, and that changes nothing:
+
+```blink pending
+trait Has {
+    type Out: Has
+    fn get(self) -> Self.Out
+}
+type Box[T] { v: T }
+fn w[S: Has](s: S, n: Int) -> Int {
+    if n == 0 { 7 } else { w(Box { v: s.get() }, n - 1) }   // ok: `Box[S.Out]` makes no edge
+}
+
+fn half[S: Has](s: S, n: Int) -> Int {
+    if n == 0 { 7 } else { rest(s.get(), n - 1) }           // ok: `S.Out` makes no edge
+}
+fn rest[U: Has](u: U, n: Int) -> Int { half(Box { v: u }, n) }   // ok: `U` goes to `S`, and `S` goes nowhere
+
+fn half2[S: Has, T](s: S, t: T, n: Int) -> Int {
+    if n == 0 { 7 } else { rest2(s.get(), t, n - 1) }       // ok: `T` goes to `T`, and does not grow
+}
+fn rest2[U: Has, T](u: U, t: T, n: Int) -> Int { half2(Box { v: u }, t, n) }   // ok
+
+type P { n: Int }
+impl Has for P {
+    type Out = P
+    fn get(self) -> P { P { n: self.n } }
+}
+impl[T: Has] Has for Box[T] {
+    type Out = T
+    fn get(self) -> T { self.v }
+}
+fn main() {
+    io.println("{w(P { n: 3 }, 5)}")                        // ok: prints 7
+    io.println("{half(P { n: 3 }, 5)}")                     // ok: prints 7
+    io.println("{half2(P { n: 3 }, "s", 5)}")               // ok: prints 7
+}
+```
+
+A type parameter that grows by itself is still E0324, also beside an associated type:
+
+```blink pending
+trait Has {
+    type Out: Has
+    fn get(self) -> Self.Out
+}
+type Box[T] { v: T }
+type Pair[A, B] { a: A, b: B }
+impl[A: Has, B: Has] Has for Pair[A, B] {
+    type Out = B
+    fn get(self) -> B { self.b }
+}
+fn g[S: Has](s: S, n: Int) -> Int {
+    if n == 0 { 0 } else { g(Pair { a: s, b: s.get() }, n - 1) }   // error[InstantiationCycle] (E0324): `S` becomes `Pair[S, S.Out]`
+}
+fn k[S: Has, T](s: S, t: T, n: Int) -> Int {
+    if n == 0 { 0 } else { k(s.get(), Box { v: t }, n - 1) }       // error[InstantiationCycle] (E0324): `T` becomes `Box[T]`
+}
+```
+
+`f` below is legal alone too, and so is the impl. The call in `main` makes the types grow:
+
+```blink pending
+trait Has {
+    type Out: Has
+    fn get(self) -> Self.Out
+}
+fn f[S: Has](s: S, n: Int) -> Int {
+    if n == 0 { 0 } else { f(s.get(), n - 1) }              // error[InstanceLimit] (E0325)
+}
+
+type Box[T] { v: T }
+impl[T] Has for Box[T] {
+    type Out = Box[Box[T]]                                  // a note points here
+    fn get(self) -> Box[Box[T]] { Box { v: self } }
+}
+fn main() { io.println("{f(Box { v: 3 }, 2)}") }            // the root note points here
+```
+
 **Where E0325 points.** Each instance is made by a call in another instance. The **chain** of the instance that crosses the budget is the list of instances from a call in the code of the package that you build, to the crossing instance. A type argument list is **larger** than another when the sum of the sizes of its type arguments is larger.
 
-The compiler walks the chain from the crossing instance toward the root. It looks for the nearest declaration on the chain that appears again with a larger type-argument list. The part of the chain between the two instances of that declaration is the **stretch**. The span of the error is the call in the stretch where the type argument grew. The type-argument list of the later instance is larger than the list of the earlier instance, not the reverse. A declaration that appears twice with no growth, such as a helper used at two types, is not a repeat. When the stretch has two growing calls, the span shows one, and the note names the chain. A test of the compiler fixes the order of the walk and so fixes which call the span shows.
+The compiler walks the chain from the crossing instance toward the root. It looks for the nearest declaration on the chain that appears again with a larger type-argument list. The part of the chain between the two instances of that declaration is the **stretch**. The span of the error is the call in the stretch where the type argument grew. The type-argument list of the later instance is larger than the list of the earlier instance, not the reverse. A declaration that appears twice with no growth, such as a helper used at two types, is not a repeat. When the stretch has two growing calls, the span shows one of them. A test of the compiler fixes the order of the walk and so fixes which call the span shows.
 
 The error always has these notes:
 
 - The **root note** names the call at the root of the chain, in the code of the package that you build. It prints also when the span is in your code, and it prints when the span is in a library that you cannot edit.
 - A note that says the compiler builds one copy for each type and does not read `n`.
 - A note with the name of the declaration that repeated, and how many instances it has.
+- One note for each other call of the stretch, so that you see each call of the cycle. When these notes do not fit in the length of a message (below), the first ones print, and the last line says how many are left out.
+- When a call in the stretch has a type argument that holds an associated type, a note at the binding (`type Out = ..`) that the call used.
 
 When no declaration repeats with a larger list, the span is the call that made the crossing instance. The note names the declaration with the most instances, gives the count, and says what to change: a recursive type, or a named type for the part that repeats. A test of the compiler fixes the choice when two declarations have the same count.
 
-A diagnostic never prints a type in full. A type prints to depth 3, then `...`, as `Box[Box[Box[...]]]`. A message holds at most about 20 lines of declared forms. The `--json` form carries the edge list of the chain: for each edge, `decl`, `param`, `becomes` and `span`.
+A diagnostic never prints a type in full. A type prints to depth 3, then `...`, as `Box[Box[Box[...]]]`. A message holds at most about 20 lines of declared forms. The `--json` form carries the chain in `edges`: for each call of the chain, `decl`, `param`, `becomes` and `span`. Here `decl` is the called declaration, `param` is its type parameter, and `becomes` is the type argument that the call gives it. The labels and notes of E0325 read in the same way: "`U` of `rest` becomes `S.Out`" says what a call gives to `U`. In E0324, `param` is the parameter that the edge starts at. An E0325 entry has no `to`.
 
 ```
 error[InstanceLimit] (E0325): the generic instances of this program weigh more than 1,048,576
   --> a.bl:7:32
   |
 7 |         if n == 0 { 0 } else { h(Box { v: self }, n - 1) }
-  |                                ^^^^^^^^^^^^^^^^^^^^^^^^^ `T` of `h` becomes `Box[T]` here
+  |                                ^^^^^^^^^^^^^^^^^^^^^^^^^ `T` of `h` becomes `Box[Box[U]]` here
   note: the chain starts at the call `h(Box { v: 1 }, 2)` at a.bl:10:26
+  note: `h` calls `x.g(n)` at a.bl:4:38, and that runs `g` of `Grow for Box[U]`
   note: `h` appears again with a larger type: `h[Box[Int]]`, then `h[Box[Box[Int]]]`, then
         `h[Box[Box[Box[...]]]]`; it has 1,447 instances
   note: the compiler builds one copy for each type. It does not read `n`, so `n == 0` does not end the chain
@@ -5053,7 +5164,43 @@ error[InstanceLimit] (E0325): the generic instances of this program weigh more t
         `type Nest[T] { One(v: T), Wrap(inner: Nest[T]) }`
 ```
 
-The counts in this message show its form. The exact counts depend on the compiler.
+In this program the cycle has two functions, and one of the calls goes through an associated type:
+
+```blink pending
+trait Has {
+    type Out: Has
+    fn get(self) -> Self.Out
+}
+type Box[T] { v: T }
+fn half[S: Has](s: S, n: Int) -> Int {
+    if n == 0 { 7 } else { rest(s.get(), n - 1) }
+}
+fn rest[U: Has](u: U, n: Int) -> Int { half(Box { v: u }, n) }   // error[InstanceLimit] (E0325)
+
+impl[T] Has for Box[T] {
+    type Out = Box[T]
+    fn get(self) -> Box[T] { Box { v: self.v } }
+}
+fn main() { io.println("{half(Box { v: 3 }, 5)}") }
+```
+
+```
+error[InstanceLimit] (E0325): the generic instances of this program weigh more than 1,048,576
+  --> b.bl:9:40
+  |
+9 | fn rest[U: Has](u: U, n: Int) -> Int { half(Box { v: u }, n) }
+  |                                        ^^^^^^^^^^^^^^^^^^^^^ `S` of `half` becomes `Box[U]` here
+  note: the chain starts at the call `half(Box { v: 3 }, 5)` at b.bl:15:26
+  note: `half` calls `rest` at b.bl:7:28, and `U` of `rest` becomes `S.Out`
+  note: `S.Out` is `Box[T]` for `S` = `Box[T]`, by `type Out = Box[T]` at b.bl:12:5
+  note: `half` appears again with a larger type: `half[Box[Int]]`, then `half[Box[Box[Int]]]`, then
+        `half[Box[Box[Box[...]]]]`; it has 1,022 instances
+  note: the compiler builds one copy for each type. It does not read `n`, so `n == 0` does not end the chain
+  help: write the growing part as a recursive type, such as
+        `type Nest[T] { One(v: T), Wrap(inner: Nest[T]) }`
+```
+
+The counts in these messages show their form. The exact counts depend on the compiler.
 
 The help gives repairs that compile. Three tests ran: a chain of 24 fns, each of which calls the next one with `(x, x)`, becomes 24 fns that take `Tree[T]` with `type Tree[T] { Leaf(v: T), Pair(l: Tree[T], r: Tree[T]) }`; it builds and prints 8388608. A `Box[T]` that wraps itself becomes `type Nest[T] { One(v: T), Wrap(inner: Nest[T]) }`, and it builds. A chain of 26 tuple levels becomes 26 named types, one for each level (`type N1 { a: N0, b: N0 }`), and it builds. The help says "a recursive type" or "a named type" and never says to raise the budget.
 
@@ -8729,6 +8876,35 @@ impl[T: From[Int]] Mk[T] for Box[T] { fn mk(self) -> T { 3.into() } } // ok, in 
 
 An impl has a `where` clause (*Bounds on a Type Declaration*). `where T: Into[Int]` and `where Int: From[T]` are both valid on this impl, and they state the same fact. The help shows only the binder form. A `where` clause can state any obligation, also one with no mirror trait: `impl[T] Show for Wrap[T] where Cfg: Load[T]`. The help writes a `where` item only when no mirror trait exists.
 
+**A proof that does not end.** The `where` item of an impl can ask for the same trait again. When the proof of a bound comes back to the same question, or asks for a larger type each time, nothing proves the bound. It is E0306 at the call that needs it. `blink check` reports it and does not hang:
+
+```blink
+trait Show { fn show(self) -> Str }
+type Box[T] { v: T }
+impl[T] Show for Box[T] where List[Box[T]]: Show { fn show(self) -> Str { "box" } }
+impl[T] Show for List[T] where T: Show { fn show(self) -> Str { "list" } }
+
+fn main() {
+    io.println(Box { v: 1 }.show())        // error[TraitBoundNotSatisfied] (E0306) at the call:
+}                                          //   `Box[Int]` needs `List[Box[Int]]`, which needs `Box[Int]`
+```
+
+With `where Box[Box[T]]: Show` on the first impl, the types grow, and the call has the same error. The error does not say to add an impl. A note shows the first steps and points at the `where` item:
+
+```
+error[TraitBoundNotSatisfied]: cannot prove that `Box[Int]` implements `Show`: the compiler did not find the end of the proof
+  --> a.bl:7:16
+  |
+7 |     io.println(Box { v: 1 }.show())
+  |                ^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `Box[Int]` needs `Box[Box[Int]]`, which needs `Box[Box[Box[Int]]]`, and so on
+  = note: the impl at a.bl:3:1 asks for `Box[Box[T]]: Show`
+  = help: change the `where` item of the impl
+```
+
+This is not E0325: the budget of §3.4 *Limit on Generic Instances* counts copies, and a proof makes no copy.
+
 **Rules judged on each instance.** A bound cannot state every fact about the type that `T` stands for. Each rule on this list is judged on each instance of the function that exists in the program. The list has one entry:
 
 1. The type argument of `Ptr[T]` is one that `Ptr` accepts: `error[InvalidPtrTypeParam]` (E0810), §9.1.1 *The `Ptr[T]` Type*.
@@ -9358,6 +9534,443 @@ trait Foo where Self: Hash { fn g(self) -> Int }     // error[UnexpectedToken] a
 trait Store[K] where K: Hash { fn g(self) -> Int }   // error[UnexpectedToken] at `where`: write `trait Store[K: Hash]`
 ```
 
+#### Associated Types
+
+A trait can declare a type that each impl chooses. `type Out` in the trait is an **associated type**. `type Out = Int` in the impl is its **binding**:
+
+```blink
+trait Has {
+    type Out
+    fn get(self) -> Self.Out
+}
+
+type P { n: Int }
+
+impl Has for P {
+    type Out = Int
+    fn get(self) -> Self.Out { self.n }        // `-> Int` is the same signature
+}
+
+fn main() {
+    io.println("{P { n: 1 }.get()}")           // prints: 1
+}
+```
+
+Use an associated type when the impl alone chooses the type: `P` has one impl of `Has`, so it has one `Out`. Use a type parameter of the trait when one type needs the trait at two types (`impl From[Int] for W` and `impl From[Str] for W`), or when a caller must ask for one type (`S: From[Int]`).
+
+**The names.** `Self.Out` and `S.Out` are types. Each is legal in a type position: a signature, an annotation, a type argument. *Where an associated type is not legal* (below) lists the exceptions.
+
+| Written in | Form | The type |
+|---|---|---|
+| the trait, or a trait that has it as a supertrait | `Self.Out` | abstract: each impl binds it |
+| an impl of either trait | `Self.Out` | the binding for the target type, here `Int` |
+| a generic function or impl with `S: Has` | `S.Out` | abstract in the body; at a call, the binding of the type that `S` stands for |
+
+```blink pending
+trait Has {
+    type Out
+    fn get(self) -> Self.Out
+}
+
+trait Loud: Has {
+    fn loud(self) -> Self.Out { self.get() }   // `Out` of the supertrait `Has`
+}
+
+type P { n: Int }
+
+impl Has for P {
+    type Out = Int
+    fn get(self) -> Int { self.n }
+}
+
+impl Loud for P {
+    fn loud(self) -> Self.Out {                // the binding of `impl Has for P`: `Int`
+        let x: Self.Out = self.get()
+        x + 1
+    }
+}
+
+fn take[S: Has](s: S) -> S.Out { s.get() }
+fn all[S: Has](xs: List[S]) -> List[S.Out] { xs.map(fn(x) { x.get() }) }
+
+fn main() {
+    let n = take(P { n: 1 })                   // `n` is an `Int`
+    io.println("{n + 1} {P { n: 1 }.loud()}")  // prints: 2 2
+}
+```
+
+`S.Out` is found by name: it is the `Out` that a trait in the bounds of `S` declares, or a supertrait of one. The impls of the program do not change the answer. A name that no such trait declares is `error[UnknownType]` (E0507) at the name after the dot:
+
+```blink
+trait Has {
+    type Out
+    fn get(self) -> Self.Out
+    fn bad(self) -> Self.Nope                  // error[UnknownType] (E0507) at `Nope`: `Has` declares `Out`
+}
+
+fn one[S](s: S) -> S.Out { panic("") }         // error[UnknownType] (E0507) at `Out`: write `[S: Has]`
+```
+
+**In a value position.** An associated type is not legal in an expression or a pattern. In an impl body, `Self.Out` there is the same as `P.Out`: a variant of the target type, or a type-scoped constant (§2.12.3). When the target type has neither, it is E0547. In a default body, `Self.Out` in a value position is E0570 (*The `Self` Type*). So a variant that has the name of the associated type has one meaning in each position:
+
+```blink
+trait Has {
+    type Out
+    fn get(self) -> Self.Out
+}
+
+type E { Out, Other }
+
+impl Has for E {
+    type Out = Int
+    fn get(self) -> Self.Out {                 // the type `Int`
+        match self {
+            Self.Out => 1                      // the variant `E.Out`
+            Self.Other => 2
+        }
+    }
+}
+```
+
+```blink
+trait Has {
+    type Out
+    fn get(self) -> Self.Out
+    fn again(self) -> Self.Out
+}
+
+type P { n: Int }
+type Q { w: Int }
+fn Q.make() -> Q { Q { w: 1 } }
+
+impl Has for P {
+    type Out = Q
+    fn get(self) -> Self.Out {
+        Self.Out { w: 2 }                      // error[NoSuchVariant] (E0547): write `Q { w: 2 }`
+    }
+    fn again(self) -> Self.Out { Self.Out.make() }   // E0547 at `Self.Out`: write `Q.make()`
+}
+```
+
+The message says that `Out` is an associated type and not a variant. A constant `P.Out` is a value, so this program has no error:
+
+```blink pending
+trait Has {
+    type Out
+    fn get(self) -> Self.Out
+}
+
+type P { n: Int }
+const P.Out = 5
+
+impl Has for P {
+    type Out = Int
+    fn get(self) -> Self.Out { Self.Out }      // the type `Int`, then the constant 5
+}
+```
+
+**Bindings.** The right side of a binding is any type. It can name another binding of the impl, in any order. It is an alias, so a cycle is `error[CyclicTypeAlias]` (E0327), with the span, the note and the one-error rule of §3.4 *Newtypes*. The error does not need a use, and no method of the impl gets a second error because of it:
+
+```blink pending
+trait Two {
+    type A
+    type B
+    fn a(self) -> Self.A
+}
+
+type P { n: Int }
+type Q { n: Int }
+type R { n: Int }
+
+impl Two for P {
+    type A = List[Self.B]                      // OK: `List[Int]`
+    type B = Int
+    fn a(self) -> Self.A { [self.n] }
+}
+
+impl Two for Q {
+    type A = List[Self.B]                      // error[CyclicTypeAlias] (E0327) at `Self.B`: `A` names `B`
+    type B = List[Self.A]
+    fn a(self) -> Self.A { [] }                // no second error
+}
+
+impl Two for R {
+    type A = Self.A                            // E0327 at `Self.A`: `A` names `A`
+    type B = Nope                              // error[UnknownType] (E0507) at `Nope`, once
+    fn a(self) -> Self.A { self.a() }
+}
+```
+
+**The impl binds each name once.** A type and a method are both members of a trait, and the same three errors cover both. The message says which kind it is.
+
+- The impl leaves out a member: `error[TraitContractMissingMember]` (E0900) at the trait name in the header. One error lists every missing name. When the signature of a method shows the type, the help writes the binding. A method gets no second error because a binding is missing.
+- The impl has a member that the trait does not declare: `error[TraitContractExtraMember]` (E0905) at the name.
+- An impl or a trait has one name twice: `error[DuplicateMember]` at the second one.
+
+```blink pending
+trait Has {
+    type Out
+    fn get(self) -> Self.Out
+}
+trait Loud: Has { fn loud(self) -> Str { "loud" } }
+
+type A { n: Int }
+type B { n: Int }
+type C { n: Int }
+
+impl Has for A {                               // error[TraitContractMissingMember] (E0900) at `Has`:
+    fn get(self) -> Int { self.n }             //   associated type `Out`; help: add `type Out = Int`
+}
+
+impl Has for B {
+    type Out = Int
+    type Extra = Str                           // error[TraitContractExtraMember] (E0905) at `Extra`
+    fn get(self) -> Int { self.n }
+}
+impl Loud for B {
+    type Out = Int                             // E0905 at `Out`: help: bind it in `impl Has for B`
+}
+
+impl Has for C {
+    type Out = Int
+    type Out = Str                             // error[DuplicateMember] at the second `Out`
+    fn get(self) -> Int { self.n }
+    fn get(self) -> Int { 0 }                  // error[DuplicateMember] at the second `get`
+}
+
+trait Pair {
+    type K
+    type V
+}
+impl Pair for A { }                            // one E0900 at `Pair`: `K` and `V`
+trait Twice {
+    type K
+    type K                                     // error[DuplicateMember] at the second `K`
+}
+```
+
+**A bound on an associated type.** `type Out: Display` in the trait puts a duty on each impl. The compiler checks it once, at the bound type of the binding. A failed bound is E0523 for `Display` and E0306 for every other trait. That includes `Hash`: a binding is not a key, so it is E0306 and not E1400. A generic body can then use the bound, and its caller writes nothing:
+
+```blink pending
+trait Has {
+    type Out: Display
+    fn get(self) -> Self.Out
+}
+
+type P { n: Int }
+type Secret { n: Int }
+
+impl Has for P {
+    type Out = Int                             // OK: `Int` has `Display`
+    fn get(self) -> Int { self.n }
+}
+
+impl Has for Secret {
+    type Out = Secret                          // error[MissingDisplayImpl] (E0523) at `Secret`
+    fn get(self) -> Secret { self }
+}
+
+fn show[S: Has](s: S) -> Str { "{s.get()}" }   // OK: `S.Out` has `Display`
+
+trait Keyed {
+    type K: Hash
+    fn key(self) -> Self.K
+}
+impl Keyed for P {
+    type K = Float                             // error[TraitBoundNotSatisfied] (E0306) at `Float`
+    fn key(self) -> Float { 1.0 }
+}
+
+trait Table {
+    type K: Hash
+    type V
+    fn all(self) -> Map[Self.K, Self.V]        // OK: `K` has `Hash`
+    fn back(self) -> Map[Self.V, Self.K]       // error[MapKeyNotHashable] (E1400) at `Self.V`: write `type V: Hash`
+}
+```
+
+A bound is a duty for every impl, so write it only when the trait needs it. When one impl needs it, put it in the `where` clause of that impl. This also works for a trait of another package:
+
+```blink pending
+trait Has {
+    type Out
+    fn get(self) -> Self.Out
+}
+
+type Box[T] { v: T }
+
+impl[T: Has] Display for Box[T] where T.Out: Display {
+    fn fmt(self, mut sb: StringBuilder) { sb.write("[{self.v.get()}]") }
+}
+```
+
+**In a bound and in a trait header.** `S.Out` is legal inside a bound of the same signature, on another type parameter or on `S`. It is also legal in a trait with a bounded type parameter, and in a supertrait clause:
+
+```blink pending
+trait Has {
+    type Out
+    fn get(self) -> Self.Out
+}
+trait Sink[T] { fn put(self, t: T) -> Int }
+
+fn conv[S: Has, T: From[S.Out]](s: S) -> T { T.from(s.get()) }   // OK
+fn both[S: Has + Sink[S.Out]](s: S) -> Int { s.put(s.get()) }    // OK: `Has` declares `Out`
+
+trait Reads[S: Has] { fn read(self, s: S) -> S.Out }             // OK
+trait Fed[S: Has]: Sink[S.Out] { }                               // OK
+trait Echo: Has + Sink[Self.Out] { }                             // OK: `Has` declares `Out`
+trait Cell: Sink[Self.Item] { type Item }                        // OK: `Cell` declares `Item`
+
+type P { n: Int }
+impl Cell for P { type Item = Int }                              // error[MissingSupertraitImpl] (E0911): `P` has no `Sink[Int]`
+```
+
+The message of the last error shows the bound type, `Sink[Int]`, with a note at the binding.
+
+The compiler must find the binding of `Out` before it knows `S.Out`. When the only trait that declares `Out` takes `S.Out` as its argument, the type reads itself. That is an error, also when it goes through a second type parameter. One cycle gives one error, at its first associated type in the source, and a note names the rest:
+
+```blink pending
+trait Loop[T] {
+    type Out
+    fn next(self, t: T) -> Int
+}
+
+fn own[S: Loop[S.Out]](s: S) -> Int { 1 }                        // error[AssociatedTypeNotAllowed] at `S.Out`
+fn two[S: Loop[T.Out], T: Loop[S.Out]](s: S, t: T) -> Int { 1 }  // error[AssociatedTypeNotAllowed] at `T.Out`; note: `S.Out`
+```
+
+**Where an associated type is not legal.** `error[AssociatedTypeNotAllowed]` says that the associated type exists and that the place does not take one. These limits make each expansion of a type end. The bound that reads itself (above) is one such place. The others are here, each with the form that the help gives:
+
+| Place | Error at | Write |
+|---|---|---|
+| a second step, `S.Out.Out` | the second `Out` | a second function that has a type parameter for the inner type |
+| a type declaration, `type B[S: Has] { x: S.Out }` | `S.Out` | `type B[O] { x: O }`, and `B[S.Out]` in a function |
+| a type alias, `type O[S: Has] = S.Out` | `S.Out` | `S.Out` at each place that needs it |
+| a binding, when the target is the type parameter alone | `T.Out` | a target that holds the parameter, such as `Box[T]` |
+| an impl header, `impl[T: Has] Sink[T.Out] for Box[T]` | `T.Out` | one impl for each type, such as `impl Sink[Int] for Box[P]` |
+
+```blink pending
+trait Has {
+    type Out
+    fn get(self) -> Self.Out
+}
+trait Conv[T] {
+    type O
+    fn conv(self) -> Int
+}
+trait Sink[T] { fn put(self, t: T) -> Int }
+
+type Box[T] { v: T }
+
+impl[T: Has] Has for Box[T] {
+    type Out = List[T.Out]                     // OK: `T` is a part of the target `Box[T]`
+    fn get(self) -> Self.Out { [self.v.get()] }
+}
+
+impl[T: Has] Conv[T] for T {
+    type O = T.Out                             // error[AssociatedTypeNotAllowed] at `T.Out`: the target is `T`
+    fn conv(self) -> Int { 1 }
+}
+
+impl[T: Has] Sink[T.Out] for Box[T] {          // error[AssociatedTypeNotAllowed] at `T.Out`
+    fn put(self, t: T.Out) -> Int { 1 }
+}
+
+type Pair[S: Has] { s: S, x: S.Out }           // error[AssociatedTypeNotAllowed] at `S.Out`: write `type Pair[S, O] { s: S, x: O }`
+type O[S: Has] = S.Out                         // error[AssociatedTypeNotAllowed] at `S.Out`
+```
+
+Only a written second step is an error. A value can have such a type by inference, and a message prints it as `S.Out.Out`:
+
+```blink pending
+trait Has {
+    type Out: Has
+    fn get(self) -> Self.Out
+}
+
+fn deep[S: Has](s: S) -> Int {
+    let y = s.get().get()                      // OK: no annotation
+    1
+}
+
+fn wrong[S: Has](s: S) -> S.Out.Out {          // error[AssociatedTypeNotAllowed] at the second `Out`
+    s.get().get()
+}
+```
+
+**`S.Out` does not fix `S`.** Many types can bind `Out = Int`, so a value of type `S.Out` does not tell what `S` is. The caller writes the type argument:
+
+```blink pending
+trait Has {
+    type Out
+    fn get(self) -> Self.Out
+}
+
+type P { n: Int }
+impl Has for P {
+    type Out = Int
+    fn get(self) -> Int { self.n }
+}
+
+fn mk[S: Has](x: S.Out) -> Int { 1 }
+
+fn main() {
+    let a = mk[P](3)                           // OK
+    let b = mk(3)                              // error[CannotInferType] (E0301): write `mk[P](3)`
+}
+```
+
+**Forms that Blink does not have.** Each is an error, and its help gives the form to write:
+
+| Form | Error | Write |
+|---|---|---|
+| a bound that fixes the type, `S: Has[Out = Int]` | `UnexpectedToken` (E1100) at `=` | a type parameter of the trait: `trait Has[O]`, `S: Has[Int]` |
+| the associated type of a concrete type, `P.Out` | `UnknownType` (E0507) at `Out` | the type: `Int` |
+| a default, `type Out = Int` in a trait | E1100 at `=` | the binding in each impl |
+| type parameters on it, `type Out[T]` | E1100 at `[` | a type parameter of the trait |
+
+```blink
+trait Dflt { type Out = Int }                    // error[UnexpectedToken] at `=`
+trait Many { type Out[T] }                       // error[UnexpectedToken] at `[`
+```
+
+```blink pending
+trait Has {
+    type Out
+    fn get(self) -> Self.Out
+}
+fn f[S: Has[Out = Int]](s: S) -> Int { 1 }       // error[UnexpectedToken] at `=`, and no other error
+```
+
+```blink
+trait Has {
+    type Out
+    fn get(self) -> Self.Out
+}
+type P { n: Int }
+impl Has for P {
+    type Out = Int
+    fn get(self) -> Int { self.n }
+}
+fn g(p: P) -> P.Out { p.get() }                  // error[UnknownType] (E0507) at `Out`: write `Int`
+```
+
+**An unknown trait name.** A name in a trait position that nothing declares is `error[UnknownTrait]`, once, at the name. This covers an impl header, a bound, a supertrait clause and a `where` item. The help offers a near trait name or an import, and never a type:
+
+```blink pending
+trait Has { fn get(self) -> Int }
+type P { n: Int }
+
+impl Hass for P { fn get(self) -> Int { self.n } }   // error[UnknownTrait] at `Hass`: write `Has`
+fn f[T: Nope](x: T) -> Int { 1 }                     // error[UnknownTrait] at `Nope`
+trait Wide: Nope { }                                 // error[UnknownTrait] at `Nope`
+
+type Box[T] { v: T }
+impl[T] Has for Box[T] where T: Nope { fn get(self) -> Int { 1 } }   // error[UnknownTrait] at `Nope`
+```
+
+Other places keep their errors: a type name in a trait position is E0740, an unknown name in a type position or at the head of a qualified call `(Nope for P).m()` is E0507, and an unknown name in `@derive(..)` is E1402.
+
 #### Why Traits Over Inheritance
 
 Inheritance creates vertical hierarchies. Understanding a method call requires traversing the class tree upward through potentially dozens of files. This is anti-locality at its worst -- a single method dispatch can depend on code scattered across an entire codebase.
@@ -9641,9 +10254,12 @@ This rule makes the claim in *Operations on `Self` in a Default Body* true for a
 The **only legal way** for a polymorphic impl body to vary behavior based on `T` is to introduce a trait bound and call a method on that bound. `(x: T).display()` is permitted when `T: Display` — it resolves to the bound type's `Display` impl.
 
 ```blink
+trait Zero { fn zero() -> Self }
+trait Total[T] { fn total(self) -> T }
+
 // Allowed: behavior varies via trait bound, not via T's identity
-impl[T] Sum for List[T] where T: Add[T, Output = T] + Zero {
-    fn sum(self) -> T {
+impl[T] Total[T] for List[T] where T: Add + Zero {
+    fn total(self) -> T {
         let mut acc = T.zero()
         for item in self {
             acc = acc + item
@@ -9651,10 +10267,12 @@ impl[T] Sum for List[T] where T: Add[T, Output = T] + Zero {
         acc
     }
 }
+```
 
+```blink fragment
 // Compile error: body inspects T's identity
-impl[T] Display for List[T] where T: Display {
-    fn fmt(self, mut sb: StringBuilder) {
+impl[T] Render for List[T] where T: Display {
+    fn render(self, mut sb: StringBuilder) {
         if T == Int { sb.write("(ints)") }  // ERROR: cannot dispatch on T
         // ...
     }

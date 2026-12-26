@@ -2,6 +2,8 @@
 
 # The Limit on Generic Instances — Design Rationale
 
+**Later change:** E0324 follows type parameters, not declarations, so a cycle that a fixed type cuts is legal. See [Associated types](associated-types.md), fifth ballot.
+
 **Gap:** A generic function or type that needs ever larger copies of itself made `blink check` hang or dump core, and the spec had no text on it. Explicit type arguments (`r[List[T]]`), a type that holds itself at a larger type argument (`P[(T, T)]`), two functions that call each other with a growing type, and a finite chain whose type doubles at each level all gave this fault. The limit had to stop memory growth as well as time. The panel also had to say what a call from a function to itself does with its own type parameters.
 
 **Result:** 5-1 on Q1 and Q5, 6-0 on Q3, Q4 and Q6 (Q4 and Q6 stood 3-3 in Phase C and went 6-0 in Phase D), and Q2 settled in round 1. A check of the declarations rejects a generic cycle whose type argument grows: `InstantiationCycle` (E0324). A fixed budget in monomorphization covers what the check does not see: `InstanceLimit` (E0325). Each instance weighs 1 plus the nodes in its type arguments, and the total is 2^20 (1,048,576). A call from a function to itself follows the rule of any other call. E0324 and E0325 run only on a front end with no errors.
