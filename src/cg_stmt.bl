@@ -22,7 +22,7 @@ import parser.{
 import typecheck.{
     TyKind, tc_type_str, range_repr_tid, TYPE_BOOL, TYPE_CHAR, TYPE_FLOAT, TYPE_INT, TYPE_U32, TYPE_NEVER, TYPE_STR, TYPE_VOID,
     BuiltinFn, tc_call_declared_name, tc_enum_has_payload, tc_global_decl_node, tc_let_binder_is_discard, tc_let_mut_root,
-    tc_lookup_node_tid, tc_resolve, tc_tid_kind, make_list_type,
+    tc_lookup_node_tid, tc_resolve, tc_tid_kind, tc_tid_resolved, make_list_type,
     tc_alias_decl_of_ann, tc_ensures_preds_of, tc_is_old_snapshot, tc_requires_preds_of, tc_result_binder,
     tc_is_panic_hook_item, tc_panic_hook_fn_type, tc_panic_info_type, make_option_type,
 }
@@ -2096,10 +2096,10 @@ fn mv_expr(e: Int) -> Bool ! Diag.Report {
         NodeKind.BinOp => mv_binop(e)
         // `?` returns out of the function on its failure arm, and an operator on a type
         // that carries an impl is a call into it.
-        NodeKind.UnaryOp => mv_after(mv_expr(node_left(e)), e)
+        NodeKind.UnaryOp => mv_read(e, node_left(e))
         // A name and a field read a cell an arm can write.
-        NodeKind.Ident => mv_moves_work(e)
-        NodeKind.FieldAccess => mv_after(mv_expr(node_obj(e)), e)
+        NodeKind.Ident => mv_read(e, -1)
+        NodeKind.FieldAccess => mv_read(e, node_obj(e))
         // A hole runs before the formatter call that reads it.
         NodeKind.InterpString => mv_after(mv_interp_holes(e), e)
         NodeKind.StructLit => mv_struct_lit(e)
@@ -2113,7 +2113,7 @@ fn mv_expr(e: Int) -> Bool ! Diag.Report {
 }
 
 fn mv_call(e: Int, head: Int) -> Bool ! Diag.Report {
-    if mv_call_leaves(e) { return mv_leave_through_call(e, head) }
+    if mv_leaves(e) { return mv_leave_through_call(e, head) }
     // A trace call's msg runs only when its channel is on, so the call's lowering walks
     // it inside that test.
     if cc_is_trace_log_call(e) { return mv_after(mv_expr(sublist_get(node_args(e), 0)), e) }
@@ -2143,23 +2143,39 @@ fn mv_writer_call(e: Int, head: Int, written: List[Int]) -> Bool ! Diag.Report {
     true
 }
 
-// A call of type Never that every passed work item can move above. One that sits after
+// An expression of type Never that every passed work item can move above. One that sits after
 // work with no temp type keeps its place and is lowered where it stands.
-fn mv_call_leaves(e: Int) -> Bool ! Diag.Report {
-    let tid = tc_lookup_node_tid(e)
+fn mv_leaves(e: Int) -> Bool ! Diag.Report {
+    let stamp = tc_tid_resolved(tc_lookup_node_tid(e))
+    if stamp < 0 { return false }
+    // The stamp in a generic body is the parameter, which an instance can make Never.
+    let tid = if tc_tid_kind(stamp) == TyKind.Typevar { stmt_tid(e) } else { stamp }
     if tid < 0 || tc_tid_kind(tid) != TyKind.Never { return false }
     mv_all_hoistable()
 }
 
-// Never has no value, so whatever reads this call's result is dead, and C has no value of
-// the reader's type to give it. The work passed before the call moves above it in order,
-// the call runs there as a statement with the marker after it, and the node reads a word
-// zero nothing reaches. lower_stmt_hoisted sees the marker and ends the statement there.
+// A read of one operand, or of none when `operand` is -1.
+fn mv_read(e: Int, operand: Int) -> Bool ! Diag.Report {
+    if !mv_leaves(e) { return mv_after(mv_expr(operand), e) }
+    if !mv_hoist_pending() { return false }
+    if !mv_expr(operand) { return false }
+    mv_run_and_leave(e)
+}
+
+// Never has no value, so whatever reads this node's result is dead, and C has no value of
+// the reader's type to give it. The work passed before the node moves above it in order,
+// the node runs there as a statement with the marker after it, and a later read of it gets
+// a word zero nothing reaches. lower_stmt_hoisted sees the marker and ends the statement
+// there.
 fn mv_leave_through_call(e: Int, head: Int) -> Bool ! Diag.Report {
     if !mv_hoist_pending() { return false }
     if !mv_call_head(head) { return false }
     if !mv_list(node_args(e)) { return false }
-    let ran = mv_leaving_call_stmt(e)
+    mv_run_and_leave(e)
+}
+
+fn mv_run_and_leave(e: Int) -> Bool ! Diag.Report {
+    let ran = mv_leaving_stmt(e)
     if ran < 0 { return false }
     cg_expr_push_pending(e, ran)
     cg_expr_push_pending(e, ir_unreachable(e))
@@ -2170,7 +2186,7 @@ fn mv_leave_through_call(e: Int, head: Int) -> Bool ! Diag.Report {
 
 // skip(reason) has no C call to run as a statement: it is the record-and-return that
 // lower_skip_call builds.
-fn mv_leaving_call_stmt(e: Int) -> Int ! Diag.Report {
+fn mv_leaving_stmt(e: Int) -> Int ! Diag.Report {
     if cc_is_skip_call(e) { return lower_recorded_skip(e) }
     let ran = lower_expr(e)
     if ran < 0 { return -1 }
@@ -2501,6 +2517,12 @@ fn lower_while(node: Int) -> Int ! Diag.Report {
     // so the statements land there, ahead of the guard that reads what they filled.
     let mark = cg_expr_pending_count()
     if !cg_stmt_materialise_where_run(cond_node) { return -1 }
+    let left = cg_expr_pending_leaves_from(mark)
+    if left >= 0 {
+        // A test that never completes gives no value to test, and no turn gets to the body.
+        let _dead = cg_expr_take_pending(left + 1)
+        return ir_loop(node, ir_block(node, cg_expr_take_pending(mark)))
+    }
     let tested = lower_value(cond_node)
     let mut hoisted = cg_expr_take_pending(mark)
     let cond = ir_binary(tid, cond_node, rec.c_spelling, "==",
@@ -4811,13 +4833,16 @@ fn guarded_arm_block(ctx: MatchCtx, arm: Int, guard: Int, extra: List[Int]) -> I
         close_scope()
         return -1
     }
-    let tested = lower_value(guard)
-    let hoisted = cg_expr_take_pending(mark)
-    let mut h = 0
-    while h < hoisted.len() {
-        out.push(hoisted.get(h).unwrap())
-        h = h + 1
+    let left = cg_expr_pending_leaves_from(mark)
+    if left >= 0 {
+        // A guard that never completes gives no value to test, and the body never runs.
+        let _dead = cg_expr_take_pending(left + 1)
+        cg_expr_drain_pending(mark, out)
+        close_scope()
+        return ir_block(arm, out)
     }
+    let tested = lower_value(guard)
+    cg_expr_drain_pending(mark, out)
     out.push(ir_if(arm, tested, ir_block(arm, inner), -1))
     close_scope()
     ir_block(arm, out)
