@@ -76,16 +76,38 @@ chmod +x "$R"/scripts/*.sh "$R/bootstrap/bootstrap.sh" "$R/build/blink" "$R/buil
 git -C "$R" init -q
 
 # Every task that ci-release reaches, read from the Taskfile, so a new step is covered.
-# Prints each one that has a `sources:` or `status:` list; "reached <n>" comes last.
+# Prints each one that has a `sources:` or `status:` list, and each call that it cannot read;
+# "reached <n>" comes last.
 steps_with_a_list() {
     awk '
-        /^  [^ #][^ ]*:$/ { t = $1; sub(/:$/, "", t); known[t] = 1; next }
+        function report() { unread[t] = unread[t] "unread:" t ":" $0 "\n" }
+        /^  [^ #][^ ]*:$/ { t = $1; sub(/:$/, "", t); known[t] = 1; in_deps = 0; dispatcher = 0; next }
         /^  [^ #]/ { t = "" }
         t == "" { next }
-        /^    (sources|status):/ { list[t] = 1 }
-        /^    cmds: [*&]capped/ { calls[t] = calls[t] " __" t }
-        /^    deps: *\[/ { d = $0; sub(/^[^[]*\[/, "", d); gsub(/[],]/, " ", d); calls[t] = calls[t] " " d }
-        /^ +- task: [a-z_]/ { calls[t] = calls[t] " " $3 }
+        /^    (sources|status):/ { list[t] = 1; in_deps = 0; next }
+        /^ *#/ { next }
+        # The body behind *capped, which the line below reads. The first of its two commands runs
+        # outside a gate only, the second inside one only.
+        /^      - task: .__\{\{\.TASK\}\}.$/ { calls[t] = calls[t] " __" t; next }
+        /^    cmds: \*capped$/ { calls[t] = calls[t] " __" t; next }
+        /^    cmds: &capped$/ { dispatcher = 1; next }
+        dispatcher && (/^        if: .\[ -z "\$BLINK_GATE_SCOPE" \].$/ || /\{\{\.TASK_EXE\}\}/) { next }
+        /^        if: .\[ -n "\$BLINK_GATE_SCOPE" \].$/ { next }
+        /^    deps: \[[a-z0-9_, -]*\]$/ { d = $0; sub(/^[^[]*\[/, "", d); gsub(/[],]/, " ", d); calls[t] = calls[t] " " d; next }
+        /^ +- task: [a-z0-9_-]+$/ { calls[t] = calls[t] " " $3; next }
+        /^    deps:$/ { in_deps = 1; next }
+        /^    cmds:$/ { in_deps = 0; next }
+        # A precondition that does not hold fails the task; it is no skip.
+        /^    preconditions: \*[a-z0-9_]+$/ { in_deps = 0; next }
+        # Text for the reader that names a task.
+        $0 == "          echo \"Run: task gen-stdlib-registry, then commit.\" >&2" { next }
+        # From here a line that can call a task, or let Task skip one, is one that no rule read.
+        in_deps && /^ *-/ { report(); next }
+        /^    [^ ]/ { in_deps = 0 }
+        /(^ *(- *)?|[{,] *)["\047]?(cmds|deps|sources|status|if|platforms)["\047]? *:/ { report(); next }
+        /(^|[^A-Za-z_])["\047]?task["\047]? *:/ { report(); next }
+        /<<["\047]? *:/ || /(^ *|- *|: *)\*[A-Za-z_]/ { report(); next }
+        /(^|[^A-Za-z_.])task([ \t]|$)/ || /TASK_EXE/ || /quiet\.sh/ { report() }
         END {
             todo[n = 1] = "__ci-release"
             for (i = 1; i <= n; i++) {
@@ -93,6 +115,7 @@ steps_with_a_list() {
                 reached++
                 if (!(todo[i] in known)) print "unknown:" todo[i]
                 if (todo[i] in list) print todo[i]
+                printf "%s", unread[todo[i]]
                 k = split(calls[todo[i]], next_ones, " ")
                 for (j = 1; j <= k; j++) todo[++n] = next_ones[j]
             }
@@ -103,9 +126,49 @@ steps_with_a_list() {
 steps_with_a_list Taskfile.yml > "$WORK/log"
 reached=$(sed -n 's/^reached //p' "$WORK/log")
 [ "${reached:-0}" -ge 20 ] || bad "the walk of ci-release found only ${reached:-0} tasks"
-# These two are builds, and a killed one leaves no mark (below).
+# These two are builds: a killed one leaves no mark, and the gates remove it first (below).
 extra=$(grep -v -e '^reached ' -e '^__bootstrap$' -e '^__build-cli$' "$WORK/log" | tr '\n' ' ')
 [ -z "$extra" ] || bad "steps of ci-release that Task can skip: $extra"
+
+# The walk reports a line that can call a task, or let Task skip a call, in a form that it does
+# not read. Out of scope: `run: once`, `for: []`, `ignore_error: true`, `- ? task`, an edited dispatcher.
+while IFS= read -r call; do
+    awk -v call="$call" '
+        { print }
+        /^  __ci-monolith:$/ { into = 1 }
+        into && /^    cmds:$/ { gsub(/@/, "\n", call); print call; into = 0 }
+    ' Taskfile.yml > "$WORK/odd.yml"
+    steps_with_a_list "$WORK/odd.yml" > "$WORK/log"
+    grep -q '^unread:__ci-monolith:' "$WORK/log" || bad "the walk of ci-release does not report [$call]"
+done <<'CALLS'
+      - task: "lint"
+      - task: 'lint'
+      - { task: lint }
+      - vars: { A: b }@        task: lint
+      - task:@          lint
+    deps:@      - lint
+    deps: [{ task: lint }]
+    deps: ["lint"]
+    cmds: *other
+    deps:@    - lint
+    deps:@        - lint
+    "deps": [lint]
+      - "task": lint
+      - task : lint
+    "sources": [VERSION]
+      - task lint
+      - '{{.TASK_EXE}} lint'
+      - *other
+      - <<: *other
+      - task: lint@        if: "false"
+      - task: lint@        if: '[ -z "$BLINK_GATE_SCOPE" ]'
+      - task: lint@        platforms: [windows]
+      - { cmd: x, if: "false" }
+      - { cmd: x, platforms: [windows] }
+      - task "$t"
+      - task $STEP
+      - ./scripts/quiet.sh lint
+CALLS
 
 # run <task> [VAR=value ...]: its exit code, with the log of the run in $WORK/log.
 run() {
@@ -144,6 +207,43 @@ for step in bootstrap build-cli; do
         run "$step" MARK_BUILD=1 || bad "$step after a killed run: exit $?"
         [ "$(marks)" = "$want" ] || bad "$step after a killed run: did [$(marks)], not [$want]"
     done
+done
+
+# Each of these gates builds the compiler and the CLI too. A build that one of them left
+# half done is not up to date for a later `task bootstrap` or `task build-cli`.
+callers="ci-monolith regen"
+if [ -x /usr/bin/time ]; then callers="$callers ci-profile"; else echo "test_release_steps_run: no GNU time, so no row for ci-profile"; fi
+rm -rf "$R/.task"
+run build-cli || bad "build-cli: exit $?"
+cp -r "$R/.task" "$WORK/task"
+# The state after a green build-cli.
+fresh() { rm -rf "$R/.task"; cp -r "$WORK/task" "$R/.task"; touch "$R/build/bootstrap.done" "$R/build/build-cli.done"; }
+for caller in $callers; do
+    for step in bootstrap build-cli; do
+        fresh
+        { run "$caller" KILL_BUILD="$step"; } 2> /dev/null && bad "$caller: a run killed in $step passed"
+        run "$step" MARK_BUILD=1 || bad "$step after a killed $caller: exit $?"
+        case " $(marks)" in *" $step "*) ;; *) bad "$step after a $caller killed in it: did [$(marks)]" ;; esac
+    done
+done
+
+# On an unchanged tree they still build, the fixed point once, and leave no build for later.
+# After an edit is taken back, the compiler of the edited source is not up to date.
+for caller in ci-monolith regen; do
+    fresh
+    run "$caller" MARK_BUILD=1 || bad "$caller: exit $?"
+    [ "$(grep -cx bootstrap "$MARKS")" = 1 ] || bad "$caller after build-cli: $(grep -cx bootstrap "$MARKS") runs of bootstrap, not 1"
+    # The last step of regen makes the same mark as a build of the CLI.
+    [ "$caller" = regen ] && want=2 || want=1
+    n=$(grep -cx build-cli "$MARKS")
+    [ "$n" = "$want" ] || bad "$caller after build-cli: $n build-cli marks, not $want"
+    run build-cli MARK_BUILD=1 || bad "build-cli after $caller: exit $?"
+    [ -z "$(marks)" ] || bad "build-cli after $caller: did [$(marks)] again"
+    echo b > "$R/src/cli.bl"
+    run "$caller" || bad "$caller after an edit: exit $?"
+    echo a > "$R/src/cli.bl"
+    run bootstrap MARK_BUILD=1 || bad "bootstrap after the edit is taken back: exit $?"
+    [ "$(marks)" = "bootstrap " ] || bad "bootstrap after $caller on an edit that is taken back: did [$(marks)]"
 done
 
 [ "$fail" -eq 0 ] && echo "test_release_steps_run: ok"
