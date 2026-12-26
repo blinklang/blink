@@ -125,6 +125,9 @@ BLINK_RT_FN int blink_stoppable_poll(struct pollfd* fds, unsigned long n, int ti
 #define BLINK_STOP_SLICE_MS 25
 
 #define BLINK_ARENA_DEFAULT_CHUNK_SIZE ((int64_t)(64 * 1024))
+/* Most blocks make little, and the collector clears each chunk that it gives. So the first chunk
+   is small, and each later one is twice the size of the one before, up to the default size. */
+#define BLINK_ARENA_FIRST_CHUNK_SIZE ((int64_t)1024)
 #define BLINK_ARENA_ALIGN ((int64_t)16)
 
 /* The header must be GC-scanned (GC_MALLOC) so bdwgc follows `next` and
@@ -145,7 +148,7 @@ typedef struct blink_arena_chunk {
    `with arena` block was entered from. */
 typedef struct blink_arena_t {
     blink_arena_chunk* head;
-    int64_t default_chunk_size;
+    int64_t max_chunk_size;
     struct blink_arena_t* parent;
     int64_t depth; /* 1 when `parent` is NULL, else one more than the parent's */
 } blink_arena_t;
@@ -702,8 +705,8 @@ BLINK_RT_FN blink_arena_t* blink_arena_create(int64_t chunk_size);
 BLINK_RT_FN blink_arena_t* blink_arena_create(int64_t chunk_size) {
     blink_arena_t* a = (blink_arena_t*)GC_MALLOC(sizeof(blink_arena_t));
     if (!a) { fprintf(stderr, "blink: out of memory\n"); exit(1); }
-    a->default_chunk_size = chunk_size > 0 ? chunk_size : BLINK_ARENA_DEFAULT_CHUNK_SIZE;
-    a->head = blink_arena_chunk_new(a->default_chunk_size);
+    a->max_chunk_size = chunk_size > 0 ? chunk_size : BLINK_ARENA_DEFAULT_CHUNK_SIZE;
+    a->head = blink_arena_chunk_new(a->max_chunk_size < BLINK_ARENA_FIRST_CHUNK_SIZE ? a->max_chunk_size : BLINK_ARENA_FIRST_CHUNK_SIZE);
     a->parent = __blink_open_arena;
     a->depth = a->parent ? a->parent->depth + 1 : 1;
     __atomic_fetch_add(&blink_arenas_open, 1, __ATOMIC_RELAXED);
@@ -782,22 +785,24 @@ BLINK_RT_FN void* blink_arena_alloc(blink_arena_t* a, int64_t size) {
     if (size <= 0) size = 1;
     int64_t aligned = (size + BLINK_ARENA_ALIGN - 1) & ~(BLINK_ARENA_ALIGN - 1);
     blink_arena_chunk* head = a->head;
-    if (aligned > a->default_chunk_size) {
-        /* Splice the dedicated chunk *after* head so head's remaining free
-           space stays reachable for subsequent small allocations. */
-        blink_arena_chunk* big = blink_arena_chunk_new(aligned);
-        big->used = aligned;
-        if (head) {
-            big->next = head->next;
-            head->next = big;
-        } else {
-            a->head = big;
-        }
-        memset(big->data, 0, (size_t)aligned);
-        return big->data;
-    }
     if (!head || head->used + aligned > head->capacity) {
-        blink_arena_chunk* fresh = blink_arena_chunk_new(a->default_chunk_size);
+        int64_t next = head ? head->capacity * 2 : BLINK_ARENA_FIRST_CHUNK_SIZE;
+        if (next > a->max_chunk_size) next = a->max_chunk_size;
+        if (aligned > next) {
+            /* Splice the dedicated chunk *after* head so head's remaining free
+               space stays reachable for subsequent small allocations. */
+            blink_arena_chunk* big = blink_arena_chunk_new(aligned);
+            big->used = aligned;
+            if (head) {
+                big->next = head->next;
+                head->next = big;
+            } else {
+                a->head = big;
+            }
+            memset(big->data, 0, (size_t)aligned);
+            return big->data;
+        }
+        blink_arena_chunk* fresh = blink_arena_chunk_new(next);
         fresh->next = head;
         a->head = fresh;
         head = fresh;
