@@ -71306,8 +71306,14 @@ fn tc_er_item_type_row(t0: Int, own_wild: Bool, mut out: List[Str], depth: Int) 
     if depth > 8 || t < 0 || t >= ty_pool.len() || tc_tid_is_no_info(t) != 0 { return }
     let e = ty_pool.get(t).unwrap()
     let k = e.kind
-    if k == TyKind.Fn {
-        for x in tc_row_key_effects(t) {
+    if k == TyKind.Fn || k == TyKind.Struct || k == TyKind.Enum {
+        let mut named: List[Str] = []
+        if k == TyKind.Fn {
+            named = tc_row_key_effects(t)
+        } else {
+            tc_er_nested_slot_row(t, named, false)
+        }
+        for x in named {
             if (own_wild || x != "_") && !out.contains(x) { out.push(x) }
         }
     } else if k == TyKind.List || k == TyKind.Option || k == TyKind.Set || k == TyKind.Channel || k == TyKind.Iterator || k == TyKind.Result || k == TyKind.Map {
@@ -76078,6 +76084,16 @@ fn tc_er_let_calls(n: Int, held: Int, parent: Int, mut calls: List[Int], mut esc
 
 // The args given for parameter `idx` of closure `c` at every call of it, or None when the
 // closure goes where its calls cannot be read. A -1 is a parameter with no arg and no default.
+// Whether built-in methods alone run closure `c`, so its params get values that the walk knows.
+fn tc_er_only_builtins_run(c: Int, owner: ErOwner) -> Bool ! TypeCheck.Resolve {
+    if owner.decl < 0 { return false }
+    let mut holders: List[Int] = []
+    let mut calls: List[Int] = []
+    let mut runners: List[Int] = []
+    tc_er_closure_uses(owner.decl, c, holders, calls, runners)
+    runners.len() > 0 && holders.len() == 0 && calls.len() == 0
+}
+
 fn tc_er_closure_call_args(c: Int, idx: Int, owner: ErOwner) -> Option[List[Int]] ! TypeCheck.Resolve {
     if owner.decl < 0 || idx < 0 { return None }
     let mut holders: List[Int] = []
@@ -76412,7 +76428,7 @@ fn tc_er_held_row_of_parts(program: Int, v: Int, owner: ErOwner, mut memo: Map[S
             hops = hops + 1
         }
         let c0 = if pb0 >= 0 && node_kind(pb0) == NodeKind.Param { tc_param_owner(pb0) } else { -1 }
-        if c0 >= 0 && node_kind(c0) == NodeKind.Closure && node_type_ann(pb0) == -1 && tc_er_closure_is_call_arg(c0, owner) {
+        if c0 >= 0 && node_kind(c0) == NodeKind.Closure && node_type_ann(pb0) == -1 && tc_er_closure_is_call_arg(c0, owner) && !(k == NodeKind.Ident && tc_er_only_builtins_run(c0, owner)) {
             let mut res: List[Int] = []
             tc_er_closure_results(c0, res)
             tc_er_push_result_sources(c0, res)
@@ -76430,7 +76446,7 @@ fn tc_er_held_row_of_parts(program: Int, v: Int, owner: ErOwner, mut memo: Map[S
     let pb = if k == NodeKind.Ident && !owner.sources { tc_ident_binder_node(v) } else { -1 }
     if pb >= 0 && node_kind(pb) == NodeKind.Param && tc_er_type_holds_callback(vt, 0) {
         let c = tc_param_owner(pb)
-        if c >= 0 && node_kind(c) == NodeKind.Closure && (node_type_ann(pb) != -1 || !tc_er_closure_is_call_arg(c, owner)) {
+        if c >= 0 && node_kind(c) == NodeKind.Closure && (node_type_ann(pb) != -1 || !tc_er_closure_is_call_arg(c, owner) || tc_er_only_builtins_run(c, owner)) {
             let key = "clparam.{pb}"
             match memo.get(key) {
                 Some(r) => return r
@@ -76445,6 +76461,32 @@ fn tc_er_held_row_of_parts(program: Int, v: Int, owner: ErOwner, mut memo: Map[S
                     }
                 }
                 None => row = [FR_ROW_UNKNOWN]
+            }
+            // A container that a built-in hands the closure, as the `fold` accumulator, also
+            // holds what the closure puts into it.
+            let filled = tc_er_only_builtins_run(c, owner)
+            // The type of the item names the effects that the values of the receiver may not show.
+            if filled {
+                let given = tc_er_closure_call_args(c, tc_param_index(c, pb), owner) ?? []
+                // The accumulator is given back to the closure: that is no value of the caller.
+                let mut own = false
+                for x in given {
+                    let back = node_kind(x) == NodeKind.Ident && tc_er_param_closure(tc_ident_binder_node(x)) == c
+                    if !back && tc_er_row_is_callers_own(x) { own = true }
+                }
+                tc_er_item_type_row(vt, own, row, 0)
+            }
+            if filled && tc_tid_kind(vt) != TyKind.Fn {
+                let mut puts: List[Int] = []
+                if tc_er_local_uses_unknown(pb, -1, true, owner, puts) { row.push(FR_ROW_UNKNOWN) }
+                for m in puts {
+                    let margs = node_args(m)
+                    if margs == -1 || sublist_length(margs) == 0 { continue }
+                    let item = sublist_get(margs, sublist_length(margs) - 1)
+                    tc_er_push_all(row, tc_er_held_row(program, item, owner, memo))
+                    // The row of a slotted type is in its type argument, not in a value of it.
+                    tc_er_item_type_row(tc_lookup_node_tid(item), tc_er_row_is_callers_own(item), row, 0)
+                }
             }
             memo.insert(key, row)
             return row
