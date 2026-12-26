@@ -14,6 +14,13 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
   To fix it, write the type of the parameter: `fn(o: U8?) { o ?? 200 }`. For a `Result`, use a `match`.
 
+- **A function value with a `Never` parameter takes no value there (section 3.2).** A call through a closure or a function value now gives `E0300`, as a call of the named function does. Before, `blink check` passed it and the program stopped with a core dump.
+
+  ```blink fragment
+  let f = fn(x: Never) -> Int { x }
+  f(3)                      // E0300 -- expects Never, got Int
+  ```
+
 - **An impl on a built-in type needs each supertrait on that type, else `E0911 MissingSupertraitImpl` (section 3.6).** Before, `trait Big: Ord` with `impl Big for Bytes` passed `blink check`, and some such programs stopped with an internal compiler error. The same now holds for `Display`, the operator traits, the method-surface traits and the conversion traits. A generic bound follows: `T: Neg` at an unsigned type is an error. Remove the impl, or drop the supertrait if the trait does not need it:
 
   ```blink fragment
