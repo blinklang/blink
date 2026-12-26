@@ -63694,7 +63694,7 @@ fn tc_fr_check_or_patterns(program: Int) ! TypeCheck.Resolve, Diag.Report {
             if tc_or_has_wild(t0, 0) || tc_or_has_wild(t1, 0) {
                 let m = tc_or_row_miss(program, t0, t1, tc_or_held(program, b, b.n0), tc_or_held(program, b, b.n1), [], 0)
                 if m.found { notes.push(tc_or_type_note(node_elements(p), b, tc_fr_text_at(t0, m.steps, m.s0, 0), tc_fr_text_at(t1, m.steps, m.s1, 0))) }
-            } else if tc_fr_fit(program, t1, t0, FR_EXACT, "", [], 0).found {
+            } else if tc_fr_fit(program, t1, t0, FR_EXACT, "", [], 0, None).found {
                 notes.push(tc_or_type_note(node_elements(p), b, tc_fr_text(t0), tc_fr_text(t1)))
             }
         }
@@ -63861,7 +63861,7 @@ fn tc_or_row_miss(program: Int, a0: Int, b0: Int, ha: OrHeld, hb: OrHeld, steps:
             return OrRowMiss { found: true, steps: steps, s0: tc_fr_text_with_row(a, ra.high), s1: tc_fr_text_with_row(b, rb.high) }
         }
         // A `_` in a param or in the result is given by each call, not by the value here.
-        let m = tc_fr_fit(program, b, a, FR_EXACT, "", steps, depth)
+        let m = tc_fr_fit(program, b, a, FR_EXACT, "", steps, depth, None)
         return if m.found && m.steps.len() > steps.len() { OrRowMiss { found: true, steps: [], s0: "", s1: "" } } else { same }
     }
     let mut i = 0
@@ -73837,10 +73837,12 @@ type FrMiss {
     got: Int
     missing: List[Str]
     mode: Int
+    // The row of `got` with its `_` read from the place, when it has one (tc_fr_open_key_row).
+    open: Option[List[Str]]
 }
 
 fn tc_fr_no_miss() -> FrMiss {
-    FrMiss { found: false, path: "", steps: [], want: -1, got: -1, missing: [], mode: FR_COV }
+    FrMiss { found: false, path: "", steps: [], want: -1, got: -1, missing: [], mode: FR_COV, open: None }
 }
 
 // ── Row atoms ──
@@ -74191,29 +74193,42 @@ fn tc_fr_check_flow(program: Int, v: Int, msg_ran: Set[Int], assigns: Map[Int, L
                 }
                 owner.missed = resolved
             }
+            let mut notes: List[Str] = []
+            let mut bound: List[Str] = []
+            if tc_fr_is_open_fn(v, assigns) {
+                let mut added: List[Str] = []
+                for e in tc_fr_callback_rows(program, got, want) ?? [] {
+                    // The value can also perform `e` itself, and still has it here from the callback.
+                    if !owner.missed.contains(e) { owner.missed.push(e) }
+                    if tc_er_satisfied(program, admits, e) || bound.contains(e) { continue }
+                    bound.push(e)
+                    if e != "_" { added.push(e) }
+                }
+                if added.len() > 0 { notes.push("the `_` of {if node_kind(v) == NodeKind.Ident { tc_fr_value_name(v) } else { "the value" }} is the row of its callback, which has {tc_fr_ticks(added)} here (§4.15.2)") }
+            }
             let mut missing: List[Str] = []
             for e in owner.missed {
                 if !tc_er_satisfied(program, admits, e) && !missing.contains(e) { missing.push(e) }
             }
             // The row walk sees State only in a declared row; a touch of a module `let mut` puts
             // it in the effective row of the value too (§4.16.1).
-            let mut state_notes: List[Str] = []
             if !owner.missed.contains("State") && !tc_er_satisfied(program, admits, "State") {
-                state_notes = tc_state_value_notes(v, assigns)
-                if state_notes.len() > 0 {
+                let touches = tc_state_value_notes(v, assigns)
+                for n in touches { notes.push(n) }
+                if touches.len() > 0 {
                     owner.missed.push("State")
                     missing.push("State")
                 }
             }
             if missing.len() > 0 {
-                tc_fr_report_top(v, want, got, owner, missing, slot, assigns, state_notes)
+                tc_fr_report_top(v, want, got, owner, missing, slot, assigns, notes, bound)
                 return true
             }
         }
     } else if types_compatible(want, got) == 0 {
         return false
     }
-    let miss = tc_fr_fit(program, got, want, FR_COV, "", [], 0)
+    let miss = tc_fr_fit(program, got, want, FR_COV, "", [], 0, None)
     if miss.found {
         tc_fr_report_inner(v, want, got, miss, slot)
         return true
@@ -74221,8 +74236,85 @@ fn tc_fr_check_flow(program: Int, v: Int, msg_ran: Set[Int], assigns: Map[Int, L
     false
 }
 
-// The first row in `g` that does not fit the row at the same place in `w`, by `mode`.
-fn tc_fr_fit(program: Int, g0: Int, w0: Int, mode: Int, path: Str, steps: List[Int], depth: Int) -> FrMiss ! TypeCheck.Resolve, Diag.Report {
+// Whether `v` is a named fn or a method whose `_` is the row of its own callbacks. The `_` of a
+// parameter can also hold the row of a callback that the value took earlier.
+fn tc_fr_is_open_fn(v: Int, assigns: Map[Int, List[Int]]) -> Bool ! TypeCheck.Resolve {
+    let cs = tc_tm_closures_of([v], assigns)
+    if cs.len() > 0 { return cs.any(fn(c: Int) -> Bool { node_kind(c) == NodeKind.FnDef && tc_er_sig_row_has_wild(c) }) }
+    let mut leaves: List[Int] = []
+    let _ = tc_tm_value_walk([v], assigns, leaves)
+    if leaves.is_empty() || !leaves.all(fn(x: Int) -> Bool { tc_calls.method_values.contains(x) }) { return false }
+    tc_fr_type_row(resolve_alias_tid(tc_resolve(tc_lookup_node_tid(v)))).contains("_")
+}
+
+// The rows that fn type `w` gives the `_` places in the parameters of fn type `g`: a call through
+// `w` runs `g` with callbacks of these rows (§4.15.2). None when no parameter of `g` has a `_`.
+fn tc_fr_callback_rows(program: Int, g: Int, w: Int) -> Option[List[Str]] ! TypeCheck.Resolve, Diag.Report {
+    let mut out: List[Str] = []
+    let mut found = false
+    let mut i = 1
+    while i < tc_tid_child_count(g) && i < tc_tid_child_count(w) {
+        if tc_fr_push_callback_row(program, tc_tid_child(g, i), tc_tid_child(w, i), 0, out) { found = true }
+        i = i + 1
+    }
+    if found { Some(out) } else { None }
+}
+
+// Adds to `out` the row that `w0` has at each `_` of `g0`; whether `g0` has one. The parameters of
+// a callback are not read: `g0` is what a call gives, and those are what the callee gives back.
+fn tc_fr_push_callback_row(program: Int, g0: Int, w0: Int, depth: Int, mut out: List[Str]) -> Bool ! TypeCheck.Resolve, Diag.Report {
+    let g = resolve_alias_tid(tc_resolve(g0))
+    let w = resolve_alias_tid(tc_resolve(w0))
+    if g < 0 || w < 0 || depth > 16 || tc_tid_is_no_info(g) != 0 || tc_tid_is_no_info(w) != 0 { return false }
+    if tc_tid_kind(g) != tc_tid_kind(w) || tc_tid_child_count(g) != tc_tid_child_count(w) { return false }
+    let is_fn = tc_tid_kind(g) == TyKind.Fn
+    let keeps_row = is_fn || tc_tid_kind(g) == TyKind.Handler
+    let mut found = false
+    if (keeps_row || tc_slot_decl(g) >= 0) && tc_row_key_has_wild(ty_pool.get(g).unwrap().row) {
+        found = true
+        // A `_` here stays, also for a callback that takes a callback: it can add effects of its own.
+        tc_er_push_all(out, if keeps_row { tc_fr_key_row(program, ty_pool.get(w).unwrap().row) ?? tc_row_key_effects(w) } else { tc_slot_row_of_tid(w) })
+    }
+    let n = if is_fn { 1 } else { tc_tid_child_count(g) }
+    let mut i = 0
+    while i < n {
+        if tc_fr_push_callback_row(program, tc_tid_child(g, i), tc_tid_child(w, i), depth + 1, out) { found = true }
+        i = i + 1
+    }
+    found
+}
+
+// The row of key `key` with each `_` in it, or in the signature that an atom names, read as
+// `open`; None when the key has no `_` or a part that is not known.
+fn tc_fr_open_key_row(program: Int, key: Str, open: List[Str]) -> Option[List[Str]] ! TypeCheck.Resolve, Diag.Report {
+    let mut out: List[Str] = []
+    let mut wild = false
+    for part in key.split(", ") {
+        let mut row = [part]
+        if tc_fr_is_atom(part) {
+            let node = tc_fr_atom_node(part)
+            row = tc_fr_atom_row(program, node)
+            if row.contains(FR_ROW_UNKNOWN) {
+                if node < 0 || node_kind(node) != NodeKind.FnDef || !tc_er_sig_row_has_wild(node) { return None }
+                row = row.filter(fn(e: Str) -> Bool { e != FR_ROW_UNKNOWN })
+                row.push("_")
+            }
+        }
+        for e in row {
+            if e == "_" {
+                wild = true
+                tc_er_push_all(out, open)
+            } else if e != FN_ROW_PURE {
+                tc_er_push_all(out, [e])
+            }
+        }
+    }
+    if wild { Some(out.sort()) } else { None }
+}
+
+// The first row in `g` that does not fit the row at the same place in `w`, by `mode`. `open` is
+// the row that `_` has in `g`, when the fn type around `g` takes the callbacks that give it.
+fn tc_fr_fit(program: Int, g0: Int, w0: Int, mode: Int, path: Str, steps: List[Int], depth: Int, open: Option[List[Str]]) -> FrMiss ! TypeCheck.Resolve, Diag.Report {
     let g = resolve_alias_tid(tc_resolve(g0))
     let w = resolve_alias_tid(tc_resolve(w0))
     if g < 0 || w < 0 || depth > 16 || g == w { return tc_fr_no_miss() }
@@ -74233,13 +74325,26 @@ fn tc_fr_fit(program: Int, g0: Int, w0: Int, mode: Int, path: Str, steps: List[I
     if !tc_fr_rowed(w) {
         let mut i = 0
         while i < n {
-            let m = tc_fr_fit(program, tc_tid_child(g, i), tc_tid_child(w, i), FR_EXACT, path, tc_fr_step(steps, i), depth + 1)
+            let m = tc_fr_fit(program, tc_tid_child(g, i), tc_tid_child(w, i), FR_EXACT, path, tc_fr_step(steps, i), depth + 1, open)
             if m.found { return m }
             i = i + 1
         }
         return tc_fr_no_miss()
     }
-    let grow = tc_fr_key_row(program, ty_pool.get(g).unwrap().row)
+    let gkey = ty_pool.get(g).unwrap().row
+    let mut grow = tc_fr_key_row(program, gkey)
+    let mut read: Option[List[Str]] = None
+    let own = if tc_tid_kind(g) == TyKind.Fn { tc_fr_callback_rows(program, g, w) } else { None }
+    // Whose `_` the parameters of a callback name is not known. The `_` of a result that takes a
+    // callback too can be the row of either callback, so it has both rows.
+    let mut both: List[Str] = []
+    tc_er_push_all(both, open ?? [])
+    tc_er_push_all(both, own ?? [])
+    let inner = if own.is_none() { open } else if mode == FR_CONTRA { None } else { Some(both) }
+    if tc_tid_kind(g) == TyKind.Fn && mode != FR_CONTRA && grow.is_none() && inner.is_some() {
+        read = tc_fr_open_key_row(program, gkey, inner.unwrap())
+        grow = read
+    }
     let wrow = if grow.is_some() { tc_fr_key_row(program, ty_pool.get(w).unwrap().row) } else { Option.None }
     if grow.is_some() && wrow.is_some() {
         let ge = grow.unwrap()
@@ -74250,8 +74355,11 @@ fn tc_fr_fit(program: Int, g0: Int, w0: Int, mode: Int, path: Str, steps: List[I
                 for e in ge {
                     if !we.contains(e) { missing.push(e) }
                 }
-                for e in we {
-                    if !ge.contains(e) { missing.push(e) }
+                // A `_` can also hold effects that its callbacks do not show.
+                if read.is_none() {
+                    for e in we {
+                        if !ge.contains(e) { missing.push(e) }
+                    }
                 }
             }
         } else {
@@ -74261,18 +74369,18 @@ fn tc_fr_fit(program: Int, g0: Int, w0: Int, mode: Int, path: Str, steps: List[I
                 if !tc_er_satisfied(program, have, e) { missing.push(e) }
             }
         }
-        if missing.len() > 0 { return FrMiss { found: true, path: path, steps: steps, want: w, got: g, missing: missing, mode: mode } }
+        if missing.len() > 0 { return FrMiss { found: true, path: path, steps: steps, want: w, got: g, missing: missing, mode: mode, open: read } }
     }
     if tc_tid_kind(w) == TyKind.Handler { return tc_fr_no_miss() }
     // Child 0 of a Fn is its return; the params start at 1.
     let mut i = 1
     while i < n {
         let flipped = if mode == FR_COV { FR_CONTRA } else if mode == FR_CONTRA { FR_COV } else { FR_EXACT }
-        let m = tc_fr_fit(program, tc_tid_child(g, i), tc_tid_child(w, i), flipped, tc_fr_path(path, "parameter {i}"), tc_fr_step(steps, i), depth + 1)
+        let m = tc_fr_fit(program, tc_tid_child(g, i), tc_tid_child(w, i), flipped, tc_fr_path(path, "parameter {i}"), tc_fr_step(steps, i), depth + 1, inner)
         if m.found { return m }
         i = i + 1
     }
-    tc_fr_fit(program, tc_tid_child(g, 0), tc_tid_child(w, 0), mode, tc_fr_path(path, "result"), tc_fr_step(steps, 0), depth + 1)
+    tc_fr_fit(program, tc_tid_child(g, 0), tc_tid_child(w, 0), mode, tc_fr_path(path, "result"), tc_fr_step(steps, 0), depth + 1, inner)
 }
 
 fn tc_fr_step(steps: List[Int], i: Int) -> List[Int] {
@@ -74418,7 +74526,8 @@ fn tc_fr_error(v: Int, label: Str, help: Str, notes: List[Str]) ! State, Diag.Re
 }
 
 // A fn value whose row the slot's fn type does not admit.
-fn tc_fr_report_top(v: Int, want: Int, got: Int, owner: ErOwner, missing0: List[Str], slot: FnRowSlot, assigns: Map[Int, List[Int]], state_notes: List[Str]) ! TypeCheck.Resolve, Diag.Report {
+// `bound` holds the effects of `missing0` that the callbacks of the place give the `_` of the value.
+fn tc_fr_report_top(v: Int, want: Int, got: Int, owner: ErOwner, missing0: List[Str], slot: FnRowSlot, assigns: Map[Int, List[Int]], why: List[Str], bound: List[Str]) ! TypeCheck.Resolve, Diag.Report {
     let cs = tc_tm_closures_of([v], assigns)
     let spell_at = if cs.len() > 0 { cs.get(0) ?? -1 } else { -1 }
     let mut missing: List[Str] = []
@@ -74445,7 +74554,7 @@ fn tc_fr_report_top(v: Int, want: Int, got: Int, owner: ErOwner, missing0: List[
             }
         }
     }
-    for n in state_notes { notes.push(n) }
+    for n in why { notes.push(n) }
     let admits = tc_fr_shown_row(want) ?? tc_row_key_effects(want)
     let mut admits_shown: List[Str] = []
     for e in admits { admits_shown.push(tc_effect_spelling_at(e, spell_at)) }
@@ -74465,9 +74574,13 @@ fn tc_fr_report_top(v: Int, want: Int, got: Int, owner: ErOwner, missing0: List[
     for c in cs {
         if node_kind(c) != NodeKind.Closure || node_effects(c) != -1 {
             let at = tc_fr_row_effect_at(c, missing0)
-            if at != -1 {
+            // An effect that the `_` of a signature stands for is not in the signature.
+            let row = tc_er_fn_row(c)
+            let mut declared: List[Str] = []
+            for e in missing0 { if row.contains(e) || !bound.contains(e) && !row.contains("_") { declared.push(tc_effect_spelling_at(e, spell_at)) } }
+            if at != -1 && !declared.is_empty() {
                 let who = if node_kind(c) == NodeKind.FnDef && node_kind(v) != NodeKind.Ident { "`{tc_decl_shown_name(c)}`" } else { vname }
-                notes.push("{who} declares {tc_fr_ticks(missing)} at {node_line(at)}:{node_col(at)}")
+                notes.push("{who} declares {tc_fr_ticks(declared)} at {node_line(at)}:{node_col(at)}")
             }
         }
     }
@@ -74477,8 +74590,16 @@ fn tc_fr_report_top(v: Int, want: Int, got: Int, owner: ErOwner, missing0: List[
         if !plus.contains(e) { plus.push(e) }
     }
     let x = missing.join(", ")
-    let first = tc_fr_top_help(slot, x, tc_fr_text_with_row(want, plus.sort()))
-    let help = if first == "" { "remove `{x}` from the callback" } else { "{first}\nor remove `{x}` from the callback" }
+    let wplus = tc_fr_text_with_row(want, plus.sort())
+    let first = tc_fr_top_help(slot, x, wplus)
+    // The value has no bound effect to remove, and a place with `! _` does not charge one.
+    let help = if bound.is_empty() {
+        if first == "" { "remove `{x}` from the callback" } else { "{first}\nor remove `{x}` from the callback" }
+    } else if slot.kind == FR_SLOT_ARG || slot.kind == FR_SLOT_FIELD || first == "" {
+        "add `{x}` to the row of the expected type: `{wplus}`"
+    } else {
+        first
+    }
     if tc_fr_is_literal_callback(v) {
         let mut own: List[Str] = []
         own.push("`{node_name(v)}` is declared by a closure literal, where `_` means the row that the caller of the literal picks")
@@ -74614,6 +74735,15 @@ fn tc_fr_report_handler(v: Int, want: Int, got: Int, admits: List[Str], got_row:
 fn tc_fr_report_inner(v: Int, want: Int, got: Int, miss: FrMiss, slot: FnRowSlot) ! TypeCheck.Resolve, Diag.Report {
     let vname = tc_fr_value_name(v)
     let x = tc_fr_ticks(miss.missing)
+    if miss.open.is_some() {
+        let mut wide: List[Str] = []
+        tc_er_push_all(wide, tc_row_key_effects(miss.want))
+        tc_er_push_all(wide, miss.missing)
+        let fix = tc_fr_text_at(want, miss.steps, tc_fr_text_with_row(miss.want, wide.sort()), 0)
+        let found = tc_fr_text_at(got, miss.steps, tc_fr_text_with_row(miss.got, miss.open.unwrap()), 0)
+        tc_fr_error(v, "expected `{tc_fr_text(want)}`, found `{found}`", "give {tc_fr_slot_subject(slot)} the type `{fix}`, or use a value with fewer effects", ["a `_` in the type of the value is the row of its callback, which has {x} here (§4.15.2)"])
+        return
+    }
     if miss.mode == FR_EXACT {
         let subject = if node_kind(v) == NodeKind.Ident { "`{node_name(v)}`" } else { "the value" }
         tc_fr_error(v, "expected `{tc_fr_text(want)}`, found `{tc_fr_text(got)}`", "give {subject} the type `{tc_fr_text(want)}`", ["rows inside a type argument must match"])

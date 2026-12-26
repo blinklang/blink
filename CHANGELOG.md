@@ -187,6 +187,15 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
   A fn that returns its parameter cannot be fixed like this, because the body then has the error. Name the row in the type of the list, or make a new list. A result with the `_` of the signature, as in `fn slot(xs: List[Hold[! _]]) -> List[Hold[! _]]`, has the row of the argument: `fill(slot([hold(quiet)]))` passes, and `fill(slot(xs))` is E0574 when `xs` has another row. There the fix is the row in the type of `xs`. The result of a built-in method that makes a list, such as `filter`, `map`, `slice` or `append`, still goes to a wider place.
 
+- **A named fn whose row has `_` runs the callbacks that its place gives it (section 4.15.2).** With `fn app(f: fn() -> Int ! _) -> Int ! _ { f() }`, a call of `app` through the type `fn(fn() -> Int ! IO.Print) -> Int` performs `IO.Print`, so `let g: fn(fn() -> Int ! IO.Print) -> Int = app` is now `E0574 EffectMismatchInFnType`. The same is true of a method value, of a parameter `T[! _]` or `Handler[E ! _]`, of a `_` in the row of a fn that the fn gives back, and of a fn in a list. Before, `blink check` passed these programs and the effect ran undeclared. Write the effect in the type of the place: `fn(fn() -> Int ! IO.Print) -> Int ! IO.Print`.
+
+  Not checked yet. These programs pass `blink check`, and the effect can run undeclared:
+
+  - Such a fn at a place that has `! _` itself, as `hof(app)` with the parameter `m: fn(fn() -> Int ! IO.Print) -> Int ! _`, or the field `run: fn(fn() -> Int ! _) -> Int ! _` of a type with a row slot.
+  - Such a fn in a list that goes to a place with more effects, as `let mut xs = [app]` and then `fill(xs)` with the parameter `mut ys: List[fn(fn() -> Int) -> Int ! IO.Print]`, when the callee pushes a fn that has the effect.
+  - A `let mut g = app` that then gets the value of a parameter `! _`, as `g = m`.
+  - A fn whose result is a type with a row slot, or a list of it, as `fn mkh(f: fn() -> Int ! _) -> Hold[! _]` at the type `fn(fn() -> Int ! IO.Print) -> Hold`.
+
 - **An argument must have the row that the type of its parameter names (section 4.15.5).** An argument with an effect that the parameter does not name is now `E0574 EffectMismatchInFnType` at the argument. This is so also when the parameter names no row, as in `h: Hold`. Before, `fn look(h: Hold) { (h.f)() }` took a `Hold` whose callback performs `IO.Print`, and the effect ran undeclared. The callee can write into a list, map or set that it gets through a `mut` parameter, so there the slot of the argument must have the same row, no wider and no narrower. The check reads the signature of the callee, not its body, and also covers a call of a closure. An argument with fewer effects still goes to a parameter without `mut`. A new value, such as `[]` or `[hold(quiet)]`, takes the row of the parameter.
 
   Before:

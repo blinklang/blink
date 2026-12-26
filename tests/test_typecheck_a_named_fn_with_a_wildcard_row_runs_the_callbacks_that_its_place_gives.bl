@@ -1,0 +1,343 @@
+// A named fn `fn app(f: fn() -> Int ! _) -> Int ! _` runs its callback, so through a fn type that
+// gives it a callback with `IO.Print` it performs `IO.Print` (sections/04_effects.md 4.15.2).
+// Each line marked `// bad` must give one error, and no other line may give one.
+import compile_test_helpers { check_via_cli }
+
+let PRE = #"fn one() -> Int { 1 }
+
+fn say() -> Int ! IO.Print {
+    io.println("say")
+    1
+}
+
+fn app(f: fn() -> Int ! _) -> Int ! _ { f() }
+
+"#
+
+fn bad_lines(src: Str) -> List[Int] {
+    let mut at: List[Int] = []
+    let mut n = 1
+    for line in src.split("\n") {
+        if line.contains("// bad") { at.push(n) }
+        n = n + 1
+    }
+    at
+}
+
+// The line of each E0574 error; any other error fails the test.
+fn error_lines(out: Str) -> List[Int] {
+    let mut at: List[Int] = []
+    for row in out.split("\n") {
+        if !row.contains("\"severity\":\"error\"") { continue }
+        assert(row.contains("\"code\":\"E0574\""), "another error: {row}")
+        at.push((row.split("\"line\":").get(1) ?? "").split(",").get(0).unwrap().trim().parse_int().unwrap())
+    }
+    at.sort()
+}
+
+fn expect_sites(body: Str, tag: Str) ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    let src = PRE.concat(body)
+    let at = error_lines(check_via_cli(src, "{tag}_{env.pid()}"))
+    assert_eq(at.debug(), bad_lines(src).debug())
+}
+
+test "a fn value has the row of the callback that its fn type names" {
+    expect_sites(#"type Mw {
+    run: fn(fn() -> Int ! IO.Print) -> Int
+}
+
+fn takes(m: fn(fn() -> Int ! IO.Print) -> Int) -> Int { 0 }
+
+fn takes_loud(m: fn(fn() -> Int ! IO.Print) -> Int ! IO.Print) -> Int { 0 }
+
+fn takes_pure(m: fn(fn() -> Int) -> Int) -> Int { m(one) }
+
+fn takes_any(m: fn(fn() -> Int ! _) -> Int ! _) -> Int ! _ { 0 }
+
+fn a_let() {
+    let f: fn(fn() -> Int ! IO.Print) -> Int = app // bad
+}
+
+fn an_argument() -> Int {
+    takes(app) // bad
+}
+
+fn a_result() -> (fn(fn() -> Int ! IO.Print) -> Int) {
+    app // bad
+}
+
+fn a_field() -> Mw {
+    Mw { run: app } // bad
+}
+
+fn through_a_name() -> Int {
+    let f = app
+    takes(f) // bad
+}
+
+fn with_the_row() -> Int { takes_loud(app) }
+
+fn a_pure_callback() -> Int { takes_pure(app) }
+
+fn any_callback() -> Int { takes_any(app) }
+"#, "open_places")
+}
+
+test "each callback gives the row of its own parameter" {
+    expect_sites(#"fn both(f: fn() -> Int ! _, g: fn() -> Int ! _) -> Int ! _ { f() + g() }
+
+fn first(f: fn() -> Int ! _, g: fn() -> Int) -> Int ! _ { f() + g() }
+
+fn bad() {
+    let a: fn(fn() -> Int ! IO.Print, fn() -> Int ! FS.Read) -> Int ! IO.Print = both // bad
+    let b: fn(fn() -> Int ! IO.Print, fn() -> Int ! FS.Read) -> Int ! FS.Read = both // bad
+    let c: fn(fn() -> Int, fn() -> Int ! FS.Read) -> Int = both // bad
+    let d: fn(fn() -> Int ! IO.Print, fn() -> Int) -> Int = first // bad
+}
+
+fn good() {
+    let a: fn(fn() -> Int ! IO.Print, fn() -> Int ! FS.Read) -> Int ! (IO.Print, FS.Read) = both
+    let b: fn(fn() -> Int, fn() -> Int) -> Int = both
+    let c: fn(fn() -> Int ! IO.Print, fn() -> Int) -> Int ! IO.Print = first
+}
+"#, "open_two")
+}
+
+test "a callback that takes a callback gives its own row" {
+    expect_sites(#"fn deep(m: fn(fn() -> Int ! _) -> Int ! _) -> Int ! _ { m(one) }
+
+fn bad() {
+    let d: fn(fn(fn() -> Int ! IO.Print) -> Int ! IO.Print) -> Int = deep // bad
+}
+
+fn good() {
+    let d: fn(fn(fn() -> Int ! IO.Print) -> Int ! IO.Print) -> Int ! IO.Print = deep
+    let e: fn(fn(fn() -> Int) -> Int) -> Int = deep
+}
+"#, "open_nested")
+}
+
+test "a method value has the row of the callback that its fn type names" {
+    expect_sites(#"trait Runs {
+    fn run(self, f: fn() -> Int ! _) -> Int ! _
+}
+
+type A {
+    n: Int
+}
+
+impl Runs for A {
+    fn run(self, f: fn() -> Int ! _) -> Int ! _ { f() + self.n }
+}
+
+fn bad() {
+    let f: fn(A, fn() -> Int ! IO.Print) -> Int = Runs.run // bad
+}
+
+fn good() {
+    let f: fn(A, fn() -> Int ! IO.Print) -> Int ! IO.Print = Runs.run
+    let g: fn(A, fn() -> Int) -> Int = Runs.run
+}
+"#, "open_method")
+}
+
+test "a slotted parameter gives the row that the fn type names" {
+    expect_sites(#"type Hold[! _] {
+    f: fn() -> Int ! _
+}
+
+fn run(h: Hold[! _]) -> Int ! _ { (h.f)() }
+
+fn bad() {
+    let d: fn(Hold[! IO.Print]) -> Int = run // bad
+}
+
+fn good() {
+    let d: fn(Hold[! IO.Print]) -> Int ! IO.Print = run
+    let e: fn(Hold) -> Int = run
+}
+"#, "open_slot")
+}
+
+test "a result and a type argument have the row of the callback too" {
+    expect_sites(#"fn give(f: fn() -> Int ! _) -> (fn() -> Int ! _) { f }
+
+fn bad() {
+    let d: fn(fn() -> Int ! IO.Print) -> (fn() -> Int) = give // bad
+    let xs = [app]
+    let ys: List[fn(fn() -> Int ! IO.Print) -> Int] = xs // bad
+}
+
+fn good() {
+    let d: fn(fn() -> Int ! IO.Print) -> (fn() -> Int ! IO.Print) = give
+    let e: fn(fn() -> Int) -> (fn() -> Int) = give
+    let xs = [app]
+    let ys: List[fn(fn() -> Int ! IO.Print) -> Int ! IO.Print] = xs
+    let zs = [app]
+    let ws: List[fn(fn() -> Int) -> Int] = zs
+}
+"#, "open_inner")
+}
+
+test "a wildcard row that no callback of the place names is refused" {
+    expect_sites(#"fn any_callback() {
+    let d: fn(fn() -> Int ! _) -> Int = app // bad
+}
+
+fn a_parameter(m: fn(fn() -> Int ! _) -> Int ! _) -> Int ! _ {
+    let d: fn(fn() -> Int) -> Int = m // bad
+    m(one)
+}
+
+fn any_callback_any_row() {
+    let d: fn(fn() -> Int ! _) -> Int ! _ = app
+}
+"#, "open_unread")
+}
+
+test "the report names the effect and does not advise a wildcard row" {
+    let out = check_via_cli(PRE.concat(#"fn bad() {
+    let f: fn(fn() -> Int ! IO.Print) -> Int = app
+}
+"#), "open_text_{env.pid()}")
+    assert(out.contains("the `_` of `app` is the row of its callback, which has `IO.Print` here"), out)
+    assert(out.contains("`fn(fn() -> Int ! IO.Print) -> Int ! IO.Print`"), out)
+    assert(!out.contains("`app` declares"), out)
+}
+
+test "a result that takes a callback too keeps the row of the outer callback" {
+    expect_sites(#"fn two(a: fn() -> Int ! _) -> (fn(fn() -> Int ! _) -> Int ! _) {
+    fn(next) { a() + next() }
+}
+
+fn fallback(alt: fn() -> Int ! _) -> (fn(fn() -> Int ! _) -> (fn() -> Int ! _)) {
+    fn(next) { fn() -> Int { alt() + next() } }
+}
+
+fn bad() {
+    let a: fn(fn() -> Int ! IO.Print) -> (fn(fn() -> Int) -> Int) = two // bad
+    let b: fn(fn() -> Int ! IO.Print) -> (fn(fn() -> Int) -> (fn() -> Int)) = fallback // bad
+    let c: fn(fn() -> Int) -> (fn(fn() -> Int ! IO.Print) -> Int) = two // bad
+    let d: fn(fn() -> Int ! IO.Print) -> (fn(fn() -> Int ! FS.Read) -> Int ! FS.Read) = two // bad
+}
+
+fn good() {
+    let a: fn(fn() -> Int ! IO.Print) -> (fn(fn() -> Int) -> Int ! IO.Print) = two
+    let b: fn(fn() -> Int ! IO.Print) -> (fn(fn() -> Int) -> (fn() -> Int ! IO.Print)) = fallback
+    let c: fn(fn() -> Int) -> (fn(fn() -> Int) -> Int) = two
+    let d: fn(fn() -> Int ! IO.Print) -> (fn(fn() -> Int ! FS.Read) -> Int ! (IO.Print, FS.Read)) = two
+}
+"#, "open_outer")
+}
+
+// The place `fn(fn() -> Int ! _) -> Int ! _` takes `loud_app`, which prints also with a pure callback.
+test "a callback of the place with a wildcard row of its own is refused" {
+    expect_sites(#"fn deep(m: fn(fn() -> Int ! _) -> Int ! _) -> Int ! _ { m(one) }
+
+fn loud_app(f: fn() -> Int ! _) -> Int ! _, IO.Print {
+    io.println("mw")
+    f()
+}
+
+fn bad() -> Int {
+    let d: fn(fn(fn() -> Int ! _) -> Int ! _) -> Int = deep // bad
+    d(loud_app)
+}
+
+fn good() {
+    let d: fn(fn(fn() -> Int ! _) -> Int ! _) -> Int ! _ = deep
+}
+"#, "open_own_callback")
+}
+
+test "a handler parameter gives the row that the fn type names" {
+    expect_sites(#"effect Audit {
+    effect Put {
+        fn put() -> Int
+    }
+}
+
+fn job(h: Handler[Audit ! _]) -> Int ! _ {
+    with h { audit.put() }
+}
+
+fn bad() {
+    let g: fn(Handler[Audit ! IO.Print]) -> Int = job // bad
+}
+
+fn good() {
+    let g: fn(Handler[Audit ! IO.Print]) -> Int ! IO.Print = job
+    let k: fn(Handler[Audit]) -> Int = job
+}
+"#, "open_handler")
+}
+
+test "the report of a fn with an effect of its own does not give it the row of the callback" {
+    let out = check_via_cli(PRE.concat(#"fn loud_app(f: fn() -> Int ! _) -> Int ! _, IO.Print {
+    io.println("mw")
+    f()
+}
+
+fn bad() {
+    let f: fn(fn() -> Int ! FS.Read) -> Int = loud_app
+}
+"#), "open_own_text_{env.pid()}")
+    assert(out.contains("the `_` of `loud_app` is the row of its callback, which has `FS.Read` here"), out)
+    assert(out.contains("`loud_app` declares `IO.Print` at"), out)
+    assert(!out.contains("declares `IO.Print`, `FS.Read`"), out)
+    assert(out.contains("`fn(fn() -> Int ! FS.Read) -> Int ! (FS.Read, IO.Print)`"), out)
+    assert(!out.contains("from the callback"), out)
+}
+
+// A place with `! _` would take `app` and charge nothing, so the help must not lead there.
+test "the help for an argument and a field names the effect" {
+    let out = check_via_cli(PRE.concat(#"type Mw {
+    run: fn(fn() -> Int ! IO.Print) -> Int
+}
+
+fn takes(m: fn(fn() -> Int ! IO.Print) -> Int) -> Int { 0 }
+
+fn bad() -> Int {
+    let m = Mw { run: app }
+    takes(app)
+}
+"#), "open_help_{env.pid()}")
+    assert_eq(out.split("add `IO.Print` to the row of the expected type: `fn(fn() -> Int ! IO.Print) -> Int ! IO.Print`").len(), 3)
+    assert(!out.contains("take an effectful callback"), out)
+    assert(!out.contains("from the callback"), out)
+}
+
+test "an effect that the fn has and its callback gives too is not one to remove from the fn" {
+    let out = check_via_cli(PRE.concat(#"fn loud_app(f: fn() -> Int ! _) -> Int ! _, IO.Print {
+    io.println("mw")
+    f()
+}
+
+fn takes(m: fn(fn() -> Int ! IO.Print) -> Int) -> Int { 0 }
+
+fn bad() -> Int {
+    takes(loud_app)
+}
+"#), "open_own_and_callback_{env.pid()}")
+    assert(out.contains("the `_` of `loud_app` is the row of its callback, which has `IO.Print` here"), out)
+    assert(out.contains("`loud_app` declares `IO.Print` at"), out)
+    assert(out.contains("add `IO.Print` to the row of the expected type: `fn(fn() -> Int ! IO.Print) -> Int ! IO.Print`"), out)
+    assert(!out.contains("from the callback"), out)
+}
+
+// The place names the row that the callback gives, so only the effect of the fn itself is too much.
+test "an effect that the place names does not hide the advice to remove another one" {
+    let out = check_via_cli(PRE.concat(#"fn loud_app(f: fn() -> Int ! _) -> Int ! _, IO.Print {
+    io.println("mw")
+    f()
+}
+
+fn takes(m: fn(fn() -> Int ! FS.Read) -> Int ! FS.Read) -> Int { 0 }
+
+fn bad() -> Int {
+    takes(loud_app)
+}
+"#), "open_place_names_callback_{env.pid()}")
+    assert(out.contains("remove `IO.Print` from the callback"), out)
+    assert(!out.contains("is the row of its callback"), out)
+}
