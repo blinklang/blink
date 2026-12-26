@@ -10429,7 +10429,7 @@ fn eff_f() -> Int ! IO.Log {
 fn main() ! IO.Log {
     let ps: List[fn() -> Int] = [pure_f]
     let gs: List[fn() -> Int ! IO.Log] = [pure_f, eff_f]   // OK: each element fits
-    let es: List[fn() -> Int ! IO.Log] = ps                // ERROR E0574
+    let es: List[fn() -> Int ! IO.Log] = ps                // error[EffectMismatchInFnType]
 }
 ```
 
