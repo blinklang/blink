@@ -97,7 +97,7 @@ ICE codes use the `I` prefix. `@allow` and `[lints]` take warning names only, so
 | TimeSleepArityNotChecked | I0008 | `time.sleep` reached code generation with an argument count other than 1, which the front end does not check |
 | SealedOpsRewriteInvariant | I0009 | A sealed ops qualified call reached type inference without the name pass rewriting it into a method call |
 | KeywordArgUnbound | I0010 | A call reached code generation with an argument that fills no parameter, or fills one that another argument fills |
-| ArenaPromotionInvariant | I0011 | Arena promotion met a type state the front end refuses or layout never produces (a recursive type, a field boxed in its owner, a word-inline map key holding arena memory) |
+| ArenaPromotionInvariant | I0011 | The copy of a text out of an arena block met a type that it does not copy: a type that holds itself, a member held through a box, or a list, map, set, closure, handler or handle |
 | ParserInternalLimit | I0012 | The parser's node pool or sublist stack met a state it can not hold — a limit of its layout, or a call out of order or out of bounds; the compiler stops |
 | TypedefQueuedNotWritten | I0013 | The shared types header of a per-module build ended with a typedef queued and never written |
 | TwoDeclarationsOneCSymbol | I0014 | Two declarations reached code generation under one C symbol; the compiler stops before cc sees the unit |
