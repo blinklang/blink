@@ -1,0 +1,144 @@
+// A value that a `with arena { }` block sends stays valid for the task or the block that takes it
+// after the `}` (sections/05_memory_compile_errors.md §5.2.1).
+
+import std.process
+
+// Builds and runs one program. Gives what it prints and its number of W0711 warnings.
+fn ran(tag: Str, body: Str) -> (Str, Int) ! FS.Write, Process.Spawn {
+    let path = "build/{tag}.bl"
+    fs.write(path, MAKERS.concat(body)).unwrap()
+    let r = process.run("build/blink", ["run", path]).unwrap()
+    assert(r.success(), "{tag}: ended {r.end}\n{r.out}{r.err_out}")
+    (r.out.trim(), r.err_out.split("warning[ArenaValueKept]").len() - 1)
+}
+
+// `churn` uses the memory that an arena gave back, so a value that a `}` freed too early changes.
+const MAKERS: Str = #"
+type Part { n: Int, text: Str, items: List[Str] }
+fn text(n: Int) -> Str { "text-{n}-abcdefghijklmnopqrstuvwxyz-{n}" }
+fn part(n: Int) -> Part { Part { n: n, text: text(n), items: [text(n)] } }
+fn list(n: Int) -> List[Int] {
+    let mut made: List[Int] = []
+    for _i in 0..64 { made.push(n) }
+    made
+}
+fn good(p: Part, n: Int) -> Bool { p.n == n && p.text == text(n) && p.items.get(0).unwrap() == text(n) }
+fn churn() {
+    with arena {
+        let mut keep: List[Part] = []
+        for i in 0..5000 { keep.push(Part { n: i, text: "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz{i}", items: ["yyyyyyyyyyyyyyyyyyyyyyyy{i}"] }) }
+        assert(keep.len() == 5000)
+    }
+}
+"#
+
+test "a list from a called function that the block sends stays valid" {
+    let (out, warnings) = ran("arena_send_called", #"
+fn main() {
+    let c = channel.new[List[Int]](buffer: 100)
+    with arena { for _i in 0..100 { c.send(list(1)) } }
+    with arena {
+        let mut keep: List[List[Int]] = []
+        for _i in 0..5000 { keep.push(list(2)) }
+        assert(keep.len() == 5000)
+    }
+    let mut bad = 0
+    for _i in 0..100 { for x in c.recv().unwrap() { if x != 1 { bad = bad + 1 } } }
+    io.println("bad {bad}")
+}
+"#)
+    assert_eq(out, "bad 0")
+    assert_eq(warnings, 0)
+}
+
+test "a list and a map that the block makes and sends stay valid, with a warning for each" {
+    let (out, warnings) = ran("arena_send_made", #"
+fn main() {
+    let c = channel.new[List[Str]](buffer: 50)
+    let m = channel.new[Map[Str, Int]](buffer: 50)
+    with arena { for i in 0..50 {
+        let l = [text(i), "made {i}"]
+        c.send(l)
+        let mut d: Map[Str, Int] = Map()
+        d.insert("key {i}", i)
+        m.send(d)
+    } }
+    churn()
+    let mut bad = 0
+    for i in 0..50 {
+        let l = c.recv().unwrap()
+        if l.get(0).unwrap() != text(i) || l.get(1).unwrap() != "made {i}" { bad = bad + 1 }
+        if (m.recv().unwrap().get("key {i}") ?? -1) != i { bad = bad + 1 }
+    }
+    io.println("bad {bad}")
+}
+"#)
+    assert_eq(out, "bad 0")
+    assert_eq(warnings, 2)
+}
+
+test "texts, structs and options that the block sends stay valid" {
+    let (out, warnings) = ran("arena_send_copies", #"
+type Pair { a: Str, b: Str }
+fn main() {
+    let c = channel.new[Str](buffer: 100)
+    let p = channel.new[Pair](buffer: 50)
+    let o = channel.new[Option[Pair]](buffer: 50)
+    with arena { for i in 0..50 {
+        let t = "here-{i}-abcdefghijklmnopqrstuvwxyz"
+        c.send(t)
+        c.send(text(i))
+        p.send(Pair { a: t, b: text(i) })
+        o.send(Some(Pair { a: t, b: text(i) }))
+    } }
+    churn()
+    let mut bad = 0
+    for i in 0..50 {
+        let t = "here-{i}-abcdefghijklmnopqrstuvwxyz"
+        if c.recv().unwrap() != t || c.recv().unwrap() != text(i) { bad = bad + 1 }
+        let q = p.recv().unwrap()
+        if q.a != t || q.b != text(i) { bad = bad + 1 }
+        let r = o.recv().unwrap().unwrap()
+        if r.a != t || r.b != text(i) { bad = bad + 1 }
+    }
+    io.println("bad {bad}")
+}
+"#)
+    assert_eq(out, "bad 0")
+    assert_eq(warnings, 0)
+}
+
+test "a task that takes values while the block sends them keeps good values" {
+    let (out, warnings) = ran("arena_send_to_a_running_task", #"
+fn take(c: Channel[Part], n: Int) -> List[Part] ! Async {
+    let mut got: List[Part] = []
+    for _i in 0..n { got.push(c.recv().unwrap()) }
+    got
+}
+fn main() {
+    let c = channel.new[Part](buffer: 1)
+    let made = async.scope {
+        let first = async.spawn(fn() { take(c, 200) })
+        let second = async.spawn(fn() { take(c, 200) })
+        for round in 0..20 {
+            with arena { for i in 0..20 {
+                let n = round * 20 + i
+                c.send(Part { n: n, text: "text-{n}-abcdefghijklmnopqrstuvwxyz-{n}", items: [text(n)] })
+            } }
+            if round % 5 == 0 { churn() }
+        }
+        [..first.await, ..second.await]
+    }
+    churn()
+    let mut bad = 0
+    let mut sum = 0
+    for p in made {
+        if !good(p, p.n) { bad = bad + 1 }
+        sum = sum + p.n
+    }
+    io.println("bad {bad} of {made.len()} sum {sum}")
+}
+"#)
+    assert_eq(out, "bad 0 of 400 sum 79800")
+    assert_eq(warnings, 1)
+}

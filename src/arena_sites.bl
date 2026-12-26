@@ -174,8 +174,10 @@ fn kept_of(left: Leaving, mut w: Walk) -> List[Kept] {
         let values = sites.filter(fn(s) { node_kind(s) != NodeKind.Closure && !is_uncovered(s) })
         let shown = if values.is_empty() { sites } else { values }
         let from = made_from_at(at, sites, w)
-        let name = if from == MadeFrom.Text { name_in(at, shown, values.is_empty(), w) } else { -1 }
-        found.push(Kept { at: at, made: [Made { site: shown.get(0) ?? -1, name: name, from: from }], left_behind: false, through: loud_method_at(at, w) })
+        let named = if from == MadeFrom.Text { named_in_parts(at, shown, values.is_empty(), false, w) } else { -1 }
+        let is_name = named >= 0 && node_kind(named) == NodeKind.Ident
+        let made = Made { site: if named >= 0 && !is_name { named } else { shown.get(0) ?? -1 }, name: if is_name { named } else { -1 }, from: from }
+        found.push(Kept { at: at, made: [made], left_behind: false, through: loud_method_at(at, w) })
     }
     for at in left.behind.keys() {
         found.push(Kept { at: at, made: each_made(left.behind.get(at).unwrap(), w), left_behind: true, through: "" })
@@ -233,10 +235,16 @@ fn name_of_site(made: Int, w: Walk) -> Int {
     -1
 }
 
-// The first name in `node` that holds a value of one of `sites`. An argument comes before the
-// receiver, which can be the place that keeps it. `functions` is true when the values are functions.
-fn name_in(node: Int, sites: List[Int], functions: Bool, mut w: Walk) -> Int {
-    if node_kind(node) == NodeKind.Ident {
+// The first node in `node` to name: one of `sites` itself, or a name that holds one of them.
+// `functions` is true when the values are functions, and `in_literal` in the body of a function
+// literal.
+fn named_in(node: Int, sites: List[Int], functions: Bool, in_literal: Bool, mut w: Walk) -> Int {
+    let k = node_kind(node)
+    // A number that is read from a value keeps nothing of it. A function literal keeps the names
+    // that its body reads.
+    if is_plain_kind(kind_here(node, w)) && (k == NodeKind.Ident || !in_literal) { return -1 }
+    if sites.contains(node) { return node }
+    if k == NodeKind.Ident {
         if (kind_here(node, w) == TyKind.Fn) != functions { return -1 }
         match w.binders.get(tc_ident_binder_node(node)) {
             Some(c) => {
@@ -246,13 +254,18 @@ fn name_in(node: Int, sites: List[Int], functions: Bool, mut w: Walk) -> Int {
         }
         return -1
     }
+    named_in_parts(node, sites, functions, in_literal || k == NodeKind.Closure, w)
+}
+
+// An argument comes before the receiver, which can be the place that keeps it.
+fn named_in_parts(node: Int, sites: List[Int], functions: Bool, in_literal: Bool, mut w: Walk) -> Int {
     let receiver = if node_kind(node) == NodeKind.MethodCall { node_obj(node) } else { -1 }
     for child in node_value_child_ids(node) {
         if child == receiver { continue }
-        let found = name_in(child, sites, functions, w)
+        let found = named_in(child, sites, functions, in_literal, w)
         if found >= 0 { return found }
     }
-    if receiver >= 0 { name_in(receiver, sites, functions, w) } else { -1 }
+    if receiver >= 0 { named_in(receiver, sites, functions, in_literal, w) } else { -1 }
 }
 
 fn walk_arena_block(with_node: Int, summaries: Summaries) -> Walk {
@@ -889,6 +902,13 @@ fn can_hold_memory(node: Int, w: Walk) -> Bool {
     tid < 0 || memory_walk(tc_resolve(tid), seen)
 }
 
+// A `Range` or a struct of numbers can be in a box of its own, which a second list shares.
+fn holds_only_numbers(list: Int, w: Walk) -> Bool {
+    if kind_here(list, w) != TyKind.List { return false }
+    let item = tc_tid_kind(tc_resolve(tc_tid_child(tc_resolve(node_type(list, w)), 0)))
+    item != TyKind.Range && is_plain_kind(item)
+}
+
 fn exit_name(at: Int) -> Str {
     let kind = node_kind_name(node_kind(at))
     if node_kind(at) != NodeKind.Call && node_kind(at) != NodeKind.MethodCall { return kind }
@@ -1174,7 +1194,12 @@ fn visit_kind(node: Int, counts: Bool, mut w: Walk) -> Int {
             if kind_here(node, w) != TyKind.List && !all_builtin(elements, w) { unite(class, OUT, w) }
             site(node, class, counts, w)
         }
-        NodeKind.StructLitField | NodeKind.SpreadExpr | NodeKind.NamedArg | NodeKind.ExprStmt => visit(node_value(node), counts, w)
+        NodeKind.SpreadExpr => {
+            let class = visit(node_value(node), counts, w)
+            // The new list takes the items and not the list that holds them.
+            if holds_only_numbers(node_value(node), w) { fresh(w) } else { class }
+        }
+        NodeKind.StructLitField | NodeKind.NamedArg | NodeKind.ExprStmt => visit(node_value(node), counts, w)
         NodeKind.FieldAccess => visit(node_obj(node), counts, w)
         NodeKind.BinOp => {
             let sides = [node_left(node), node_right(node)]
