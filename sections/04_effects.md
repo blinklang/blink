@@ -10450,7 +10450,7 @@ When the arguments of a call give one type parameter `T` function types that dif
 
 Two fn values with different rows are no error by themselves. The error comes where the result meets a narrower type (E0574), or where a fn that does not declare the effect calls it (E0500). When the narrower type is the expected type of the call itself, the error is at the argument (*A written type* below):
 
-```blink pending
+```blink
 fn one() -> Int { 1 }
 fn say() -> Int ! IO.Print {
     io.println("say")
@@ -10488,7 +10488,7 @@ In each case below, a call compiles when one row for `T` fits every argument and
 
 **A callback in the call.** A callback that gives back a `T` gives a value of that type, so the row of its result is in the union. A callback that takes a `T` and gives back another type adds nothing. Each callback that takes a `T` must accept the union. When only callbacks that take a `T` fix it, the row holds the effects that all of them accept:
 
-```blink pending
+```blink
 type Loud = fn() -> Int ! IO.Print
 
 fn one() -> Int { 1 }
@@ -10514,7 +10514,7 @@ fn main() {
 }
 ```
 
-```blink pending
+```blink
 fn one() -> Int { 1 }
 fn say() -> Int ! IO.Print {
     io.println("say")
@@ -10602,7 +10602,7 @@ The help for the first error writes the type of the parameter, `fn(_f: fn() -> I
 
 **A written type.** A written type argument is `T`, and each argument must fit it. An expected type limits the result, and it fills a closure parameter with no written type (above). It does not change what a named fn must accept:
 
-```blink pending
+```blink
 type Loud = fn() -> Int ! IO.Print
 
 fn one() -> Int { 1 }
@@ -10702,7 +10702,7 @@ fn join(calm: List[fn() -> Int], loud: List[Loud]) -> List[Loud] {
 
 **`if`, `match` and list literals.** With no expected type, the branches of an `if`, the arms of a `match` and the elements of a list literal follow the rules of the arguments above. The source of a spread does not fix the type: each of its elements counts as an element of the literal (§2.16 *List Literal Spread*):
 
-```blink pending
+```blink
 fn one() -> Int { 1 }
 fn say() -> Int ! IO.Print {
     io.println("say")

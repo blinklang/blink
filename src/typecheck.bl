@@ -9298,7 +9298,115 @@ fn build_typevar_binds(sig: Int, args_sl: Int, arg_tids: List[Int], self_offset:
         }
         i = i + 1
     }
+    tc_join_givers(sig, args_sl, arg_tids, self_offset, binds)
     binds
+}
+
+// The fn type `tid` with the result `ret`, or -1 when `tid` is no fn type.
+fn tc_fn_type_with_result(tid: Int, ret: Int) -> Int {
+    let t = resolve_alias_tid(tc_resolve(tid))
+    if t < 0 || tc_tid_kind(t) != TyKind.Fn { return -1 }
+    let mut params: List[Int] = []
+    for i in 1..tc_tid_child_count(t) { params.push(tc_tid_child(t, i)) }
+    make_fn_type_with_row(ret, params, ty_pool.get(t).unwrap().row)
+}
+
+// The types that the value positions of a parameter give each type parameter. A callback's own
+// parameters take a value and give none.
+fn tc_collect_givers(ptid: Int, atid: Int, mut givers: Map[Str, List[Int]], mut names: Map[Str, Str]) {
+    if ptid < 0 || ptid >= ty_pool.len() || atid < 0 || atid >= ty_pool.len() { return }
+    let pe = ty_pool.get(ptid).unwrap()
+    if pe.kind == TyKind.Typevar {
+        let a = resolve_alias_tid(tc_resolve(atid))
+        if a < 0 || tc_tid_is_no_info(a) != 0 || bind_target_is_concrete(a) == 0 || tc_is_never_value(a) || tc_tid_has_bare_typevar(a) != 0 { return }
+        let key = tc_binder_key(pe.inner1, pe.name)
+        names.insert(key, pe.name)
+        let mut got = givers.get(key) ?? []
+        got.push(a)
+        givers.insert(key, got)
+        return
+    }
+    let at = resolve_alias_tid(tc_resolve(atid))
+    if at < 0 { return }
+    let ae = ty_pool.get(at).unwrap()
+    if ae.kind != pe.kind { return }
+    if pe.kind == TyKind.Fn {
+        tc_collect_givers(pe.inner1, ae.inner1, givers, names)
+        return
+    }
+    if (pe.kind == TyKind.Struct || pe.kind == TyKind.Enum) && strip_module_qualifier(pe.name) != strip_module_qualifier(ae.name) { return }
+    let n = tc_tid_child_count(ptid)
+    if n != tc_tid_child_count(at) { return }
+    for i in 0..n {
+        tc_collect_givers(tc_tid_child(ptid, i), tc_tid_child(at, i), givers, names)
+    }
+}
+
+// The values a result can be: a branch has no type of its own, so its tails do. False when
+// one of them has no type to read.
+fn tc_push_typed_tails(n: Int, mut out: List[Int]) -> Bool {
+    if tc_lookup_node_tid(n) >= 0 {
+        out.push(n)
+        return true
+    }
+    let parts = tc_expected_parts(n, 0)
+    let mut all = parts.len() > 0
+    for p in parts {
+        if !tc_push_typed_tails(p.value, out) { all = false }
+    }
+    all
+}
+
+// The one place where all the givers of a call have joined: a type parameter that several
+// values give takes the union of the rows of their fn types (§4.15.1), in any argument order.
+fn tc_join_givers(sig: Int, args_sl: Int, arg_tids: List[Int], self_offset: Int, mut binds: Map[Str, Int]) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    let fs = fnsig_pool.get(sig).unwrap()
+    let mut givers: Map[Str, List[Int]] = Map()
+    let mut names: Map[Str, Str] = Map()
+    for i in 0..arg_tids.len() {
+        let pidx = tc_arg_param_index(args_sl, i, fs.params_start, fs.params_count, self_offset)
+        let arg_t = arg_tids.get(i).unwrap()
+        if pidx < 0 || pidx >= fs.params_count || arg_t < 0 || tc_fill_at(args_sl, i) { continue }
+        let ptid = fnsig_param_list.get(fs.params_start + pidx).unwrap()
+        let arg = sublist_get(args_sl, i)
+        let v = if node_kind(arg) == NodeKind.NamedArg { node_value(arg) } else { arg }
+        let mut results: List[Int] = []
+        if node_kind(v) == NodeKind.Closure { tc_er_closure_results(v, results) }
+        if results.len() == 0 {
+            tc_collect_givers(ptid, arg_t, givers, names)
+            continue
+        }
+        // A closure literal gives its results: the result in its own type can come from the
+        // expected type that another argument gave, not from its body.
+        let formal_fn = tc_tid_kind(ptid) == TyKind.Fn
+        if !formal_fn { tc_collect_givers(ptid, arg_t, givers, names) }
+        let mut leaves: List[Int] = []
+        for r in results {
+            // A join without one of the results can take away a row that the call already has.
+            if !tc_push_typed_tails(r, leaves) { return }
+        }
+        for r in leaves {
+            let t = tc_lookup_node_tid(r)
+            if formal_fn {
+                tc_collect_givers(tc_tid_child(ptid, 0), t, givers, names)
+            } else {
+                tc_collect_givers(ptid, tc_fn_type_with_result(arg_t, t), givers, names)
+            }
+        }
+    }
+    tc_bind_joined_givers(givers, names, binds)
+}
+
+// Each type parameter that a fn value gives takes the union of the rows of its givers.
+fn tc_bind_joined_givers(givers: Map[Str, List[Int]], names: Map[Str, Str], mut binds: Map[Str, Int]) ! TypeCheck.Resolve {
+    for (key, ts) in givers {
+        // A value such as `None` holds no fn type, so it must not be the one the join starts from.
+        let held = ts.filter(fn(t: Int) -> Bool { tc_fr_holds_fn(t, 0) })
+        if held.is_empty() { continue }
+        let joined = tc_fr_join(held)
+        binds.insert(key, joined)
+        binds.insert(names.get(key).unwrap(), joined)
+    }
 }
 
 // The argument tids for a call no signature check reads, each argument inferred once.
@@ -15303,9 +15411,20 @@ fn tc_check_arg_types_with_binds(fn_name: Str, sig: Int, args_sl: Int, self_offs
             let formal = fnsig_param_list.get(param_start + pidx).unwrap()
             // The second substitution is not skipped when nothing is bound: it still resolves
             // the metavariables in the formal.
-            let concrete = if seen.len() == 0 { tc_no_binds } else { tc_concrete_binds(seen) }
+            // A later argument can add to the rows that the earlier ones gave, so they are unknown
+            // until all are read (tc_note_joined_flows).
+            let concrete = if seen.len() == 0 { tc_no_binds } else { tc_unknown_row_binds(tc_concrete_binds(seen)) }
             let bound = substitute_typevar_tid(formal, binds)
-            let ptid = substitute_typevar_tid(bound, concrete)
+            let mut ptid = substitute_typevar_tid(bound, concrete)
+            // A closure literal takes its parameter types from here, so they need the rows the
+            // earlier arguments give: an unknown row would fail the flow of those values into it.
+            let v = if node_kind(arg_node) == NodeKind.NamedArg { node_value(arg_node) } else { arg_node }
+            if seen.len() > 0 && node_kind(v) == NodeKind.Closure && tc_formal_takes_typevar(bound) {
+                let mut given = tc_concrete_binds(seen)
+                tc_join_givers(sig, args_sl, tids, self_offset, given)
+                let result = substitute_typevar_tid(tc_tid_child(bound, 0), concrete)
+                ptid = tc_fn_type_with_result(substitute_typevar_tid(bound, given), result)
+            }
             if tc_is_default_fill(arg_node) {
                 // Inferring the default here would read its names in the caller's module
                 // and scope; it was held to this parameter at the declaration. Its type is
@@ -15342,8 +15461,47 @@ fn tc_check_arg_types_with_binds(fn_name: Str, sig: Int, args_sl: Int, self_offs
         tids.push(arg_t)
         i = i + 1
     }
+    tc_note_joined_flows(fn_name, sig, args_sl, tids, self_offset, binds, seen)
     tc_arg_binds_free.push(seen)
     tids
+}
+
+fn tc_formal_takes_typevar(formal: Int) -> Bool {
+    if tc_tid_kind(formal) != TyKind.Fn { return false }
+    for i in 1..tc_tid_child_count(formal) {
+        if tc_tid_holds_typevar(tc_tid_child(formal, i)) { return true }
+    }
+    false
+}
+
+fn tc_unknown_row_binds(binds: Map[Str, Int]) -> Map[Str, Int] {
+    let mut out: Map[Str, Int] = Map()
+    for (k, v) in binds { out.insert(k, tc_fr_unknown_rows(v, 0)) }
+    out
+}
+
+// Each argument holds to its parameter at the type parameters all the arguments give, so a
+// callback takes what every giver gives.
+fn tc_note_joined_flows(fn_name: Str, sig: Int, args_sl: Int, tids: List[Int], self_offset: Int, outer: Map[Str, Int], seen: Map[Str, Int]) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    let fs = fnsig_pool.get(sig).unwrap()
+    if fs.type_params_count == 0 && seen.len() == 0 { return }
+    let mut all = tc_concrete_binds(seen)
+    tc_join_givers(sig, args_sl, tids, self_offset, all)
+    for i in 0..tids.len() {
+        let pidx = tc_arg_param_index(args_sl, i, fs.params_start, fs.params_count, self_offset)
+        if pidx < 0 || pidx >= fs.params_count { continue }
+        let formal = fnsig_param_list.get(fs.params_start + pidx).unwrap()
+        let arg = sublist_get(args_sl, i)
+        if !tc_fr_holds_fn(formal, 0) || tc_is_default_fill(arg) { continue }
+        // A closure literal that only gives a type parameter has one result's row in its own
+        // type, so it is not held against the union of all of them.
+        let v = if node_kind(arg) == NodeKind.NamedArg { node_value(arg) } else { arg }
+        if node_kind(v) == NodeKind.Closure && !tc_formal_takes_typevar(formal) { continue }
+        let ptid = substitute_typevar_tid(substitute_typevar_tid(formal, outer), all)
+        if tc_tid_is_no_info(ptid) == 0 {
+            tc_note_fn_row_flow(arg, ptid, tc_fr_arg_slot(fn_name, fs.decl, pidx))
+        }
+    }
 }
 
 // The `seen` maps of check_arg_shapes_with_binds, kept instead of a new map per call. An
@@ -23108,6 +23266,8 @@ fn tc_bind_tparams_from_instance(bare: Str, src: Int, tparams_sl: Int, mut binds
 // `Map()`/`Set()` field learns its element types.
 fn tc_bind_struct_lit_fields(stid: Int, bare: Str, flds_sl: Int, tparams_sl: Int, mut binds: Map[Str, Int]) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     let mut waiting: List[Int] = []
+    let mut givers: Map[Str, List[Int]] = Map()
+    let mut names: Map[Str, Str] = Map()
     let mut fi = 0
     while fi < sublist_length(flds_sl) {
         let f = sublist_get(flds_sl, fi)
@@ -23116,14 +23276,24 @@ fn tc_bind_struct_lit_fields(stid: Int, bare: Str, flds_sl: Int, tparams_sl: Int
         if declared != -1 && tc_closure_field_waits(node_value(f), declared) {
             waiting.push(f)
         } else if declared != -1 {
-            tc_bind_struct_lit_field(stid, bare, f, declared, binds)
+            let ftid = tc_bind_struct_lit_field(stid, bare, f, declared, binds)
+            tc_collect_givers(declared, ftid, givers, names)
         } else {
             // A spread entry (`..base()`) has no field name, and so no declared type to unify
             // against, but the value it spreads is an instance of this same struct — and when
             // every type-carrying field arrives through the spread, its arguments are the only
             // place the literal's own type parameters can come from. Dropping the inferred
             // type here left the literal on the bare generic head, which has no C layout.
-            tc_bind_tparams_from_instance(bare, infer_type(node_value(f)), tparams_sl, binds)
+            let spread = infer_type(node_value(f))
+            tc_bind_tparams_from_instance(bare, spread, tparams_sl, binds)
+            // The spread value gives its rows to the join as a field value does.
+            let mut from_spread: Map[Str, Int] = Map()
+            tc_bind_tparams_from_instance(bare, spread, tparams_sl, from_spread)
+            for i in 0..sublist_length(tparams_sl) {
+                let tp = sublist_get(tparams_sl, i)
+                let got = from_spread.get(node_name(tp)) ?? -1
+                if got != -1 { tc_collect_givers(make_typevar_bound(node_name(tp), tp), got, givers, names) }
+            }
         }
         fi = fi + 1
     }
@@ -23135,8 +23305,10 @@ fn tc_bind_struct_lit_fields(stid: Int, bare: Str, flds_sl: Int, tparams_sl: Int
         let declared = get_struct_field_tid(stid, node_name(f))
         let fixed = substitute_typevar_tid(tc_field_target_hint(bare, declared), binds)
         tc_check_struct_lit_fn_field(node_value(f), resolve_alias_tid(fixed))
-        tc_bind_struct_lit_field(stid, bare, f, declared, binds)
+        let ftid = tc_bind_struct_lit_field(stid, bare, f, declared, binds)
+        tc_collect_givers(declared, ftid, givers, names)
     }
+    tc_bind_joined_givers(givers, names, binds)
 }
 
 // Each typevar in `tid` that `binds` has no entry for gets a fresh metavariable, under both
@@ -23159,7 +23331,7 @@ fn tc_open_unbound_typevars(tid0: Int, mut binds: Map[Str, Int]) {
     }
 }
 
-fn tc_bind_struct_lit_field(stid: Int, bare: Str, f: Int, declared: Int, mut binds: Map[Str, Int]) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+fn tc_bind_struct_lit_field(stid: Int, bare: Str, f: Int, declared: Int, mut binds: Map[Str, Int]) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     // The field type read AT THIS INSTANCE, which is also the field value's expected
     // type. An empty `Map()`/`Set()` field has no other source for its element types:
     // the value mints its own metavariables and names nothing that could ever solve
@@ -23180,6 +23352,7 @@ fn tc_bind_struct_lit_field(stid: Int, bare: Str, f: Int, declared: Int, mut bin
         tc_pin_tail_ret_generic(at_inst, ftid)
     }
     unify_value_typevar_binds(declared, ftid, binds)
+    ftid
 }
 
 // Each parameter unifies its field bind with its expected-instance bind, which solves the
@@ -75014,7 +75187,23 @@ fn tc_fr_type_row_read(program: Int, t: Int) -> List[Str] ! TypeCheck.Resolve, D
     if t < 0 || tc_tid_kind(t) != TyKind.Fn { return [] }
     let key = ty_pool.get(t).unwrap().row
     if key == "_" || !key.contains("?") { return tc_row_key_effects(t) }
-    tc_fr_key_row(program, key) ?? []
+    match tc_fr_key_row(program, key) {
+        Some(row) => row
+        None => tc_fr_known_effects(program, key)
+    }
+}
+
+// The effects a row key that is not compared is sure to have, with `_` when it has one. A value
+// that is any of several fns runs these whatever the rest of the key is, so a call is charged them.
+fn tc_fr_known_effects(program: Int, key: Str) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
+    let mut out: List[Str] = []
+    for part in key.split(", ") {
+        let row = if tc_fr_is_atom(part) { tc_fr_atom_row(program, tc_fr_atom_node(part)) } else { [part] }
+        for e in row {
+            if e != FR_ROW_UNKNOWN && e != FN_ROW_PURE && !out.contains(e) { out.push(e) }
+        }
+    }
+    out.sort()
 }
 
 // The row of the node an atom names: a named fn's signature row, or the row of a closure's body.
@@ -75101,7 +75290,8 @@ fn tc_fr_shown_row(t: Int) -> Option[List[Str]] {
 }
 
 // The row key a value of any row in `keys` takes, at a place of mode `mode`: at FR_COV each
-// effect of any of them; elsewhere a row must be the same, so rows that differ give the unknown row.
+// effect of any of them, at FR_CONTRA each effect that all of them take; at FR_EXACT a row must
+// be the same, so rows that differ give the unknown row.
 fn tc_fr_join_keys(keys: List[Str], mode: Int) -> Str {
     let first = keys.get(0).unwrap()
     let mut same = true
@@ -75109,12 +75299,12 @@ fn tc_fr_join_keys(keys: List[Str], mode: Int) -> Str {
         if k != first { same = false }
     }
     if same { return first }
-    if mode != FR_COV || keys.contains("") { return "" }
+    if mode == FR_CONTRA { return tc_fr_meet_keys(keys) }
+    if mode != FR_COV { return "" }
     let mut seen: Set[Str] = Set()
     let mut parts: List[Str] = []
     for k in keys {
-        if tc_row_key_has_wild(k) { return "_" }
-        if k != FN_ROW_PURE {
+        if k != FN_ROW_PURE && k != "" {
             for p in k.split(", ") {
                 if !seen.contains(p) {
                     seen.insert(p)
@@ -75123,7 +75313,28 @@ fn tc_fr_join_keys(keys: List[Str], mode: Int) -> Str {
             }
         }
     }
-    if parts.len() == 0 { FN_ROW_PURE } else { parts.sort().join(", ") }
+    // An unread row hides none of the effects that another value is sure to have.
+    if parts.len() > 0 { return parts.sort().join(", ") }
+    if keys.contains("") { "" } else { FN_ROW_PURE }
+}
+
+fn tc_fr_row_takes(row: List[Str], eff: Str) -> Bool {
+    row.any(fn(h: Str) -> Bool { budget_effect_satisfies(h, eff) == 1 })
+}
+
+// The effects that a parameter takes in each of `keys`: what is passed must suit every one of the
+// joined values. A `_` row refuses nothing; a row that is not read gives the unknown row.
+fn tc_fr_meet_keys(keys: List[Str]) -> Str {
+    if keys.any(fn(k) { k == "" || k.contains("?") }) { return "" }
+    let rows = keys.filter(fn(k) { !tc_row_key_has_wild(k) }).map(fn(k) { if k == FN_ROW_PURE { [] } else { k.split(", ") } })
+    if rows.is_empty() { return "_" }
+    let mut parts: List[Str] = []
+    for row in rows {
+        for p in row {
+            if !parts.contains(p) && rows.all(fn(r: List[Str]) -> Bool { tc_fr_row_takes(r, p) }) { parts.push(p) }
+        }
+    }
+    if parts.is_empty() { FN_ROW_PURE } else { parts.sort().join(", ") }
 }
 
 // The type of a value that is any of `ts`, types that differ at most in rows: each fn type in it
@@ -77307,6 +77518,16 @@ fn tc_er_slot_stated_row(program: Int, pb: Int, owner: ErOwner, mut memo: Map[St
     let mut names: List[Str] = []
     tc_collect_typevar_names(pt, names)
     let mut given = 0
+    let mut receiver = false
+    if lead != 0 {
+        // A type parameter of the trait or impl, not of the method, gets its values from the receiver.
+        let own = tc_sp_list(node_type_params(d)).map(fn(tp) { node_name(tp) })
+        if !tc_er_any_in(names, own) {
+            receiver = true
+            given = given + 1
+            tc_er_push_all(out, tc_er_held_row(program, node_obj(call), owner, memo))
+        }
+    }
     let mut i = 0
     while i < sublist_length(args) {
         let other = sublist_get(args, i)
@@ -77320,7 +77541,13 @@ fn tc_er_slot_stated_row(program: Int, pb: Int, owner: ErOwner, mut memo: Map[St
             if ot >= 0 { tc_collect_typevar_names(if is_fn { tc_tid_child(ot, 0) } else { ot }, theirs) }
             if tc_er_any_in(theirs, names) {
                 let value = if named { node_value(other) } else { other }
-                if is_fn {
+                if is_fn && !closed && node_kind(value) == NodeKind.Closure {
+                    let mut res: List[Int] = []
+                    tc_er_closure_results(value, res)
+                    if res.is_empty() { return None }
+                    given = given + 1
+                    for r in res { tc_er_push_all(out, tc_er_held_row(program, r, owner, memo)) }
+                } else if is_fn {
                     // A result that no one read may hold any effect.
                     let got = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(value)))
                     if !closed || got < 0 || tc_tid_is_no_info(got) != 0 || tc_tid_kind(got) != TyKind.Fn { return None }
@@ -77334,8 +77561,8 @@ fn tc_er_slot_stated_row(program: Int, pb: Int, owner: ErOwner, mut memo: Map[St
         i = i + 1
     }
     if closed { return Some(out) }
-    // A receiver that binds the type param is not among the args.
-    if lead != 0 || (given == 0 && node_type_ann(pb) == -1) { return None }
+    // A receiver that does not bind the type param may still give the value.
+    if (lead != 0 && !receiver) || (given == 0 && node_type_ann(pb) == -1) { return None }
     Some(out)
 }
 
