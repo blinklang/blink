@@ -1,0 +1,215 @@
+// A call states the row of its result in its signature, so the result goes only to a place of that
+// row (sections/04_effects.md 4.15.5): the result can be a list that another name holds, and the
+// check does not read the body. Each line marked `// bad` must give E0574, and no other line may.
+import compile_test_helpers { check_via_cli, only_e0574_sites_via_cli }
+
+let PRE = "type Hold[! _] \{\n    f: fn() -> () ! _\n\}\n\ntype Slotted[! _] \{\n    v: List[Hold[! _]]\n\}\n\ntype LoudList \{\n    hs: List[Hold[! IO.Print]]\n\}\n\ntype Tree \{\n    One(h: Hold)\n    Many(hs: List[Hold[! IO.Print]])\n\}\n\ntype Maker \{\n    own: List[Hold]\n\}\n\ntype Tag \{\n    n: Int\n\}\n\nfn quiet() \{\}\n\nfn loud() ! IO.Print \{\n    io.println(\"loud\")\n\}\n\nfn hold(f: fn() -> () ! _) -> Hold[! _] \{\n    Hold \{ f: f \}\n\}\n\nfn fill(mut xs: List[Hold[! IO.Print]]) \{\n    xs.push(hold(loud))\n\}\n\nfn look(xs: List[Hold]) \{\n    for h in xs \{\n        (h.f)()\n    \}\n\}\n\nfn pick(xs: List[Hold]) -> List[Hold] \{\n    xs\n\}\n\nfn same[T](xs: List[T]) -> List[T] \{\n    xs\n\}\n\nfn maybe(xs: List[Hold]) -> Option[List[Hold]] \{\n    Some(xs)\n\}\n\nfn tried(xs: List[Hold]) -> Result[List[Hold], Str] \{\n    Ok(xs)\n\}\n\nfn slot(xs: List[Hold[! _]]) -> List[Hold[! _]] \{\n    xs\n\}\n\nfn one(f: fn() -> () ! _) -> List[Hold[! _]] \{\n    [Hold \{ f: f \}]\n\}\n\n"
+
+fn bad_lines(src: Str) -> List[Int] {
+    let mut at: List[Int] = []
+    let mut n = 1
+    for line in src.split("\n") {
+        if line.contains("// bad") {
+            at.push(n)
+        }
+        n = n + 1
+    }
+    at
+}
+
+fn expect_sites(body: Str, tag: Str) ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    let src = PRE.concat(body)
+    let mut at: List[Int] = []
+    for site in only_e0574_sites_via_cli(src, "{tag}_{env.pid()}") {
+        at.push((site.split(":").get(0) ?? "").trim().parse_int().unwrap())
+    }
+    assert_eq(at.debug(), bad_lines(src).debug())
+}
+
+fn expect_clean(body: Str, tag: Str) ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    let out = check_via_cli(PRE.concat(body), "{tag}_{env.pid()}")
+    assert(!out.contains("\"severity\":\"error\""))
+}
+
+test "the result of a call goes to no place of a wider row" {
+    expect_sites(
+        "fn boxed() -> Slotted \{\n    Slotted \{ v: [hold(quiet)] \}\n\}\n\nfn an_argument() \{\n    let q = [hold(quiet)]\n    fill(pick(q)) // bad\n    look(q)\n\}\n\nfn a_typed_let() \{\n    let q = [hold(quiet)]\n    let v: List[Hold[! IO.Print]] = pick(q) // bad\n    fill(v)\n\}\n\nfn an_assignment() \{\n    let q = [hold(quiet)]\n    let mut v: List[Hold[! IO.Print]] = []\n    v = pick(q) // bad\n    fill(v)\n\}\n\nfn a_typed_let_of_a_part() \{\n    let v: List[Hold[! IO.Print]] = boxed().v // bad\n    fill(v)\n\}\n\nfn a_field() \{\n    let q = [hold(quiet)]\n    let _ = LoudList \{ hs: pick(q) \} // bad\n\}\n\nfn a_payload() \{\n    let q = [hold(quiet)]\n    let _ = Tree.Many(pick(q)) // bad\n\}\n\nfn an_item() \{\n    let q = [hold(quiet)]\n    let mut vs: List[List[Hold[! IO.Print]]] = []\n    vs.push(pick(q)) // bad\n\}\n\nfn a_result(q: List[Hold]) -> List[Hold[! IO.Print]] \{\n    pick(q) // bad\n\}\n\nfn an_arm() \{\n    let q = [hold(quiet)]\n    fill(match q.len() \{\n        0 => []\n        _ => pick(q) // bad\n    \})\n\}\n",
+        "call_place"
+    )
+}
+
+test "a call that takes no argument can return a list that another name holds" {
+    expect_sites(
+        "let mut KEPT: List[Hold] = []\n\nfn kept() -> List[Hold] ! State \{\n    KEPT\n\}\n\nfn t() ! State \{\n    fill(kept()) // bad\n\}\n",
+        "call_nullary"
+    )
+}
+
+test "an operator that opens the result of a call keeps its row" {
+    expect_sites(
+        "fn nested(xs: List[Hold]) -> Result[Option[List[Hold]], Str] \{\n    Ok(Some(xs))\n\}\n\nfn two_operators(q: List[Hold]) -> Result[Int, Str] \{\n    fill(nested(q)? ?? []) // bad\n    let v: List[Hold[! IO.Print]] = nested(q)? ?? [] // bad\n    fill(v)\n    Ok(1)\n\}\n\nfn typed_lets_of_an_option(q: List[Hold]) -> Option[Int] \{\n    let v: List[Hold[! IO.Print]] = maybe(q)? // bad\n    let w: List[Hold[! IO.Print]] = maybe(q) ?? [] // bad\n    fill(v)\n    fill(w)\n    Some(1)\n\}\n\nfn a_result(q: List[Hold]) -> Result[Int, Str] \{\n    fill(tried(q)?) // bad\n    Ok(1)\n\}\n\nfn an_option(q: List[Hold]) -> Option[Int] \{\n    fill(maybe(q)?) // bad\n    Some(1)\n\}\n\nfn a_default(q: List[Hold]) \{\n    fill(maybe(q) ?? []) // bad\n\}\n\nfn an_unwrap(q: List[Hold]) \{\n    fill(maybe(q).unwrap()) // bad\n    fill(tried(q).unwrap()) // bad\n\}\n\nfn a_match(q: List[Hold]) \{\n    fill(match tried(q) \{\n        Ok(z) => z // bad\n        Err(_) => []\n    \})\n\}\n\nfn a_typed_let(q: List[Hold]) -> Result[Int, Str] \{\n    let v: List[Hold[! IO.Print]] = tried(q)? // bad\n    fill(v)\n    Ok(1)\n\}\n\nfn a_return(q: List[Hold]) -> Option[List[Hold[! IO.Print]]] \{\n    Some(maybe(q)?) // bad\n\}\n",
+        "call_operator"
+    )
+}
+
+test "the result of each kind of call keeps its row" {
+    expect_sites(
+        "trait Gives \{\n    fn gives(self) -> List[Hold]\n\}\n\nimpl Gives for Maker \{\n    fn gives(self) -> List[Hold] \{\n        self.own\n    \}\n\}\n\ntrait Passes \{\n    fn passes(b: List[Hold]) -> List[Hold]\n\}\n\nimpl Passes for Maker \{\n    fn passes(b: List[Hold]) -> List[Hold] \{\n        b\n    \}\n\}\n\nfn a_generic_call() \{\n    let q = [hold(quiet)]\n    fill(same(q)) // bad\n\}\n\nfn a_method(m: Maker) \{\n    fill(m.gives()) // bad\n\}\n\nfn a_static_method() \{\n    let q = [hold(quiet)]\n    fill(Maker.passes(q)) // bad\n\}\n\nfn a_closure() \{\n    let q = [hold(quiet)]\n    let k = fn() \{ pick(q) \}\n    fill(k()) // bad\n\}\n\nfn a_fn_value(k: fn(List[Hold]) -> List[Hold]) \{\n    let q = [hold(quiet)]\n    fill(k(q)) // bad\n\}\n",
+        "call_kind"
+    )
+}
+
+test "a call whose result has the row of its argument keeps the row of a shared argument" {
+    expect_sites(
+        "trait Opens \{\n    fn opens(self) -> List[Hold[! _]]\n\}\n\nimpl Opens for Slotted[! _] \{\n    fn opens(self) -> List[Hold[! _]] \{\n        self.v\n    \}\n\}\n\nfn either(b: List[Hold[! _]], c: List[Hold[! _]]) -> List[Hold[! _]] \{\n    if b.is_empty() \{ c \} else \{ b \}\n\}\n\nfn opened(b: Option[List[Hold[! _]]]) -> List[Hold[! _]] \{\n    b ?? []\n\}\n\nfn with_default(b: List[Hold[! _]], *, c: List[Hold[! _]] = []) -> List[Hold[! _]] \{\n    if c.is_empty() \{ b \} else \{ c \}\n\}\n\nfn a_name() \{\n    let q = [hold(quiet)]\n    fill(slot(q)) // bad\n\}\n\nfn a_call_in_a_call() \{\n    let q = [hold(quiet)]\n    fill(slot(slot(q))) // bad\n\}\n\nfn a_second_argument() \{\n    let q = [hold(quiet)]\n    fill(either([], q)) // bad\n\}\n\nfn an_option() \{\n    let q = [hold(quiet)]\n    fill(opened(Some(q))) // bad\n\}\n\nfn a_keyword_argument() \{\n    let q = [hold(quiet)]\n    fill(with_default([], c: q)) // bad\n\}\n\nfn a_receiver() \{\n    let q = [hold(quiet)]\n    let w = Slotted \{ v: q \}\n    fill(w.opens()) // bad\n\}\n\nfn an_item_with_an_effect() \{\n    look(slot([hold(loud)])) // bad\n\}\n",
+        "call_slot_shared"
+    )
+}
+
+test "a call whose result has the row of its argument gives a new list the row of the place" {
+    expect_clean(
+        "fn either(b: List[Hold[! _]], c: List[Hold[! _]]) -> List[Hold[! _]] \{\n    if b.is_empty() \{ c \} else \{ b \}\n\}\n\nfn a_callback() \{\n    fill(one(quiet))\n\}\n\nfn a_callback_of_a_value() \{\n    let h = hold(quiet)\n    fill(one(h.f))\n\}\n\nfn a_new_list() \{\n    fill(slot([hold(quiet)]))\n\}\n\nfn a_typed_let() \{\n    let v: List[Hold[! IO.Print]] = slot([hold(quiet)])\n    fill(v)\n\}\n\nfn a_call_in_a_call() \{\n    fill(slot(slot([hold(quiet)])))\n\}\n\nfn two_new_lists() \{\n    fill(either([hold(quiet)], []))\n\}\n\nfn a_list_of_the_same_row() \{\n    let q = [hold(loud)]\n    fill(slot(q))\n\}\n\nfn a_struct() \{\n    fill(Slotted \{ v: slot([hold(quiet)]) \}.v)\n\}\n\ntrait Reads \{\n    fn reads(self) -> List[Hold[! _]]\n\}\n\nimpl Reads for Slotted[! _] \{\n    fn reads(self) -> List[Hold[! _]] \{\n        self.v\n    \}\n\}\n\nfn a_new_receiver() \{\n    fill(Slotted \{ v: [hold(quiet)] \}.reads())\n\}\n\nfn a_receiver_of_the_same_row() \{\n    let w = Slotted \{ v: [hold(loud)] \}\n    fill(w.reads())\n\}\n",
+        "call_slot_new"
+    )
+}
+
+test "the result of a call goes to a place of its row" {
+    expect_clean(
+        "fn names_it(xs: List[Hold]) -> List[Hold[! IO.Print]] \{\n    xs.filter(fn(_h) \{ true \})\n\}\n\nfn empty[T]() -> List[T] \{\n    []\n\}\n\nfn a_result_that_names_the_row() \{\n    let q = [hold(quiet)]\n    fill(names_it(q))\n    look(q)\n\}\n\nfn an_empty_list() \{\n    fill(empty())\n    let v: List[Hold[! IO.Print]] = empty()\n    fill(v)\n\}\n\nfn a_pure_place() \{\n    let q = [hold(quiet)]\n    look(pick(q))\n    look(same(q))\n\}\n\nfn a_generic_call() \{\n    let q = [hold(loud)]\n    fill(same(q))\n\}\n\nfn a_built_in_method_that_makes_a_list() \{\n    let q = [hold(quiet)]\n    fill(q.append([hold(quiet)]))\n    fill(q.slice(0, 1))\n    look(q)\n\}\n\nfn one_value() \{\n    let _ = LoudList \{ hs: [hold(quiet)] \}\n    let _h: Hold[! IO.Print] = hold(quiet)\n\}\n",
+        "call_same"
+    )
+}
+
+test "the row of a value that a callback gives is in the row of the call" {
+    expect_sites(
+        "trait Calls \{\n    fn calls(self, g: fn(Int) -> Hold[! _]) -> List[Hold[! _]]\n\}\n\nimpl Calls for Tag \{\n    fn calls(self, g: fn(Int) -> Hold[! _]) -> List[Hold[! _]] \{\n        [g(self.n)]\n    \}\n\}\n\nfn made_loud(_n: Int) -> Hold[! IO.Print] \{\n    hold(loud)\n\}\n\nfn made_quiet(_n: Int) -> Hold \{\n    hold(quiet)\n\}\n\nfn called(g: fn(Int) -> Hold[! _]) -> List[Hold[! _]] \{\n    [g(1)]\n\}\n\nfn given(g: fn() -> List[Hold[! _]]) -> List[Hold[! _]] \{\n    g()\n\}\n\nfn a_method() \{\n    look(Tag \{ n: 1 \}.calls(made_loud)) // bad\n\}\n\nfn a_fn() \{\n    look(called(made_loud)) // bad\n\}\n\nfn a_closure() \{\n    look(called(fn(_n) \{ hold(loud) \})) // bad\n\}\n\nfn a_shared_list() \{\n    let q = [hold(quiet)]\n    fill(given(fn() \{ q \})) // bad\n    look(q)\n\}\n",
+        "call_given_shared"
+    )
+}
+
+test "a call that puts the value of a callback in a new list goes to a wider place" {
+    expect_clean(
+        "trait Calls \{\n    fn calls(self, g: fn(Int) -> Hold[! _]) -> List[Hold[! _]]\n\}\n\nimpl Calls for Tag \{\n    fn calls(self, g: fn(Int) -> Hold[! _]) -> List[Hold[! _]] \{\n        [g(self.n)]\n    \}\n\}\n\nfn made_loud(_n: Int) -> Hold[! IO.Print] \{\n    hold(loud)\n\}\n\nfn made_quiet(_n: Int) -> Hold \{\n    hold(quiet)\n\}\n\nfn called(g: fn(Int) -> Hold[! _]) -> List[Hold[! _]] \{\n    [g(1)]\n\}\n\nfn given(g: fn() -> List[Hold[! _]]) -> List[Hold[! _]] \{\n    g()\n\}\n\nfn a_method() \{\n    fill(Tag \{ n: 1 \}.calls(made_loud))\n    fill(Tag \{ n: 1 \}.calls(made_quiet))\n\}\n\nfn a_qualified_call() \{\n    fill(Calls.calls(Tag \{ n: 1 \}, made_loud))\n\}\n\nfn a_fn() \{\n    fill(called(made_loud))\n    fill(called(made_quiet))\n\}\n\nfn a_closure() \{\n    fill(called(fn(_n) \{ hold(quiet) \}))\n    fill(given(fn() \{ [hold(quiet)] \}))\n\}\n\nfn a_typed_let() \{\n    let v: List[Hold[! IO.Print]] = given(fn() \{ [hold(quiet)] \})\n    fill(v)\n\}\n",
+        "call_given_new"
+    )
+}
+
+test "a named closure that makes a new list at each call is a callback for a wider place" {
+    expect_clean(
+        "trait Gives \{\n    fn gives(self, g: fn() -> List[Hold[! _]]) -> List[Hold[! _]]\n\}\n\nimpl Gives for Tag \{\n    fn gives(self, g: fn() -> List[Hold[! _]]) -> List[Hold[! _]] \{\n        g()\n    \}\n\}\n\nfn given(g: fn() -> List[Hold[! _]]) -> List[Hold[! _]] \{\n    g()\n\}\n\nfn first(gs: List[fn() -> List[Hold[! _]]]) -> List[Hold[! _]] \{\n    (gs.get(0).unwrap())()\n\}\n\nfn t() \{\n    let g = fn() \{ [hold(quiet)] \}\n    fill(g())\n    fill(given(g))\n    fill(Tag \{ n: 1 \}.gives(g))\n    fill(first([g]))\n\}\n",
+        "call_named_closure_new"
+    )
+}
+
+test "a named closure that gives a shared list is no callback for a wider place" {
+    expect_sites(
+        "trait Gives \{\n    fn gives(self, g: fn() -> List[Hold[! _]]) -> List[Hold[! _]]\n\}\n\nimpl Gives for Tag \{\n    fn gives(self, g: fn() -> List[Hold[! _]]) -> List[Hold[! _]] \{\n        g()\n    \}\n\}\n\nfn given(g: fn() -> List[Hold[! _]]) -> List[Hold[! _]] \{\n    g()\n\}\n\nfn first(gs: List[fn() -> List[Hold[! _]]]) -> List[Hold[! _]] \{\n    (gs.get(0).unwrap())()\n\}\n\nfn t() \{\n    let q = [hold(quiet)]\n    let g = fn() \{ q \}\n    fill(given(g)) // bad\n    fill(Tag \{ n: 1 \}.gives(g)) // bad\n    fill(first([g])) // bad\n    look(q)\n\}\n",
+        "call_named_closure_shared"
+    )
+}
+
+test "a named closure keeps the row of a shared list that a built-in method gives" {
+    expect_sites(
+        "type OneList \{\n    h: fn() -> List[Hold[! IO.Print]]\n\}\n\ntype Lists \{\n    h: fn() -> List[List[Hold[! IO.Print]]]\n\}\n\ntype Pair \{\n    h: fn() -> (List[List[Hold[! IO.Print]]], Int)\n\}\n\ntype Maybe \{\n    h: fn() -> Option[List[Hold[! IO.Print]]]\n\}\n\nfn given_lists(g: fn() -> List[List[Hold[! _]]]) -> List[List[Hold[! _]]] \{\n    g()\n\}\n\nfn fill_first(mut xs: List[List[Hold[! IO.Print]]]) \{\n    fill(xs.get(0).unwrap())\n\}\n\nfn folded() \{\n    let q = [hold(quiet)]\n    let qq = [q]\n    let g = fn() \{ qq.fold([], fn(_a, x) \{ x \}) \}\n    fill((OneList \{ h: g \}.h)()) // bad\n    look(q)\n\}\n\nfn kept() \{\n    let q = [hold(quiet)]\n    let qq = [q]\n    let g = fn() \{ qq.filter(fn(_x) \{ true \}) \}\n    fill_first((Lists \{ h: g \}.h)()) // bad\n    look(q)\n\}\n\nfn in_a_tuple() \{\n    let q = [hold(quiet)]\n    let qq = [q]\n    let g = fn() \{ (qq.filter(fn(_x) \{ true \}), 1) \}\n    fill_first((Pair \{ h: g \}.h)().0) // bad\n    look(q)\n\}\n\nfn in_an_option() \{\n    let q = [hold(quiet)]\n    let qq = [q]\n    let g = fn() \{ qq.get(0).map(fn(x) \{ x \}) \}\n    fill((Maybe \{ h: g \}.h)().unwrap()) // bad\n    look(q)\n\}\n",
+        "call_named_closure_builtin"
+    )
+}
+
+test "a named closure whose built-in method makes the only shared list goes to a wider place" {
+    expect_clean(
+        "type OneList \{\n    h: fn() -> List[Hold[! IO.Print]]\n\}\n\ntype Lists \{\n    h: fn() -> List[List[Hold[! IO.Print]]]\n\}\n\ntype Pair \{\n    h: fn() -> (List[List[Hold[! IO.Print]]], Int)\n\}\n\ntype Maybe \{\n    h: fn() -> Option[List[Hold[! IO.Print]]]\n\}\n\nfn given_lists(g: fn() -> List[List[Hold[! _]]]) -> List[List[Hold[! _]]] \{\n    g()\n\}\n\nfn fill_first(mut xs: List[List[Hold[! IO.Print]]]) \{\n    fill(xs.get(0).unwrap())\n\}\n\nfn t() \{\n    let q = [hold(quiet)]\n    let a = fn() \{ q.filter(fn(_x) \{ true \}) \}\n    let b = fn() \{ q.append([]) \}\n    fill((OneList \{ h: a \}.h)())\n    fill((OneList \{ h: b \}.h)())\n    look(q)\n\}\n",
+        "call_named_closure_built"
+    )
+}
+
+test "a named closure whose built-in method makes new lists is a callback for a wider place" {
+    expect_clean(
+        "fn given(g: fn() -> List[Hold[! _]]) -> List[Hold[! _]] \{\n    g()\n\}\n\nfn given_lists(g: fn() -> List[List[Hold[! _]]]) -> List[List[Hold[! _]]] \{\n    g()\n\}\n\nfn given_option(g: fn() -> Option[List[Hold[! _]]]) -> List[Hold[! _]] \{\n    g() ?? []\n\}\n\nfn fill_first(mut xs: List[List[Hold[! IO.Print]]]) \{\n    fill(xs.get(0).unwrap())\n\}\n\nfn folded() \{\n    let ns = [1, 2]\n    let g = fn() \{\n        ns.fold([], fn(a, _n) \{\n            a.append([hold(quiet)])\n        \})\n    \}\n    fill(given(g))\n\}\n\nfn mapped() \{\n    let q = [hold(quiet)]\n    let ns = [1, 2]\n    let a = fn() \{ ns.map(fn(_n) \{ [hold(quiet)] \}) \}\n    let b = fn() \{ ns.map(fn(_n) \{ [hold(quiet)] \}).filter(fn(_x) \{ true \}) \}\n    let c = fn() \{ ns.map(fn(_n) \{ q.append([]) \}) \}\n    let d = fn() \{ [[hold(quiet)]].append([]) \}\n    fill_first(given_lists(a))\n    fill_first(given_lists(b))\n    fill_first(given_lists(c))\n    fill_first(given_lists(d))\n    look(q)\n\}\n\nfn an_option() \{\n    let q = [hold(quiet)]\n    let ns = [1, 2]\n    let a = fn() \{ ns.get(0).map(fn(_n) \{ [hold(quiet)] \}) \}\n    let b = fn() \{ ns.get(0).map(fn(_n) \{ [hold(quiet)] \}) ?? [] \}\n    let c = fn() \{ Some(q).map(fn(x) \{ x.append([]) \}) \}\n    fill(given_option(a))\n    fill(given(b))\n    fill(given_option(c))\n    look(q)\n\}\n",
+        "call_named_closure_makes"
+    )
+}
+
+test "a list that a closure makes in a let and gives back is new" {
+    expect_clean(
+        "fn given(g: fn() -> List[Hold[! _]]) -> List[Hold[! _]] \{\n    g()\n\}\n\nfn given_lists(g: fn() -> List[List[Hold[! _]]]) -> List[List[Hold[! _]]] \{\n    g()\n\}\n\nfn given_option(g: fn() -> Option[List[Hold[! _]]]) -> List[Hold[! _]] \{\n    g() ?? []\n\}\n\nfn fill_first(mut xs: List[List[Hold[! IO.Print]]]) \{\n    fill(xs.get(0).unwrap())\n\}\n\ntype OneList \{\n    h: fn() -> List[Hold[! IO.Print]]\n\}\n\ntype Lists \{\n    h: fn() -> List[List[Hold[! IO.Print]]]\n\}\n\nfn one_value() \{\n    let q = [hold(quiet)]\n    let g = fn() \{\n        let z = q.append([])\n        z\n    \}\n    fill(given(g))\n    fill(given(fn() \{\n        let z = q.append([])\n        z\n    \}))\n    fill((OneList \{ h: g \}.h)())\n    look(q)\n\}\n\nfn pushed() \{\n    let g = fn() \{\n        let mut z = [hold(quiet)]\n        z.push(hold(quiet))\n        z\n    \}\n    fill(g())\n    fill(given(g))\n    fill(given(fn() \{\n        let mut z = [hold(quiet)]\n        z.push(hold(quiet))\n        z\n    \}))\n    fill((OneList \{ h: g \}.h)())\n\}\n\nfn two_ends() \{\n    fill(given(fn() \{\n        let z = [hold(quiet)]\n        if z.len() > 3 \{ return z \}\n        if z.is_empty() \{ [] \} else \{ z \}\n    \}))\n\}\n\nfn in_a_list() \{\n    let g = fn() \{\n        let w = [hold(quiet)]\n        let mut z = [w]\n        z.push([hold(quiet)])\n        z\n    \}\n    fill_first(given_lists(g))\n    fill_first((Lists \{ h: g \}.h)())\n\}\n\nfn in_an_option() \{\n    fill(given_option(fn() \{\n        let z = [hold(quiet)]\n        Some(z)\n    \}))\n\}\n",
+        "call_closure_let"
+    )
+}
+
+test "a list in a let of a closure that another name can hold keeps its row" {
+    expect_sites(
+        "fn given(g: fn() -> List[Hold[! _]]) -> List[Hold[! _]] \{\n    g()\n\}\n\nfn given_lists(g: fn() -> List[List[Hold[! _]]]) -> List[List[Hold[! _]]] \{\n    g()\n\}\n\nfn given_option(g: fn() -> Option[List[Hold[! _]]]) -> List[Hold[! _]] \{\n    g() ?? []\n\}\n\nfn fill_first(mut xs: List[List[Hold[! IO.Print]]]) \{\n    fill(xs.get(0).unwrap())\n\}\n\ntype OneList \{\n    h: fn() -> List[Hold[! IO.Print]]\n\}\n\ntype Lists \{\n    h: fn() -> List[List[Hold[! IO.Print]]]\n\}\n\nfn saved() \{\n    let mut all: List[List[Hold]] = []\n    fill(given(fn() \{ // bad\n        let z = [hold(quiet)]\n        all.push(z)\n        z\n    \}))\n    look(all.get(0).unwrap())\n\}\n\nfn second_name() \{\n    let mut all: List[List[Hold]] = []\n    let g = fn() \{\n        let z = [hold(quiet)]\n        let y = z\n        all.push(y)\n        z\n    \}\n    fill(given(g)) // bad\n    look(all.get(0).unwrap())\n\}\n\nfn an_item() \{\n    let mut all: List[List[Hold]] = []\n    fill_first(given_lists(fn() \{ // bad\n        let z = [[hold(quiet)]]\n        all.push(z.get(0).unwrap())\n        z\n    \}))\n    look(all.get(0).unwrap())\n\}\n\nfn in_a_closure() \{\n    fill(given(fn() \{ // bad\n        let z = [hold(quiet)]\n        let k = fn() \{ z \}\n        let y = k()\n        fill(given(k)) // bad\n        look(y)\n        y\n    \}))\n\}\n\nfn of_the_caller() \{\n    let z = [hold(quiet)]\n    fill(given(fn() \{ z \})) // bad\n    look(z)\n\}\n\nfn holds_a_shared_list() \{\n    let q = [hold(quiet)]\n    fill_first(given_lists(fn() \{ // bad\n        let z = [q]\n        z\n    \}))\n    look(q)\n\}\n\nfn takes_a_shared_list() \{\n    let q = [hold(quiet)]\n    let g = fn() \{\n        let mut y = [[hold(quiet)]]\n        y.push(q) // bad\n        y\n    \}\n    fill_first(given_lists(g)) // bad\n    look(q)\n\}\n\nfn in_a_built_list() \{\n    let q = [hold(quiet)]\n    let qq = [q]\n    let c = Lists \{ h: fn() \{\n        let z = qq.append([])\n        z // bad\n    \} \}\n    look(q)\n\}\n\nfn in_a_named_built_list() \{\n    let q = [hold(quiet)]\n    let qq = [q]\n    let g = fn() \{\n        let z = qq.append([])\n        z\n    \}\n    let c = Lists \{ h: g \} // bad\n    look(q)\n\}\n\nfn is_a_shared_list() \{\n    let q = [hold(quiet)]\n    fill(given(fn() \{ // bad\n        let z = q\n        z\n    \}))\n    look(q)\n\}\n",
+        "call_closure_let_shared"
+    )
+}
+
+test "a list outside a closure keeps the row that its let gives it" {
+    expect_sites("fn t() \{\n    let z = [hold(quiet)]\n    fill(z) // bad\n\}\n", "call_let_place")
+}
+
+test "a closure in a let mut is no callback for a wider place" {
+    expect_sites(
+        "trait Gives \{\n    fn gives(self, g: fn() -> List[Hold[! _]]) -> List[Hold[! _]]\n\}\n\nimpl Gives for Tag \{\n    fn gives(self, g: fn() -> List[Hold[! _]]) -> List[Hold[! _]] \{\n        g()\n    \}\n\}\n\nfn given(g: fn() -> List[Hold[! _]]) -> List[Hold[! _]] \{\n    g()\n\}\n\nfn first(gs: List[fn() -> List[Hold[! _]]]) -> List[Hold[! _]] \{\n    (gs.get(0).unwrap())()\n\}\n\nfn t() \{\n    let q = [hold(quiet)]\n    let mut g = fn() \{ [hold(quiet)] \}\n    g = fn() \{ q \}\n    fill(given(g)) // bad\n    fill(Tag \{ n: 1 \}.gives(g)) // bad\n    fill(first([g])) // bad\n    look(q)\n\}\n",
+        "call_mut_closure"
+    )
+}
+
+test "a result that adds an effect to the row of the argument is a new list" {
+    expect_clean(
+        "fn with_log(xs: List[Hold[! _]]) -> List[Hold[! (IO.Log, _)]] \{\n    xs.append([hold(fn() \{ io.log(\"x\") \})])\n\}\n\nfn fill_both(mut xs: List[Hold[! (IO.Log, IO.Print)]]) \{\n    xs.push(hold(loud))\n\}\n\nfn t() \{\n    let q = [hold(quiet)]\n    fill_both(with_log(q))\n    look(q)\n\}\n",
+        "call_adds_effect"
+    )
+}
+
+test "a closure that returns its parameter keeps the row of a shared argument" {
+    expect_sites(
+        "fn t() \{\n    let q = [hold(quiet)]\n    let k = fn(xs) \{ xs \}\n    fill(k(q)) // bad\n    fill(k(k(q))) // bad\n    look(q)\n\}\n",
+        "call_closure_shared"
+    )
+}
+
+test "a closure that returns its parameter gives a new list the row of the place" {
+    expect_clean(
+        "fn once() \{\n    let k = fn(xs) \{ xs \}\n    fill(k([hold(quiet)]))\n\}\n\nfn twice() \{\n    let k = fn(xs) \{ xs \}\n    fill(k(k([hold(quiet)])))\n\}\n",
+        "call_closure_new"
+    )
+}
+
+test "the fix for a call result names the row in the type that the call returns" {
+    let before = PRE.concat(
+        "fn copy(xs: List[Hold]) -> List[Hold] \{\n    xs.filter(fn(_h) \{ true \})\n\}\n\nfn t() \{\n    let q = [hold(quiet)]\n    let v = copy(q)\n    fill(v)\n    fill(copy(q))\n    look(q)\n\}\n\nfn main() \{\}\n"
+    )
+    let out = check_via_cli(before, "call_fix_before_{env.pid()}")
+    assert(out.contains("EffectMismatchInFnType"))
+    assert(out.contains("name the row in the type that the call returns"))
+    assert(!out.contains("let v: "))
+    let after = check_via_cli(
+        before.replace("fn copy(xs: List[Hold]) -> List[Hold]", "fn copy(xs: List[Hold]) -> List[Hold[! IO.Print]]"),
+        "call_fix_after_{env.pid()}"
+    )
+    assert(!after.contains("\"severity\":\"error\""))
+}
+
+test "the fix for a call result does not hide a fn that returns its parameter" {
+    let before = PRE.concat(
+        "fn t() \{\n    let q = [hold(quiet)]\n    fill(pick(q))\n    look(q)\n\}\n\nfn main() \{\}\n"
+    )
+    let out = check_via_cli(
+        before.replace("fn pick(xs: List[Hold]) -> List[Hold]", "fn pick(xs: List[Hold]) -> List[Hold[! IO.Print]]"),
+        "call_fix_hides_{env.pid()}"
+    )
+    assert(out.contains("EffectMismatchInFnType"))
+}
+
+test "the fix for a call that can return its argument names the row of the argument" {
+    let before = PRE.concat(
+        "fn t() \{\n    let q = [hold(quiet)]\n    fill(slot(q))\n\}\n\nfn main() \{\}\n"
+    )
+    let out = check_via_cli(before, "call_fix_arg_before_{env.pid()}")
+    assert(out.contains("name the row in the type of the argument, or give the call a literal"))
+    let after = check_via_cli(
+        before.replace("let q =", "let q: List[Hold[! IO.Print]] ="),
+        "call_fix_arg_after_{env.pid()}"
+    )
+    assert(!after.contains("\"severity\":\"error\""))
+}

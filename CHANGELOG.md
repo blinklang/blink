@@ -148,6 +148,24 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **A field that a struct literal leaves out has the row of its default (section 4.15.5).** With `type Btn[! _] { cb: fn() -> Int ! _ = loud }`, where `loud` performs `IO.Print`, the call `(Btn {}.cb)()` needs `IO.Print`: `E0500 UndeclaredEffect` if the fn does not declare it, and `E0574` where the value goes to a place that does not name the row. The same is true of a default that makes a value, as `h: Hold[! _] = Hold { f: loud }`, also inside a generic type, as `g: Box[Hold[! _]] = Box { v: Hold { f: loud } }`. Before, `blink check` passed these programs and the effect ran undeclared. Declare the effect, or use a default with fewer effects.
 
+- **The result of a call goes only to a place of the row that its signature states (section 4.15.5).** With `fn pick(xs: List[Hold]) -> List[Hold] { xs }`, the call `fill(pick(xs))` is now `E0574 EffectMismatchInFnType`, for a `fill` that takes `mut xs: List[Hold[! IO.Print]]`. Before, `fill` put a callback that performs `IO.Print` into `xs`, and a pure fn that reads `xs` then ran it. The rule is the same for a fn, a generic fn, a method, a method that gives a list of its receiver, a closure in a `let`, and a fn value; for a part of the result, as `made().v`; for `?`, `??`, `.unwrap()` and `match` on it; and for each place that states a row: an argument, a `let` with a type, an assignment, a field, a payload, a `push`, and a return. The compiler does not read the body of the fn, so the error is the same when the fn makes a new list. For a closure in a `let` that is not `mut` and has no written result type, the values that it returns decide. A list that the closure makes in a `let` and only fills and returns is new, as in `fn() { let mut z = [hold(quiet)]  z.push(hold(quiet))  z }`. The list keeps its row, and the call is `E0574`, in three cases. (1) The closure uses the list in another way that can give it a second name, such as an argument of a call, `z.get(0)` or a callback on it. (2) The `let` has a written type that names no row, as `let mut z: List[Hold] = []`: leave the type out, or write `List[Hold[! _]]`. (3) The `let` is assigned again, as `z = z.append(ys)`: use a `let` with a new name. A closure that returns a parameter with no written type from one side of an `if`, as `fn(xs, c: Bool) { if c { xs } else { [] } }`, or inside another value, as `fn(xs) { Some(xs) }`, is refused for a new argument also; write its parameter and result types.
+
+  Before:
+
+  ```blink fragment
+  fn copy(xs: List[Hold]) -> List[Hold] { xs.filter(fn(_h) { true }) }
+  fill(copy(xs))
+  ```
+
+  After, the result type names the row:
+
+  ```blink fragment
+  fn copy(xs: List[Hold]) -> List[Hold[! IO.Print]] { xs.filter(fn(_h) { true }) }
+  fill(copy(xs))
+  ```
+
+  A fn that returns its parameter cannot be fixed like this, because the body then has the error. Name the row in the type of the list, or make a new list. A result with the `_` of the signature, as in `fn slot(xs: List[Hold[! _]]) -> List[Hold[! _]]`, has the row of the argument: `fill(slot([hold(quiet)]))` passes, and `fill(slot(xs))` is E0574 when `xs` has another row. There the fix is the row in the type of `xs`. The result of a built-in method that makes a list, such as `filter`, `map`, `slice` or `append`, still goes to a wider place.
+
 - **An argument must have the row that the type of its parameter names (section 4.15.5).** An argument with an effect that the parameter does not name is now `E0574 EffectMismatchInFnType` at the argument. This is so also when the parameter names no row, as in `h: Hold`. Before, `fn look(h: Hold) { (h.f)() }` took a `Hold` whose callback performs `IO.Print`, and the effect ran undeclared. The callee can write into a list, map or set that it gets through a `mut` parameter, so there the slot of the argument must have the same row, no wider and no narrower. The check reads the signature of the callee, not its body, and also covers a call of a closure. An argument with fewer effects still goes to a parameter without `mut`. A new value, such as `[]` or `[hold(quiet)]`, takes the row of the parameter.
 
   Before:
@@ -173,12 +191,18 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   - A call in the value of a module `let`.
   - An empty list with a second name that has no type, as `let mut xs = []`, `let ys = xs` and then `xs.push(hold(loud))`: `ys` still goes to a parameter `List[Hold]`.
   - The receiver of a method: `h.go()` and `Rn.go(h)`, also when the method has `mut self`.
-  - The result of a fn or method that returns its parameter or its receiver, generic or not. With `fn pick(xs: List[Hold]) -> List[Hold] { xs }`, the call `fill(pick(xs))` writes into `xs`. The same holds for a method that returns a list of its receiver, as `fill(b.get())`, for a fn or closure that returns a list which another name holds, and for a `fold` that returns its first argument, as `fill([1].fold(xs, fn(c, _n) { c }))`. A part of a call result, as in `fill(mk().v)`, is checked: it is E0574 when the rows differ, because another name can hold it. The compiler does not read the body of `mk`, so the error is the same when `mk` makes a new list. For a closure in a `let` that is not `mut` and has no written result type, the values that it returns decide: `fill(made().v)` passes when each of them has a list literal, and not a name of a list. A `let` with a type does not remove the error. Name the row in the type that `mk` returns, or fill a list literal from a `let` whose type names the row.
+  - A built-in method that gets the list back from a callback, as `fill([1].fold(xs, fn(c, _n) { c }))` and `fill(found(xs).map(fn(v) { v })?)`.
+  - A closure in a `let` that goes to a parameter and whose result is a built-in call, as `let g = fn() { xs.append([]) }` and then `fill(given(g))` with `xs: List[List[Hold]]` and a `given` that calls its parameter. The same closure in a field, as `Lists { h: g }`, is E0574.
+  - A list that gets its row from a second argument, as `fill(addto(xs, loud))` with `fn addto(xs: List[Hold[! _]], f: fn() -> () ! _) -> List[Hold[! _]]`, when that fn returns `xs`.
+  - A fn that returns its parameter as a list with one more effect, as `fn wider(xs: List[Hold[! _]]) -> List[Hold[! (IO.Log, _)]] { xs }`.
+  - The body of a method or a fn that gives a field with no row as a result with `_`, as `fn mm(self) -> List[Hold[! _]] { self.v }` on `type V { v: List[Hold] }`.
+  - The result of a task, as `let t = async.spawn(fn() { pick(xs) })` and then `fill(t.await)`.
+  - The result of a generic fn whose type parameter has a bound with a method that gives the list, as `fill(via(w))` with `fn via[G: Get](g: G) -> List[Hold[! _]] { g.get() }`.
   - A `let mut` that gets a value with another row, as in `let mut y = made_loud()` and then `y = xs`.
   - An argument whose row the compiler cannot tell: a clone; a list that a generic function filled, as `addg(xs, hold(loud))` with `fn addg[T](mut xs: List[T], x: T)`; a field of a struct in a `let`, when any field of that struct was assigned; and an `if` or `match` of which one side is a variant with no payload, as `EE.Cc`, of a generic enum.
   - A callback that is named through its module, as `conf.look(conf.hold(conf.loud))`. With `import conf.{loud}` and `hold(loud)` it is checked.
   - The value of a `with` block, as `let v = with h { x }` and then `look(v)`, and a field of its `as` name when the resource is a generic struct.
-  - The result of a default method of a trait, and of a method called through a generic trait, as `s.get()` with `S: Tr[Hold]`, on a struct that holds the value.
+  - The result of a default method of a trait, when its result type has `_` or a type parameter of the trait, and of a method called through a generic trait, as `s.get()` with `S: Tr[Hold]`, on a struct that holds the value.
   - A container that a method puts into a container in a field of a slotted struct, as `r.lists.push(b.v)` or `r.map.insert("k", b.v)`, when `b.v` is a field whose type names the row. The assignment `r.list = b.v` is checked when the row of the slot of `r` is known; not for a struct made with only empty fields, or one inside a tuple or a generic struct.
   - A part of a call result that goes through a generic fn. With `let k = fn() { (held, held) }`, `fill(k().0)` is E0574, but `fill(same(k()).0)` with `fn same[T](x: T) -> T { x }` passes.
   - An argument of a module-level closure whose parameter has no written type, as `let m = fn(h) { look(h) }` at the top level and then `m(hold(loud))`.
