@@ -1015,7 +1015,7 @@ fn main() {
     io.println("{xs.len()}")
 }
 // blink check: exit 0
-// blink build: a binary, or a stop for a cause in §6.7.3. A C compiler error here is a bug of the compiler.
+// blink build: a binary, or a stop for a cause in §6.7.3. A C compiler error here (I0017) is probably a bug of the compiler.
 ```
 
 The promise has three limits:
@@ -1065,8 +1065,10 @@ A stop of `blink build` is outside the Blink source when the cause is in the hos
 | The link step fails: a native library is missing or lacks a symbol | `LinkFailed` (E0857) | `1` |
 | A vendored native dependency does not compile | `NativeDependencyBuildFailed` (E0858) | `1` |
 | The C compiler gave no verdict: it could not start, or a signal ended it | `CCompilerDidNotRun` (E0860), no span | `1` |
+| The C compiler cannot compile a file that holds only `#include <stdio.h>` | `CCompilerCannotCompile` (E0865), no span, in place of E0855, E0858, E0859, E0861, E0862, E0863 and I0017 | `1` |
+| The compile of the generated C stops on a fault of the host that the probe file (below) does not find, for example a disk that fills up during the build | `GeneratedCDidNotCompile` (I0017), whose note says that a bug of the compiler is only the *probable* cause (§6.7.4) | `101` |
 
-An `@ffi` signature is the claim of the author about C (§9.1). `blink check` cannot test the claim. If the claim is wrong, `blink build` tests the prototype and can stop with E0861. A wrong claim that the test does not find can still make the C compiler reject the C that the compiler wrote. A header that does not compile alone is `ForeignHeaderDidNotCompile` (E0863), not I0017. That stop is `GeneratedCDidNotCompile` (I0017), and its note names the `@ffi` declarations of the program (§8.10.5). A program with no `@ffi` declaration and no native dependency gets no such note: the cause is a bug of the compiler.
+An `@ffi` signature is the claim of the author about C (§9.1). `blink check` cannot test the claim. If the claim is wrong, `blink build` tests the prototype and can stop with E0861. A wrong claim that the test does not find can still make the C compiler reject the C that the compiler wrote. That stop is `GeneratedCDidNotCompile` (I0017), and a note names the `@ffi` declarations of the program (§8.10.5). A program with no `@ffi` declaration and no native dependency does not get that note. A header that does not compile alone is `ForeignHeaderDidNotCompile` (E0863), not I0017.
 
 ```blink
 @ffi("no_such_header_fn", header: "no_such_header.h")
@@ -1094,7 +1096,7 @@ An `@ffi.struct` mirror is a claim about C too, and it has its own test. A mirro
 - It could not start: it is not on `PATH`, or it is not executable.
 - It started, and a signal ended it, for example `SIGKILL` from the out-of-memory killer, or `SIGSEGV`.
 
-Both cases are one code, `CCompilerDidNotRun` (E0860), with exit `1`. A C compiler that runs and exits with a non-zero status, whatever the status, gave a verdict. That stop is `GeneratedCDidNotCompile` (I0017), exit `101`, and never E0860. The compiler decides from "the tool could not start" or "a signal ended it". It never decides from the number of an exit status.
+Both cases are one code, `CCompilerDidNotRun` (E0860), with exit `1`. A C compiler that runs and exits with a non-zero status, whatever the status, gave a verdict, and that stop is never E0860. For the generated C it is `GeneratedCDidNotCompile` (I0017), exit `101`, or, if the C compiler cannot compile the probe file either, `CCompilerCannotCompile` (E0865), exit `1` (*The C compiler that cannot compile*, below). The compiler decides from "the tool could not start" or "a signal ended it". It never decides from the number of an exit status.
 
 The message names the tool as it ran (`cc`, or `zig cc` for `--target`) and begins with a fixed text, so a script can tell the two cases apart without a second code:
 
@@ -1103,9 +1105,9 @@ The message names the tool as it ran (`cc`, or `zig cc` for `--target`) and begi
 | It could not start | ``could not start the C compiler `cc`: `` and the reason, `not found on PATH` or `not executable` | `install a C compiler or put it on PATH`; for `--target`, the help names `zig` |
 | A signal ended it | ``the C compiler `cc` ended on signal 9 (SIGKILL)``; the message gives the number and the name of the signal. If the platform has no name for the signal, it gives the number only | `the host stopped the C compiler; check memory and run again` |
 
-E0860 has no span. It never carries the note of I0017 that says the source passes `blink check` and that the cause is a bug of the compiler. The cause is not a bug of the compiler.
+E0860 has no span. It never carries the note of I0017 that says the source passes `blink check` and that the probable cause is a bug of the compiler. The cause is not a bug of the compiler.
 
-**One report, before any unit compiles.** Before `blink build` compiles a unit, it runs the C compiler once to learn which compiler it is. A tool that is missing is reported once, at this step, and no unit compile starts. If this step fails in any way, that is, the tool could not start or a signal ended it, the stop is E0860.
+**One report, before any unit compiles.** Before `blink build` compiles a unit, it runs the C compiler once to learn which compiler it is. A tool that is missing is reported once, at this step, and no unit compile starts. If the tool cannot start at this step, or a signal ends it, the stop is E0860. A non-zero exit at this step is not a stop: the build continues, and a compile that fails later decides the report.
 
 **An interrupt is not a cause.** If the compiler itself receives SIGINT or SIGTERM, it stops, prints no diagnostic and exits `1`. A terminal sends Ctrl-C to the whole process group, so the C compiler gets the signal too; the rule looks only at the signal that the compiler itself received. If a signal ends only the C compiler, the result is E0860 and the message names the signal. This is true for every signal, SIGINT included. The promise of §6.7.1 does not apply to a stop that the compiler itself receives as an interrupt.
 
@@ -1137,6 +1139,85 @@ $ echo $?
 
 In the last example the compiler itself got SIGINT, so it prints no diagnostic. If `kill -INT` goes to the process of `cc` only, the compiler does not get the signal, and the result is ``error[E0860] ...: the C compiler `cc` ended on signal 2 (SIGINT)``, exit `1`.
 
+**The C compiler that cannot compile.** A C compiler can start, run to its end, and still compile nothing: the host has no C library headers, `cc` is a wrapper that passes a flag that the real compiler does not know, or the disk is full. Then a failed compile says nothing about the program or about the Blink compiler. So a C compile that fails is not enough for a report. The C compiler must also compile the **probe file**, a C file that holds one line:
+
+```c
+#include <stdio.h>
+```
+
+| The probe file | Report |
+|----------------|--------|
+| compiles | the report for the compile that failed: E0855, E0858, E0859, E0861, E0862, E0863 or I0017 |
+| does not compile | `CCompilerCannotCompile` (E0865), no span, exit `1`. It is the only error of the build |
+| the C compiler cannot start on it, or a signal ends it | `CCompilerDidNotRun` (E0860) |
+
+The compiler compiles the probe file only when it would report one of the seven codes in the first row. A compile that a signal ended is E0860 at once, and a build with no failed compile never compiles the probe file.
+
+The probe file compiles to an object file, with the C compiler, the target and the flags that Blink gives to every unit, the pins of §9.1 too. It gets no include path, no vendored directory and no flag that the program or its packages bring. A flag that a `cc` wrapper adds is a part of that C compiler, so a wrapper with an unknown flag is E0865. Only pass or fail counts. The compiler copies the text of the C compiler and does not read it.
+
+A program with an `@ffi` header and a program without one get the same report:
+
+```blink
+@ffi("cos", header: "math.h")
+fn c_cos(x: Float) -> Float ! ()
+
+fn main() ! IO.Print {
+    io.println("{c_cos(0.0)}")
+}
+// blink check: exit 0
+// blink build, on a host with no C library headers: error[CCompilerCannotCompile] (E0865), no span, exit 1
+//   not E0859 at the @ffi line: `math.h` is not the cause
+```
+
+```
+$ blink build hello.bl               # the host has no C library headers
+error[E0865] (CCompilerCannotCompile): the C compiler `cc` cannot compile a file that holds only `#include <stdio.h>`
+  note: the cause is this C compiler or its host, not your Blink source
+  note: the C compiler said (first 10 lines):
+        <stdin>:1:10: fatal error: stdio.h: No such file or directory
+  help: repair or replace this C compiler; this command shows the fault without Blink:
+        echo '#include <stdio.h>' | cc -O1 -x c -c - -o build/stdio_probe.o -Werror=incompatible-pointer-types -Werror=int-conversion
+$ echo $?
+1
+
+$ blink build hello.bl               # `cc` prints `cc: broken` and exits 1 for every file
+error[E0865] (CCompilerCannotCompile): the C compiler `cc` cannot compile a file that holds only `#include <stdio.h>`
+  note: the cause is this C compiler or its host, not your Blink source
+  note: the C compiler said (first 10 lines):
+        cc: broken
+  help: (the same)
+$ echo $?
+1
+
+$ blink build --target aarch64-linux-gnu hello.bl      # `zig cc` cannot compile the probe file
+error[E0865] (CCompilerCannotCompile): the C compiler `zig cc` cannot compile a file that holds only `#include <stdio.h>`
+```
+
+The first line is the same for each kind of fault; the copied text shows which kind it is. If the C compiler printed nothing, the note says so: `the C compiler printed nothing`. The command in the help has the tool, the target and the flags of the compile that failed on the probe file, and it writes its object file in the directory where the build writes, so it also fails on a full disk. If the command passes, the C compiler can compile the probe file again; that does not prove that the build passes. The help names no package: the compiler does not know which repair the host needs.
+
+`blink run` gives the same report and exits `1`, and the program does not start. `blink test` marks each file that needed a C compile as `BUILD FAILED`, with this report below it (§8.10.5). `blink check` runs no C compiler and never reports E0865.
+
+```
+$ blink test hello_test.bl           # the host has no C library headers
+BUILD FAILED hello_test.bl
+  error[E0865]: the C compiler `cc` cannot compile a file that holds only `#include <stdio.h>`
+    note: ...
+
+0 passed, 0 failed (of 0); 1 file did not build
+$ echo $?
+1
+```
+
+These cases are not E0865:
+
+| Case | Result |
+|------|--------|
+| Every object file is in the cache, no C test has to run, and the C compiler can still link | The build passes, exit `0`: no C compile failed. If the link fails, it is `LinkFailed` (E0857) |
+| The C compiler compiles, but cannot link | `LinkFailed` (E0857): the probe file is compiled and not linked |
+| The host has `stdio.h`, and does not have `math.h` | `ForeignHeaderNotFound` (E0859) at the `@ffi` line |
+| A package vendors a directory with a bad `stdio.h`, and `cc` is good | The probe file does not see that directory, so it compiles. The report is E0858 if the vendored C does not compile; else E0863 if an `@ffi` header includes the bad `stdio.h`; else I0017 with the note that names the native dependency |
+| The disk has space for the object of the probe file, and not for the object of a unit | The report of the compile that failed. For the generated C it is I0017, and the copied text of the C compiler names the disk |
+
 #### 6.7.4 Exit Codes
 
 `blink check` and `blink build` exit with one of three codes:
@@ -1144,17 +1225,21 @@ In the last example the compiler itself got SIGINT, so it prints no diagnostic. 
 | Exit | Meaning |
 |------|---------|
 | `0` | No error. Warnings do not change this, except under `--strict`, where a warning is an error. |
-| `1` | At least one error: an error in the program, or a cause outside the Blink source (§6.7.3). Also a stop on SIGINT or SIGTERM that the compiler itself received, which prints no diagnostic (§6.7.3). |
-| `101` | An internal compiler error, an `I` code of the catalog (`ERROR_CATALOG.md`, *Internal Compiler Errors*). This is a bug of the compiler. |
+| `1` | At least one error: an error in the program, or a cause outside the Blink source that has its own error code (§6.7.3). Also a stop on SIGINT or SIGTERM that the compiler itself received, which prints no diagnostic (§6.7.3). |
+| `101` | An internal compiler error, an `I` code of the catalog (`ERROR_CATALOG.md`, *Internal Compiler Errors*). This is a bug of the compiler; for I0017 it is the probable cause (below). |
 
 No other code exists for these commands. Exit `101` means a compiler bug only for `blink check` and `blink build`. A program that panics under `blink run` also exits `101`; there, the code is the code of the program (§2.20 *Panic Hook*).
 
-When the front end finds no error and a later step of `blink build` stops with an internal error, the diagnostic carries a note: this source passes `blink check`, so the cause is not in the code of the user. The diagnostic does not tell the user to use another compiler build.
+When the front end finds no error and a later step of `blink build` stops with an internal error, the diagnostic carries a note: this source passes `blink check`. The diagnostic does not tell the user to use another compiler build.
+
+The note of I0017 says that a bug of the compiler is the *probable* cause. The probe file of §6.7.3 compiled, so the C compiler works, but the build cannot prove that no other fault of the host stopped the larger compile. The exit code stays `101`. Every I0017 has this note. If the program has an `@ffi` declaration or a native dependency, a second note names them (§8.10.5).
 
 ```
 $ blink build app.bl
 ice[GeneratedCDidNotCompile] (I0017): the generated C did not compile
-  note: this source passes `blink check`; the cause is a bug of the compiler
+  note: this source passes `blink check`, and the C compiler compiles a file that holds only `#include <stdio.h>`; the probable cause is a bug of the compiler
+  note: the C compiler said (first 10 lines):
+        ...
 $ echo $?
 101
 ```

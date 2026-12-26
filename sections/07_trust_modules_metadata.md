@@ -471,9 +471,9 @@ fn c_memfd_create(name: Ptr[U8], flags: U32) -> I32 ! ()
 
 On Linux the same declaration passes, because the header declares `memfd_create` there. This case has no slot line, no label and no probe of the slots: the call does not name a prototype, so the probes of *The probes* have nothing to test. It has the one help and the note above, and no other text.
 
-`blink build` and `blink test` run four C tests, in this order, before they compile the unit: the header test (E0859), the header-alone compile of each header (E0863), the layout test of each `@ffi.struct` mirror (E0862, §9.1.3 *Static layout assertions*), and the prototype test (E0861). `blink run` runs the same tests. The verdict comes from pass or fail only:
+`blink build` and `blink test` run four C tests, in this order, before they compile the unit: the header test (E0859), the header-alone compile of each header (E0863), the layout test of each `@ffi.struct` mirror (E0862, §9.1.3 *Static layout assertions*), and the prototype test (E0861). `blink run` runs the same tests. A failure counts only if the C compiler can compile a file that holds only `#include <stdio.h>`. If it cannot, no `@ffi` line is at fault, and the one report is `CCompilerCannotCompile` (E0865, §6.7.3 *The C compiler that cannot compile*). The verdict comes from pass or fail only:
 
-| Header alone | Layout test and prototype test | Unit compile | Result |
+| Header alone | Layout test and prototype test | Unit compile | Result, with a C compiler that can compile |
 |--------------|--------------------------------|--------------|--------|
 | fails | not read | does not start | `ForeignHeaderDidNotCompile` (E0863), exit `1` |
 | passes | a test fails | does not start | `ForeignStructMismatch` (E0862) or `ForeignPrototypeMismatch` (E0861), exit `1` |
@@ -639,7 +639,7 @@ pub let SIGBUZ: Int
 //   help: check the spelling, and that `signal.h` defines `SIGBUZ` on this target
 ```
 
-This error differs from `ForeignConstNoHeader` (E0854). E0854 says the declaration has no `header:` and names the fix. E0855 says the header is there, and the target's C compiler does not give an integer constant. A header that the host lacks is `ForeignHeaderNotFound` (E0859), found by the header test before E0855 is judged (*The header test*, §9.1 *`@ffi`*).
+This error differs from `ForeignConstNoHeader` (E0854). E0854 says the declaration has no `header:` and names the fix. E0855 says the header is there, and the target's C compiler does not give an integer constant. A header that the host lacks is `ForeignHeaderNotFound` (E0859), found by the header test before E0855 is judged (*The header test*, §9.1 *`@ffi`*). A C compiler that cannot compile a file that holds only `#include <stdio.h>` is `CCompilerCannotCompile` (E0865, §6.7.3), and not E0855.
 
 **What tools show.** Hover and `blink doc` may show the value for the current target, for display only. The front end never uses it. `blink audit` and the link tooling treat an `@ffi let` as a value from a header and not as a linked symbol: it has no address to link and no effect row to audit.
 
