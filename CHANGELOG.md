@@ -461,6 +461,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 ## Fixes (unreleased)
 
+- `blink fmt` keeps the parentheses whose loss changes the parse: `(s?)?` (it became `s??`), `(t.0).0` (it became the float `0.0`) and a block at the start of a match arm value or of a string hole.
 - **A SIGINT is no longer lost when a second `process.run` starts to wait (section 4.4.8).** With two runs at once, the second one cleared the note that a SIGINT had come during the first, and the program went on after both. Now the program ends by the signal once the last of the runs has ended.
 
 - **A range, a `?` and a literal pattern on a closure parameter with no written type are judged at the type that a later call gives (sections 2.10, 3.4 and 3c.2).** `let f = fn(s) -> Option[Int] { let v = s? ... Some(v + 1) }` with `f(Some(3))` now gives `Some(4)`; it was refused with "expects Int, got Option[Int]". A wrong type is an error at `blink check`: before, `f(3)` stopped the compiler with an internal error, and `for i in a..b` with `f(1.5, 2.5)` ran. `(a..b).into_iter()` on two such parameters builds; it stopped with the internal error MonoBinderRecordMissing.
