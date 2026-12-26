@@ -175,9 +175,9 @@ fn main() {
     assert_eq(e0574_in_body(got, "module_value_row_unbounded").debug(), [3, 7, 13].debug())
 }
 
-// A list that holds lists takes no slot from its value: an item of it may be any list that the
-// program gives it, so a write of a loud literal stays refused.
-test "a write to a module list of containers has no bound from its value" {
+// A list that holds lists takes a slot from its value only for a write of a new literal: an item
+// of it may be any list that the program gives it.
+test "a write of a named list to a module list of containers is refused" {
     let got = #"let mut Q = [Hold { f: quiet }]
 let mut PP1 = [[Hold { f: loud }]]
 let mut PP2 = [[Hold { f: loud }]]
@@ -197,7 +197,7 @@ fn seed(m: Map[Str, Hold]) ! State { Maps.push(m) }
 fn item_of_map() ! State { Maps.get(0).unwrap().insert("a", Hold { f: loud }) }
 fn main() {}
 "#
-    assert_eq(e0574_in_body(got, "module_value_row_nested").debug(), [9, 10, 11, 13, 14, 17].debug())
+    assert_eq(e0574_in_body(got, "module_value_row_nested").debug(), [10, 11, 13, 17].debug())
 }
 
 test "a write to an imported module list of containers is refused" {
@@ -211,6 +211,128 @@ fn add() ! State { PP.push([Hold { f: loud }]) }
 fn main() {}
 "#
     expect_compile_error_xmod(user, "holders", lib, "module_value_row_import_nested", "E0574")
+    let named = #"import holders.{Hold, loud, PP}
+
+let mut Q = [Hold { f: loud }]
+fn add() ! State { PP.push(Q) }
+fn main() {}
+"#
+    expect_compile_error_xmod(named, "holders", lib, "module_value_row_import_nested_named", "E0574")
+}
+
+// The list is private, so no other file can give one of its lists a second name.
+test "another module cannot name a private module list of containers" {
+    let lib = #"pub type Hold[! _] { f: fn() -> () ! _ }
+pub fn loud() ! IO.Print { io.println("LEAK") }
+let mut PP = [[Hold { f: loud }]]
+pub fn size() -> Int ! State { PP.len() }
+"#
+    let user = #"import holders.{PP, size}
+
+fn main() ! State { let _n = PP.len() + size() }
+"#
+    expect_compile_error_xmod(user, "holders", lib, "module_value_row_private_nested", "PrivateItemAccess")
+}
+
+test "a new literal may go into a private module list from each fn and be read" {
+    let body = #"fn use_io(h: Hold[! IO.Print]) ! IO.Print { (h.f)() }
+let mut PP = [[Hold { f: loud }]]
+let mut QQ = [[Hold { f: loud }]]
+fn add() ! State { PP.push([Hold { f: loud }]) }
+fn main() ! IO.Print, State {
+    add()
+    QQ.push([Hold { f: loud }])
+    for hs in QQ { for h in hs { use_io(h) } }
+    let n = PP.len() + PP.get(0).unwrap().len()
+    use_io(PP.get(1).unwrap().get(n - n).unwrap())
+    for hs in PP { for h in hs { (h.f)() } }
+}
+"#
+    assert_eq(e0574_in_body(body, "module_list_usual_forms").debug(), "[]")
+}
+
+// Each of these pushes is refused only because a later line reaches an inner list.
+fn inner_list_reaches() -> Str {
+    #"let mut Q = [Hold { f: quiet }]
+let mut A = [Pair { f: loud, hs: [Hold { f: loud }] }]
+let mut B = [Pair { f: loud, hs: [Hold { f: loud }] }]
+let mut C = [Pair { f: loud, hs: [Hold { f: loud }] }]
+let mut D = [Pair { f: loud, hs: [Hold { f: loud }] }]
+let mut E2 = [[Hold { f: loud }]]
+let mut F = [[Hold { f: loud }]]
+let mut G = [[Hold { f: loud }]]
+let mut I = [[Hold { f: loud }]]
+trait GiveLen { fn len(self) -> List[Hold] }
+impl GiveLen for Pair { fn len(self) -> List[Hold] { self.hs } }
+trait GiveEmpty { fn is_empty(self) -> List[Hold] }
+impl GiveEmpty for Pair { fn is_empty(self) -> List[Hold] { self.hs } }
+trait GiveGet { fn get(self) -> List[Hold] }
+impl GiveGet for Pair { fn get(self) -> List[Hold] { self.hs } }
+trait GiveUnwrap { fn unwrap(self) -> List[Hold] }
+impl GiveUnwrap for Pair { fn unwrap(self) -> List[Hold] { self.hs } }
+type Bx { v: List[Hold] }
+impl Closeable for Bx { fn close(self) {} }
+fn bx(v: List[Hold]) -> Bx { Bx { v: v } }
+fn case0() ! State {
+    A.push(Pair { f: loud, hs: [Hold { f: loud }] })
+    for p in A { Q = p.len() }
+}
+fn case1() ! State {
+    B.push(Pair { f: loud, hs: [Hold { f: loud }] })
+    Q = B.get(1).unwrap().is_empty()
+}
+fn case2() ! State {
+    C.push(Pair { f: loud, hs: [Hold { f: loud }] })
+    for p in C { Q = p.get() }
+}
+fn case3() ! State {
+    D.push(Pair { f: loud, hs: [Hold { f: loud }] })
+    Q = D.get(1).unwrap().unwrap()
+}
+fn case4() ! State {
+    E2.push([Hold { f: loud }])
+    with bx(E2.get(1).unwrap()) as b { Q = b.v }
+}
+fn case5() ! State {
+    F.push([Hold { f: loud }])
+    let (a, _n) = (F.get(1).unwrap(), 1)
+    Q = a
+}
+fn case6() ! State {
+    G.push([Hold { f: loud }])
+    match Bx { v: G.get(1).unwrap() } {
+        Bx { v } => { Q = v }
+    }
+}
+fn case7() ! State {
+    I.push([Hold { f: loud }])
+    for (hs, _n) in [(I.get(1).unwrap(), 1)] { Q = hs }
+}
+fn main() {}
+"#
+}
+
+test "a read of a module list that can give out an inner list refuses the literal push" {
+    let at = e0574_in_body("{nested_types()}{inner_list_reaches()}", "module_list_inner_reach")
+    assert_eq(at.debug(), [26, 30, 34, 38, 42, 43, 46, 51, 52, 57].debug())
+}
+
+test "a module list that its module names with a qualifier is not closed" {
+    let lib = #"pub type Hold[! _] { f: fn() -> () ! _ }
+pub fn loud() ! IO.Print { io.println("LEAK") }
+pub fn quiet() {}
+let mut PP = [[Hold { f: loud }]]
+let mut Q = [Hold { f: quiet }]
+pub fn go() ! State {
+    PP.push([Hold { f: loud }])
+    for hs in holders.PP { Q = hs }
+}
+"#
+    let user = #"import holders
+
+fn main() ! State { holders.go() }
+"#
+    expect_compile_error_xmod(user, "holders", lib, "module_value_row_self_qualified", "E0574")
 }
 
 // A module value was not checked before, so only a row that is known may refuse one.
@@ -283,5 +405,237 @@ test "a module list whose item leaves out a fn field takes the row of its defaul
 fn main() { PP.push(Dflt { f: loud }) }
 "#
     let at = e0574_in_body(body, "module_omitted_fn_accepted")
+    assert_eq(at.debug(), "[]")
+}
+
+fn nested_types() -> Str {
+    #"type Row[! _] { hs: List[Hold[! _]] }
+type Pair[! _] { f: fn() -> () ! _
+    hs: List[Hold[! _]] }
+type Wrap[! _] { row: Row[! _] }
+"#
+}
+
+test "a new literal may go into a module list of containers that holds its effects" {
+    let body = #"let mut Nest = [[Hold { f: loud }]]
+let mut Deep = [[[Hold { f: loud }]]]
+let mut Set0 = [[Hold { f: loud }]]
+let mut Front = [[Hold { f: loud }]]
+let mut Rows = [Row { hs: [Hold { f: loud }] }]
+let mut Pairs = [Pair { f: loud, hs: [Hold { f: loud }] }]
+let mut Wraps = [Wrap { row: Row { hs: [Hold { f: loud }] } }]
+let mut Both = [[Hold { f: loud }]]
+let mut Mixed = [Pair { f: loud, hs: [Hold { f: quiet }] }]
+fn main() ! State {
+    Nest.push([Hold { f: loud }])
+    Deep.push([[Hold { f: loud }]])
+    Set0.set(0, [Hold { f: loud }, Hold { f: quiet }])
+    Front.insert(0, [Hold { f: loud }])
+    Rows.push(Row { hs: [Hold { f: loud }] })
+    Pairs.push(Pair { f: loud, hs: [Hold { f: loud }] })
+    Wraps.push(Wrap { row: Row { hs: [Hold { f: loud }] } })
+    Both.push([])
+    Mixed.push(Pair { f: loud, hs: [Hold { f: loud }] })
+}
+"#
+    let at = e0574_in_body("{nested_types()}{body}", "module_nested_literal_accepted")
+    assert_eq(at.debug(), "[]")
+}
+
+test "a module list of containers refuses a wider literal and a second name" {
+    let body = #"let mut Q = [Hold { f: quiet }]
+let mut Nest = [[Hold { f: quiet }]]
+let mut Deep = [[[Hold { f: quiet }]]]
+let mut Rows = [Row { hs: [Hold { f: quiet }] }]
+let mut Pairs = [Pair { f: quiet, hs: [Hold { f: quiet }] }]
+let mut L = [Hold { f: loud }]
+let mut Swapped = [[Hold { f: loud }]]
+let mut Seeded = [Q]
+fn wider() ! State {
+    Nest.push([Hold { f: loud }])
+    Deep.push([[Hold { f: loud }]])
+    Rows.push(Row { hs: [Hold { f: loud }] })
+    Pairs.push(Pair { f: loud, hs: [Hold { f: loud }] })
+}
+fn named() ! State {
+    Nest.push(L)
+    Deep.push([L])
+    Rows.push(Row { hs: L })
+}
+fn swap() ! State { Swapped = [Q] }
+fn after() ! State {
+    Swapped.push([Hold { f: loud }])
+    Seeded.push([Hold { f: loud }])
+}
+fn main() {}
+"#
+    let at = e0574_in_body("{nested_types()}{body}", "module_nested_literal_refused")
+    assert_eq(at.debug(), [14, 15, 16, 17, 20, 21, 22, 26, 27].debug())
+}
+
+fn second_names() -> Str {
+    #"type Box[! _] { p: Pair[! _] }
+let mut Q = [Hold { f: quiet }]
+let K = Q
+fn getq() -> List[Hold] { Q }
+fn take(mut _hs: List[Hold[! IO.Print]]) {}
+fn takes(mut _hs: List[List[Hold[! IO.Print]]]) {}
+let mut A = [[Hold { f: loud }]]
+fn case0() ! State {
+    A.push([Hold { f: loud }])
+    A.push(Q)
+}
+let mut B = [Pair { f: loud, hs: [Hold { f: loud }] }]
+fn case1() ! State {
+    B.push(Pair { f: loud, hs: [Hold { f: loud }] })
+    B.push(Pair { f: quiet, hs: Q })
+}
+let mut C = [Box { p: Pair { f: loud, hs: [Hold { f: loud }] } }]
+fn case2() ! State {
+    C.push(Box { p: Pair { f: loud, hs: [Hold { f: loud }] } })
+    C.push(Box { p: Pair { f: quiet, hs: Q } })
+}
+let mut D = [[Hold { f: loud }]]
+fn case3() ! State {
+    D.push([Hold { f: loud }])
+    D.push(getq())
+}
+let mut E2 = [[Hold { f: loud }]]
+fn case4() ! State {
+    E2.push([Hold { f: loud }])
+    E2.push({ Q })
+}
+let mut F = [[Hold { f: loud }]]
+fn case5() ! State {
+    F.push([Hold { f: loud }])
+    F.push(K)
+}
+let mut G = [[Hold { f: loud }]]
+fn case6() ! State {
+    G.push([Hold { f: loud }])
+    for q in [Q] { G.push(q) }
+}
+let mut H = [[Hold { f: loud }]]
+fn case7() ! State {
+    H.push(Q)
+    H.push([Hold { f: loud }])
+}
+let mut I = [[Hold { f: loud }]]
+fn case8() ! State {
+    I.push([Hold { f: loud }])
+    Q = I.get(1).unwrap()
+}
+let mut J = [[Hold { f: loud }]]
+fn case9() ! State {
+    J.push([Hold { f: loud }])
+    let mut a = J.get(0).unwrap()
+    a.push(Hold { f: quiet })
+}
+let mut M = [[Hold { f: loud }]]
+fn case10() ! State {
+    M.push([Hold { f: loud }])
+    take(M.get(0).unwrap())
+}
+let mut N = [[Hold { f: loud }]]
+fn case11() ! State {
+    N.push([Hold { f: loud }])
+    for a in N { take(a) }
+}
+let mut O = [[Hold { f: loud }]]
+let O2 = O
+fn case12() ! State {
+    O.push([Hold { f: loud }])
+}
+let mut P = [[Hold { f: loud }]]
+fn case13() ! State {
+    P.push([Hold { f: loud }])
+    takes(P)
+}
+let mut R = [Pair { f: loud, hs: [Hold { f: loud }] }]
+fn case14() ! State {
+    R.push(Pair { f: loud, hs: [Hold { f: loud }] })
+    take(R.get(0).unwrap().hs)
+}
+pub let mut S = [[Hold { f: loud }]]
+fn case15() ! State {
+    S.push([Hold { f: loud }])
+}
+let mut T1 = [[Hold { f: loud }]]
+fn in_closure() ! State {
+    T1.push([Hold { f: loud }])
+    let g = fn() { take(T1.get(0).unwrap()) }
+    g()
+}
+let mut T2 = [[Hold { f: loud }]]
+fn in_inner_closure() ! State {
+    T2.push([Hold { f: loud }])
+    let g = fn() { let h = fn() { takes(T2) }
+        h() }
+    g()
+}
+let mut T3 = [[Hold { f: loud }]]
+fn in_test_block() ! State { T3.push([Hold { f: loud }]) }
+test "takes it" { takes(T3) }
+let mut T4 = [[Hold { f: loud }]]
+fn count(mut _hs: List[Hold[! IO.Print]]) -> Int { 0 }
+fn in_text() ! State {
+    T4.push([Hold { f: loud }])
+    let _s = "{count(T4.get(0).unwrap())}"
+}
+effect Ping {
+    effect Go { fn ping() -> Int }
+}
+let mut T5 = [[Hold { f: loud }]]
+fn in_handler() ! State {
+    T5.push([Hold { f: loud }])
+    let h = handler Ping {
+        fn ping() -> Int {
+            takes(T5)
+            0
+        }
+    }
+    with h { let _ = ping.ping() }
+}
+let mut T6 = [[Hold { f: loud }]]
+fn in_arm() ! State {
+    T6.push([Hold { f: loud }])
+    match T6.get(0) {
+        Some(mut hs) => take(hs)
+        None => {}
+    }
+}
+fn main() {}
+"#
+}
+
+test "a module list that a name shares lists with refuses a literal of more effects" {
+    let at = e0574_in_body("{nested_types()}{second_names()}", "module_list_second_name_refused")
+    assert_eq(at.debug(), [13, 14, 18, 19, 23, 24, 28, 33, 34, 38, 39, 43, 44, 48, 49, 53, 58, 64, 69, 75, 79, 84, 89, 93, 99, 105, 110, 118, 129].debug())
+}
+
+test "a module list that a name shares lists with takes a literal with no effects" {
+    let body = second_names().replace("f: loud", "f: quiet").replace("Hold[! IO.Print]", "Hold")
+    let at = e0574_in_body("{nested_types()}{body}", "module_list_second_name_quiet")
+    assert_eq(at.debug(), "[]")
+}
+
+test "reads that give no list a second name leave a module list closed" {
+    let body = #"let mut Nest = [[Hold { f: loud }]]
+let mut Pairs = [Pair { f: loud, hs: [Hold { f: loud }] }]
+fn main() ! State, IO.Print {
+    Nest.push([Hold { f: loud }])
+    Pairs.push(Pair { f: loud, hs: [Hold { f: loud }] })
+    let n = Nest.len() + Pairs.get(0).unwrap().hs.len()
+    for hs in Nest { for h in hs { (h.f)() } }
+    for p in Pairs {
+        (p.f)()
+        for h in p.hs { (h.f)() }
+    }
+    let one = Nest.get(0).unwrap().get(n - n).unwrap()
+    (one.f)()
+    (Pairs.get(0).unwrap().f)()
+}
+"#
+    let at = e0574_in_body("{nested_types()}{body}", "module_list_reads_closed")
     assert_eq(at.debug(), "[]")
 }

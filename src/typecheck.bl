@@ -78286,7 +78286,7 @@ fn tc_er_place_slots(program: Int, place: Int, owner: ErOwner, depth: Int, whole
     let b = tc_ident_binder_node(cur)
     if b < 0 {
         if depth > 0 || cur != place { return None }
-        return tc_er_module_let_slots(program, tc_global_decl_node(cur), owner)
+        return tc_er_module_let_slots(program, tc_global_decl_node(cur), owner, false)
     }
     let bk = node_kind(b)
     if bk == NodeKind.Param {
@@ -78311,21 +78311,182 @@ fn tc_er_place_slots(program: Int, place: Int, owner: ErOwner, depth: Int, whole
     tc_er_places_slots(program, srcs, owner, depth + 1, whole, seen)
 }
 
+// Whether literal `v` holds a list inside its outer list or struct.
+fn tc_er_literal_holds_list(v: Int, inside: Bool) -> Bool {
+    let k = node_kind(v)
+    if k == NodeKind.ListLit {
+        if inside { return true }
+        let els = node_elements(v)
+        let mut i = 0
+        while els != -1 && i < sublist_length(els) {
+            if tc_er_literal_holds_list(sublist_get(els, i), true) { return true }
+            i = i + 1
+        }
+    }
+    if k == NodeKind.StructLit {
+        let flds = node_fields(v)
+        let mut i = 0
+        while flds != -1 && i < sublist_length(flds) {
+            if tc_er_literal_holds_list(node_value(sublist_get(flds, i)), true) { return true }
+            i = i + 1
+        }
+    }
+    false
+}
+
+// The type of the values that a container of type `t0` gives out, or `t0` for any other type.
+fn tc_er_element_tid(t0: Int) -> Int ! State {
+    let t = resolve_alias_tid(tc_resolve(t0))
+    if tc_tid_is_no_info(t) != 0 || !tc_sp_is_container(tc_tid_kind(t)) || tc_tid_child_count(t) == 0 { return t }
+    tc_tid_child(t, tc_tid_child_count(t) - 1)
+}
+
+// Whether a method on a value of type `t` is the built-in one of a List or a Map, or also of a
+// Set for `set_too`. A method of the program with the same name can give out what `t` holds.
+fn tc_er_is_collection(t: Int, set_too: Bool) -> Bool ! State {
+    if t < 0 { return false }
+    let k = tc_tid_kind(resolve_alias_tid(tc_resolve(t)))
+    k == TyKind.List || k == TyKind.Map || (set_too && k == TyKind.Set)
+}
+
+// Whether `.unwrap()` on `obj`, a read of type `t`, is the built-in one.
+fn tc_er_is_builtin_unwrap(obj: Int, t: Int) -> Bool ! State {
+    if node_kind(obj) == NodeKind.MethodCall && node_method(obj) == "get" { return true }
+    let k = tc_tid_kind(resolve_alias_tid(tc_resolve(t)))
+    k == TyKind.Option || k == TyKind.Result
+}
+
+// The type of `node` when it reads a value out of a name in `from`, else -1.
+fn tc_er_from_tid(node: Int, from: Map[Str, Int]) -> Int ! State {
+    let k = node_kind(node)
+    if k == NodeKind.Ident { return from.get(node_name(node)) ?? -1 }
+    let m = if k == NodeKind.MethodCall { node_method(node) } else { "" }
+    if k != NodeKind.IndexExpr && k != NodeKind.FieldAccess && m != "get" && m != "unwrap" { return -1 }
+    let t = tc_er_from_tid(node_obj(node), from)
+    if t < 0 { return -1 }
+    if m == "unwrap" { return if tc_er_is_builtin_unwrap(node_obj(node), t) { t } else { -1 } }
+    if m == "get" && !tc_er_is_collection(t, false) { return -1 }
+    if k == NodeKind.FieldAccess {
+        let st = resolve_alias_tid(tc_resolve(t))
+        if type_kind(st) == TyKind.Struct {
+            let base = tc_struct_base_tid(st)
+            let inst = if base == st { -1 } else { st }
+            for slot in tc_struct_field_slots(base) {
+                if tc_sfield_name(slot) == node_name(node) { return tc_member_tid_at_instance(tc_sfield_tid(slot), inst) }
+            }
+        }
+        return t
+    }
+    tc_er_element_tid(t)
+}
+
+// Approves the name that the read `node` starts from, and judges the rest of the read.
+fn tc_er_read_is_closed(node: Int, list: Str, mut from: Map[Str, Int], mut seen: Set[Int]) -> Bool ! State, TypeCheck.Resolve {
+    let k = node_kind(node)
+    if k == NodeKind.Ident {
+        seen.insert(node)
+        return true
+    }
+    if !tc_er_read_is_closed(node_obj(node), list, from, seen) { return false }
+    if k == NodeKind.IndexExpr { return tc_er_use_is_closed(node_index(node), list, from, seen) }
+    if k == NodeKind.MethodCall { return tc_er_args_are_closed(node_args(node), list, from, seen) }
+    true
+}
+
+fn tc_er_args_are_closed(args: Int, list: Str, mut from: Map[Str, Int], mut seen: Set[Int]) -> Bool ! State, TypeCheck.Resolve {
+    let mut i = 0
+    while args != -1 && i < sublist_length(args) {
+        if !tc_er_use_is_closed(sublist_get(args, i), list, from, seen) { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Whether `node` gives no list that the names in `from` reach a second name, and puts none that
+// has one into the module list `list`. A use that is not proved to be so is not.
+fn tc_er_use_is_closed(node: Int, list: Str, mut from: Map[Str, Int], mut seen: Set[Int]) -> Bool ! State, TypeCheck.Resolve {
+    if node < 0 { return true }
+    let k = node_kind(node)
+    let t = tc_er_from_tid(node, from)
+    if t >= 0 {
+        return !tc_er_type_shares_callback(t, false, Set()) && tc_er_read_is_closed(node, list, from, seen)
+    }
+    if k == NodeKind.MethodCall && tc_er_from_tid(node_obj(node), from) >= 0 {
+        let m = node_method(node)
+        let obj = node_obj(node)
+        let args = node_args(node)
+        if (m == "push" || m == "set" || m == "insert") && node_kind(obj) == NodeKind.Ident && node_name(obj) == list {
+            if args == -1 || !tc_er_is_plain_literal(sublist_get(args, sublist_length(args) - 1)) { return false }
+        } else {
+            let at = tc_er_from_tid(obj, from)
+            let counts = (m == "len" || m == "is_empty") && tc_er_is_collection(at, true)
+            if !counts && tc_er_type_shares_callback(at, false, Set()) { return false }
+        }
+        return tc_er_read_is_closed(obj, list, from, seen) && tc_er_args_are_closed(args, list, from, seen)
+    }
+    // A call of a stored fn takes no value out of the list.
+    if k == NodeKind.Call && node_kind(node_left(node)) == NodeKind.FieldAccess && tc_er_from_tid(node_obj(node_left(node)), from) >= 0 {
+        return tc_er_read_is_closed(node_obj(node_left(node)), list, from, seen) && tc_er_args_are_closed(node_args(node), list, from, seen)
+    }
+    if k == NodeKind.ForIn && tc_er_from_tid(node_iterable(node), from) >= 0 {
+        let binder = node_var_name(node)
+        if binder == "" || !tc_er_read_is_closed(node_iterable(node), list, from, seen) { return false }
+        let before = from.get(binder)
+        from.insert(binder, tc_er_element_tid(tc_er_from_tid(node_iterable(node), from)))
+        let closed = tc_er_use_is_closed(node_body(node), list, from, seen)
+        match before {
+            Some(b) => from.insert(binder, b)
+            None => { let _ = from.remove(binder) }
+        }
+        return closed
+    }
+    if k == NodeKind.Assignment && node_kind(node_target(node)) == NodeKind.Ident && node_name(node_target(node)) == list {
+        if !tc_er_is_plain_literal(node_value(node)) { return false }
+        seen.insert(node_target(node))
+        return tc_er_use_is_closed(node_value(node), list, from, seen)
+    }
+    for kid in node_value_child_ids(node) {
+        if !tc_er_use_is_closed(kid, list, from, seen) { return false }
+    }
+    true
+}
+
+// Whether only the name of the module `let` `decl` reaches the lists in it.
+fn tc_er_list_is_closed(program: Int, decl: Int) -> Bool ! State, TypeCheck.Resolve {
+    if node_is_pub(decl) != 0 { return false }
+    let name = node_name(decl)
+    let t = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(node_value(decl))))
+    if tc_tid_is_no_info(t) != 0 { return false }
+    let mut from: Map[Str, Int] = Map()
+    from.insert(name, t)
+    let mut seen: Set[Int] = Set()
+    if !tc_er_use_is_closed(program, name, from, seen) { return false }
+    // A use that the walk did not reach is not proved. A qualified name is such a use.
+    let n = node_count()
+    let mut i = 0
+    while i < n {
+        let k = node_kind(i)
+        if k == NodeKind.Ident && node_name(i) == name && !seen.contains(i) { return false }
+        if k == NodeKind.FieldAccess && node_name(i) == name {
+            let obj = node_obj(i)
+            if node_kind(obj) == NodeKind.Ident && is_import_module_name(node_name(obj)) != 0 { return false }
+        }
+        i = i + 1
+    }
+    true
+}
+
 // A module `let` has a known slot only for a write that names it, and only when each of its
 // values is a literal of named fns: a write of a row that all its items have adds nothing that
-// a second name of the list does not already hold.
-fn tc_er_module_let_slots(program: Int, decl: Int, owner: ErOwner) -> Option[List[List[Str]]] ! TypeCheck.Resolve, Diag.Report {
+// a second name of the list does not already hold. An item that holds a list is a second name
+// for any list put there, so then `new_value` must say that the written value is such a literal,
+// and no list in the module list may have a second name.
+fn tc_er_module_let_slots(program: Int, decl: Int, owner: ErOwner, new_value: Bool) -> Option[List[List[Str]]] ! TypeCheck.Resolve, Diag.Report {
     if decl < 0 || node_target(decl) != -1 || node_type_name(decl) != "" { return None }
     let mut out: List[List[Str]] = []
     for v in tc_tm_let_values(decl, owner.assigns) {
         if node_kind(v) != NodeKind.ListLit || !tc_er_is_plain_literal(v) { return None }
-        // An item that is a container can be any container the program puts there.
-        let els = node_elements(v)
-        let mut i = 0
-        while els != -1 && i < sublist_length(els) {
-            if node_kind(sublist_get(els, i)) != NodeKind.StructLit { return None }
-            i = i + 1
-        }
+        if tc_er_literal_holds_list(v, false) && !(new_value && tc_er_list_is_closed(program, decl)) { return None }
         match tc_er_place_slots(program, v, owner, 1, true, Set()) {
             Some(rows) => {
                 if rows.is_empty() { return None }
@@ -78428,6 +78589,10 @@ fn tc_er_is_plain_literal(v: Int) -> Bool ! TypeCheck.Resolve {
         i = i + 1
         let ft = tc_lookup_node_tid(fv)
         if !tc_er_type_holds_callback(ft, 0) && !tc_er_type_shares_callback(ft, false, Set()) { continue }
+        if node_kind(fv) == NodeKind.ListLit || node_kind(fv) == NodeKind.StructLit {
+            if !tc_er_is_plain_literal(fv) { return false }
+            continue
+        }
         if node_kind(fv) != NodeKind.Ident || tc_ident_binder_node(fv) >= 0 { return false }
         // Another module `let`, or a leaf of one, is a second name, not a fn.
         let decl = tc_global_read_decl.get(fv) ?? -1
@@ -78505,7 +78670,11 @@ fn tc_er_write_into(program: Int, place: Int, v: Int, owner: ErOwner, via_mut_ar
     let have = tc_er_readable_row(program, v, owner)
     if have.len() == 0 { return }
     if tc_er_callback_leaves_literal(program, place, v, owner) { return }
-    match tc_er_place_slots(program, place, owner, 0, whole, Set()) {
+    // A literal of named fns has no second name, so a module list may take it where it takes
+    // no other value.
+    let new_value = !via_mut_arg && !whole && node_kind(place) == NodeKind.Ident && tc_ident_binder_node(place) < 0 && tc_er_is_plain_literal(v)
+    let found = if new_value { tc_er_module_let_slots(program, tc_global_decl_node(place), owner, true) } else { tc_er_place_slots(program, place, owner, 0, whole, Set()) }
+    match found {
         Some(slots) => {
             for slot in slots {
                 if tc_er_report_slot_miss(program, v, slot, have, via_mut_arg, place) { break }
