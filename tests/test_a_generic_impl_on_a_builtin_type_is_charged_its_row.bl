@@ -1,0 +1,76 @@
+// `impl[T: Shut] Shut for List[T]` runs the row of the impl for T, so a call of it is charged
+// that row: the impl's row where T is concrete, and `_` where T is a type parameter of the
+// caller (sections/04_effects.md §4.15.2, *Impl-chosen rows*).
+
+import compile_test_helpers
+
+fn head() -> Str {
+    #"fn say() -> Int ! IO {
+    io.println("RAN shut")
+    1
+}
+
+trait Shut { fn shut(self) -> Int ! _ }
+
+type L { n: Int }
+
+impl Shut for L { fn shut(self) -> Int ! IO { say() } }
+
+impl[T: Shut] Shut for List[T] {
+    fn shut(self) -> Int ! _ { self.get(0).unwrap().shut() }
+}
+
+"#
+}
+
+fn capture(body: Str, tag: Str) -> Str ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
+    let out = compile_test_helpers.compile_and_capture(head().concat(body), tag)
+    assert(!out.contains("UnexpectedToken"), "{tag} does not parse:\n{out}")
+    out
+}
+
+fn refused(body: Str, tag: Str, eff: Str) ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
+    let out = capture(body, tag)
+    assert_eq(compile_test_helpers.count_of(out, "\"code\":\"E0500\""), 1)
+    assert(out.contains("needs effect `{eff}`") || out.contains("may not perform `{eff}`"), "{tag}: want the effect `{eff}` in:\n{out}")
+}
+
+test "a call on a concrete list is charged the row of the element's impl" {
+    refused("fn s(xs: List[L]) -> Int \{ xs.shut() }\nfn main() \{ let _ = s([L \{ n: 1 }]) }\n", "gi_list", "IO")
+}
+
+test "a trait-path call on a concrete list is charged the row of the element's impl" {
+    refused("fn s(xs: List[L]) -> Int \{ Shut.shut(xs) }\nfn main() \{ let _ = s([L \{ n: 1 }]) }\n", "gi_path", "IO")
+}
+
+test "a trait method value on a concrete list is charged the row of the element's impl" {
+    refused("fn s(xs: List[L]) -> Int \{\n    let f = Shut.shut\n    f(xs)\n}\nfn main() \{ let _ = s([L \{ n: 1 }]) }\n", "gi_value", "IO")
+}
+
+test "a call on a nested list is charged the row of the innermost impl" {
+    refused("fn s(xs: List[List[L]]) -> Int \{ xs.shut() }\nfn main() \{ let _ = s([[L \{ n: 1 }]]) }\n", "gi_nest", "IO")
+}
+
+test "a call on a list of a type parameter is charged the open row" {
+    refused("fn s[T: Shut](xs: List[T]) -> Int \{ xs.shut() }\nfn main() \{ let _ = s([L \{ n: 1 }]) }\n", "gi_bare_call", "_")
+}
+
+test "a trait method value on a list of a type parameter is charged the open row" {
+    refused("fn s[T: Shut](xs: List[T]) -> Int \{\n    let f = Shut.shut\n    f(xs)\n}\nfn main() \{ let _ = s([L \{ n: 1 }]) }\n", "gi_bare_value", "_")
+}
+
+test "a call through a bound on a concrete list is charged the row of the element's impl" {
+    refused("fn run[S: Shut](x: S) -> Int ! _ \{ x.shut() }\nfn s(xs: List[L]) -> Int \{ run(xs) }\nfn main() \{ let _ = s([L \{ n: 1 }]) }\n", "gi_bound", "IO")
+}
+
+test "a call on a list whose element has no impl fails the bound" {
+    let out = capture("fn s(xs: List[Int]) -> Int \{ xs.shut() }\nfn main() \{ let _ = s([1]) }\n", "gi_no_impl")
+    assert(out.contains("\"severity\":\"error\""), "no error:\n{out}")
+}
+
+test "a caller that declares the row runs the impl" {
+    let src = head().concat("fn s[T: Shut](xs: List[T]) -> Int ! _ \{ xs.shut() }\nfn main() \{ let _ = s([L \{ n: 1 }]) }\n")
+    let r = compile_test_helpers.compile_and_run(src, "gi_declared")
+    assert_eq(r.exit_code, 0)
+    assert_eq(r.out, "RAN shut\n")
+}

@@ -4,6 +4,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 ## Breaking Changes (unreleased)
 
+- **A call of a generic impl on a `List` is charged the row of the element's impl (section 4.15.2).** With `impl[T: Shut] Shut for List[T]` and a `_` row, `xs.shut()` now needs the effects of the impl for the element type, or `! _` where the element type is a type parameter. Before, `blink check` passed it and the effect ran. A call through a bound and through the method value `Shut.shut` is charged the same way. To fix it, add the effect that the error names.
+
 - **The default of `??` gives the type of a left side that has no type yet (section 3.4).** With `let f = fn(o) { o ?? 200 }`, `o` is an `Option[Int]`, and a later call does not change that. These calls are now `E0300`:
 
   - `f(a)` with `a: U8? = Some(3)`. It ran and gave `3`.
