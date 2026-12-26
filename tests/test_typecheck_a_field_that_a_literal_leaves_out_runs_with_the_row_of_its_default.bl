@@ -1,0 +1,306 @@
+// A struct literal that leaves a field out holds the default of the field, so a slot holds the
+// row of that default too (sections/04_effects.md 4.15.5). Each line marked `// bad` must give one
+// error, and no other line may give one.
+import compile_test_helpers { check_via_cli }
+
+let PRE = #"type Hold[! _] {
+    f: fn() -> Int ! _
+}
+
+fn quiet() -> Int { 1 }
+
+fn loud() -> Int ! IO.Print {
+    io.println("loud")
+    1
+}
+
+fn look(h: Hold) -> Int { (h.f)() }
+
+"#
+
+fn bad_lines(src: Str) -> List[Int] {
+    let mut at: List[Int] = []
+    let mut n = 1
+    for line in src.split("\n") {
+        if line.contains("// bad") { at.push(n) }
+        n = n + 1
+    }
+    at
+}
+
+// The line of each error with `code`; any other error fails the test.
+fn error_lines(out: Str, code: Str) -> List[Int] {
+    let mut at: List[Int] = []
+    for row in out.split("\n") {
+        if !row.contains("\"severity\":\"error\"") { continue }
+        assert(row.contains("\"code\":\"{code}\""), "another error: {row}")
+        at.push((row.split("\"line\":").get(1) ?? "").split(",").get(0).unwrap().trim().parse_int().unwrap())
+    }
+    at.sort()
+}
+
+fn expect_sites(body: Str, code: Str, tag: Str) ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    let src = PRE.concat(body)
+    let at = error_lines(check_via_cli(src, "{tag}_{env.pid()}"), code)
+    assert_eq(at.debug(), bad_lines(src).debug())
+}
+
+test "a call through a defaulted field is charged the row of the default" {
+    expect_sites(#"type Btn[! _] {
+    n: Int = 0
+    cb: fn() -> Int ! _ = loud
+}
+
+fn direct() -> Int { (Btn {}.cb)() } // bad
+
+fn beside_a_written_field() -> Int { (Btn { n: 1 }.cb)() } // bad
+
+fn through_a_let() -> Int {
+    let b = Btn { n: 1 }
+    (b.cb)() // bad
+}
+
+fn a_written_field() -> Int { (Btn { cb: quiet }.cb)() }
+
+fn with_the_row() -> Int ! IO.Print { (Btn {}.cb)() }
+"#, "E0500", "dflt_call")
+}
+
+test "a default that makes a slotted value gives the row of that value" {
+    expect_sites(#"type Outer[! _] {
+    n: Int
+    h: Hold[! _] = Hold { f: loud }
+}
+
+type Own[! _] {
+    f: fn() -> Int ! _ = loud
+}
+
+type Deep[! _] {
+    n: Int
+    h: Own[! _] = Own {}
+}
+
+type Maybe[! _] {
+    n: Int
+    o: Option[Hold[! _]] = Some(Hold { f: loud })
+}
+
+type Pure[! _] {
+    n: Int
+    h: Hold[! _] = Hold { f: quiet }
+}
+
+type Empty[! _] {
+    n: Int
+    o: Option[Hold[! _]] = None
+    hs: List[Hold[! _]] = []
+}
+
+fn outer() -> Int { (Outer { n: 1 }.h.f)() } // bad
+
+fn deep() -> Int { (Deep { n: 1 }.h.f)() } // bad
+
+fn maybe() -> Int { (Maybe { n: 1 }.o.unwrap().f)() } // bad
+
+fn pure() -> Int { (Pure { n: 1 }.h.f)() }
+
+fn empty() -> Int {
+    let e = Empty { n: 1 }
+    let mut sum = 0
+    match e.o {
+        Some(h) => { sum = sum + (h.f)() }
+        None => {}
+    }
+    for h in e.hs { sum = sum + (h.f)() }
+    sum
+}
+
+fn a_written_field() -> Int { (Outer { n: 1, h: Hold { f: quiet } }.h.f)() }
+
+fn with_the_row() -> Int ! IO.Print { (Outer { n: 1 }.h.f)() + (Deep { n: 1 }.h.f)() }
+"#, "E0500", "dflt_slotted")
+}
+
+test "a value with a defaulted field does not go to a place with fewer effects" {
+    expect_sites(#"type Outer[! _] {
+    n: Int
+    h: Hold[! _] = Hold { f: loud }
+}
+
+fn run(d: Outer) -> Int { (d.h.f)() }
+
+fn run_loud(d: Outer[! IO.Print]) -> Int ! IO.Print { (d.h.f)() }
+
+fn an_argument() -> Int {
+    run(Outer { n: 1 }) // bad
+}
+
+fn a_result() -> Outer {
+    Outer { n: 1 } // bad
+}
+
+fn a_written_field() -> Int { run(Outer { n: 1, h: Hold { f: quiet } }) }
+
+fn with_the_row() -> Int ! IO.Print { run_loud(Outer { n: 1 }) }
+"#, "E0574", "dflt_place")
+}
+
+test "a default that builds its own type again ends the check" {
+    expect_sites(#"type R[! _] {
+    f: fn() -> Int ! _ = loud
+    next: Option[R[! _]] = Some(R { next: None })
+}
+
+type Q[! _] {
+    f: fn() -> Int ! _ = quiet
+    next: Option[Q[! _]] = Some(Q { next: None })
+}
+
+fn itself() -> Int { (R {}.f)() } // bad
+
+fn the_next_one() -> Int { (R { f: quiet }.next.unwrap().f)() } // bad
+
+fn pure() -> Int { (Q {}.f)() + (Q {}.next.unwrap().f)() }
+"#, "E0500", "dflt_own_type")
+}
+
+test "a default inside a generic type gives the row of its value" {
+    expect_sites(#"type Box[T] {
+    v: T
+}
+
+type Two[A, B] {
+    a: A
+    b: B
+}
+
+type Pick[T] {
+    One(T)
+    Many(xs: Option[T])
+    No
+}
+
+type InBox[! _] {
+    n: Int
+    g: Box[Hold[! _]] = Box { v: Hold { f: loud } }
+}
+
+type InOption[! _] {
+    n: Int
+    g: Option[Box[Hold[! _]]] = Some(Box { v: Hold { f: loud } })
+}
+
+type OfOption[! _] {
+    n: Int
+    g: Box[Option[Hold[! _]]] = Box { v: Some(Hold { f: loud }) }
+}
+
+type InTwo[! _] {
+    n: Int
+    g: Two[Int, Hold[! _]] = Two { a: 1, b: Hold { f: loud } }
+}
+
+type InPick[! _] {
+    n: Int
+    g: Pick[Hold[! _]] = Pick.One(Hold { f: loud })
+}
+
+type InMany[! _] {
+    n: Int
+    g: Pick[Hold[! _]] = Pick.Many(Some(Hold { f: loud }))
+}
+
+type Quiet[! _] {
+    n: Int
+    g: Box[Hold[! _]] = Box { v: Hold { f: quiet } }
+    p: Pick[Hold[! _]] = Pick.One(Hold { f: quiet })
+    e: Pick[Hold[! _]] = Pick.No
+}
+
+fn in_box() -> Int { (InBox { n: 1 }.g.v.f)() } // bad
+
+fn in_option() -> Int { (InOption { n: 1 }.g.unwrap().v.f)() } // bad
+
+fn of_option() -> Int { (OfOption { n: 1 }.g.v.unwrap().f)() } // bad
+
+fn in_two() -> Int { (InTwo { n: 1 }.g.b.f)() } // bad
+
+fn in_pick() -> Int {
+    match InPick { n: 1 }.g {
+        Pick.One(h) => (h.f)() // bad
+        _ => 0
+    }
+}
+
+fn in_many() -> Int {
+    match InMany { n: 1 }.g {
+        Pick.Many(Some(h)) => (h.f)() // bad
+        _ => 0
+    }
+}
+
+fn pure() -> Int {
+    let q = Quiet { n: 1 }
+    let sum = match q.p {
+        Pick.One(h) => (h.f)()
+        _ => 0
+    }
+    match q.e {
+        Pick.One(h) => sum + (h.f)()
+        _ => sum + (q.g.v.f)()
+    }
+}
+
+fn a_written_field() -> Int { (InBox { n: 1, g: Box { v: Hold { f: quiet } } }.g.v.f)() }
+
+fn with_the_row() -> Int ! IO.Print { (InBox { n: 1 }.g.v.f)() }
+"#, "E0500", "dflt_generic")
+}
+
+// A default is walked once for each literal, so types that share their defaults do not multiply the
+// work: with a walk for each path, this program has four million of them.
+test "defaults that many types share are read once" {
+    let mut src = ""
+    for i in 0..40 {
+        src = src.concat("type T{i}[! _] \{\n    f: fn() -> Int ! _ = quiet\n    a: T{i + 1}[! _] = T{i + 1} \{}\n    b: T{i + 1}[! _] = T{i + 1} \{}\n}\n\n")
+    }
+    expect_sites(src.concat(#"type T40[! _] {
+    f: fn() -> Int ! _ = quiet
+}
+
+type A[! _] {
+    f: fn() -> Int ! _ = quiet
+    b: Option[B[! _]] = Some(B {})
+    c: Option[C[! _]] = Some(C {})
+    d: Option[D[! _]] = Some(D {})
+}
+
+type B[! _] {
+    f: fn() -> Int ! _ = quiet
+    a: Option[A[! _]] = Some(A {})
+    c: Option[C[! _]] = Some(C {})
+    d: Option[D[! _]] = Some(D {})
+}
+
+type C[! _] {
+    f: fn() -> Int ! _ = quiet
+    a: Option[A[! _]] = Some(A {})
+    b: Option[B[! _]] = Some(B {})
+    d: Option[D[! _]] = Some(D {})
+}
+
+type D[! _] {
+    f: fn() -> Int ! _ = quiet
+    g: fn() -> Int ! _ = loud
+    a: Option[A[! _]] = Some(A {})
+    b: Option[B[! _]] = Some(B {})
+}
+
+fn run_chain(t: T0[! _]) -> Int ! _ { (t.f)() }
+
+fn chain() -> Int { run_chain(T0 {}) }
+
+fn cycle() -> Int { (A {}.f)() } // bad
+"#), "E0500", "dflt_shared")
+}

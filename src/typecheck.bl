@@ -74616,13 +74616,78 @@ fn tc_er_slot_field_row(program: Int, expr0: Int, field: Str, owner: ErOwner, mu
     out
 }
 
-// The row that struct literal `lit` gives the `_` fields of its slot: the callbacks it sets, and
-// from a spread only the fields that the literal does not set.
+// The row that the field default `v` puts in the `_` places of the field type `t`. The row check
+// runs before a default has types, so `t` gives the shape of `v`.
+fn tc_er_default_row(program: Int, v: Int, t: Int, owner: ErOwner, mut memo: Map[Str, List[Str]]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
+    if v < 0 || tc_sp_wild_places(program, t).is_empty() { return [] }
+    // A default met again adds no row that its first walk does not add, so one memo holds for the
+    // whole walk. It is not the memo of the caller, which would keep a row found in part.
+    if !memo.contains("in default") {
+        let mut whole: Map[Str, List[Str]] = Map()
+        whole.insert("in default", [])
+        return tc_er_default_row(program, v, t, owner, whole)
+    }
+    let mut out: List[Str] = []
+    let ft = resolve_alias_tid(tc_resolve(t))
+    let k = node_kind(v)
+    if k == NodeKind.StructLit {
+        // The default of a type can build a value of the same type, and so itself again.
+        let key = "default.{v}"
+        if memo.contains(key) { return out }
+        memo.insert(key, [])
+        let in_struct = tc_tid_kind(ft) == TyKind.Struct
+        let made = if in_struct { -1 } else { tc_variant_built_by_brace(v, ft, ft) }
+        if !in_struct && made < 0 { return tc_er_held_row(program, v, owner, memo) }
+        for f in tc_sp_list(node_fields(v)) {
+            if node_kind(f) == NodeKind.SpreadExpr {
+                tc_er_push_all(out, tc_er_held_row(program, node_value(f), owner, memo))
+                continue
+            }
+            let declared = if in_struct { get_struct_field_tid(ft, node_name(f)) } else { lookup_evfield_type_by_name(made, node_name(f)) }
+            tc_er_push_all(out, tc_er_default_row(program, node_value(f), tc_subst_evfield_from_instance(declared, ft), owner, memo))
+        }
+        if in_struct {
+            for f in tc_slot_defaulted_fields(tc_tid_decl_node(ft), v) {
+                tc_er_push_all(out, tc_er_default_row(program, node_condition(f), tc_field_tid_at_instance(ft, node_name(f)), owner, memo))
+            }
+        }
+        return out
+    }
+    let built = if k == NodeKind.Call || k == NodeKind.MethodCall { tc_variant_built_by_call(v, ft) } else { -1 }
+    if built >= 0 && node_args(v) != -1 {
+        let mut i = 0
+        while i < sublist_length(node_args(v)) {
+            let p = tc_variant_payload(built, node_args(v), i)
+            tc_er_push_all(out, tc_er_default_row(program, p.value, tc_subst_evfield_from_instance(p.field, ft), owner, memo))
+            i = i + 1
+        }
+        return out
+    }
+    if tc_tid_kind(ft) == TyKind.Fn { return tc_er_held_row(program, v, owner, memo) }
+    match tc_sp_parts(v) {
+        Some(parts) => {
+            for x in parts {
+                let part = if x.from == x.at { ft } else if x.from.is_empty() && x.at.len() == 1 { tc_tid_child(ft, x.at.get(0).unwrap()) } else { -1 }
+                tc_er_push_all(out, if part < 0 { tc_er_held_row(program, x.src, owner, memo) } else { tc_er_default_row(program, x.src, part, owner, memo) })
+            }
+            out
+        }
+        None => tc_er_held_row(program, v, owner, memo)
+    }
+}
+
+// The row that struct literal `lit` gives the `_` fields of its slot: the callbacks it sets, the
+// defaults of the fields it leaves out, and from a spread only the fields that it does not set.
 fn tc_er_lit_slot_row(program: Int, lit: Int, field: Str, owner: ErOwner, mut memo: Map[Str, List[Str]]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
     let mut out: List[Str] = []
     let decl = tc_slot_decl(tc_lookup_node_tid(lit))
+    if decl < 0 { return out }
+    let at = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(lit)))
+    for f in tc_slot_defaulted_fields(decl, lit) {
+        if field == "" || field == node_name(f) { tc_er_push_all(out, tc_er_default_row(program, node_condition(f), tc_field_tid_at_instance(at, node_name(f)), owner, memo)) }
+    }
     let flds = node_fields(lit)
-    if decl < 0 || flds == -1 { return out }
+    if flds == -1 { return out }
     let wild = tc_slot_wild_fields(decl)
     let mut set: List[Str] = []
     let mut spreads: List[Int] = []
@@ -77918,7 +77983,9 @@ fn tc_sp_lit_row(program: Int, lit: Int, owner: ErOwner) -> SlotRead ! TypeCheck
         reads.push(tc_sp_wild_field(program, node_value(f), get_struct_field_tid(base, node_name(f)), owner))
     }
     for f in tc_slot_defaulted_fields(decl, lit) {
-        reads.push(tc_sp_wild_field(program, node_condition(f), get_struct_field_tid(base, node_name(f)), owner))
+        let ft = get_struct_field_tid(base, node_name(f))
+        let read = tc_sp_wild_field(program, node_condition(f), ft, owner)
+        reads.push(if read == SlotRead.Unknown { tc_sp_held(tc_er_default_row(program, node_condition(f), ft, owner, Map())) } else { read })
     }
     tc_sp_join(reads)
 }
