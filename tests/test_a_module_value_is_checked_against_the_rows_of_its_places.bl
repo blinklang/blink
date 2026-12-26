@@ -1,0 +1,287 @@
+// A module `let` or `const` runs no code, but each value in it goes into a place with a row,
+// as in a fn body (§4.15.5). A name with no row is the empty row.
+
+import compile_test_helpers.{expect_compile_error_xmod, expect_no_error_xmod, only_e0574_sites_via_cli}
+
+// The line of each E0574 that `blink check` gives for the types below and `body`, counted from
+// the first line of `body`.
+fn e0574_in_body(body: Str, tag: Str) -> List[Int] ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    let head = #"type Hold[! _] { f: fn() -> () ! _ }
+type Inner { h: Hold }
+type Dflt[! _] { f: fn() -> () ! _ = loud }
+type E { A(Hold), B }
+fn loud() ! IO.Print { io.println("LEAK") }
+fn quiet() {}
+fn use_hold(h: Hold) { (h.f)() }
+"#
+    let mut at: List[Int] = []
+    for site in only_e0574_sites_via_cli("{head}{body}", "{tag}_{env.pid()}") {
+        at.push((site.split(":").get(0) ?? "").trim().parse_int().unwrap() - 7)
+    }
+    at.sort()
+}
+
+test "a module value is checked against the rows of the places in it" {
+    let body = #"const Plain: Hold = Hold { f: loud }
+let Bound: Hold = Hold { f: loud }
+let mut Mutable: Hold = Hold { f: quiet }
+let mut Refilled: Hold = Hold { f: loud }
+const Nested: Inner = Inner { h: Hold { f: loud } }
+const Opt: Hold? = Some(Hold { f: loud })
+let Var: E = E.A(Hold { f: loud })
+const Pair: (Hold, Int) = (Hold { f: loud }, 1)
+let Many: List[Hold] = [Hold { f: loud }]
+const Filled: Dflt = Dflt {}
+let InClosure = fn() { use_hold(Hold { f: loud }) }
+let LetInClosure = fn() { let h: Hold = Hold { f: loud }
+    use_hold(h) }
+let WriteInClosure = fn(mut hs: List[Hold]) { hs.push(Hold { f: loud }) }
+fn main() {}
+"#
+    let at = e0574_in_body(body, "module_value_row_refused")
+    assert_eq(at.debug(), [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14].debug())
+}
+
+test "a module value whose places hold its effects is clean" {
+    let body = #"const Plain: Hold[! IO.Print] = Hold { f: loud }
+let Bound = Hold { f: loud }
+let mut Mutable: Hold = Hold { f: quiet }
+const Nested: Inner = Inner { h: Hold { f: quiet } }
+const Opt: Hold[! IO.Print]? = Some(Hold { f: loud })
+let Var: E = E.A(Hold { f: quiet })
+const Pair: (Hold[! IO.Print], Int) = (Hold { f: loud }, 1)
+let Many: List[Hold[! IO.Print]] = [Hold { f: loud }]
+const Filled: Dflt[! IO.Print] = Dflt {}
+let InClosure = fn() { use_hold(Hold { f: quiet }) }
+fn main() {}
+"#
+    let at = e0574_in_body(body, "module_value_row_accepted")
+    assert_eq(at.debug(), "[]")
+}
+
+fn importer() -> Str {
+    #"import holders.{SHARED}
+
+fn main() { let _ = SHARED }
+"#
+}
+
+fn holders(value: Str) -> Str {
+    #"pub type Hold[! _] { f: fn() -> () ! _ }
+pub type E { A(Hold), B }
+fn loud() ! IO.Print { io.println("LEAK") }
+fn quiet() {}
+pub const SHARED: E = E.A(Hold { f: VALUE })
+"#.replace("VALUE", value)
+}
+
+test "a value of an imported module is checked in that module" {
+    expect_compile_error_xmod(importer(), "holders", holders("loud"), "module_value_row_import", "E0574")
+    expect_no_error_xmod(importer(), "holders", holders("quiet"), "module_value_row_import_pure", "E0574")
+}
+
+// A closure in view gives back what it builds, so a call of one is as wide as that and no more.
+test "a call of a closure in view fills a place with the row of what it gives back" {
+    let body = #"let Mk = fn() { Hold { f: quiet } }
+let Written = fn() -> Hold { Hold { f: quiet } }
+let FromModule = fn() { let h: Hold = Mk()
+    use_hold(h) }
+let FromWritten = fn() { let h: Hold = Written()
+    use_hold(h) }
+fn main() {
+    let local = fn() { Hold { f: quiet } }
+    let h: Hold = local()
+    use_hold(h)
+}
+"#
+    let at = e0574_in_body(body, "module_value_row_closure_call")
+    assert_eq(at.debug(), "[]")
+}
+
+// An unannotated module list takes its slot from its value, as a local list does.
+test "a write to a module list may hold the effects of its value and no more" {
+    let fits = #"let mut Loud = [Hold { f: loud }]
+let Add = fn() ! State { Loud.push(Hold { f: loud }) }
+fn add() ! State { Loud.push(Hold { f: loud }) }
+fn main() {}
+"#
+    assert_eq(e0574_in_body(fits, "module_value_row_list_fits").debug(), "[]")
+    let wider = #"let mut Quiet = [Hold { f: quiet }]
+let Add = fn() ! State { Quiet.push(Hold { f: loud }) }
+fn add() ! State { Quiet.push(Hold { f: loud }) }
+fn fill(mut hs: List[Hold[! IO.Print]]) { hs.push(Hold { f: loud }) }
+fn lend() ! State { fill(Quiet) }
+fn main() {}
+"#
+    assert_eq(e0574_in_body(wider, "module_value_row_list_wider").debug(), [2, 3].debug())
+}
+
+// The slot counts a pushed value, so only a list with no refused push shows the lend alone.
+test "a lend of a pure module list to a wider `mut` parameter is refused" {
+    let alone = #"let mut Quiet = [Hold { f: quiet }]
+fn fill(mut hs: List[Hold[! IO.Print]]) { hs.push(Hold { f: loud }) }
+fn lend() ! State { fill(Quiet) }
+fn main() {}
+"#
+    assert_eq(e0574_in_body(alone, "module_value_row_lend_alone").debug(), [3].debug())
+    let after_put = #"let mut Quiet = [Hold { f: quiet }]
+fn fill(mut hs: List[Hold[! IO.Print]]) { hs.push(Hold { f: loud }) }
+fn put(mut xs: List[Hold], h: Hold[! IO.Print]) { if xs.len() > 9 { xs.clear() } }
+fn lend() ! State { put(Quiet, Hold { f: loud })
+    fill(Quiet) }
+fn main() {}
+"#
+    assert_eq(e0574_in_body(after_put, "module_value_row_lend_after_put").debug(), [5].debug())
+}
+
+// The slot of a module list is not the slot of every list that a second name of its items can
+// reach, so only a write that names the module list takes the slot from its value.
+// In a module closure such a write gives no error: its row is not known there, and the put is
+// refused at `put`.
+test "a write through a second name of an item of a module list is refused" {
+    let got = #"let mut Q = [Hold { f: quiet }]
+let mut PP = [[Hold { f: loud }]]
+fn put() ! State { PP.push(Q) }
+fn by_get() ! State { PP.get(1).unwrap().push(Hold { f: loud }) }
+fn by_let() ! State { let mut y = PP.get(1).unwrap()
+    y.push(Hold { f: loud }) }
+fn by_for() ! State { for x in PP { let mut y = x
+        y.push(Hold { f: loud }) } }
+fn by_name() ! State { let mut q = PP
+    q.get(1).unwrap().push(Hold { f: loud }) }
+let ByClosure = fn() ! State { PP.get(1).unwrap().push(Hold { f: loud }) }
+fn main() {}
+"#
+    assert_eq(e0574_in_body(got, "module_value_row_second_name").debug(), [4, 6, 8, 10].debug())
+}
+
+test "a write that the module list cannot bound is refused" {
+    let got = #"type Box[T] { v: T }
+let mut Boxed = [Box { v: Hold { f: quiet } }]
+fn boxed() ! State { Boxed.push(Box { v: Hold { f: loud } }) }
+let mut Quiet = [Hold { f: quiet }]
+let mut Later = [Hold { f: loud }]
+fn swap() ! State { Later = Quiet }
+fn after_swap() ! State { Later.push(Hold { f: loud }) }
+fn main() {
+    let g = fn() { let mut xs = []
+        let mut ys = xs
+        ys.push(Hold { f: loud })
+        xs.get(0).unwrap() }
+    let k: Hold = g()
+    use_hold(k)
+}
+"#
+    assert_eq(e0574_in_body(got, "module_value_row_unbounded").debug(), [3, 7, 13].debug())
+}
+
+// A list that holds lists takes no slot from its value: an item of it may be any list that the
+// program gives it, so a write of a loud literal stays refused.
+test "a write to a module list of containers has no bound from its value" {
+    let got = #"let mut Q = [Hold { f: quiet }]
+let mut PP1 = [[Hold { f: loud }]]
+let mut PP2 = [[Hold { f: loud }]]
+let mut PP3 = [[Hold { f: loud }]]
+let mut PP4 = [[Hold { f: loud }]]
+let mut PP5 = [[Hold { f: loud }]]
+let mut P3 = [[[Hold { f: loud }]]]
+let mut Maps: List[Map[Str, Hold]] = [Map()]
+fn lit() ! State { PP1.push([Hold { f: loud }]) }
+fn by_if() ! State { PP2.push(if true { Q } else { [Hold { f: loud }] }) }
+fn by_match() ! State { PP3.push(match 1 { 1 => Q
+        _ => [Hold { f: loud }] }) }
+fn by_set() ! State { PP4.set(0, if true { Q } else { [Hold { f: loud }] }) }
+fn deep() ! State { P3.push([[Hold { f: loud }]]) }
+let ByClosure = fn() ! State { PP5.push([Hold { f: loud }]) }
+fn seed(m: Map[Str, Hold]) ! State { Maps.push(m) }
+fn item_of_map() ! State { Maps.get(0).unwrap().insert("a", Hold { f: loud }) }
+fn main() {}
+"#
+    assert_eq(e0574_in_body(got, "module_value_row_nested").debug(), [9, 10, 11, 13, 14, 17].debug())
+}
+
+test "a write to an imported module list of containers is refused" {
+    let lib = #"pub type Hold[! _] { f: fn() -> () ! _ }
+pub fn loud() ! IO.Print { io.println("LEAK") }
+pub let mut PP = [[Hold { f: loud }]]
+"#
+    let user = #"import holders.{Hold, loud, PP}
+
+fn add() ! State { PP.push([Hold { f: loud }]) }
+fn main() {}
+"#
+    expect_compile_error_xmod(user, "holders", lib, "module_value_row_import_nested", "E0574")
+}
+
+// A module value was not checked before, so only a row that is known may refuse one.
+test "a row that is not known gives no error in a module value by itself" {
+    let got = #"fn mk(f: fn() -> () ! _) -> Hold[! _] { Hold { f: f } }
+let FromNested = fn() { let g = fn() { mk(quiet) }
+    let k: Hold = g()
+    use_hold(k) }
+let FromParam = fn() { let g = fn(h: Hold) { h }
+    let k: Hold = g(Hold { f: quiet })
+    use_hold(k) }
+let FromLocal = fn() { let g = fn() { let h = Hold { f: quiet }
+        h }
+    let k: Hold = g()
+    use_hold(k) }
+let mut Made = [mk(loud)]
+let Add = fn() ! State { Made.push(Hold { f: loud }) }
+let mut Inline = [Hold { f: fn() { io.println("a") } }]
+let AddInline = fn() ! State { Inline.push(Hold { f: loud }) }
+let (Xx, Yy) = (Hold { f: quiet }, 1)
+let Zz: Hold = Xx
+let (Ll, Nn): (Hold[! IO.Print], Int) = (Hold { f: loud }, 2)
+let Ww: Hold[! IO.Print] = Ll
+fn main() {}
+"#
+    assert_eq(e0574_in_body(got, "module_value_row_not_known").debug(), "[]")
+}
+
+test "a module list whose item leaves out a container field has no known row" {
+    let body = #"type W { xs: List[Hold] }
+type En { NoHolds, Holds(List[Hold]) }
+type Hs = List[Hold]
+type RList[! _] { f: fn() -> () ! _
+    x: List[Hold] = [] }
+type RMap[! _] { f: fn() -> () ! _
+    x: Map[Str, Hold]? = None }
+type ROpt[! _] { f: fn() -> () ! _
+    x: List[Hold]? = None }
+type RStruct[! _] { f: fn() -> () ! _
+    x: W = W { xs: [] } }
+type REnum[! _] { f: fn() -> () ! _
+    x: En = En.NoHolds }
+type RAlias[! _] { f: fn() -> () ! _
+    x: Hs = [] }
+type RTuple[! _] { f: fn() -> () ! _
+    x: (Int, List[Hold]) = (0, []) }
+let mut A = [RList { f: loud }]
+let mut B = [RMap { f: loud }]
+let mut C = [ROpt { f: loud }]
+let mut D = [RStruct { f: loud }]
+let mut E = [REnum { f: loud }]
+let mut F = [RAlias { f: loud }]
+let mut G = [RTuple { f: loud }]
+fn main() {
+    A.push(RList { f: loud })
+    B.push(RMap { f: loud })
+    C.push(ROpt { f: loud })
+    D.push(RStruct { f: loud })
+    E.push(REnum { f: loud })
+    F.push(RAlias { f: loud })
+    G.push(RTuple { f: loud })
+}
+"#
+    let at = e0574_in_body(body, "module_omitted_container_refused")
+    assert_eq(at.debug(), [26, 27, 28, 29, 30, 31, 32].debug())
+}
+
+test "a module list whose item leaves out a fn field takes the row of its default" {
+    let body = #"let mut PP = [Dflt {}]
+fn main() { PP.push(Dflt { f: loud }) }
+"#
+    let at = e0574_in_body(body, "module_omitted_fn_accepted")
+    assert_eq(at.debug(), "[]")
+}

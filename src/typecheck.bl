@@ -70263,6 +70263,8 @@ type ErOwner {
     default_body: Bool
     // The closures that a trace.log `msg` runs, which tc_check_trace_messages checks.
     msg_ran: Set[Int]
+    // Code with no row of its own, where a row that is not known gives no error by itself.
+    known_only: Bool = false
     // The values assigned to each `let mut`, so a fn value is charged for each fn it may hold.
     assigns: Map[Int, List[Int]]
     // `main`, which holds every built-in effect and no user effect (§4.6).
@@ -72836,7 +72838,7 @@ fn tc_er_report_hidden(v: Int, declared: List[Str], missing: List[Str], at: Int,
 // Reports slotted value `v` when it holds a row that slotted type `t` does not name (§4.15.5).
 fn tc_er_value_fits_slotted(program: Int, v: Int, t: Int, owner: ErOwner) ! TypeCheck.Resolve, Diag.Report {
     if v < 0 || tc_slot_decl(t) < 0 || !tc_er_type_holds_callback(tc_lookup_node_tid(v), 0) { return }
-    let have = tc_er_held_row(program, v, owner, Map())
+    let have = tc_er_readable_row(program, v, owner)
     if have.len() == 0 { return }
     let _ = tc_er_report_slot_miss(program, v, tc_slot_row_of_tid(t), have, false, -1)
 }
@@ -73457,10 +73459,10 @@ fn tc_er_walk_methods(program: Int, owners: Int, msg_ran: Set[Int], assigns: Map
     }
 }
 
-// Code that is not in a fn body has no row of its own to charge, but a closure in it with a
-// written row still has a signature. This walk charges nothing and checks each such closure
-// against its row. A closure with no written row takes its body's row, so the walk only looks
-// inside it for more closures.
+// Code that is not in a fn body has no row of its own to charge, but each value in it still goes
+// into a place with a row, and a closure with a written row still has a signature. This walk
+// charges nothing and checks those. A closure with no written row takes its body's row, so the
+// walk only looks inside it for more closures.
 fn tc_er_walk_unrowed(program: Int, node: Int, owner: ErOwner, mut kids: List[Int]) ! TypeCheck.Resolve, Diag.Report {
     if node < 0 { return }
     // A default is const, and its declaration checks it.
@@ -73468,6 +73470,7 @@ fn tc_er_walk_unrowed(program: Int, node: Int, owner: ErOwner, mut kids: List[In
     let k = node_kind(node)
     // A closure that a trace `msg` runs is checked by the msg rule (§8.15.7), not by its row.
     if k == NodeKind.Closure && node_effects(node) != -1 && !owner.msg_ran.contains(node) { tc_er_check_closure_row(program, node, owner, kids) }
+    tc_er_check_slot_writes(program, node, k, ErOwner { known_only: true, ..owner })
     let base = kids.len()
     node_push_value_child_ids(node, kids)
     let end = kids.len()
@@ -73504,13 +73507,20 @@ fn tc_er_walk_tests(program: Int, msg_ran: Set[Int], assigns: Map[Int, List[Int]
 // A module-level initializer runs no code (§2.12.1), so it has no row to charge: one that
 // would run code is NonInitExpr (E1129) by that rule, not an effect error. A fn literal in it
 // is checked as any fn is.
+@allow(UnrestoredMutation)
 fn tc_er_walk_module_lets(program: Int, msg_ran: Set[Int], assigns: Map[Int, List[Int]], hook: Int, mut kids: List[Int]) ! TypeCheck.Resolve, Diag.Report {
     let lets = node_stmts(program)
     if lets == -1 { return }
     let mut i = 0
     while i < sublist_length(lets) {
         let l = sublist_get(lets, i)
-        tc_er_walk_unrowed(program, node_value(l), ErOwner { sources: false, name: node_name(l), decl: l, default_body: false, msg_ran: msg_ran, assigns: assigns, root: false, hook: hook, collect: false, missed: [], misses: [] }, kids)
+        let owner = ErOwner { sources: false, name: node_name(l), decl: l, default_body: false, msg_ran: msg_ran, assigns: assigns, root: false, hook: hook, collect: false, missed: [], misses: [] }
+        let saved_module = nr_current_module
+        // Which names are variants is read in the declaring module.
+        nr_current_module = tc_decl_module(l)
+        tc_er_check_slot_writes(program, l, NodeKind.LetBinding, ErOwner { known_only: true, ..owner })
+        tc_er_walk_unrowed(program, node_value(l), owner, kids)
+        nr_current_module = saved_module
         i = i + 1
     }
 }
@@ -75264,6 +75274,22 @@ fn tc_er_lit_slot_row(program: Int, lit: Int, field: Str, owner: ErOwner, mut me
     out
 }
 
+fn tc_er_calls_known_closures(call: Int, owner: ErOwner) -> Bool ! TypeCheck.Resolve {
+    let ck = tc_call_facts(call).kind
+    if ck != CallReach.Value && ck != CallReach.LetValue { return false }
+    let mut leaves: List[Int] = []
+    let cs = tc_tm_value_walk([node_left(call)], owner.assigns, leaves)
+    if leaves.len() > 0 || cs.is_empty() { return false }
+    for c in cs {
+        if node_kind(c) != NodeKind.Closure { return false }
+        // A result read out of a local can reach a second name that the walk does not follow.
+        let mut vals: List[Int] = []
+        tc_er_closure_results(c, vals)
+        for v in vals { if !tc_er_is_plain_literal(v) { return false } }
+    }
+    true
+}
+
 // The slot row of a value the walk cannot follow further, for all its `_` fields: a leaf gives
 // no row field by field. A parameter written `T[! _]` holds the `_` of its fn, as `self` does in
 // a method of an impl for `T[! _]`. A leaf gives a row only from what proves it; any other leaf
@@ -75297,6 +75323,8 @@ fn tc_er_leaf_slot_row(program: Int, leaf: Int, owner: ErOwner, mut memo: Map[St
             }
         }
     }
+    // A call of closures that are all in view, and that give back literals, gives back those rows.
+    if k == NodeKind.Call && tc_er_calls_known_closures(leaf, owner) { return tc_er_returned_rows(program, node_left(leaf), owner, memo) }
     match tc_er_derived_row(program, leaf, owner, memo) {
         Some(r) => return r
         None => {}
@@ -77983,7 +78011,10 @@ fn tc_er_place_slots(program: Int, place: Int, owner: ErOwner, depth: Int, whole
     }
     if k != NodeKind.Ident { return None }
     let b = tc_ident_binder_node(cur)
-    if b < 0 { return None }
+    if b < 0 {
+        if depth > 0 || cur != place { return None }
+        return tc_er_module_let_slots(program, tc_global_decl_node(cur), owner)
+    }
     let bk = node_kind(b)
     if bk == NodeKind.Param {
         let ann = node_type_ann(b)
@@ -78005,6 +78036,131 @@ fn tc_er_place_slots(program: Int, place: Int, owner: ErOwner, depth: Int, whole
     if !whole { for v in owner.assigns.get(b) ?? [] { srcs.push(v) } }
     for v in tc_er_growth_sources(program, b, owner) { srcs.push(v) }
     tc_er_places_slots(program, srcs, owner, depth + 1, whole, seen)
+}
+
+// A module `let` has a known slot only for a write that names it, and only when each of its
+// values is a literal of named fns: a write of a row that all its items have adds nothing that
+// a second name of the list does not already hold.
+fn tc_er_module_let_slots(program: Int, decl: Int, owner: ErOwner) -> Option[List[List[Str]]] ! TypeCheck.Resolve, Diag.Report {
+    if decl < 0 || node_target(decl) != -1 || node_type_name(decl) != "" { return None }
+    let mut out: List[List[Str]] = []
+    for v in tc_tm_let_values(decl, owner.assigns) {
+        if node_kind(v) != NodeKind.ListLit || !tc_er_is_plain_literal(v) { return None }
+        // An item that is a container can be any container the program puts there.
+        let els = node_elements(v)
+        let mut i = 0
+        while els != -1 && i < sublist_length(els) {
+            if node_kind(sublist_get(els, i)) != NodeKind.StructLit { return None }
+            i = i + 1
+        }
+        match tc_er_place_slots(program, v, owner, 1, true, Set()) {
+            Some(rows) => {
+                if rows.is_empty() { return None }
+                for r in rows { out.push(r) }
+            }
+            None => return None
+        }
+    }
+    Some(out)
+}
+
+// Whether the name that `place` starts from has a written type.
+fn tc_er_place_is_written(place: Int) -> Bool ! TypeCheck.Resolve {
+    let mut cur = place
+    while cur >= 0 {
+        let k = node_kind(cur)
+        if k == NodeKind.Ident { break }
+        if k == NodeKind.MethodCall || k == NodeKind.FieldAccess || k == NodeKind.IndexExpr {
+            cur = node_obj(cur)
+        } else {
+            return false
+        }
+    }
+    if cur < 0 { return false }
+    let mut b = tc_ident_binder_node(cur)
+    if b < 0 { b = tc_global_decl_node(cur) }
+    if b < 0 { return false }
+    if node_kind(b) == NodeKind.Param { return node_type_ann(b) != -1 }
+    node_target(b) != -1 || node_type_name(b) != ""
+}
+
+// The row of `v`, without the part that is not known where no error may come from it.
+fn tc_er_readable_row(program: Int, v: Int, owner: ErOwner) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
+    let have = tc_er_held_row(program, v, owner, Map())
+    if !owner.known_only { return have }
+    have.filter(fn(e) { e != "_" })
+}
+
+// Whether a value of type `t0` can hold a callback in a container, which a second name of the
+// value then reaches. `held` says that `t0` is in a container.
+fn tc_er_type_shares_callback(t0: Int, held: Bool, mut seen: Set[Int]) -> Bool ! State {
+    let t = resolve_alias_tid(tc_resolve(t0))
+    if tc_tid_is_no_info(t) != 0 { return false }
+    let k = tc_tid_kind(t)
+    if k == TyKind.Fn { return held }
+    if held && tc_slot_decl(t) >= 0 { return true }
+    let key = t * 2 + if held { 1 } else { 0 }
+    if seen.contains(key) { return false }
+    seen.insert(key)
+    let inner = held || tc_sp_is_container(k)
+    let mut parts = tc_derived_field_tids_at(if k == TyKind.Struct || k == TyKind.Enum { t } else { -1 })
+    let mut i = 0
+    while i < tc_tid_child_count(t) {
+        parts.push(tc_tid_child(t, i))
+        i = i + 1
+    }
+    for part in parts { if tc_er_type_shares_callback(part, inner, seen) { return true } }
+    false
+}
+
+// Whether struct literal `v` leaves out a field whose default can be a second name of a container
+// of callbacks.
+fn tc_er_leaves_out_container(v: Int) -> Bool ! State {
+    let flds = node_fields(v)
+    let mut written: Set[Str] = Set()
+    let mut i = 0
+    while flds != -1 && i < sublist_length(flds) {
+        written.insert(node_name(sublist_get(flds, i)))
+        i = i + 1
+    }
+    let t = tc_lookup_node_tid(v)
+    let base = tc_struct_base_tid(t)
+    let inst = if base == t { -1 } else { t }
+    for slot in tc_struct_field_slots(base) {
+        if written.contains(tc_sfield_name(slot)) { continue }
+        if tc_er_type_shares_callback(tc_member_tid_at_instance(tc_sfield_tid(slot), inst), false, Set()) { return true }
+    }
+    false
+}
+
+// A literal of a slot struct, or a list of such literals, whose callbacks are all named fns:
+// it states its own rows.
+fn tc_er_is_plain_literal(v: Int) -> Bool ! TypeCheck.Resolve {
+    if v < 0 { return false }
+    if node_kind(v) == NodeKind.ListLit {
+        let els = node_elements(v)
+        let mut i = 0
+        while els != -1 && i < sublist_length(els) {
+            if !tc_er_is_plain_literal(sublist_get(els, i)) { return false }
+            i = i + 1
+        }
+        return true
+    }
+    if node_kind(v) != NodeKind.StructLit || tc_slot_decl(tc_lookup_node_tid(v)) < 0 { return false }
+    if tc_er_leaves_out_container(v) { return false }
+    let flds = node_fields(v)
+    let mut i = 0
+    while flds != -1 && i < sublist_length(flds) {
+        let fv = node_value(sublist_get(flds, i))
+        i = i + 1
+        let ft = tc_lookup_node_tid(fv)
+        if !tc_er_type_holds_callback(ft, 0) && !tc_er_type_shares_callback(ft, false, Set()) { continue }
+        if node_kind(fv) != NodeKind.Ident || tc_ident_binder_node(fv) >= 0 { return false }
+        // Another module `let`, or a leaf of one, is a second name, not a fn.
+        let decl = tc_global_read_decl.get(fv) ?? -1
+        if decl >= 0 && node_kind(decl) != NodeKind.FnDef { return false }
+    }
+    true
 }
 
 fn tc_er_places_slots(program: Int, exprs: List[Int], owner: ErOwner, depth: Int, whole: Bool, mut seen: Set[Int]) -> Option[List[List[Str]]] ! TypeCheck.Resolve, Diag.Report {
@@ -78073,7 +78229,7 @@ fn tc_er_collect_fn_rows(program: Int, t0: Int, mut out: List[Str], depth: Int) 
 // Reports value `v`, written into `place`, when it holds a row that a slot of `place` does not.
 fn tc_er_write_into(program: Int, place: Int, v: Int, owner: ErOwner, via_mut_arg: Bool, whole: Bool) ! TypeCheck.Resolve, Diag.Report {
     if v < 0 || !tc_er_type_holds_callback(tc_lookup_node_tid(v), 0) { return }
-    let have = tc_er_held_row(program, v, owner, Map())
+    let have = tc_er_readable_row(program, v, owner)
     if have.len() == 0 { return }
     if tc_er_callback_leaves_literal(program, place, v, owner) { return }
     match tc_er_place_slots(program, place, owner, 0, whole, Set()) {
@@ -78085,6 +78241,8 @@ fn tc_er_write_into(program: Int, place: Int, v: Int, owner: ErOwner, via_mut_ar
         None => {
             // A place whose declared type holds no `_` and no slot has concrete rows: no row slot
             // can reach it, so its own rows are the slot.
+            // With no written type, this row is a guess from the first value.
+            if owner.known_only && !tc_er_place_is_written(place) { return }
             match tc_er_declared_place_row(program, place) {
                 Some(r) => {
                     if !r.contains("_") && tc_slot_decl(tc_lookup_node_tid(place)) < 0 {
@@ -78094,6 +78252,7 @@ fn tc_er_write_into(program: Int, place: Int, v: Int, owner: ErOwner, via_mut_ar
                 }
                 None => {}
             }
+            if owner.known_only { return }
             let mut notes: List[Str] = []
             notes.push("a write does not widen the slot of the place it writes into (§4.15.5)")
             tc_fr_error(v, "the row of the place this value is written into is not known", "give the place a type that names the row, such as `List[fn() -> () ! IO.Print]`", notes)
