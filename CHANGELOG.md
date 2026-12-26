@@ -293,10 +293,11 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
     look(q)
     ```
 
-  A written type is the repair for five more forms:
+  A written type is the repair for six more forms:
 
   - A shared list that starts with the result of a call, has no written type, and that no later code names, as `let q = [hold(quiet)]`, `z.push(q)` and then only `looks(z)`. Write `let mut z: List[List[Hold]] = []`. When `look(q)` follows, or `q` has a type as `let q: List[Hold] = [hold(quiet)]`, no type on `z` is necessary.
   - A list that a fn with `_` in its result type returns, as `let q = mk(1)`, `z.push(q)` and `looks(z)`, also when `look(q)` follows. Write both types: `let q: List[Hold] = mk(1)` and `let mut z: List[List[Hold]] = []`.
+  - An item of an untyped list that goes in a typed `let`, as `let mut xs = []`, `xs.push(hold(quiet))` and then `let k: Hold = xs.get(0).unwrap()`. Write `let mut xs: List[Hold] = []`, or write no type on `k`.
   - A push into a field, as `s.vs.push(q)` with `let mut s = Nested { vs: [], n: 0 }`. Write `let mut s: Nested = Nested { vs: [], n: 0 }`, or `Nested { vs: [q], n: 0 }`.
   - A call that takes `q` and a callback, each with `_`, as `with_two(q, loud)`. The fn could put the callback in the list.
   - A tuple, as `let t = (y, 1)` and then `fill_first(t.0)`, where `y` starts as `[]`.
