@@ -2628,7 +2628,7 @@ The last two have help only, with no machine-applicable fix: the compiler cannot
 
 **Blink has no pipe operator.** A call, a method chain, or one `let` for each step writes the same program. `|>` is a reserved token, for the same reason as `--`: the lexer reads it, no rule of the grammar accepts it, and the error names it.
 
-```blink pending
+```blink
 fn dbl(x: Int) -> Int { x * 2 }
 fn add(a: Int, b: Int) -> Int { a + b }
 

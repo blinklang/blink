@@ -1,0 +1,246 @@
+// sections/02_syntax.md §2.19: Blink has no pipe operator, and `|>` is a reserved token that
+// no rule accepts. A chain is one error at its first `|>`, nothing is reported about a right
+// side or about the value, and there is no machine fix.
+
+import std.process.{ProcessResult}
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/a_pipe_operator_is_one_error"
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+// The corpus variables would point the child at the corpus's own archive and module set.
+fn blink_in_dir(args: Str) -> ProcessResult ! Process.Spawn {
+    sh("B=$(pwd)/build/blink; cd {DIR} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE timeout 120 $B {args}")
+}
+
+fn program(lines: List[Str]) -> Str {
+    "{lines.join("\n")}\n"
+}
+
+// `name`.bl gives exactly `errors` errors, the JSON has each of `has` and none of `lacks`, and
+// no report has a fix.
+fn expect(name: Str, src: Str, errors: Int, has: List[Str], lacks: List[Str]) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let r = blink_in_dir("check --json {name}.bl")
+    let out = "{r.out}{r.err_out}"
+    let mut problems: List[Str] = []
+    let got = out.split("\"severity\":\"error\"").len() - 1
+    if got != errors { problems.push("{name}: want {errors} error(s), got {got}") }
+    for s in has {
+        if !out.contains(s) { problems.push("{name}: want the JSON to have `{s}`") }
+    }
+    for s in lacks {
+        if out.contains(s) { problems.push("{name}: want the JSON to lack `{s}`") }
+    }
+    if out.contains("\"fix\"") { problems.push("{name}: want no fix") }
+    if out.contains("internal compiler error") { problems.push("{name}: want no internal compiler error") }
+    if problems.len() > 0 { problems.push(out) }
+    problems.join("\n")
+}
+
+fn report(problems: List[Str]) ! IO.Eprint {
+    let mut bad = false
+    for p in problems {
+        if p != "" {
+            io.eprintln(p)
+            bad = true
+        }
+    }
+    assert(!bad)
+}
+
+fn with_head(rest: List[Str]) -> Str {
+    let mut all = [#"fn f(n: Int) -> Int { n }"#, #"fn main() {"#, #"    let a = 3"#, #"    let b = 2"#]
+    for r in rest { all.push(r) }
+    program(all)
+}
+
+let MSG = "Blink has no pipe operator `|>`"
+let STEPS = "use one `let` for each step"
+let ARGUMENT = "pass the value as an argument, or use one `let` for each step"
+let TAIL = #"fn other() { let bad: Int = "s" }"#
+
+fn call_help(call: Str) -> Str {
+    "call the function: `{call}`"
+}
+
+fn with_fns(rest: List[Str]) -> Str {
+    let mut all = [#"fn dbl(x: Int) -> Int { x * 2 }"#, #"fn add(a: Int, b: Int) -> Int { a + b }"#]
+    for r in rest { all.push(r) }
+    program(all)
+}
+
+fn main_of(body: List[Str]) -> Str {
+    let mut all = [#"fn main() {"#]
+    for r in body { all.push(r) }
+    all.push(#"}"#)
+    with_fns(all)
+}
+
+test "each right side gives one error at the pipe with its help" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        expect("call_no_args", main_of([#"    let y = 3 |> dbl()"#, #"    io.println("{y}")"#]), 1, [MSG, call_help("dbl(3)"), "\"line\":4,\"col\":15", "E1100"], ["expects", "warning"]),
+        expect("plain_name", main_of([#"    let y = 3 |> dbl"#, #"    io.println("{y}")"#]), 1, [MSG, call_help("dbl(3)"), "E1100"], ["expects", "warning"]),
+        expect("call_with_args", main_of([#"    let y = 3 |> add(4)"#, #"    io.println("{y}")"#]), 1, [MSG, ARGUMENT, "E1100"], ["add(3, 4)", "call the function", "expects", "warning"]),
+        expect("chain", main_of([#"    let y = 3 |> dbl() |> add(4)"#, #"    io.println("{y}")"#]), 1, [MSG, STEPS, "\"line\":4,\"col\":15", "E1100"], [ARGUMENT, "call the function", "expects", "warning"]),
+        expect("left_is_an_expression", main_of([#"    let a = 3"#, #"    let y = a + 1 |> dbl"#, #"    io.println("{y}")"#]), 1, [MSG, call_help("dbl(a + 1)")], ["warning"]),
+        expect("method_on_the_right", main_of([#"    let y = 3 |> "s".len()"#, #"    io.println("{y}")"#]), 1, [MSG, ARGUMENT], ["call the function"]),
+    ])
+}
+
+test "a pipe on a later line is the same one error" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        expect("next_line", main_of([#"    let data = 3"#, #"    let y = data"#, #"        |> dbl()"#, #"    io.println("{y}")"#]), 1, [MSG, call_help("dbl(data)"), "\"line\":6,\"col\":9"], ["warning", "NEWLINE"]),
+        expect("next_line_chain", main_of([#"    let data = 3"#, #"    data"#, #"        |> dbl()  // one"#, #""#, #"        |> add(4)"#]), 1, [MSG, STEPS], ["warning", "NEWLINE"]),
+        expect("end_of_line", main_of([#"    let y = 3 |>"#, #"        dbl()"#, #"    io.println("{y}")"#]), 1, [MSG, call_help("dbl(3)")], ["warning", "NEWLINE"]),
+    ])
+}
+
+test "nothing follows from the right side or from the value of a pipe" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        expect("range_then_use", main_of([#"    let y = 0..4 |> dbl"#, #"    io.println("{y}")"#]), 1, [MSG], ["Display", "warning"]),
+        expect("declared_type", main_of([#"    let y: Str = 3 |> dbl()"#, #"    io.println(y)"#]), 1, [MSG], ["E0300", "warning"]),
+        expect("return_value", with_fns([#"fn g() -> Str { 3 |> dbl() }"#, #"fn main() { io.println(g()) }"#]), 1, [MSG], ["E0300", "warning"]),
+        expect("unknown_names", main_of([#"    let y = [1] |> filter(fn(v) { v > 0 }) |> .nope(missing)"#, #"    io.println("{y}")"#]), 1, [MSG], ["filter", "nope", "missing", "warning"]),
+        expect("hole", main_of([#"    io.println("{3 |> dbl()}")"#]), 1, [MSG], ["InterpParseFailure", "warning"]),
+        expect("list_item", main_of([#"    let y = [3 |> dbl, 4]"#, #"    io.println("{y.len()}")"#]), 1, [MSG], ["warning"]),
+        expect("module_let", with_fns([#"let Y = 3 |> dbl()"#, #"fn main() { io.println("{Y}") }"#]), 1, [MSG], ["warning"]),
+        expect("after_a_match_statement", main_of([#"    match 3 {"#, #"        _ => io.println("a")"#, #"    }"#, #"    |> dbl()"#]), 1, [MSG, STEPS], ["warning"]),
+        expect("nothing_after", main_of([#"    let y = 3 |>"#, #"}"#, #"fn more() {"#]), 1, [MSG, ARGUMENT], []),
+        expect("later_errors_stay", main_of([#"    let y = 3 |> dbl()"#, #"    io.println("{y}")"#]).concat("{TAIL}\n"), 2, [MSG, "E0300"], []),
+    ])
+}
+
+test "a name that only a right side holds does not count as unused" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    fs.write("{DIR}/blink.toml", "[package]\nname = \"pipes\"\nversion = \"0.1.0\"\n").unwrap()
+    let _ = sh("mkdir -p {DIR}/src")
+    fs.write("{DIR}/src/helper.bl", "pub fn triple(x: Int) -> Int \{ x * 3 }\n").unwrap()
+    report([
+        expect("local", main_of([#"    let n = 4"#, #"    let y = 3 |> add(n)"#, #"    io.println("{y}")"#]), 1, [MSG], ["warning"]),
+        expect("mut_local", main_of([#"    let mut xs = [1]"#, #"    3 |> xs.push()"#, #"    io.println("{xs.len()}")"#]), 1, [MSG], ["warning"]),
+        expect("selected_import", program([#"import helper.{triple}"#, #"fn main() {"#, #"    let _y = 3 |> triple()"#, #"}"#]), 1, [MSG], ["warning"]),
+        expect("module_import", program([#"import helper"#, #"fn main() {"#, #"    let _y = 3 |> helper.triple()"#, #"}"#]), 1, [MSG], ["warning"]),
+    ])
+}
+
+test "blink fix and blink fmt leave a source that holds a pipe as it is" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let src = main_of([#"    let mut y = 3 |> dbl() // keep"#, #"    io.println("{y}")"#])
+    for cmd in ["fix", "fmt"] {
+        fs.write("{DIR}/{cmd}.bl", src).unwrap()
+        let _ = blink_in_dir("{cmd} {cmd}.bl")
+        assert_eq(fs.read("{DIR}/{cmd}.bl").unwrap(), src)
+    }
+}
+
+test "the operators that share a first byte or a level still parse over several lines" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        expect("coalesce_and_or", program([#"fn main() {"#, #"    let a: Option[Int] = None"#, #"    let b: Option[Int] = Some(2)"#, #"    let c = (a ??"#, #"        1) + (b ??"#, #"        3)"#, #"    let t = c > 1 ||"#, #"        c < 0 ||"#, #"        c == 9"#, #"    let u = c | 1"#, #"    io.println("{c} {t} {u}")"#, #"}"#]), 0, [], []),
+    ])
+}
+
+fn left_of_pipe(expr: Str) -> Str {
+    program([#"fn dbl(x: Int) -> Int { x * 2 }"#, #"fn main() {"#, #"    let n = 4"#, #"    let t = true"#, #"    let s = "a""#, #"    let l = [1]"#, "    let y = {expr}", #"    io.println("{y}{n}{t}{s}{l.len()}")"#, #"}"#])
+}
+
+test "an operator on the left of a pipe is not judged, and blink fix leaves the source" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let cases = [
+        ("or_int", "t || n |> dbl()"),
+        ("and_int", "t && n |> dbl"),
+        ("compare_chain", "n > 1 && n |> dbl() > 2"),
+        ("not_list", "!l |> is_empty()"),
+        ("str_eq_int", "s == n |> dbl()"),
+        ("len_plus_str", #""x".len() + s |> dbl()"#),
+        ("negate_str", "-s |> dbl()"),
+        ("range_end", "0..l |> dbl()"),
+        ("nested", "t || !n == s |> dbl()"),
+    ]
+    let mut problems: List[Str] = []
+    for case in cases {
+        let (name, expr) = case
+        let src = left_of_pipe(expr)
+        problems.push(expect(name, src, 1, [MSG], ["warning"]))
+        let _ = blink_in_dir("fix {name}.bl")
+        if fs.read("{DIR}/{name}.bl").unwrap() != src { problems.push("{name}: blink fix changed the source") }
+    }
+    problems.push(expect("parens_are_judged", left_of_pipe("(s == n) |> dbl()"), 2, [MSG, "E0300"], []))
+    problems.push(expect("operand_is_judged", left_of_pipe("t || s.nope() |> dbl()"), 2, [MSG, "nope"], []))
+    report(problems)
+}
+
+test "a pipe with no right side is one error and the next statement still parses" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        expect("then_let", main_of([#"    let n = 4"#, #"    n |>"#, #"    let z = 1"#, #"    io.println("{z}")"#]), 1, [MSG, ARGUMENT], ["warning"]),
+        expect("then_return", main_of([#"    let n = 4"#, #"    n |>"#, #"    return"#]), 1, [MSG], ["warning"]),
+        expect("if_block", main_of([#"    let n = 4"#, #"    if n |> {"#, #"        io.println("a")"#, #"    }"#]), 1, [MSG], ["warning"]),
+        expect("match_arms", main_of([#"    let n = 4"#, #"    match n |> {"#, #"        _ => io.println("a")"#, #"    }"#]), 1, [MSG], ["warning"]),
+        expect("times", main_of([#"    let y = 3 |> * 2"#, #"    io.println("{y}")"#]), 1, [MSG, ARGUMENT], ["warning"]),
+        expect("greater", main_of([#"    let y = 3 |> > dbl(2)"#, #"    io.println("{y}")"#]), 1, [MSG, ARGUMENT], ["warning", "call the function"]),
+        expect("equals", main_of([#"    let y = 3 |> = 1"#, #"    io.println("{y}")"#]), 1, [MSG], ["warning"]),
+        expect("question", main_of([#"    let y = 3 |> ?"#, #"    io.println("{y}")"#]), 1, [MSG], ["warning"]),
+        expect("dot_dot", main_of([#"    let y = 3 |> ..3"#, #"    io.println("{y}")"#]), 1, [MSG], ["warning"]),
+        expect("junk_in_a_call", main_of([#"    io.println("{dbl(3 |> * 2)}")"#]), 1, [MSG], ["warning"]),
+        expect("keyword_expression", main_of([#"    let y = 3 |> if true { 1 } else { 2 }"#, #"    io.println("{y}")"#]), 1, [MSG], ["warning"]),
+    ])
+}
+
+fn guard(arm: Str) -> Str {
+    main_of([#"    let n = 4"#, #"    match n {"#, "        {arm}", #"        _ => io.println("b")"#, #"    }"#])
+}
+
+test "an empty pipe in a guard does not eat the arrow of the arm" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    report([
+        expect("guard_empty", guard(#"k if k |> => io.println("{k}")"#), 1, [MSG], ["warning"]),
+        expect("guard_junk", guard(#"k if k |> * => io.println("{k}")"#), 1, [MSG], ["warning"]),
+        expect("guard_times", guard(#"k if k |> * 2 => io.println("{k}")"#), 1, [MSG], ["warning"]),
+    ])
+}
+
+// The operand of a bare operator has no type context once the operator is not judged.
+test "an operand that takes its type from the operator gives no second error" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let cases: List[(Str, Str)] = [
+        ("eq_none", "o == None"),
+        ("none_eq", "None == o"),
+        ("eq_empty", "l == []"),
+        ("empty_eq", "[] == l"),
+        ("coalesce_empty", "ol ?? []"),
+        ("none_coalesce", "None ?? 3"),
+        ("eq_some_big", "ow == Some(9999999999999999999)"),
+        ("eq_ok", "r == Ok(1)"),
+        ("plus_big", "w + 9999999999999999999"),
+        ("eq_big", "w == 9999999999999999999"),
+    ]
+    let mut problems: List[Str] = []
+    for case in cases {
+        let (name, expr) = case
+        let decls = [
+            #"    let o: Option[Int] = Some(1)"#,
+            #"    let ow: Option[U64] = None"#,
+            #"    let ol: Option[List[Int]] = None"#,
+            #"    let r: Result[Int, Str] = Ok(1)"#,
+            #"    let l: List[Int] = [1]"#,
+            #"    let w: U64 = 1"#,
+        ]
+        for (shape, pipe) in [("one_line", ["    let y = {expr} |> dbl()"]), ("two_lines", ["    let y = {expr}", #"        |> dbl()"#])] {
+            let mut lines: List[Str] = []
+            for l in decls { lines.push(l) }
+            for l in pipe { lines.push(l) }
+            lines.push(#"    io.println("{y}")"#)
+            problems.push(expect("{name}_{shape}", main_of(lines), 1, [MSG], []))
+        }
+    }
+    problems.push(expect("grown_list", main_of([#"    let mut l = []"#, #"    let y = l == [] |> dbl()"#, #"    io.println("{y}")"#]), 1, [MSG], []))
+    report(problems)
+}

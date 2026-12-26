@@ -8,6 +8,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
   Not checked yet. These programs pass `blink check`, and an effect in such a value can run undeclared: a local closure whose list parameter writes a row, called with a list of effectful fns; a list of effectful fns that a destructuring `let` takes out; a call through a fn value, such as `let r = run_all` then `r([say])`; and a named fn with `! _` given where the callback gets an effectful fn, such as `run_all_of(app)` or `each([say], app)`.
 
+- **A use of `|>` is one error that says Blink has no pipe operator (section 2.19).** No program with `|>` built before. It gave "unexpected token" and then errors about the right side. A chain is now one `E1100` at the first `|>`. To fix it, write `f(x)`, a method chain or one `let` for each step.
+
 - **A call of a generic impl on a `List` is charged the row of the element's impl (section 4.15.2).** With `impl[T: Shut] Shut for List[T]` and a `_` row, `xs.shut()` now needs the effects of the impl for the element type, or `! _` where the element type is a type parameter. Before, `blink check` passed it and the effect ran. A call through a bound and through the method value `Shut.shut` is charged the same way. To fix it, add the effect that the error names.
 
 - **A range bound, a literal pattern and a `?` give the type of a value that has no type yet (section 3.4).** A closure parameter `s` with no written type is an `Int` when the body has `0..s`, or a `match s` with a pattern such as `1`. In a closure that returns `Option`, `s?` makes `s` an `Option`; in one that returns `Result`, a `Result` with the same error type. A later use does not change that. These calls are now `E0300`:
