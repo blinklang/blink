@@ -176,6 +176,14 @@ its `c_name` must name the member.
 A call that returns `Void` still has a tid (the tid of `Void`) and the
 spelling `void`. Its parent is an `ExprStmt`.
 
+### The arena of a node
+
+`ir_mark_arena(id, arena)` says where a `ContainerNew`, `CallRuntime`, `CallDirect`, `ClosureNew`
+or `CellLet` makes its value: `IN_OPEN_ARENA` for the innermost open block, or the local that holds
+the arena of the caller. A node with no mark makes its value on the GC heap. The mark has no slot
+of its own: `ClosureNew` keeps it in the key-operations slot, which a closure does not use, and the
+others in the capture-descriptor slot. Read it with `ir_call_arena`.
+
 ### Statements
 
 | Kind | Constructor | Kids | c_name |
