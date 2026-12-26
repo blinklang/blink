@@ -14,7 +14,7 @@ fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
 
 fn check(name: Str, files: List[(Str, Str)]) -> Str ! FS.Write, Process.Spawn {
     let dir = "{DIR}/{name}"
-    let _ = sh("mkdir -p {dir}/src/a")
+    let _ = sh("mkdir -p {dir}/src/a {dir}/src/b")
     fs.write("{dir}/blink.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n").unwrap()
     for (path, src) in files {
         fs.write("{dir}/src/{path}", src).unwrap()
@@ -334,4 +334,465 @@ test "a refused conversion names its source and target together" {
         #"Box (a.deep) does not convert to Box (main): there is no `From` impl from Box (a.deep) to Box (main)"#,
     ])
     assert_eq(out.split("Box (a.deep) does not convert to Box (main)").len(), 3, out)
+}
+
+fn items_src() -> Str {
+    [
+        "pub type Box \{",
+        "    v: Int",
+        "\}",
+        "",
+        "pub trait Show \{",
+        "    fn show(self) -> Str",
+        "\}",
+        "",
+        "pub fn describe[T: Show](t: T) -> Str \{",
+        "    t.show()",
+        "\}",
+        "",
+        "pub fn describe_all[T: Show](t: List[T]) -> Int \{",
+        "    t.len()",
+        "\}",
+        "",
+    ].join("\n")
+}
+
+fn qualified_only_src() -> Str {
+    [
+        "import a.deep",
+        "",
+        "fn main() \{",
+        "    let _d = deep.describe(1)",
+        "\}",
+        "",
+    ].join("\n")
+}
+
+test "a trait out of scope carries its module" {
+    let out = check("qualified_only", [("a/deep.bl", items_src()), ("main.bl", qualified_only_src())])
+    assert_says(out, ["`Int` does not satisfy the Show (a.deep) bound on type parameter T: it has no impl of Show (a.deep)"])
+}
+
+fn needs_impl_src(extra: Str) -> Str {
+    [
+        "import a.deep",
+        "",
+        "trait Show \{",
+        "    fn mine(self) -> Int",
+        "\}",
+        "",
+        "type Pin \{",
+        "    n: Int",
+        "\}",
+        "",
+        extra,
+        "",
+        "fn main() \{",
+        "    let _d = deep.describe(Pin \{ n: 1 \})",
+        "\}",
+        "",
+    ].join("\n")
+}
+
+test "the printed impl header compiles where it is pasted" {
+    let out = check("needs_impl", [("a/deep.bl", items_src()), ("main.bl", needs_impl_src(""))])
+    assert_says(out, ["does not satisfy the Show (a.deep) bound", "import a.deep.\{Show as DeepShow\}", "write `impl DeepShow for Pin`"])
+    let added = [
+        "import a.deep.\{Show as DeepShow\}",
+        "impl DeepShow for Pin \{",
+        "    fn show(self) -> Str \{",
+        "        \"pin\"",
+        "    \}",
+        "\}",
+    ].join("\n")
+    let fixed = check("needs_impl_fixed", [("a/deep.bl", items_src()), ("main.bl", needs_impl_src(added))])
+    assert(!fixed.contains("error["), fixed)
+}
+
+fn unselected_src(added: Str) -> Str {
+    [
+        "import a.deep",
+        "",
+        "type Pin \{ n: Int }",
+        "",
+        added,
+        "",
+        "fn main() \{",
+        "    let _d = deep.describe(Pin \{ n: 1 })",
+        "}",
+        "",
+    ].join("\n")
+}
+
+test "an impl header of a trait that no import selects comes with its import" {
+    let out = check("unselected", [("a/deep.bl", items_src()), ("main.bl", unselected_src(""))])
+    assert_says(out, ["import a.deep.\{Show\}", "write `impl Show for Pin`"])
+    let added = [
+        "import a.deep.\{Show\}",
+        "impl Show for Pin \{",
+        "    fn show(self) -> Str \{",
+        "        \"pin\"",
+        "    \}",
+        "\}",
+    ].join("\n")
+    let fixed = check("unselected_fixed", [("a/deep.bl", items_src()), ("main.bl", unselected_src(added))])
+    assert(!fixed.contains("error["), fixed)
+}
+
+fn box_show_src() -> Str {
+    [
+        "import a.deep.\{Show}",
+        "",
+        "pub type Wrap[T] \{ v: T }",
+        "",
+        "impl[T: Show] Display for Wrap[T] \{",
+        "    fn fmt(self, mut sb: StringBuilder) \{",
+        "        sb.write(self.v.show())",
+        "    }",
+        "}",
+        "",
+    ].join("\n")
+}
+
+fn display_miss_src(added: Str) -> Str {
+    [
+        "import a.bx.\{Wrap}",
+        "",
+        "type Pin \{ n: Int }",
+        "",
+        added,
+        "",
+        "fn main() ! IO \{",
+        "    let w = Wrap \{ v: Pin \{ n: 1 } }",
+        "    io.println(\"\{w}\")",
+        "}",
+        "",
+    ].join("\n")
+}
+
+fn pin_show(header: Str) -> Str {
+    [
+        header,
+        "    fn show(self) -> Str \{",
+        "        \"pin\"",
+        "    }",
+        "}",
+    ].join("\n")
+}
+
+test "the impl a missed Display impl asks for compiles where it is pasted" {
+    let files = [("a/deep.bl", items_src()), ("a/bx.bl", box_show_src())]
+    let out = check("display_miss", files.append([("main.bl", display_miss_src(""))]))
+    assert_says(out, ["import a.deep.\{Show}", "write `impl Show for Pin`"])
+    let added = "import a.deep.\{Show}\n{pin_show("impl Show for Pin \{")}"
+    let fixed = check("display_miss_fixed", files.append([("main.bl", display_miss_src(added))]))
+    assert(!fixed.contains("error["), fixed)
+}
+
+fn mid_src() -> Str {
+    [
+        "import a.deep.\{Show}",
+        "",
+        "pub fn mid_show[T: Show](t: T) -> Str \{",
+        "    t.show()",
+        "}",
+        "",
+    ].join("\n")
+}
+
+fn pass_src(import_line: Str, binder: Str) -> Str {
+    [
+        import_line,
+        "import a.mid.\{mid_show}",
+        "",
+        "fn pass[{binder}](t: T) -> Str \{",
+        "    mid_show(t)",
+        "}",
+        "",
+        "fn main() \{}",
+        "",
+    ].join("\n")
+}
+
+test "a bound on a trait that no import reaches comes with its import" {
+    let files = [("a/deep.bl", items_src()), ("a/mid.bl", mid_src())]
+    let out = check("unreached", files.append([("main.bl", pass_src("", "T"))]))
+    assert_says(out, ["import a.deep.\{Show}", "write the bound on the binder: `[T: Show]`"])
+    assert(!out.contains("a.deep.Show"), out)
+    let fixed = check("unreached_fixed", files.append([("main.bl", pass_src("import a.deep.\{Show}", "T: Show"))]))
+    assert(!fixed.contains("error["), fixed)
+}
+
+fn shows_pt_src(method: Str) -> Str {
+    [
+        "import a.pt.\{Pt}",
+        "",
+        "pub trait Show \{",
+        "    fn {method} -> Str",
+        "}",
+        "",
+        "impl Show for Pt \{",
+        "    fn {method} -> Str \{",
+        "        \"p\"",
+        "    }",
+        "}",
+        "",
+        "pub fn mark() \{}",
+        "",
+    ].join("\n")
+}
+
+fn two_owners_src(call: Str) -> Str {
+    [
+        "import a.pt.\{Pt}",
+        "import a.deep.\{mark}",
+        "import b.deep as bdeep.\{mark as other}",
+        "",
+        "fn main() \{",
+        "    mark()",
+        "    other()",
+        "    {call}",
+        "}",
+        "",
+    ].join("\n")
+}
+
+test "no call is offered when two owners would need one alias" {
+    let out = check("two_aliases", [
+        ("a/pt.bl", "pub type Pt \{ n: Int }\n"),
+        ("a/deep.bl", shows_pt_src("show(self)")),
+        ("b/deep.bl", shows_pt_src("show(self)")),
+        ("main.bl", two_owners_src("let _s = Pt.show()")),
+    ])
+    assert_says(out, ["MethodThroughTypeName"])
+    assert(!out.contains("AmbiguousImport"), out)
+    assert(!out.contains("DeepShow"), out)
+}
+
+test "no impl-qualified call is offered for traits the file cannot name bare" {
+    let out = check("two_statics", [
+        ("a/pt.bl", "pub type Pt \{ n: Int }\n"),
+        ("a/deep.bl", shows_pt_src("show()")),
+        ("b/deep.bl", shows_pt_src("show()")),
+        ("main.bl", two_owners_src("let _s = Pt.show()")),
+    ])
+    assert_says(out, ["AmbiguousMethodCall", "rename `show` in one of the traits"])
+    assert(!out.contains("for Pt)"), out)
+}
+
+fn secret_src() -> Str {
+    [
+        "trait Secret \{",
+        "    fn hush(self) -> Str",
+        "}",
+        "",
+        "pub fn use_secret[T: Secret](t: T) -> Str \{",
+        "    t.hush()",
+        "}",
+        "",
+    ].join("\n")
+}
+
+test "no impl is offered for a private trait of another module" {
+    let out = check("private", [
+        ("a/deep.bl", secret_src()),
+        ("main.bl", "import a.deep\n\ntype Pin \{ n: Int }\n\nfn main() \{\n    let _d = deep.use_secret(Pin \{ n: 1 })\n}\n"),
+    ])
+    assert_says(out, ["pass an argument whose type implements Secret (a.deep)"])
+    assert(!out.contains("impl Secret"), out)
+    assert(!out.contains("import a.deep.\{Secret}"), out)
+}
+
+fn conv_src() -> Str {
+    [
+        "pub trait Conv[T] \{",
+        "    fn conv(self) -> T",
+        "\}",
+        "",
+        "pub trait Loud2: Conv[Int] \{",
+        "    fn loud(self) -> Int",
+        "\}",
+        "",
+        "pub type Mine2 \{",
+        "    n: Int",
+        "\}",
+        "",
+        "impl Conv[Str] for Mine2 \{",
+        "    fn conv(self) -> Str \{",
+        "        \"\{self.n\}\"",
+        "    \}",
+        "\}",
+        "",
+        "pub type Sz \{",
+        "    n: Int",
+        "\}",
+        "",
+    ].join("\n")
+}
+
+fn loud_main_src(added_import: Str, added: Str) -> Str {
+    [
+        "import a.three.\{Loud2, Mine2, Sz\}",
+        added_import,
+        "",
+        "impl Loud2 for Mine2 \{",
+        "    fn loud(self) -> Int \{",
+        "        self.n",
+        "    \}",
+        "\}",
+        added,
+        "",
+        "fn main() \{",
+        "    let _s = Sz \{ n: 1 \}",
+        "\}",
+        "",
+    ].join("\n")
+}
+
+test "the impl a missing generic supertrait asks for compiles where it is pasted" {
+    let first = check("generic_super", [("a/three.bl", conv_src()), ("main.bl", loud_main_src("", ""))])
+    assert_says(first, ["help: import a.three.\{Conv}", "then write `impl Conv[Int] for Mine2`"])
+    let added = "\nimpl Conv[Int] for Mine2 \{\n    fn conv(self) -> Int \{\n        self.n\n    }\n}"
+    let out = check("generic_super_pasted", [("a/three.bl", conv_src()), ("main.bl", loud_main_src("import a.three.\{Conv}", added))])
+    assert(!out.contains("error["), out)
+}
+
+fn hidden_src() -> Str {
+    [
+        "trait Hidden \{",
+        "    fn h(self) -> Int",
+        "\}",
+        "",
+        "pub trait Base \{",
+        "    fn b(self) -> Int",
+        "\}",
+        "",
+        "pub trait Sup: Base \{",
+        "    fn s(self) -> Int",
+        "\}",
+        "",
+        "pub type W[T] \{",
+        "    v: T",
+        "\}",
+        "",
+        "impl[T: Hidden] Base for W[T] \{",
+        "    fn b(self) -> Int \{",
+        "        1",
+        "    \}",
+        "\}",
+        "",
+        "pub fn use_hidden[T: Hidden](x: T) -> Int \{",
+        "    x.h()",
+        "\}",
+        "",
+    ].join("\n")
+}
+
+fn assert_no_private_code(out: Str) ! IO.Eprint {
+    assert_says(out, ["Hidden (a.smid) is private to its module"])
+    assert(!out.contains("smid.Hidden]"), out)
+    assert(!out.contains("`[T: "), out)
+    assert(!out.contains("`impl["), out)
+    assert(!out.contains("fix:"), out)
+}
+
+test "a bound on a private trait of another module is not offered as code" {
+    let main = "import a.smid\n\nfn f[T](t: T) -> Int \{\n    smid.use_hidden(t)\n}\n\nfn main() \{\n}\n"
+    assert_no_private_code(check("private_bound", [("a/smid.bl", hidden_src()), ("main.bl", main)]))
+}
+
+test "a supertrait that needs a private trait is not offered as code" {
+    let main = "import a.smid.\{Sup, W}\n\nimpl[U] Sup for W[U] \{\n    fn s(self) -> Int \{\n        1\n    }\n}\n\nfn main() \{\n}\n"
+    assert_no_private_code(check("private_super", [("a/smid.bl", hidden_src()), ("main.bl", main)]))
+}
+
+fn selected_src() -> Str {
+    [
+        "import a.deep.\{Show, describe\}",
+        "",
+        "fn main() \{",
+        "    let _d = describe(1)",
+        "\}",
+        "",
+    ].join("\n")
+}
+
+test "an imported trait prints bare" {
+    let out = check("selected", [("a/deep.bl", items_src()), ("main.bl", selected_src())])
+    assert_says(out, ["`Int` does not satisfy the Show bound on type parameter T: it has no impl of Show"])
+    assert(!out.contains("(a.deep)"), out)
+}
+
+fn own_show_src() -> Str {
+    [
+        "import a.deep",
+        "",
+        "trait Show \{",
+        "    fn mine(self) -> Int",
+        "\}",
+        "",
+        "impl Show for Int \{",
+        "    fn mine(self) -> Int \{",
+        "        self",
+        "    \}",
+        "\}",
+        "",
+        "fn main() \{",
+        "    let _n: Str = 1.mine()",
+        "    let _d = deep.describe(1)",
+        "\}",
+        "",
+    ].join("\n")
+}
+
+test "a shown trait name keys no lookup" {
+    let out = check("own_show", [("a/deep.bl", items_src()), ("main.bl", own_show_src())])
+    assert_says(out, [
+        "declared type Str but got Int",
+        "`Int` does not satisfy the Show (a.deep) bound",
+    ])
+    assert_eq(out.split("error[").len(), 3, out)
+}
+
+fn late_bound_src() -> Str {
+    [
+        "import a.deep",
+        "",
+        "pub type Box \{",
+        "    w: Int",
+        "\}",
+        "",
+        "pub fn run() -> Int \{",
+        "    let mut l = []",
+        "    let n = deep.describe_all(l)",
+        "    l.push(Box \{ w: 1 \})",
+        "    n",
+        "\}",
+        "",
+    ].join("\n")
+}
+
+fn late_bound_main_src() -> Str {
+    [
+        "import b",
+        "",
+        "type Box \{",
+        "    z: Int",
+        "\}",
+        "",
+        "fn main() \{",
+        "    let _x = b.run()",
+        "    let _b = Box \{ z: 1 \}",
+        "\}",
+        "",
+        "test \"t\" \{",
+        "    assert(true)",
+        "\}",
+        "",
+    ].join("\n")
+}
+
+test "a late judgment names a type and a trait as the file it points at does" {
+    let out = check("late_bound", [("a/deep.bl", items_src()), ("b.bl", late_bound_src()), ("main.bl", late_bound_main_src())])
+    assert_says(out, ["src/b.bl:9:13", "`Box` does not satisfy the Show (a.deep) bound"])
 }
