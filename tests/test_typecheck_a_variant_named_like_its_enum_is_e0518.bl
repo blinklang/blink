@@ -1,0 +1,189 @@
+// A variant with the name of its own enum is E0518 at the variant, once, and a use of the
+// name adds no second error (sections/03_types.md §3.4).
+import std.process.{ProcessResult, ChildEnd}
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/variant_named_like_its_enum"
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn blink_in_dir(args: Str) -> ProcessResult ! Process.Spawn {
+    sh("B=$(pwd)/build/blink; cd {DIR} && timeout 120 $B {args}")
+}
+
+fn lines(xs: List[Str]) -> Str {
+    xs.join("\n").concat("\n")
+}
+
+fn error_rows(out: Str) -> List[Str] {
+    let mut rows: List[Str] = []
+    for row in out.trim().split("\n") {
+        if row.contains("\"severity\":\"error\"") { rows.push(row) }
+    }
+    rows
+}
+
+// Each want is "CODE@line:col@message@help", in the order the errors are reported. An empty
+// help means the row has none.
+fn expect_rows(name: Str, src: List[Str], want: List[Str]) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", lines(src)).unwrap()
+    let r = blink_in_dir("check --json {name}.bl")
+    let rows = error_rows(r.err_out)
+    let mut problems: List[Str] = []
+    if want.len() > 0 && r.end != ChildEnd.Exited(1) { problems.push("{name}: want exit 1, got {r.end}") }
+    if want.len() == 0 && !r.success() { problems.push("{name}: want exit 0, got {r.end}:\n{r.err_out}") }
+    if rows.len() != want.len() { problems.push("{name}: want {want.len()} error rows, got {rows.len()}:\n{r.err_out}") }
+    let mut i = 0
+    while i < rows.len() && i < want.len() {
+        let row = rows.get(i).unwrap()
+        let parts = want.get(i).unwrap().split("@")
+        let code = parts.get(0).unwrap()
+        let at = parts.get(1).unwrap().split(":")
+        let msg = parts.get(2).unwrap()
+        let help = parts.get(3).unwrap()
+        if !row.contains("\"code\":\"{code}\"") { problems.push("{name}: row {i}: want {code} in {row}") }
+        if !row.contains("\"line\":{at.get(0).unwrap()},\"col\":{at.get(1).unwrap()}") { problems.push("{name}: row {i}: want {parts.get(1).unwrap()} in {row}") }
+        if !row.contains("\"message\":\"{msg}\"") { problems.push("{name}: row {i}: want message {msg} in {row}") }
+        if help == "" && row.contains("\"help\":") { problems.push("{name}: row {i}: want no help in {row}") }
+        if help != "" && !row.contains("\"help\":\"{help}\"") { problems.push("{name}: row {i}: want help {help} in {row}") }
+        i = i + 1
+    }
+    problems.join("\n")
+}
+
+fn report(problems: List[Str]) ! IO.Eprint {
+    let mut bad = false
+    for p in problems {
+        if p != "" {
+            io.eprintln(p)
+            bad = true
+        }
+    }
+    assert(!bad)
+}
+
+test "a one-variant one-payload enum is refused and offers the one-field struct" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let problems = [expect_rows("one_payload", [
+        "type Errno \{ Errno(Int) }",
+        "fn main() \{",
+        "    let e = Errno(2)",
+        "    let _f = [1].map(Errno)",
+        "    let _g = e",
+        "}",
+    ], [
+        "E0518@1:14@variant `Errno` has the name of its enum `Errno`@rename the variant\\nto wrap one value, use a one-field struct: `type Errno \{ value: Int }`",
+    ])]
+    let _ = sh("rm -rf {DIR}")
+    report(problems)
+}
+test "a use of the refused variant as a value, a call, a pattern or an argument adds no error" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let want = ["E0518@1:14@variant `Errno` has the name of its enum `Errno`@rename the variant\\nto wrap one value, use a one-field struct: `type Errno \{ value: Int }`"]
+    let head = "type Errno \{ Errno(Int) }"
+    let problems = [
+        expect_rows("annotated_value", [head, "fn main() \{", "    let _e: Errno = Errno", "}"], want),
+        expect_rows("bound_value", [head, "fn f(_e: Errno) \{}", "fn main() \{", "    let e = Errno", "    f(e)", "}"], want),
+        expect_rows("call", [head, "fn main() \{", "    let _e: Errno = Errno(5)", "}"], want),
+        expect_rows("pattern", [head, "fn f(e: Errno) -> Int \{", "    match e \{ Errno(v) => v }", "}", "fn main() \{}"], want),
+        expect_rows("argument", [head, "fn g(_e: Errno) \{}", "fn main() \{", "    g(Errno)", "}"], want),
+        expect_rows("mapped", [head, "fn main() \{", "    let ys = [1].map(Errno)", "    let _n = ys.len()", "}"], want),
+    ]
+    let _ = sh("rm -rf {DIR}")
+    report(problems)
+}
+test "an unrelated error is reported beside the refused variant" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let problems = [expect_rows("unrelated", [
+        "type Errno \{ Errno(Int) }",
+        "fn main() \{",
+        "    let _e: Errno = Errno",
+        "    let _n: Int = \"x\"",
+        "}",
+    ], [
+        "E0518@1:14@variant `Errno` has the name of its enum `Errno`@rename the variant\\nto wrap one value, use a one-field struct: `type Errno \{ value: Int }`",
+        "E0300@4:5@variable `_n`: declared type Int but got Str@",
+    ])]
+    let _ = sh("rm -rf {DIR}")
+    report(problems)
+}
+test "a lone unit variant gets the rename help only" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let problems = [expect_rows("unit", [
+        "type Unit \{ Unit }",
+        "fn main() \{",
+        "    let _u = Unit",
+        "}",
+    ], [
+        "E0518@1:13@variant `Unit` has the name of its enum `Unit`@rename the variant",
+    ])]
+    let _ = sh("rm -rf {DIR}")
+    report(problems)
+}
+test "a two-variant enum gets the rename help only" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let problems = [expect_rows("two_variants", [
+        "type Token \{ Token(Str), End }",
+        "fn main() \{",
+        "    let _t = Token(\"x\")",
+        "}",
+    ], [
+        "E0518@1:14@variant `Token` has the name of its enum `Token`@rename the variant",
+    ])]
+    let _ = sh("rm -rf {DIR}")
+    report(problems)
+}
+test "a variant with two payloads gets the rename help only" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let problems = [expect_rows("two_payloads", [
+        "type Pair \{ Pair(Int, Int) }",
+        "fn main() \{",
+        "    let _p = Pair(1, 2)",
+        "}",
+    ], [
+        "E0518@1:13@variant `Pair` has the name of its enum `Pair`@rename the variant",
+    ])]
+    let _ = sh("rm -rf {DIR}")
+    report(problems)
+}
+test "the one-field struct keeps the name of a named payload and the type parameters" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let problems = [expect_rows("named_payload", [
+        "type Cell[T] \{ Cell(item: T) }",
+        "fn main() \{}",
+    ], [
+        "E0518@1:16@variant `Cell` has the name of its enum `Cell`@rename the variant\\nto wrap one value, use a one-field struct: `type Cell[T] \{ item: T }`",
+    ])]
+    let _ = sh("rm -rf {DIR}")
+    report(problems)
+}
+test "the qualified form adds no error" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let problems = [expect_rows("qualified", [
+        "type Errno \{ Errno(Int) }",
+        "fn main() \{",
+        "    match Errno.Errno(2) \{ Errno.Errno(_n) => \{} }",
+        "}",
+    ], [
+        "E0518@1:14@variant `Errno` has the name of its enum `Errno`@rename the variant\\nto wrap one value, use a one-field struct: `type Errno \{ value: Int }`",
+    ])]
+    let _ = sh("rm -rf {DIR}")
+    report(problems)
+}
+test "a struct and a variant, or a variant of another enum, may share a name" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let problems = [expect_rows("other_names", [
+        "type Point \{ x: Int }",
+        "type Shape \{ Point, Circle }",
+        "type Kind \{ Shape }",
+        "fn main() \{",
+        "    let _p = Point \{ x: 1 }",
+        "    let _s = Shape.Point",
+        "}",
+    ], [
+    ])]
+    let _ = sh("rm -rf {DIR}")
+    report(problems)
+}

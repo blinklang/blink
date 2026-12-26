@@ -4,6 +4,22 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 ## Breaking Changes (unreleased)
 
+- **A variant with the name of its own enum is `E0518 NameCollision` (section 3.4).** To wrap one value, use a one-field struct. An enum with several variants keeps them: rename the one that has the enum's name.
+
+  Before:
+
+  ```blink fragment
+  type Token { Token(Str) }
+  let t = Token.Token("x")
+  ```
+
+  After:
+
+  ```blink fragment
+  type Token { value: Str }
+  let t = Token { value: "x" }
+  ```
+
 - **`Bytes.get` returns `Option[U8]`, not `Option[Int]` (section 3.2).** A byte that you read has the type that `for x in b` gives. Where an `Int` is needed, add `.to_int()`: `b.get(i).unwrap() * 256` becomes `b.get(i).unwrap().to_int() * 256`. Arithmetic on two bytes is `U8` arithmetic, so a sum above 255 or a difference below 0 panics at run time: write `.to_int()` before a sum or a difference that can leave 0 to 255. A default of `-1` is no longer a byte, and is `error[IntLiteralOutOfRange]`: match on `None`, or use `b.get(i).is_none()`. `b.get(i) == Some(10)` is now E0300, because the compiler does not yet give the `10` the type of the other side: write `b.get(i).unwrap() == 10`, or `(b.get(i) ?? 0) == 10`. `Bytes.push` and `Bytes.set` take an `Int`, as before.
 
 - **`Errno` is a one-field struct, `Errno { code: Int }`, and `FsError.code` is now `FsError.errno` (sections 4.4 and 3.3).** Write `Errno { code: 5 }` for `Errno.Errno(5)`, the pattern `Errno { code }` for `Errno(code)`, `e.code` to read the number, and `err.errno.code` for `err.code`. `debug()` gives `Errno { code: 2 }`, not `Errno(2)`. `ProcessError.code` and the `code` of `NetError.Os` keep their names.

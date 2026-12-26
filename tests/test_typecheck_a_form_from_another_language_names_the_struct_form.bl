@@ -1,0 +1,192 @@
+// A form from another language on a one-field struct gets one error whose help names the
+// Blink form (sections/03_types.md, Newtypes). No help offers an enum form.
+import std.process.{ProcessResult, ChildEnd}
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/struct_forms_from_other_languages"
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn blink_in_dir(args: Str) -> ProcessResult ! Process.Spawn {
+    sh("B=$(pwd)/build/blink; cd {DIR} && timeout 120 $B {args}")
+}
+
+fn lines(xs: List[Str]) -> Str {
+    xs.join("\n").concat("\n")
+}
+
+fn error_rows(out: Str) -> List[Str] {
+    let mut rows: List[Str] = []
+    for row in out.trim().split("\n") {
+        if row.contains("\"severity\":\"error\"") { rows.push(row) }
+    }
+    rows
+}
+
+// Each want is "CODE@line:col@message@help", in the order the errors are reported. An empty
+// help means the row has none.
+fn expect_rows(name: Str, src: List[Str], want: List[Str]) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", lines(src)).unwrap()
+    let r = blink_in_dir("check --json {name}.bl")
+    let rows = error_rows(r.err_out)
+    let mut problems: List[Str] = []
+    if want.len() > 0 && r.end != ChildEnd.Exited(1) { problems.push("{name}: want exit 1, got {r.end}") }
+    if want.len() == 0 && !r.success() { problems.push("{name}: want exit 0, got {r.end}:\n{r.err_out}") }
+    if rows.len() != want.len() { problems.push("{name}: want {want.len()} error rows, got {rows.len()}:\n{r.err_out}") }
+    let mut i = 0
+    while i < rows.len() && i < want.len() {
+        let row = rows.get(i).unwrap()
+        let parts = want.get(i).unwrap().split("@")
+        let code = parts.get(0).unwrap()
+        let at = parts.get(1).unwrap().split(":")
+        let msg = parts.get(2).unwrap()
+        let help = parts.get(3).unwrap()
+        if !row.contains("\"code\":\"{code}\"") { problems.push("{name}: row {i}: want {code} in {row}") }
+        if !row.contains("\"line\":{at.get(0).unwrap()},\"col\":{at.get(1).unwrap()}") { problems.push("{name}: row {i}: want {parts.get(1).unwrap()} in {row}") }
+        if !row.contains("\"message\":\"{msg}\"") { problems.push("{name}: row {i}: want message {msg} in {row}") }
+        if help == "" && row.contains("\"help\":") { problems.push("{name}: row {i}: want no help in {row}") }
+        if help != "" && !row.contains("\"help\":\"{help}\"") { problems.push("{name}: row {i}: want help {help} in {row}") }
+        i = i + 1
+    }
+    problems.join("\n")
+}
+
+fn report(problems: List[Str]) ! IO.Eprint {
+    let mut bad = false
+    for p in problems {
+        if p != "" {
+            io.eprintln(p)
+            bad = true
+        }
+    }
+    assert(!bad)
+}
+
+test "a constructor call of a struct fills in the field" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let problems = [expect_rows("call", [
+        "type E \{ code: Int }",
+        "fn main() \{",
+        "    let _a = E(5)",
+        "}",
+    ], [
+        "E0504@3:14@undefined function `E`@`E` has no constructor call; build a value with a struct literal, as in `E \{ code: 5 }`",
+    ])]
+    let _ = sh("rm -rf {DIR}")
+    report(problems)
+}
+test "a constructor call of a struct with several fields names every field" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let problems = [expect_rows("call_many", [
+        "type P \{ x: Int, y: Str }",
+        "fn main() \{",
+        "    let _p = P(1, \"a\")",
+        "}",
+    ], [
+        "E0504@3:14@undefined function `P`@`P` has no constructor call; build a value with a struct literal, as in `P \{ x: ..., y: ... }`",
+    ])]
+    let _ = sh("rm -rf {DIR}")
+    report(problems)
+}
+test "a struct compared with its field type is told to read the field" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let problems = [expect_rows("compare", [
+        "type E \{ code: Int }",
+        "fn main() \{",
+        "    let e = E \{ code: 1 }",
+        "    let _a = e == 2",
+        "    let _b = 2 != e",
+        "}",
+    ], [
+        "E0300@4:16@binary `==`: incompatible types E and Int@read the field: `e.code == 2`",
+        "E0300@5:16@binary `!=`: incompatible types Int and E@read the field: `2 != e.code`",
+    ])]
+    let _ = sh("rm -rf {DIR}")
+    report(problems)
+}
+test "a struct given where its field type is expected is told to read the field" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let problems = [expect_rows("value", [
+        "type E \{ code: Int }",
+        "fn want(n: Int) -> Int \{ n }",
+        "fn main() \{",
+        "    let e = E \{ code: 1 }",
+        "    let _n: Int = e",
+        "    let _m = want(e)",
+        "}",
+    ], [
+        "E0300@5:5@variable `_n`: declared type Int but got E@read the field: `e.code`",
+        "E0300@6:19@argument 1 of `want` expects Int, got E@read the field: `e.code`",
+    ])]
+    let _ = sh("rm -rf {DIR}")
+    report(problems)
+}
+test "a numeric field of a one-field struct names the field" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let problems = [expect_rows("index", [
+        "type E \{ code: Int }",
+        "fn main() \{",
+        "    let e = E \{ code: 1 }",
+        "    let _c = e.0",
+        "}",
+    ], [
+        "E0525@4:14@`E` has no field `0`@the field is `code`: `e.code`",
+    ])]
+    let _ = sh("rm -rf {DIR}")
+    report(problems)
+}
+test "a numeric field with no receiver text names the field alone" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let problems = [expect_rows("index_no_text", [
+        "type E \{ code: Int }",
+        "type W \{ inner: E }",
+        "fn mk() -> E \{ E \{ code: 1 } }",
+        "fn main() \{",
+        "    let w = W \{ inner: mk() }",
+        "    let _a = mk().0",
+        "    let _b = w.inner.0",
+        "}",
+    ], [
+        "E0525@6:14@`E` has no field `0`@the field is `code`",
+        "E0525@7:14@`E` has no field `0`@the field is `code`",
+    ])]
+    let _ = sh("rm -rf {DIR}")
+    report(problems)
+}
+test "a std one-field struct does not point at its field" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let problems = [expect_rows("std_type", [
+        "fn take(_n: Int) \{}",
+        "fn main() \{",
+        "    take(Duration.seconds(1))",
+        "}",
+    ], [
+        "E0300@3:10@argument 1 of `take` expects Int, got Duration@",
+    ])]
+    let _ = sh("rm -rf {DIR}")
+    report(problems)
+}
+test "a tuple struct names the one-field struct" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let problems = [expect_rows("tuple_struct", [
+        "type Errno(Int)",
+        "fn main() \{}",
+    ], [
+        "E1100@1:11@Blink has no tuple structs@write `type Errno \{ value: Int }`",
+    ])]
+    let _ = sh("rm -rf {DIR}")
+    report(problems)
+}
+test "a tuple struct of several types names a field for each" {
+    let _ = sh("rm -rf {DIR}; mkdir -p {DIR}")
+    let problems = [expect_rows("tuple_struct_many", [
+        "pub type W[T](T, Int)",
+        "fn main() \{}",
+    ], [
+        "E1100@1:14@Blink has no tuple structs@write `type W[T] \{ value1: T, value2: Int }`",
+    ])]
+    let _ = sh("rm -rf {DIR}")
+    report(problems)
+}

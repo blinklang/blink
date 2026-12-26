@@ -76,7 +76,7 @@ import diagnostics.{
     UNUSED_VARIABLE, SET_BUT_NOT_READ, SHADOWED_VARIABLE, SHADOWED_PRELUDE_NAME, SHADOWED_VARIANT, DUPLICATE_SYMBOL,
     DISCARDED_COLLECTION_COPY, MAC_TAG_COMPARE, UNKNOWN_IMPORT_NAME, UNUSED_MUT, MUT_ALIAS_OF_IMMUTABLE, diag_has_warning_named, diag_entry_fix, diag_drop_warnings, diag_warn_span_label_at_notes, TODO_IN_CODE, NEGATIVE_ZERO_COMPARISON,
     UNREACHABLE_CODE, UNAUDITED_FFI, DEPRECATED_USAGE,
-    UNQUALIFIED_VARIANT, RESERVED_TYPE_NAME, RESERVED_EFFECT_NAME, EFFECT_NOT_HANDLEABLE, HANDLER_CLAUSE_MISMATCH, UNKNOWN_HANDLER_OP, DUPLICATE_HANDLER_CLAUSE, NOT_DERIVABLE, WRITTEN_CLONE_IMPL,
+    NAME_COLLISION, UNQUALIFIED_VARIANT, RESERVED_TYPE_NAME, RESERVED_EFFECT_NAME, EFFECT_NOT_HANDLEABLE, HANDLER_CLAUSE_MISMATCH, UNKNOWN_HANDLER_OP, DUPLICATE_HANDLER_CLAUSE, NOT_DERIVABLE, WRITTEN_CLONE_IMPL,
     NO_SUCH_FIELD, MISSING_FIELD, DUPLICATE_FIELD, VARIANT_SPREAD, PATTERN_MISSING_REST, MIXED_VARIANT_FIELDS, VARIANT_ARGUMENT_COUNT, diag_set_last_assist_at,
     INT_LITERAL_OUT_OF_RANGE, diag_has_error_at,
     OVERLAPPING_IMPLS, ORPHAN_IMPL, DUPLICATE_EFFECT_OP,
@@ -15699,7 +15699,13 @@ fn tc_fn_ret_open_in(fn_tid: Int, memo: Int) -> Bool {
 // body leaves the slot open for the E0301 boundary check; when the body already reported
 // why, the slot is marked so that check does not report the same hole again.
 fn tc_bind_hof_result(node: Int, cls: Int, method: Str, recv_kind: TyKind, diag_before: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
-    if cls == -1 || node_kind(cls) != NodeKind.Closure { return }
+    if cls == -1 { return }
+    if node_kind(cls) != NodeKind.Closure {
+        // A refused name gives the result no element to report as open.
+        let open = tc_hof_result_slot_elem(node)
+        if open != -1 && tc_calls.errored.contains(cls) { bind_metavar(open, TYPE_UNKNOWN) }
+        return
+    }
     if node_type_ann(cls) != -1 || node_return_type(cls) != "" { return }
     let slot = tc_hof_result_slot_elem(node)
     if slot == -1 { return }
@@ -18235,7 +18241,45 @@ fn tc_value_help(val: Int, want: Int, got: Int) -> Str {
     }
     let variant_help = tc_variant_value_mismatch_help(val, want, got)
     if variant_help != "" { return variant_help }
-    tc_fn_value_call_help(val, want, got)
+    let call_help = tc_fn_value_call_help(val, want, got)
+    if call_help != "" { return call_help }
+    // Last: any help that knows the two types says more than the field name does.
+    let field = tc_sole_field_of_type(got, want)
+    if field == "" { return "" }
+    let text = if val >= 0 { tc_written_operand(val).text } else { "" }
+    if text == "" || text.contains("\n") { "read the field `.{field}`" } else { "read the field: `{text}.{field}`" }
+}
+
+// The field of the one-field struct `tid`, or "" when `tid` is no such struct. A std type
+// answers "": its methods are the way in, not its field.
+fn tc_sole_field(tid: Int) -> Str {
+    let t = resolve_alias_tid(tc_resolve(tid))
+    if type_kind(t) != TyKind.Struct { return "" }
+    let d = tc_tid_decl_node(t)
+    if d >= 0 && tc_decl_in_std(d) { return "" }
+    let slots = tc_struct_field_slots(t)
+    if slots.len() != 1 { return "" }
+    tc_sfield_name(slots.get(0).unwrap())
+}
+
+fn tc_sole_field_of_type(tid: Int, want: Int) -> Str {
+    let field = tc_sole_field(tid)
+    if field == "" { return "" }
+    let ft = get_struct_field_tid(resolve_alias_tid(tc_resolve(tid)), field)
+    if ft == -1 || !tc_tid_same_type(resolve_alias_tid(tc_resolve(ft)), resolve_alias_tid(tc_resolve(want))) { return "" }
+    field
+}
+
+// A comparison of a one-field struct with a value of its field's type.
+fn tc_newtype_compare_help(node: Int, op: Str, lt: Int, rt: Int) -> Str {
+    let left = tc_sole_field_of_type(lt, rt)
+    let right = tc_sole_field_of_type(rt, lt)
+    if left == "" && right == "" { return "" }
+    let l = tc_written_operand(node_left(node)).text
+    let r = tc_written_operand(node_right(node)).text
+    if l == "" || r == "" || l.contains("\n") || r.contains("\n") { return "read the field `.{left}{right}`" }
+    let written = if left != "" { "{l}.{left} {op} {r}" } else { "{l} {op} {r}.{right}" }
+    "read the field: `{written}`"
 }
 
 // §3.4: a variant with no payload stays a value, `Ok` always takes one argument, and a bare
@@ -29532,6 +29576,25 @@ fn init_types() ! TypeCheck.Register {
     TYPE_NEVER = new_type(TyKind.Never, "Never")
 }
 
+// A sum type is never one of its own injections (sections/03_types.md §3.4).
+fn tc_reject_variant_named_as_enum(td: Int) ! State, Diag.Report {
+    let name = node_name(td)
+    let variants = node_fields(td)
+    for i in 0..sublist_length(variants) {
+        let v = sublist_get(variants, i)
+        if node_name(v) != name { continue }
+        let before = diag_entry_count()
+        diag_error_at("NameCollision", NAME_COLLISION, "variant `{name}` has the name of its enum `{name}`", v, "rename the variant")
+        let payload = node_fields(v)
+        if sublist_length(variants) != 1 || payload == -1 || sublist_length(payload) != 1 || diag_entry_count() == before { return }
+        let field = sublist_get(payload, 0)
+        // An unnamed positional field carries the synthesized name `_0`.
+        let label = if node_name(field) == "_0" { "value" } else { node_name(field) }
+        let written = type_ann_text(node_value(field))
+        diag_add_help_line(before, "to wrap one value, use a one-field struct: `type {name}{type_param_list_text(node_type_params(td))} \{ {label}: {written} }`")
+    }
+}
+
 // Declarations resolve their annotations in their own module, so a bare namesake reads
 // as the declaring module's type. The caller's module comes back after each one: the module
 // context also gates the used-import bookkeeping, which these passes must not touch.
@@ -29550,6 +29613,7 @@ fn tc_register_type_decls(types_sl: Int) ! TypeCheck.Register, TypeCheck.Resolve
         }
         tc_warn_shadowed_type(td)
         if is_enum != 0 {
+            tc_reject_variant_named_as_enum(td)
             register_enum_type(td)
         } else {
             register_struct_type(td)
@@ -36698,9 +36762,6 @@ fn nr_alias_decl_here(name: Str) -> Int {
     let decl = nr_resolve_bare_decl(name, nr_current_module)
     if decl < 0 { return -1 }
     if node_name(decl) == name { return -1 }
-    // An alias of a type whose variant has the type's name aliases the type, which has no call.
-    let owner = nr_privacy.variant_enum.get(decl) ?? -1
-    if owner != -1 && node_name(owner) == node_name(decl) { return -1 }
     decl
 }
 
@@ -37451,19 +37512,12 @@ fn tc_removed_json_fn(name: Str) -> Option[RemovedJsonFn] {
 // entry names (§3.4): the entry that would name the enum and the qualified form. "" when no
 // enum is like that.
 fn tc_importable_variant_help(name: Str, node: Int) -> Str {
-    tc_importable_variant_of(name, node, false)
-}
-
-// With `namesake`, only an enum that has the variant's name counts: a program's own type can
-// share its name with a variant of an unrelated enum.
-fn tc_importable_variant_of(name: Str, node: Int, namesake: Bool) -> Str {
     let reader = nr_current_module
     let std_site = tc_site_in_std(node)
     let shown = if node_kind(node) == NodeKind.Call { tc_bare_call_written(node, name) } else { name }
     for i in evar_slots.by_name.get(name) ?? [] {
         let decl = evar_pool.get(i).unwrap().enum_decl
         if std_site && !tc_decl_in_std(decl) { continue }
-        if namesake && node_name(decl) != name { continue }
         if node_is_pub(decl) == 0 || tc_enum_is_candidate(decl, reader) { continue }
         match tc_enum_reach(decl, node_name(decl), reader) {
             EnumReach.Importable => return tc_import_help(node_name(decl), tc_module_import_path(node_module(decl), reader), shown)
@@ -37953,6 +38007,18 @@ fn tc_no_call_form_repair(name: Str) -> Str {
         return "`{name}` is a trait, not a type, and has no call form; call one of its methods on a value, or qualified as in `{name}.method(value)`"
     }
     ""
+}
+
+// A one-argument call of a one-field struct shows the literal with that argument.
+fn tc_fill_sole_field(repair: Str, name: Str, node: Int) -> Str {
+    let declared = lookup_named_type(name)
+    if declared == -1 { return repair }
+    let field = tc_sole_field(declared)
+    let args = node_args(node)
+    if field == "" || args == -1 || sublist_length(args) != 1 { return repair }
+    let text = tc_written_operand(sublist_get(args, 0)).text
+    if text == "" || text.contains("\n") { return repair }
+    repair.replace("{name} \{ {field}: ... }", "{name} \{ {field}: {text} }")
 }
 
 // The repair for a call of a type the program declares (sections/02_syntax.md 2.14: a struct
@@ -38774,6 +38840,8 @@ fn tc_variant_reach_help(enums: List[Int], shown: Str) -> VariantReach ! Diag.Re
 // when there is one candidate and the module can name it; with two or more, no one qualifier
 // is the right one.
 fn tc_report_unqualified_variant(name: Str, enums: List[Int], node: Int) ! Diag.Report {
+    // E0518 at the declaration already reports the one mistake.
+    for e in enums { if node_name(e) == name { return } }
     let shown = match node_kind(node) {
         NodeKind.Call => tc_bare_call_written(node, name)
         NodeKind.StructLit => "{name} \{ ... }"
@@ -38914,14 +38982,6 @@ type EnumReach {
     Unreachable
 }
 
-// A variant with the name of its enum takes that name in the module's table of declarations, so
-// the entry that names the type resolves to the variant.
-fn tc_import_names_enum(bound: Str, decl: Int, reader: Str) -> Bool {
-    let hit = nr_resolve_imported_decl(bound, reader)
-    if hit == -1 { return false }
-    hit == decl || ((nr_privacy.variant_enum.get(hit) ?? -1) == decl && node_name(hit) == node_name(decl))
-}
-
 // What the candidate `decl` is to module `reader`, by the spellings that resolve there to that
 // very declaration. -1 is the prelude carrier `bare`: it has no declaration and is in every
 // module's scope unless the module binds the name.
@@ -38935,9 +38995,9 @@ fn tc_enum_reach(decl: Int, bare: Str, reader: Str) -> EnumReach {
     }
     // Only a spelling the file's own imports bind counts, so a facade's re-export or an alias
     // is followed to the declaration. Sorted, so two aliases of one enum give one answer.
-    if tc_import_names_enum(bare, decl, reader) { return EnumReach.Named(bare) }
+    if nr_resolve_imported_decl(bare, reader) == decl { return EnumReach.Named(bare) }
     for bound in binds.keys().sort() {
-        if tc_import_names_enum(bound, decl, reader) { return EnumReach.Named(bound) }
+        if nr_resolve_imported_decl(bound, reader) == decl { return EnumReach.Named(bound) }
     }
     if taken { return EnumReach.Unreachable }
     if tc_prelude_modules.contains(src_mod) { return EnumReach.Named(bare) }
@@ -45867,9 +45927,7 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
         let names_type = tc_name_is_tparam_in_scope(name) == 0
         // `Map` and `Set` are in both lists: the call arm reads the call, so a read is of the type.
         if names_type && is_builtin_fn(name) != 0 && is_known_type(name) == 0 { return }
-        // A type that a package not imported by name shares with its variant is read as the
-        // variant, so the report below names the import entry.
-        if names_type && is_known_type(name) != 0 && tc_importable_variant_of(name, node, true) == "" {
+        if names_type && is_known_type(name) != 0 {
             if nr_check_selective_access(name, node, NR_USE_VALUE) != 0 { return }
             if is_private_access("type", name) != 0 {
                 let real = nr_private_use_name(name)
@@ -46008,8 +46066,8 @@ fn nr_check_node(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
                         tc_type_args_unresolved.insert(node, 1)
                         let shown = if fn_name == "Self" && nr_walk.self_target >= 0 && tc_type_name(nr_walk.self_target) != "" { tc_self_shown(nr_walk.self_target) } else { fn_name }
                         tc_errors.push("undefined function `{shown}`")
-                        diag_error_at("UndefinedFunction", UNDEFINED_FUNCTION, "undefined function `{shown}`", node, tc_no_call_form_repair(shown))
-                    } else if !defined && is_builtin_fn(fn_name) == 0 && !nr_expr_names_variant(fn_name, node) && (is_known_type(fn_name) == 0 || tc_importable_variant_of(fn_name, node, true) != "") && is_trait_name(fn_name) == 0 {
+                        diag_error_at("UndefinedFunction", UNDEFINED_FUNCTION, "undefined function `{shown}`", node, tc_fill_sole_field(tc_no_call_form_repair(shown), shown, node))
+                    } else if !defined && is_builtin_fn(fn_name) == 0 && !nr_expr_names_variant(fn_name, node) && is_known_type(fn_name) == 0 && is_trait_name(fn_name) == 0 {
                         tc_errors.push("undefined function `{fn_name}`")
                         tc_report_undefined_fn(fn_name, node, callee)
                     } else {
@@ -50997,7 +51055,10 @@ fn tc_check_comparison_operands(node: Int, op: Str, lt: Int, rt: Int) ! TypeChec
                         let cmp_msg = "binary `{op}`: incompatible types {type_to_str(lt)} and {type_to_str(rt)}"
                         let range_help = tc_range_operand_help(node, lt, rt)
                         let sized_help = tc_sized_int_operand_help(node, lt, rt)
+                        let newtype_help = tc_newtype_compare_help(node, op, lt, rt)
                         if tc_report_bool_int_compare(cmp_msg, node, op, lt, rt) {
+                        } else if newtype_help != "" {
+                            tc_error_at_code(cmp_msg, node, "TypeError", TYPE_ERROR, newtype_help)
                         } else if sized_help != "" {
                             tc_error_at_code(cmp_msg, node, "TypeError", TYPE_ERROR, sized_help)
                         } else if range_help != "" {
@@ -52323,6 +52384,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
             }
             BareVariantPick.Unqualified(enums) => {
                 tc_report_unqualified_variant(name, enums, node)
+                if enums.any(fn(e: Int) -> Bool { node_name(e) == name }) { tc_calls.errored.insert(node, 1) }
                 return tc_error_recovery_tid()
             }
             _ => {}
@@ -54997,7 +55059,18 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 if removed == "" && as_method != "" {
                     tc_error_naming_types("NoSuchField", NO_SUCH_FIELD, msg, node, as_method, [obj_t])
                 } else if removed == "" {
-                    tc_error_naming_types("NoSuchField", NO_SUCH_FIELD, msg, node, "use a declared field, or add the field to the type", [obj_t])
+                    let sole = if str_to_tuple_index(fname) >= 0 { tc_sole_field(obj_t) } else { "" }
+                    let obj = node_obj(node)
+                    // A name has no written span of its own.
+                    let receiver = if node_kind(obj) == NodeKind.Ident { node_name(obj) } else { tc_written_operand(obj).text }
+                    let help = if sole == "" {
+                        "use a declared field, or add the field to the type"
+                    } else if receiver == "" || receiver.contains("\n") {
+                        "the field is `{sole}`"
+                    } else {
+                        "the field is `{sole}`: `{receiver}.{sole}`"
+                    }
+                    tc_error_naming_types("NoSuchField", NO_SUCH_FIELD, msg, node, help, [obj_t])
                 } else {
                     tc_error_naming_types("NoSuchField", NO_SUCH_FIELD, msg, node, removed, [obj_t])
                 }
