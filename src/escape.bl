@@ -4,16 +4,16 @@ import parser.{
     node_then_body, node_else_body, node_scrutinee, node_guard, node_value,
     node_target, node_iterable, node_obj, node_method, node_params, node_args,
     node_stmts, node_arms, effect_derived_ops, node_fields, node_elements, node_handlers, node_methods, node_captures,
-    node_type_name, node_effects, node_op, node_type_ann,
+    node_type_name, node_op, node_type_ann,
     node_pattern, node_for_binder, node_value_child_ids, node_push_value_child_ids, node_is_mut, node_line, node_col, node_binder_col, sublist_get, sublist_length,
-    has_annotation, fn_def_display_name, fn_def_owner,
+    has_annotation, fn_def_owner,
 }
 import diagnostics.{
-    Diag, diag_error_at, diag_error_at_notes, diag_error_span_at_notes, diag_warn_at, diag_set_last_fix,
+    Diag, diag_error_at, diag_error_at_notes, diag_error_span_at_notes,
     diag_source_file, diag_file_for_node, diag_error_label_at_notes, diag_add_label_since, diag_entry_count,
     diag_source_line, diag_count,
     diag_push_allows, diag_clear_allows,
-    ARENA_VALUE_ESCAPES, ARENA_TYPE_CONTAINS_CYCLE, ARENA_EFFECT_REDUNDANT,
+    ARENA_VALUE_ESCAPES, ARENA_TYPE_CONTAINS_CYCLE,
     CLOSEABLE_ESCAPES_SCOPE, MUTABLE_CAPTURE_IN_SPAWN, SPAWN_OUTSIDE_SCOPE,
 }
 import typecheck.{
@@ -194,8 +194,6 @@ fn init_safe_intrinsics() {
     ea_safe_intrinsics.insert("io.log", 1)
 }
 
-// W0701 ArenaEffectRedundant state. `declares_arena` gates the hot-path
-// effect lookup in walk_call so we only pay for fns that could raise W0701.
 // ── Closure tails (§5.2.1 clause 7) ──────────────────────────────────────
 //
 // A closure that crosses an arena is copied out through its capture descriptors, so each
@@ -485,10 +483,6 @@ fn flush_capture_escapes() ! Diag.Report {
     ea_pending_owners = owners
     ea_pending_depths = depths
 }
-
-let mut ea_fn_declares_arena: Int = 0
-let mut ea_fn_arena_any_call: Int = 0
-let mut ea_fn_arena_bare_call: Int = 0
 
 // One open `with arena { }` block: the binders whose value is allocated inside it, and the flow
 // of the outermost block, which the blocks inside it share. `refused` holds each call
@@ -2343,14 +2337,6 @@ fn walk_call(node: Int, tail_flag: Int) ! Diag.Report {
         }
     }
     let args_sl = node_args(node)
-    if ea_fn_declares_arena != 0 && callee_name != "" {
-        if tc_call_has_effect(node, "Arena") != 0 {
-            ea_fn_arena_any_call = 1
-            if ea_in_arena() == 0 {
-                ea_fn_arena_bare_call = 1
-            }
-        }
-    }
     if ea_in_arena() != 0 {
         if args_sl != -1 {
             if callee_name != "" {
@@ -2984,27 +2970,24 @@ fn check_closure_captures(closure_node: Int) ! Diag.Report {
 }
 
 fn analyze_fn(fn_node: Int) ! Diag.Report {
-    analyze_body(fn_node, node_body(fn_node), node_type_ann(fn_node), find_arena_effect_node(fn_node))
+    analyze_body(fn_node, node_body(fn_node), node_type_ann(fn_node))
 }
 
 // A module `let` runs its initializer once, as a body with no parameters whose result the
 // global keeps.
 fn analyze_module_let(let_node: Int) ! Diag.Report {
-    analyze_body(let_node, node_value(let_node), node_type_ann(let_node), -1)
+    analyze_body(let_node, node_value(let_node), node_type_ann(let_node))
 }
 
 // Each body starts from fresh walk state, so the state it leaves needs no restore.
 @allow(UnrestoredMutation, IncompleteStateRestore)
-fn analyze_body(owner: Int, body: Int, ann: Int, arena_eff_node: Int) ! Diag.Report {
+fn analyze_body(owner: Int, body: Int, ann: Int) ! Diag.Report {
     let saved_source = diag_source_file
     diag_source_file = diag_file_for_node(owner)
     diag_push_allows(owner)
     ea_frames = []
     ea_closeable_scopes = []
     ea_reset_ffi_scope_state()
-    ea_fn_declares_arena = if arena_eff_node != -1 { 1 } else { 0 }
-    ea_fn_arena_any_call = 0
-    ea_fn_arena_bare_call = 0
     ea_body_ret_tids = []
     ea_body_frame_base = []
     ea_reset_closure_state()
@@ -3024,7 +3007,6 @@ fn analyze_body(owner: Int, body: Int, ann: Int, arena_eff_node: Int) ! Diag.Rep
     check_spawn_mut_captures(body)
     check_spawn_owner(owner, body, ann)
     ea_pop_body()
-    check_redundant_arena_effect(owner, arena_eff_node)
     diag_clear_allows()
     diag_source_file = saved_source
 }
@@ -3065,35 +3047,6 @@ fn ffi_tag_callable_params(callable: Int) {
         if tid >= 0 && tc_tid_is_pointer_bearing(tid) != 0 { ea_set_creation_tag(p, -1) }
         i = i + 1
     }
-}
-
-// Returns the effect AST node (not a bool) so callers can report the
-// source span — tc_call_has_effect is the yes/no alternative for a call.
-fn find_arena_effect_node(fn_node: Int) -> Int {
-    let effs_sl = node_effects(fn_node)
-    if effs_sl == -1 { return -1 }
-    let mut i = 0
-    while i < sublist_length(effs_sl) {
-        let eff = sublist_get(effs_sl, i)
-        if node_name(eff) == "Arena" { return eff }
-        i = i + 1
-    }
-    -1
-}
-
-@allow(UnrestoredMutation, IncompleteStateRestore)
-fn check_redundant_arena_effect(fn_node: Int, arena_eff: Int) ! Diag.Report {
-    if arena_eff == -1 { return }
-    if ea_fn_arena_any_call == 0 { return }
-    if ea_fn_arena_bare_call != 0 { return }
-    let fname = fn_def_display_name(fn_node)
-    diag_warn_at(
-        "ArenaEffectRedundant", ARENA_EFFECT_REDUNDANT,
-        "function `{fname}` declares `! Arena` but every Arena-effectful call is already contained inside `with arena \{ }` — the marker is redundant",
-        arena_eff,
-        "remove `! Arena` from the signature of `{fname}`"
-    )
-    diag_set_last_fix("remove", "! Arena")
 }
 
 pub fn analyze_escapes(program: Int) ! State, Diag.Report {

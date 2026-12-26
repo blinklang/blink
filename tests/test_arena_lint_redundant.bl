@@ -1,15 +1,18 @@
 // W0701 ArenaEffectRedundant: if every `! Arena` callsite in a fn body is
 // contained inside `with arena { }`, the outer `! Arena` annotation is
 // redundant. A single bare call outside any `with arena { }` must silence
-// the lint.
+// the lint, and so must a value made there that the caller's block can cover (§5.2.1).
 
 import compile_test_helpers
+import std.process.{ChildEnd}
 
 fn expect_compile_output(src: Str, tag: Str, needle: Str, should_contain: Int) ! FS.Write, Process.Spawn, Env.Read {
     fs.write("{compile_test_helpers.scratch_root()}/_test_{tag}.bl", src).unwrap()
     let args = ["{compile_test_helpers.scratch_root()}/_test_{tag}.bl", "/dev/null", "--format", "json"]
     let result = process.run("build/blinkc", args).unwrap()
     let output = "{result.out}{result.err_out}"
+    // A program with an error would have no lint for another reason.
+    assert_eq(result.end, ChildEnd.Exited(0))
     if should_contain == 1 {
         assert(output.contains(needle))
     } else {
@@ -51,4 +54,50 @@ test "W0701 silent: bare call through conditional before with arena" {
 test "W0701 can be suppressed via @allow(ArenaEffectRedundant)" {
     let src = "fn consume(xs: List[Int]) -> Int ! Arena \{\n    xs.len()\n\}\n@allow(ArenaEffectRedundant)\nfn wrapper() -> Int ! Arena \{\n    let mut result = 0\n    with arena \{\n        let xs = [1, 2, 3]\n        result = consume(xs)\n    \}\n    result\n\}\nfn main() \{\n    assert_eq(wrapper(), 3)\n\}\n"
     expect_compile_output(src, "arena_redundant_allow", "W0701", 0)
+}
+
+// `outside` stands before the block of a function whose row has `Arena`.
+fn with_code_outside(params: Str, outside: Str, result: Str) -> Str {
+    "type Node \{ n: Int, next: Option[Node] \}\nfn build(n: Int) -> List[Int] ! Arena \{ [n] \}\nfn f({params}) -> {result} ! Arena \{\n    {outside}\n    let k = with arena \{ build(n).len() \}\n    assert(k > 0)\n    r\n\}\nfn main() \{ io.println(\"m\") \}\n"
+}
+
+test "W0701 silent: the function makes a value outside its block" {
+    let shapes = [
+        ("n: Int", "let r = [n, n]", "List[Int]"),
+        ("n: Int", "let r = \"a_\{n\}\"", "Str"),
+        ("n: Int", "let r = n.to_string()", "Str"),
+        ("n: Int", "let r = fn() \{ n \}", "(fn() -> Int)"),
+        ("n: Int", "let r = Some([n])", "Option[List[Int]]"),
+        ("n: Int", "let r = [n].len()", "Int"),
+        ("n: Int, xs: List[Int]", "let r = xs.map(fn(x) \{ x + 1 \})", "List[Int]"),
+        ("n: Int", "let r = Node \{ n: n, next: Some(Node \{ n: n, next: None \}) \}", "Node"),
+        ("n: Int", "let r = with arena \{ build(n) \}", "List[Int]"),
+    ]
+    for (i, shape) in shapes.enumerate() {
+        let (params, outside, result) = shape
+        expect_compile_output(with_code_outside(params, outside, result), "arena_redundant_neg_value_{i}", "W0701", 0)
+    }
+}
+
+test "W0701 fires: what is outside the block makes no value of its own" {
+    let shapes = [
+        ("n: Int", "let r = n + 1", "Int"),
+        ("n: Int, xs: List[Int]", "let r = xs", "List[Int]"),
+        ("n: Int", "let r = \"a\"", "Str"),
+        ("n: Int, xs: List[Int]", "let r = xs.get(0)", "Option[Int]"),
+    ]
+    for (i, shape) in shapes.enumerate() {
+        let (params, outside, result) = shape
+        expect_compile_output(with_code_outside(params, outside, result), "arena_redundant_pos_value_{i}", "W0701", 1)
+    }
+}
+
+fn generic_with(outside: Str, call: Str) -> Str {
+    "fn build(n: Int) -> List[Int] ! Arena \{ [n] \}\nfn f[T](x: T, n: Int) -> Int ! Arena \{\n    {outside}\n    with arena \{ build(n).len() \}\n\}\nfn main() \{\n    {call}\n\}\n"
+}
+
+test "W0701 of a generic function agrees with what its body makes" {
+    expect_compile_output(generic_with("let r = [x]\n    if r.len() > 9 \{ return 0 \}", "io.println(\"\{with arena \{ f(1, 2) \}\}\")"), "arena_redundant_neg_generic", "W0701", 0)
+    expect_compile_output(generic_with("let r = [x]\n    if r.len() > 9 \{ return 0 \}", "io.println(\"m\")"), "arena_redundant_neg_generic_uncalled", "W0701", 0)
+    expect_compile_output(generic_with("let r = x", "io.println(\"\{with arena \{ f(1, 2) \}\}\")"), "arena_redundant_pos_generic", "W0701", 1)
 }

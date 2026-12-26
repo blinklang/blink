@@ -1816,9 +1816,9 @@ Callers inside `with arena { }` satisfy the effect automatically. Callers
 outside must either propagate the effect (by carrying `! Arena` themselves)
 or wrap the call in `with arena { }` so the allocation has a target.
 
-**Lint W0701** warns when `! Arena` is redundant — e.g. a function whose body
-is a single `with arena { }` already captures the effect at the block level,
-so the outer signature doesn't need it.
+**Lint W0701** warns when `! Arena` adds nothing: each `Arena` call of the
+function is in its own `with arena { }` block, and nothing outside the block
+makes a value that a block can cover.
 
 ## When to reach for `with arena { }`
 

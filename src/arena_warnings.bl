@@ -1,22 +1,24 @@
 // W0711 ArenaValueKept (sections/05_memory_compile_errors.md §5.2.1): a word about each value
-// of an arena that the compiler does not show to be freed at the `}`.
+// of an arena that the compiler does not show to be freed at the `}`. And W0701
+// ArenaEffectRedundant: a word about an `! Arena` that covers nothing more than the blocks of
+// the function do.
 //
 // This runs after mono, because the types of a generic body are known only at its instances.
 // `check` and `build` both run it, so both give the same warnings.
 
 import arena_flow.{is_async_spawn, with_opens_arena}
 import arena_value.{called_decl}
-import arena_sites.{Kept, Made, MadeFrom, Summaries, block_kept, fn_kept, no_summaries, takes_arena_target}
+import arena_sites.{Kept, Made, MadeFrom, Summaries, block_kept, fn_kept, makes_outside_blocks, no_summaries, takes_arena_target}
 import ast.{NodeKind}
-import diagnostics.{Diag, ARENA_VALUE_KEPT, diag_clear_allows, diag_push_allows, diag_warn_label_at_notes, diag_warn_span_label_at_notes}
+import diagnostics.{Diag, ARENA_EFFECT_REDUNDANT, ARENA_VALUE_KEPT, diag_clear_allows, diag_push_allows, diag_set_last_fix, diag_warn_at, diag_warn_label_at_notes, diag_warn_span_label_at_notes}
 import layout.{current_inst, set_current_inst}
 import mono.{instances}
 import parser.{
-    effect_derived_ops, node_args, node_arms, node_body, node_captures, node_count, node_end_col, node_end_line, node_is_mut, node_kind, node_left, node_line, node_method,
+    effect_derived_ops, fn_def_display_name, node_args, node_arms, node_body, node_captures, node_count, node_effects, node_end_col, node_end_line, node_is_mut, node_kind, node_left, node_line, node_method,
     node_methods, node_module, node_name, node_obj, node_params, node_stmts, node_target, node_value, node_value_child_ids,
     sublist_get, sublist_length,
 }
-import typecheck.{tc_body_module, tc_call_decl_node, tc_decl_row_has, tc_ident_binder_node, tc_module_in_std}
+import typecheck.{tc_body_module, tc_call_decl_node, tc_call_row_has, tc_decl_row_has, tc_ident_binder_node, tc_module_in_std}
 import unparse.{unparse_covers, unparse_expr}
 
 type Pass {
@@ -58,9 +60,44 @@ pub fn warn_kept_arena_values(program: Int) ! State, Diag.Report {
             set_current_inst(row)
             for block in blocks { warn_block(block, pass) }
         }
+        warn_redundant_row(owner, blocks, pass)
         diag_clear_allows()
     }
     set_current_inst(saved)
+}
+
+fn warn_redundant_row(owner: Int, blocks: List[Int], pass: Pass) ! Diag.Report {
+    let row = arena_effect(owner)
+    if row < 0 || !blocks.any(fn(b) { node_kind(b) == NodeKind.WithBlock && calls_arena(node_body(b), false) }) { return }
+    if calls_arena(node_body(owner), true) { return }
+    // An instance can make a value where another one makes none.
+    for inst in pass.instances_of.get(owner) ?? [-1] {
+        set_current_inst(inst)
+        if makes_outside_blocks(owner, pass.summaries) { return }
+    }
+    let name = fn_def_display_name(owner)
+    diag_warn_at(
+        "ArenaEffectRedundant", ARENA_EFFECT_REDUNDANT,
+        "function `{name}` declares `! Arena`, but its `with arena \{ }` blocks cover each value that it makes",
+        row, "remove `! Arena` from the signature of `{name}`"
+    )
+    diag_set_last_fix("remove", "! Arena")
+}
+
+// The node of `Arena` in the row that the function writes, or -1.
+fn arena_effect(owner: Int) -> Int {
+    if node_kind(owner) != NodeKind.FnDef { return -1 }
+    for item in nodes(node_effects(owner)) { if node_name(item) == "Arena" { return item } }
+    -1
+}
+
+// Whether `node` has a call with `Arena` in its row, and with `outside` one that is in no block.
+fn calls_arena(node: Int, outside: Bool) -> Bool {
+    if node == -1 { return false }
+    if tc_call_row_has(node, "Arena") { return true }
+    let body = if outside && node_kind(node) == NodeKind.WithBlock && with_opens_arena(node) { node_body(node) } else { -1 }
+    for child in node_value_child_ids(node) { if child != body && calls_arena(child, outside) { return true } }
+    false
 }
 
 fn opens_an_arena() -> Bool {
