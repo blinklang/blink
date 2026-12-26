@@ -79,6 +79,19 @@ The ballot of the second round showed `time.Duration.ms(5)` as legal. That was w
 - **AI/ML:** "I named the `time.Duration.ms(5)` line as ok in round 2, and that was wrong; my reason stands without it."
 - **Minimalism:** "Under B the same line gets E0505, so `time` and `http` give two different errors for one mistake, and `process.SIGTERM` is refused with no gain."
 
+#### Quick ballot: a local in `main` or a test
+
+`fn main() { let time = 42 }` and `test "t" { let env = "prod" }` have no written row. Is the `let` legal (A), or is it E0710 (B)? The first vote was 3-3. The second was **4-2 for E0710**: DevOps changed, and Web/Scripting and Minimalism dissented.
+
+- **Systems:** "With A, `fn main()` and `fn main() ! Time` hold the same effect and refuse different programs, so a row that adds nothing changes what is legal."
+- **Web/Scripting:** *(dissent)* "`let env = "prod"` in a test and `let db = ..` or `let time = ..` in `main` are lines that each JS and Python developer writes in the first hour, and nothing in the source says that the name is taken."
+- **PLT:** "A row that states what is true already must not change which programs are legal."
+- **DevOps:** "The repair is one rename, at the cause."
+- **AI/ML:** "One rule is easier to learn: where `time.now()` can run as the handle, `time` is not a name for a local."
+- **Minimalism:** *(dissent)* "B adds a rule that reserves nine common words in each script and each test, also when the body never uses the effect."
+
+DevOps asked for the words of the note: "it must say "`main` (or a test) holds every built-in effect, so `env` is reserved" and give a name such as `env_name`."
+
 ### Result
 
 ```blink fragment
@@ -93,6 +106,8 @@ effect Trace { }                       // E0559
 ```
 
 - In `name.x`, the names `io`, `fs`, `net`, `db`, `env`, `time`, `rand`, `crypto` and `process` are the built-in handles in every function. The row only permits the call (§3c.4 *The names of the built-in handles*).
+- `main` and a test hold every built-in effect, so a local with one of the nine names is E0710 there.
+- Not a vote: `main` with a written row, such as `fn main() ! IO.Log`, still holds every built-in effect (§4.4), so `let fs = 3` is E0710 there too. The ballot had only bodies with no row.
 - An import of a module with such a name is legal. A type, a trait or a constant of the module is reached through the name when its own name starts with an uppercase letter. No other name of the module is.
 - The name of an operation of a built-in effect starts with a lowercase letter (§4.4).
 - The rule for the handle of a user effect does not change (§4.12).

@@ -1128,6 +1128,38 @@ error[EffectHandleShadowed]: cannot shadow effect handle
   = help: choose a different variable name
 ```
 
+`main`, with or without a row, and a test hold every built-in effect (§4.4). So each of the nine built-in names below is reserved there:
+
+```blink pending
+fn main() {
+    let time = 42                      // error[EffectHandleShadowed]: `time`
+    io.println("{time}")
+}
+
+test "the name of the environment" {
+    let env = "prod"                   // error[EffectHandleShadowed]: `env`
+    assert_eq(env, "prod")
+}
+
+fn label() -> Str {
+    let env = "prod"                   // OK: `label` does not declare `Env`
+    env
+}
+```
+
+No row on the screen shows the effect, so the note gives the reason, and the help gives a name:
+
+```
+error[EffectHandleShadowed]: cannot shadow effect handle
+ --> app.bl:7:9
+  |
+7 |     let env = "prod"
+  |         ^^^ `env` is reserved as the effect handle for `Env`
+  |
+  = note: a test holds every built-in effect, so `env` is reserved
+  = help: choose a different variable name, such as `env_name`
+```
+
 Effect handle operations are syntactically identical to method calls (`io.println(msg)`, `db.query(q)`), but they are resolved through the effect system, not through trait lookup. The nine built-in names below are always handles, and the function's `!` declaration says which names of user effects are handles, so there is never ambiguity between `io.println()` (effect operation) and a hypothetical trait method `println` on some type — `io` is not a value of any type, it is a capability handle. A handle op has one call form, through its handle: a value is never the receiver of a handle op, and `v.op(...)` is trait lookup only (§4.4).
 
 **The names of the built-in handles.** In an expression `name.x` where `x` does not start with an uppercase letter, each of the nine names `io`, `fs`, `net`, `db`, `env`, `time`, `rand`, `crypto` and `process` is the built-in handle, in every function of every file. The row of the function says if the call is permitted. It never changes what the name means, and the members of a module never change it. Only a local binding hides the handle, where the rule above permits the binding:
