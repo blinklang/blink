@@ -1115,6 +1115,9 @@ match r.end {
   its grace, then ends as it would have. A second SIGINT or SIGTERM in that time sends SIGKILL
   at once. A SIGKILL to this program leaves the descendants of a limited child running, on
   every OS.
+- A child with no limit gets no signal from the runtime. SIGINT, SIGTERM or SIGHUP ends this
+  program at once and leaves that child running (a terminal Ctrl-C reaches both). Give a child
+  that must end with the program a limit.
 
 ## Signal Traps (signals, trap, sigterm, sigint)
 

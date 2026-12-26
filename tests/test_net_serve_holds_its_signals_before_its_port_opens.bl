@@ -164,14 +164,13 @@ fn main() {
         "child" | "late_child" => async.scope {
             let mode = env.args().get(2).unwrap()
             let sync = env.var("SYNC").unwrap()
-            // The signal ends this program as soon as the child has ended.
+            // The signal ends this program while the child still runs.
             async.spawn(fn() { let _ = process.run("sh", ["{sync}/../child.sh", sync, mode]) })
             async.spawn(fn() {
                 wait_for("{sync}/ready")
                 io.eprintln(serve_once("127.0.0.1", port))
-                // Only so that a second signal would come before the child ends.
+                // The action from before may take the signal on another thread.
                 time.sleep(Duration.ms(200))
-                fs.write("{sync}/ended", "").unwrap()
             })
         }
         "both_fail" => async.scope {
@@ -237,13 +236,13 @@ fn main() {
 "#
 }
 
-// Counts the SIGINTs it gets. Its parent waits for it, with a handler for SIGINT, only once the
+// Counts the SIGINTs it gets until its parent has gone. Its parent waits for its end only once the
 // child has closed its output. The late child does that after the signal came.
 fn child_src() -> Str {
     #"dir=$1
 mode=$2
 n=0
-trap 'n=$((n+1)); [ $mode = late_child ] || touch $dir/go' INT
+trap 'n=$((n+1))' INT
 until_ok() {
     tries=0
     until "$@"; do
@@ -256,9 +255,13 @@ if [ $mode = late_child ]; then touch $dir/ready; until_ok [ -e $dir/sent ]; fi
 exec >/dev/null 2>&1
 # The kernel has to show symbol names in wchan; where it shows 0, this gives up.
 until_ok grep -q do_wait /proc/$PPID/task/*/wchan
-if [ $mode = late_child ]; then touch $dir/go; else touch $dir/ready; fi
-until_ok [ -e $dir/ended ]
-echo $n > $dir/count
+if [ $mode = child ]; then touch $dir/ready; until_ok [ -e $dir/sent ]; fi
+touch $dir/go
+parent_gone() { ! kill -0 $PPID; }
+until_ok parent_gone
+sleep 0.1
+echo $n > $dir/count.tmp
+mv $dir/count.tmp $dir/count
 "#
 }
 
@@ -344,21 +347,21 @@ test "a bind that fails beside a server that stop_on drains sends no second sign
     }
 }
 
-test "a child that a run waits for gets one SIGINT when a bind fails" {
+test "a child that a run waits for gets no SIGINT when a bind fails" {
     if on_linux() {
         let said = run(29962, "child", "bind", sig: SIGINT)
-        has(said, "in use")
-        assert_eq(fs.read("{dir()}/child/count").unwrap().trim(), "1")
+        assert(compile_test_helpers.appears("{dir()}/child/count", 30), "the child wrote no count: {said}")
+        assert_eq(fs.read("{dir()}/child/count").unwrap().trim(), "0")
         has(said, "exit 130")
         lacks(said, "sending")
     }
 }
 
-test "a child gets the SIGINT of a failed bind when its run began to wait after the signal" {
+test "a child gets no SIGINT of a failed bind when its run began to wait after the signal" {
     if on_linux() {
         let said = run(29962, "late_child", "bind", sig: SIGINT)
-        has(said, "in use")
-        assert_eq(fs.read("{dir()}/late_child/count").unwrap().trim(), "1")
+        assert(compile_test_helpers.appears("{dir()}/late_child/count", 30), "the child wrote no count: {said}")
+        assert_eq(fs.read("{dir()}/late_child/count").unwrap().trim(), "0")
         has(said, "exit 130")
         lacks(said, "sending")
     }

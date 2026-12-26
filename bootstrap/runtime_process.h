@@ -98,93 +98,36 @@ static inline blink_ProcessResult blink_process_result_none(const char* err_out)
     return r;
 }
 
+/* Held by each change of the action of a signal, and by each fork: a child then reads actions
+ * that belong together. */
 #ifdef BLINK_USE_EXTERN_RUNTIME_STORAGE
   #ifdef BLINK_RUNTIME_STORAGE_DEFINE
-    volatile pid_t blink_child_pid = 0;
-    volatile pid_t blink_sigint_sent = 0;
-    volatile sig_atomic_t blink_got_sigint = 0;
-    pthread_mutex_t blink_sigint_mu = PTHREAD_MUTEX_INITIALIZER;
-    int blink_sigint_users = 0;
-    struct sigaction blink_sigint_saved;
+    pthread_mutex_t blink_sigaction_mu = PTHREAD_MUTEX_INITIALIZER;
   #else
-    extern volatile pid_t blink_child_pid;
-    extern volatile pid_t blink_sigint_sent;
-    extern volatile sig_atomic_t blink_got_sigint;
-    extern pthread_mutex_t blink_sigint_mu;
-    extern int blink_sigint_users;
-    extern struct sigaction blink_sigint_saved;
+    extern pthread_mutex_t blink_sigaction_mu;
   #endif
 #else
-static volatile pid_t blink_child_pid = 0;
-static volatile pid_t blink_sigint_sent = 0;
-static volatile sig_atomic_t blink_got_sigint = 0;
-static pthread_mutex_t blink_sigint_mu = PTHREAD_MUTEX_INITIALIZER;
-static int blink_sigint_users = 0;
-static struct sigaction blink_sigint_saved;
+static pthread_mutex_t blink_sigaction_mu = PTHREAD_MUTEX_INITIALIZER;
 #endif
 
 #ifndef BLINK_RUNTIME_DECLS_ONLY
-static int blink_signal_note_if_held(int sig);
 static void blink_signal_child_reset(void);
 static int blink_signal_exec(const char* cmd, char** argv);
-
-/* blink_sigint_sent comes first: the note wakes a thread that reads it (blink_signal_again). */
-static void blink_sigint_handler(int sig) {
-    pid_t p = blink_child_pid;
-    if (p > 0) blink_sigint_sent = p;
-    if (!blink_signal_note_if_held(sig)) blink_got_sigint = 1;
-    if (p > 0) kill(p, SIGINT);
-}
-
-/* Runs that wait for a child at the same time share one SIGINT action: the first sets
- * blink_sigint_handler and the last puts back the action from before. With a save and a
- * put-back per run, a run put back a stale action when another run overlapped it, or when
- * the limits thread set its own action meanwhile. */
-static void blink_sigint_enter(void) {
-    pthread_mutex_lock(&blink_sigint_mu);
-    if (blink_sigint_users++ == 0) {
-        blink_got_sigint = 0;
-        struct sigaction sa;
-        memset(&sa, 0, sizeof(sa));
-        sa.sa_handler = blink_sigint_handler;
-        sa.sa_flags = SA_RESTART;
-        sigaction(SIGINT, &sa, &blink_sigint_saved);
-    }
-    pthread_mutex_unlock(&blink_sigint_mu);
-}
-
-/* 1 when the caller has to raise SIGINT. Only the last run does: before that, the shared handler
- * would take it again. The answer is read under the lock, as the next run clears the flag. */
-static int blink_sigint_leave(void) {
-    int got = 0;
-    pthread_mutex_lock(&blink_sigint_mu);
-    if (--blink_sigint_users == 0) {
-        sigaction(SIGINT, &blink_sigint_saved, NULL);
-        got = blink_got_sigint;
-    }
-    pthread_mutex_unlock(&blink_sigint_mu);
-    return got;
-}
 
 static int blink_sigaction_is_default(const struct sigaction* sa) {
     return !(sa->sa_flags & SA_SIGINFO) && sa->sa_handler == SIG_DFL;
 }
 
-/* Sets handler as the action for sig when the program has left it the default one. For
- * SIGINT while a run waits, that is the action the run puts back. */
+/* Sets handler as the action for sig when the program has left it the default one. */
 static void blink_signal_set_if_default(int sig, void (*handler)(int)) {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = handler;
     sa.sa_flags = SA_RESTART;
-    pthread_mutex_lock(&blink_sigint_mu);
-    if (sig == SIGINT && blink_sigint_users > 0) {
-        if (blink_sigaction_is_default(&blink_sigint_saved)) blink_sigint_saved = sa;
-    } else {
-        struct sigaction cur;
-        if (sigaction(sig, NULL, &cur) == 0 && blink_sigaction_is_default(&cur)) sigaction(sig, &sa, NULL);
-    }
-    pthread_mutex_unlock(&blink_sigint_mu);
+    pthread_mutex_lock(&blink_sigaction_mu);
+    struct sigaction cur;
+    if (sigaction(sig, NULL, &cur) == 0 && blink_sigaction_is_default(&cur)) sigaction(sig, &sa, NULL);
+    pthread_mutex_unlock(&blink_sigaction_mu);
 }
 
 static char** blink_process_build_argv(const char* cmd, const blink_list* args) {
@@ -462,13 +405,13 @@ static int blink_child_fork_exec(char** argv, int stdin_fd, int out_fd, int err_
      * as a thread that waits for it must let the collector stop it. */
     sigset_t all, mask;
     sigfillset(&all);
-    pthread_mutex_lock(&blink_sigint_mu);
+    pthread_mutex_lock(&blink_sigaction_mu);
     pthread_sigmask(SIG_BLOCK, &all, &mask);
     pid_t pid = fork();
     int fork_err = errno;
     if (pid == 0) blink_signal_child_reset();
     pthread_sigmask(SIG_SETMASK, &mask, NULL);
-    if (pid != 0) pthread_mutex_unlock(&blink_sigint_mu);
+    if (pid != 0) pthread_mutex_unlock(&blink_sigaction_mu);
     if (pid < 0) {
         blink_child_close_pair(report);
         return fork_err;
@@ -1567,13 +1510,13 @@ static void blink_limits_fork_locked(blink_limit_req* req) {
     /* The order of the mutex and the mask is the one of blink_child_fork_exec. */
     sigset_t all, mask;
     sigfillset(&all);
-    pthread_mutex_lock(&blink_sigint_mu);
+    pthread_mutex_lock(&blink_sigaction_mu);
     pthread_sigmask(SIG_BLOCK, &all, &mask);
     pid_t pid = blink_limits_fork(cg_fd);
     int fork_err = errno;
     if (pid != 0) {
         pthread_sigmask(SIG_SETMASK, &mask, NULL);
-        pthread_mutex_unlock(&blink_sigint_mu);
+        pthread_mutex_unlock(&blink_sigaction_mu);
     }
     if (pid < 0) {
         req->err = fork_err;
@@ -1728,12 +1671,12 @@ static void blink_limits_end_locked(void) {
     }
 }
 
-/* A SIGINT or SIGTERM came while the limits thread ran: the limited children are ended, so
+/* A SIGINT, SIGTERM or SIGHUP came while the limits thread ran: the limited children are ended, so
  * the program now ends by that signal, as it would have with no handler. */
 static void blink_limits_reraise(int sig) {
-    /* Never let go: a run that starts or ends meanwhile would set a handler again, and the
+    /* Never let go: a trap that opens or closes meanwhile would set a handler again, and the
      * raise would then return and end the program with an exit code, not by the signal. */
-    pthread_mutex_lock(&blink_sigint_mu);
+    pthread_mutex_lock(&blink_sigaction_mu);
     struct sigaction dfl;
     memset(&dfl, 0, sizeof(dfl));
     dfl.sa_handler = SIG_DFL;
@@ -1885,6 +1828,7 @@ static int blink_limits_start_locked(void) {
      * hands the signal on to this thread itself. */
     blink_signal_set_if_default(SIGINT, blink_limits_on_signal);
     blink_signal_set_if_default(SIGTERM, blink_limits_on_signal);
+    blink_signal_set_if_default(SIGHUP, blink_limits_on_signal);
     return 0;
 }
 
@@ -2026,15 +1970,8 @@ BLINK_UNUSED static blink_child_box* blink_child_run_blocking(const char* cmd, c
     char* err = (char*)"";
     blink_child_pump(in_pipe[1], stdin_data, has_stdin ? blink_str_len(stdin_data) : 0,
                      out_pipe[0], err_pipe[0], &out, &err, -1);
-    /* A Ctrl-C while the child runs reaches it, and the parent takes it once the child is
-     * reaped. */
-    blink_sigint_sent = 0;
-    blink_child_pid = pid;
-    blink_sigint_enter();
     int status = 0;
     int we = blink_child_waitpid(pid, &status);
-    int got_sigint = blink_sigint_leave();
-    blink_child_pid = 0;
     if (we != 0) {
         box->err = we;
     } else {
@@ -2043,7 +1980,6 @@ BLINK_UNUSED static blink_child_box* blink_child_run_blocking(const char* cmd, c
         blink_process_result_set_status(&box->result, status);
         box->waited = 1;
     }
-    if (got_sigint) raise(SIGINT);
     return box;
 }
 

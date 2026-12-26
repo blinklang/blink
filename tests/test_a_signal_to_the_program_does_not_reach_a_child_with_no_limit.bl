@@ -1,0 +1,406 @@
+// The runtime sends a child with no limit no signal and does not wait for it (sections/
+// 04_effects.md §4.4.8 *A child with no limit gets no signal from the runtime*). A SIGINT, SIGTERM
+// or SIGHUP to this program alone ends it at once, and the child goes on. Each row runs a program
+// whose child sends the signal, and reads the exit code and what the children wrote. A child
+// writes "alone" only when it is alive after the program has gone, and "held" when the program
+// is still there after a long time.
+import compile_test_helpers
+
+// $1 is the directory of the row, $2 names what the child does, $3 the file that it writes,
+// $4 the signal that it sends.
+fn child_src() -> Str {
+    #"program=$PPID
+dir=$1
+out=$1/$3
+sig=${4:-INT}
+note() { echo "$1" >> $out; }
+rest() { i=0; while [ $i -lt $1 ]; do sleep 0.02; i=$((i+1)); done; }
+until_there() { i=0; until [ -s $1 ] || [ $i -ge 1000 ]; do sleep 0.02; i=$((i+1)); done; }
+quiet() { exec >&- 2>&-; }
+# The file is there before the signal, so that the test waits for the last word in it.
+listen() { : >> $out; trap 'note int' INT; trap 'note term' TERM; trap 'note hup' HUP; }
+# Until $1 runs of the program wait for the end of a child. The whole name has to match, as an
+# idle thread is in futex_do_wait.
+until_waits() {
+    if [ ! -e /proc/$program/task ]; then rest 15; return; fi
+    i=0
+    until [ "$(grep -lx do_wait /proc/$program/task/*/wchan | wc -l)" -ge $1 ]; do
+        if [ $i -ge 1000 ]; then touch $dir/unproved; return; fi
+        sleep 0.02; i=$((i+1))
+    done
+}
+# Sets how to "alone", or to "held" when the program is still there after a long time.
+until_gone() {
+    how=alone
+    i=0
+    while kill -0 $program 2>/dev/null; do
+        if [ $i -ge 250 ]; then how=held; return; fi
+        sleep 0.02; i=$((i+1))
+    done
+    rest 5
+}
+until_program_ends() { until_gone; note $how; }
+case $2 in
+    closed) listen; quiet; until_waits 1; kill -$sig $program; until_program_ends ;;
+    open) listen; rest 5; kill -$sig $program; until_program_ends ;;
+    ignores) : >> $out; trap '' INT TERM HUP; quiet; until_waits 1; kill -$sig $program; until_program_ends ;;
+    first) listen; quiet; until_program_ends ;;
+    second) listen; quiet; until_waits 2; kill -INT $program; until_program_ends ;;
+    overlaps) quiet; note run; rest 15 ;;
+    slow) listen; quiet; until_waits 1; kill -INT $program; echo 1 > $dir/sent; until_program_ends ;;
+    later) echo 1 > $dir/later_up ;;
+    quiet) trap 'exit 3' INT
+        quiet; until_waits 1; kill -INT $program; rest 25 ;;
+    loud) trap 'exit 3' INT
+        kill -INT $program; rest 25 ;;
+    signals) until_waits 1; kill -INT $program ;;
+    # The program ignores SIGINT, so its child does too, and no shell can trap an ignored signal.
+    listener)
+        ( quiet; until_there $dir/hears; until_waits 1
+          grep -q '^SigIgn:.*[2367abef]$' /proc/$program/status && echo 1 > $dir/still_ignored
+          kill -INT $program; echo 1 > $dir/sent ) &
+        exec $dir/../_child_signals_bin $dir hear >/dev/null 2>&1 ;;
+    limited) trap 'echo 1 > $dir/term; until_there $dir/go; exit 0' TERM
+        sleep 60 &
+        echo "$$ $!" > $dir/pids
+        while :; do sleep 0.02; done ;;
+    beside) listen; quiet
+        until_there $dir/pids; until_waits 1
+        kill -$sig $program
+        until_there $dir/term
+        [ $5 != trap ] || until_there $dir/trapped
+        [ $5 = once ] || kill -$sig $program
+        rest 10
+        echo 1 > $dir/go
+        until_gone
+        for pid in $(cat $dir/pids); do
+            case $(ps -o stat= -p $pid) in ''|Z*) note gone ;; *) note alive; kill -9 $pid ;; esac
+        done
+        note $how ;;
+    direct) listen
+        sh $0 $dir grand b $program &
+        until_there $dir/grand_up
+        kill -TERM $program; until_there $out; kill -HUP $program; until_program_ends ;;
+    grand) listen; program=$4; echo 1 > $dir/grand_up; quiet; until_program_ends ;;
+    terminal) listen; quiet; until_waits 1; echo 1 > $dir/ready; until_program_ends ;;
+esac
+"#
+}
+
+fn program_src() -> Str {
+    #"import std.http.{Request, Response}
+import std.net.{tcp_listen}
+import std.net_tcp.{tcp_connect}
+import std.process.{ChildLimits, SIGHUP, SIGINT, SIGTERM}
+
+fn arg(i: Int) -> Str ! Env.Read { env.args().get(i) ?? "" }
+
+fn script(what: Str, file: Str) -> List[Str] ! Env.Read {
+    ["{arg(1)}/child.sh", arg(1), what, file, arg(3), arg(4)]
+}
+
+fn child(what: Str, file: Str) -> Str ! Process.Spawn, Env.Read {
+    "{process.run("sh", script(what, file)).unwrap().end}"
+}
+
+fn until_there(name: Str) ! FS.Read, Env.Read, Time.Sleep {
+    while fs.stat("{arg(1)}/{name}").is_err() { time.sleep(Duration.ms(10)) }
+}
+
+fn many(file: Str) ! Process.Spawn, Env.Read {
+    let mut n = 0
+    while n < 60 {
+        let _ = child("overlaps", file)
+        n = n + 1
+    }
+}
+
+// Below the range from which the kernel gives ports to clients.
+fn free_port() -> Int ! Net.Listen, Env.Read {
+    let mut tries = 0
+    while tries < 200 {
+        let port = 20000 + (env.pid() + tries * 97) % 9000
+        match tcp_listen("127.0.0.1", port) {
+            Ok(l) => {
+                l.close()
+                return port
+            }
+            Err(_) => {}
+        }
+        tries = tries + 1
+    }
+    panic("no free port")
+}
+
+fn ask(port: Int) -> Str ! Net.Connect, Time.Sleep {
+    let mut tries = 0
+    while tries < 100 {
+        match tcp_connect("127.0.0.1", port) {
+            Ok(s) => {
+                s.set_timeout(20000)
+                s.write("GET /run HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+                return s.read_all()
+            }
+            Err(_) => time.sleep(Duration.ms(50))
+        }
+        tries = tries + 1
+    }
+    "no server"
+}
+
+fn main() {
+    match arg(2) {
+        "spawn" => {
+            let c = process.spawn("sh", script("closed", "a")).unwrap()
+            let _ = process.wait(c)
+        }
+        "spawn_open" => {
+            let _c = process.spawn("sh", script("open", "a")).unwrap()
+            time.sleep(Duration.seconds(8))
+        }
+        "two" => async.scope {
+            async.spawn(fn() { child("first", "a") })
+            async.spawn(fn() { child("second", "b") })
+        }
+        "overlap" => async.scope {
+            async.spawn(fn() { many("a") })
+            async.spawn(fn() {
+                time.sleep(Duration.ms(150))
+                many("a")
+            })
+            async.spawn(fn() {
+                time.sleep(Duration.ms(800))
+                let _ = process.spawn("sh", script("signals", "a"))
+            })
+        }
+        "later" => async.scope {
+            async.spawn(fn() { child("slow", "a") })
+            async.spawn(fn() {
+                until_there("sent")
+                child("later", "b")
+            })
+        }
+        "late_trap" => async.scope {
+            async.spawn(fn() { child("slow", "a") })
+            async.spawn(fn() {
+                until_there("sent")
+                with process.trap([SIGINT]).unwrap() as _t {
+                    io.println("trap open")
+                    time.sleep(Duration.ms(100))
+                }
+            })
+        }
+        "hear" => {
+            with process.trap([SIGINT, SIGHUP]).unwrap() as trap {
+                fs.write("{arg(1)}/hears", "1\n").unwrap()
+                until_there("sent")
+                time.sleep(Duration.ms(200))
+                let _ = process.run("kill", ["-HUP", "{env.pid()}"])
+                let word = if trap.channel().recv() == Some(SIGINT) { "got int" } else { "got nothing" }
+                fs.write("{arg(1)}/a", "{word}\n").unwrap()
+            }
+        }
+        "limited" => {
+            let lim = ChildLimits { timeout: Some(Duration.seconds(60)), grace: Duration.seconds(20) }
+            let _c = process.spawn("sh", script("limited", "l"), limits: lim).unwrap()
+            async.scope {
+                async.spawn(fn() { child("beside", "a") })
+                async.spawn(fn() {
+                    if arg(4) == "trap" {
+                        until_there("term")
+                        with process.trap([SIGINT]).unwrap() as _t {
+                            fs.write("{arg(1)}/trapped", "1\n").unwrap()
+                            time.sleep(Duration.seconds(30))
+                        }
+                    }
+                })
+            }
+        }
+        "forward" => async.scope {
+            with process.trap([SIGTERM]).unwrap() as trap {
+                let sigs = trap.channel()
+                let c = process.spawn("sh", script("direct", "a")).unwrap()
+                async.spawn(fn() { for s in sigs { let _ = process.signal(c, s) } })
+                let _ = process.wait(c)
+            }
+        }
+        "trap" => {
+            with process.trap([SIGINT]).unwrap() as trap {
+                io.println("child {child(arg(3), "a")}")
+                io.println("trap {trap.channel().recv() == Some(SIGINT)}")
+            }
+        }
+        "serve" => {
+            let how = arg(3)
+            let port = free_port()
+            let run = fn(_r: Request) -> Response ! Process.Spawn, Env.Read { Response.ok("child {child(how, "a")}") }
+            async.scope {
+                async.spawn(fn() { io.println(ask(port)) })
+                async.spawn(fn() {
+                    let served = net.serve(net.listen("127.0.0.1", port).get("/run", run)).is_ok()
+                    io.println("served {served}")
+                })
+            }
+        }
+        _ => { let _ = child(arg(2), "a") }
+    }
+    io.println("still here")
+}
+"#
+}
+
+let mut built = false
+
+/// Give the directory of a row, with the program built and the script of its children there.
+fn row_dir(row: Str) -> Str ! FS.Write, Process.Spawn, Env.Read {
+    if !built {
+        let _ = compile_test_helpers.build_bin(program_src(), "_child_signals", [])
+        built = true
+    }
+    let dir = "{compile_test_helpers.scratch_root()}/_child_signals/{row}"
+    let _ = compile_test_helpers.sh("mkdir -p {dir}")
+    fs.write("{dir}/child.sh", child_src()).unwrap()
+    dir
+}
+
+/// Run the program for a row, and give its output, its exit code and the files of its children.
+/// `before` runs in the shell that becomes the program.
+fn run_row(row: Str, args: Str, *, before: Str = "") -> Str ! FS.Write, Process.Spawn, Env.Read {
+    let dir = row_dir(row)
+    collect(dir, #"timeout -k 1 60 $defaults sh -c '#{before} exec "$0" "$@"' $bin $dir #{args} 2>&1
+echo "exit $?""#)
+}
+
+/// Run `cmd`, wait until each child that wrote a file has written its last word, and give all of
+/// it. A gate can run with a signal ignored, so `$defaults` gives each one its default action.
+fn collect(dir: Str, cmd: Str) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{dir}/run.sh", #"dir=#{dir}
+bin=$(dirname $dir)/_child_signals_bin
+defaults=
+env --default-signal=INT true 2>/dev/null && defaults='env --default-signal=INT,TERM,HUP'
+#{cmd}
+over() { [ ! -e $dir/$1 ] || grep -qE 'alone|held|run|got' $dir/$1; }
+i=0
+until { over a && over b; } || [ $i -ge 500 ]; do sleep 0.02; i=$((i+1)); done
+for f in a b; do [ ! -e $dir/$f ] || echo "$f:" $(cat $dir/$f); done
+for f in later_up still_ignored unproved; do [ ! -e $dir/$f ] || echo $f; done
+"#).unwrap()
+    let said = compile_test_helpers.sh("sh {dir}/run.sh")
+    assert(!said.contains("unproved"), "the program never waited for a child: {said}")
+    said
+}
+
+fn has(said: Str, part: Str) { assert(said.contains(part), "`{part}` is not in: {said}") }
+fn lacks(said: Str, part: Str) { assert(!said.contains(part), "`{part}` is in: {said}") }
+
+test "a signal to the program ends it at once and leaves the child of a run alone" {
+    for how in ["closed", "open", "ignores"] {
+        for (sig, code) in [("INT", 130), ("TERM", 143), ("HUP", 129)] {
+            let said = run_row("{how}_{sig}", "{how} {sig}")
+            assert_eq(said, "exit {code}\na: alone", "{how} {sig}")
+        }
+    }
+}
+
+test "a signal to the program ends it at once and leaves a spawned child alone" {
+    for how in ["spawn", "spawn_open"] {
+        for (sig, code) in [("INT", 130), ("TERM", 143), ("HUP", 129)] {
+            let said = run_row("{how}_{sig}", "{how} {sig}")
+            assert_eq(said, "exit {code}\na: alone", "{how} {sig}")
+        }
+    }
+}
+
+test "the children of two runs at once get nothing, and the program ends at once" {
+    assert_eq(run_row("two", "two"), "exit 130\na: alone\nb: alone")
+}
+
+test "runs that always overlap do not hold off the end of the program" {
+    let said = run_row("overlap", "overlap")
+    has(said, "exit 130")
+    lacks(said, "still here")
+    let runs = compile_test_helpers.count_of(said, "run")
+    assert(runs > 0, "no run was done: {said}")
+    assert(runs < 120, "all the runs were done: {said}")
+}
+
+test "a run that would start after the SIGINT does not start" {
+    assert_eq(run_row("later", "later"), "exit 130\na: alone")
+}
+
+test "a trap that would open after the SIGINT does not open" {
+    assert_eq(run_row("late_trap", "late_trap"), "exit 130\na: alone")
+}
+
+test "a program that ignores SIGINT from its start goes on, and the child gets nothing" {
+    if compile_test_helpers.sh("uname -s") == "Linux" {
+        let said = run_row("ignored", "listener", before: #"trap "" INT;"#)
+        assert_eq(said, "still here\nexit 0\na: got nothing\nstill_ignored")
+    }
+}
+
+test "the program ends its limited child first, and the child with no limit gets nothing" {
+    for (sig, code) in [("INT", 130), ("TERM", 143), ("HUP", 129)] {
+        let said = run_row("limited_{sig}", "limited {sig} once")
+        assert_eq(said, "exit {code}\na: gone gone alone", sig)
+    }
+}
+
+test "a second signal while a limited child ends does not go to the child with no limit" {
+    for (sig, code) in [("INT", 130), ("TERM", 143)] {
+        let said = run_row("limited_twice_{sig}", "limited {sig} twice")
+        assert_eq(said, "exit {code}\na: gone gone alone", sig)
+    }
+}
+
+test "a trap that opens while a limited child ends does not stop the end of the program" {
+    assert_eq(run_row("limited_trap", "limited INT trap"), "exit 130\na: gone gone alone")
+}
+
+test "process.signal reaches the direct child only, and a signal that the trap does not list ends the program" {
+    assert_eq(run_row("forward", "forward"), "exit 129\na: term alone\nb: alone")
+}
+
+test "a Ctrl-C in a terminal gives the child one SIGINT and ends the program at once" {
+    if compile_test_helpers.sh("uname -s") == "Linux" {
+        let dir = row_dir("terminal")
+        // The shell in the terminal stays until the child is done, as its end hangs up on the child.
+        fs.write("{dir}/tty.sh", #"trap : INT
+$1 $2 terminal
+echo "exit $?"
+i=0
+until grep -qE 'alone|held' $2/a || [ $i -ge 500 ]; do sleep 0.02; i=$((i+1)); done
+"#).unwrap()
+        let said = collect(dir, #"i=0
+{
+    until [ -e $dir/ready ] || [ $i -ge 1000 ]; do sleep 0.02; i=$((i+1)); done
+    printf '\003'
+    until grep -qE 'alone|held' $dir/a || [ $i -ge 1500 ]; do sleep 0.02; i=$((i+1)); done
+} | timeout -k 1 60 $defaults script -qec "sh $dir/tty.sh $bin $dir" /dev/null | tr -d '\r'"#)
+        has(said, "exit 130")
+        lacks(said, "still here")
+        has(said, "a: int alone")
+    }
+}
+
+test "a SIGINT that a trap holds does not go to the child" {
+    for how in ["quiet", "loud"] {
+        let said = run_row("trap_{how}", "trap {how}")
+        has(said, "child exit 0")
+        has(said, "trap true")
+        has(said, "still here\nexit 0")
+    }
+}
+
+test "a SIGINT that starts the drain of a server does not go to the child of an open request" {
+    for how in ["quiet", "loud"] {
+        let said = run_row("serve_{how}", "serve {how}")
+        has(said, "child exit 0")
+        has(said, "served true")
+        has(said, "still here\nexit 0")
+    }
+}
+
+test "the scratch directory goes away" {
+    compile_test_helpers.clean_bin("_child_signals")
+}
