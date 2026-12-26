@@ -424,7 +424,7 @@ fn main() {
 - The compiler gives `ArenaValueKept` (W0711) unless it can show that the `}` frees each covered value, except the value of the block. So no warning means that each of them is freed there.
 - The spec does not fix which lines get the warning. `blink check` and `blink build` give the same ones.
 - The value of the block is not a copy that a program can see.
-- `! Arena` stays a marker effect, and a caller with no arena is still `UndeclaredEffect`, except `main` and a test block.
+- `! Arena` stays a marker effect, and a caller with no arena is still `UndeclaredEffect`, except `main` and a test block. *Replaced by [A Missing `Arena`](arena-row-is-optional.md): it is never an error.*
 - The full text is in §5.2.
 
 The main cost: a value can lose its speed gain, and only a warning says so.

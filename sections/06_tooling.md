@@ -2701,7 +2701,7 @@ The AI gets structured feedback — result value, type, effects actually perform
 | `blink query --intent "<text>"` | Find functions by intent (semantic search) |
 | `blink query --ensures "<predicate>"` | Find functions by contract |
 | `blink query --pub` | Filter to public API only |
-| `blink query --pure` | Filter to pure functions only |
+| `blink query --pure` | Filter to pure functions only: the row is empty, or holds only `Arena` (§4.16.3). The output shows the row |
 | `blink query --module <name>` | Scope query to a module |
 | **Testing** | |
 | `blink test` | Run all tests |
@@ -3004,7 +3004,7 @@ A binding named `on_panic` hides the built-in panic hook in the same way, and th
 
 The `BLINK_TRACE_CHANNELS` gate applies in both forms. The `event:note` filter selects the `note` events.
 
-**`msg` is lazy.** The program does not evaluate `msg` when the channel is off. For this reason `msg` may only read state: it may read a module-level `let` or `let mut` binding directly, and call fns with an empty row. It adds no `State` to the row of the enclosing fn. A write to state, a call of a fn that has a row, and any handler operation (even a read through a handler, such as `env.cwd()`) in `msg` is `TraceMessageEffect` (E0566):
+**`msg` is lazy.** The program does not evaluate `msg` when the channel is off. For this reason `msg` may only read state: it may read a module-level `let` or `let mut` binding directly, and call fns with an empty row (`Arena` does not count, §4.16.3). It adds no `State` to the row of the enclosing fn. A write to state, a call of a fn that has a row, and any handler operation (even a read through a handler, such as `env.cwd()`) in `msg` is `TraceMessageEffect` (E0566):
 
 ```blink
 let mut depth = 0

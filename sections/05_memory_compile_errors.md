@@ -58,12 +58,12 @@ fn main() {
 
 An arena is a choice about memory, not about meaning:
 
-- **An arena refuses no program and changes no result.** The program gives the same values, and prints the same text, as when the `}` frees nothing. Only `--strict`, which makes each warning an error, refuses a program because of W0711. A value made in the block stays valid for as long as the program can reach it. Only the counters of `std.arena` can differ, because they report memory.
+- **An arena refuses no program and changes no result.** The program gives the same values, and prints the same text, as when the `}` frees nothing. Only `--strict`, which makes each warning an error, refuses a program because of a warning about an arena. A value made in the block stays valid for as long as the program can reach it. Only the counters of `std.arena` can differ, because they report memory.
 - **The block frees each value that it covers at its `}`**, except the value of the block. §5.2.1 says which values the block covers.
 - **The compiler warns unless it can show that the `}` frees each of these values** (`ArenaValueKept`, W0711). The garbage collector frees the others later. No program can read freed memory. A free that comes too soon is a compiler bug.
 - Arena allocation is a **local decision**. The caller of a function that holds a `with arena { }` block sees no arena in its signature.
 
-So an arena can cost you speed, never a correct result. A value with a warning gives no speed gain. A small edit can add a warning, and the warning is the only sign.
+So an arena can cost you speed, never a correct result. A value with a warning gives no speed gain. A small edit can add a warning. An edit that removes `! Arena` from a function can end the gain with no warning (§5.2.1).
 
 #### 5.2.1 Arena Semantics
 
@@ -74,7 +74,7 @@ See the [Arena Arguments deliberation](../decisions/arena-argument-escape.md) fo
 A `with arena { }` block covers:
 
 - each value that the text between its braces makes: with a literal, with text interpolation, or with a built-in operation. The built-in operations are the constructors and methods of the built-in types, such as `items.map(f)`, `it.collect()`, `Bytes.new(8)` and `Map()`;
-- each value that a call in this text makes, when the row of the call has `Arena`. The body of the called function then counts as text of the block while it runs. The row at the call decides, the same row that E0500 reads, also when the call goes through a parameter or a name. A function literal that is written in a block is the exception (see below).
+- each value that a call in this text makes, when the row of the call has `Arena`. The body of the called function then counts as text of the block while it runs. The row at the call decides, also when the call goes through a parameter or a name. A function literal that is written in a block is the exception (see below).
 
 It does not cover:
 
@@ -82,9 +82,21 @@ It does not cover:
 - a value that an effect operation makes, such as the result of `fs.read(path)`. The body of a handler operation does not count as text of the block, also when the handler is written in the block. A value of the block that such a body returns stays covered;
 - a synchronized object (§3.6), such as a channel, and the copy that `ch.send` makes for it (§4.13).
 
-These lists say what the block frees, not which calls are legal. An `! Arena` call in the body of a handler operation is legal when the block is around the `with` that installs the handler (§4.7.1, *The clause row*).
+These lists say what the block frees, not which calls are legal. An `! Arena` call is legal in every place (*`! Arena` functions* below), also in the body of a handler operation.
 
 A `Str` literal with no interpolation, such as `"done"`, and a function literal that captures nothing make no value. A module-level name is not a capture.
+
+These are the values that a block can cover:
+
+- a new list, map, set, `Bytes`, `StringBuilder` or `Str`, also an empty one;
+- a function literal that captures;
+- a value of a type that holds itself (§3.4 *Recursive Types*), such as a tree node.
+
+A number, a `Bool`, a `Char` and `()` are never covered: the `}` has nothing to free for them. The same is true of a `Duration`, which holds only a number.
+
+A struct, a tuple or an enum value of any other type counts as its parts: a block covers the parts that its text makes. `P { n: 3 }` and `Some(3)` have no part to cover, and `Some("r_{n}")` has one, the string.
+
+To change a value makes no new one: `rows.push(1)` on a list from outside the block gives the block nothing to cover, also when the list gets larger.
 
 The body of a function literal is part of the text around it, not of the text that calls it, whatever the row of the call is. It belongs to the innermost block around the literal, wherever and whenever it runs. With no block around it, it is part of the body of the function around it while a block covers that body. In each other case the row at the call decides, as for a named function. A literal with no written row has the row of its body. The body of a handler operation is different: it does not count as text of the block, so `src.rows()` in the second example below gives no warning.
 
@@ -142,23 +154,23 @@ fn main() {
 }
 ```
 
-The garbage collector frees a value that no block covers, and there is no warning for it. So a block that does all its work through calls without `Arena` in their row gives no speed gain, and no warning says so.
+The garbage collector frees a value that no block covers. A block whose text and calls can make no covered value gets a warning (*A block that covers nothing* below).
 
-A block does not change the row of a literal. A closure is charged where it is called (§4.15.4), and that can be after the `}`:
+A block does not change the row of a literal: a literal that calls an `! Arena` function has `Arena` in its row, also when a block is around that call. A function type with no `Arena` accepts it (*`! Arena` functions* below):
 
-```blink
+```blink pending
 fn build(n: Int) -> List[Str] ! Arena { ["r_{n}"] }
 
 fn late() -> fn() -> List[Str] {
-    with arena { fn() { build(7) } }    // error[EffectMismatchInFnType]: the row of the literal has `Arena`
+    with arena { fn() { build(7) } }    // OK: the list belongs to the value of the block, so the garbage collector frees it
 }
 
 fn own() -> fn() -> List[Str] {
-    fn() { with arena { build(7) } }    // OK: the call runs in the block
+    fn() { with arena { build(7) } }    // OK: each call has its own block
 }
 
 fn main() {
-    io.println("{late()().len()} {own()().len()}")
+    io.println("{late()().len()} {own()().len()}")    // 1 1
 }
 ```
 
@@ -255,7 +267,7 @@ The value of the block is the value of its last expression, the same as for each
 
 ```blink
 fn pick(older: List[Str]) -> List[Str] {
-    with arena { return older }
+    with arena { return older }                    // warning ArenaCoversNothing: the list is older
 }
 
 fn main() {
@@ -280,11 +292,11 @@ The value can have any type. A type that holds itself is legal, and so is a type
 ```blink pending
 type Node { v: Int, kids: List[Node] }
 
-fn parse(n: Int) -> Node {
+fn parse(n: Int) -> Node ! Arena {
     Node { v: n, kids: [Node { v: n + 1, kids: [] }] }
 }
 
-fn keep[T](mk: fn() -> T) -> T {
+fn keep[T](mk: fn() -> T ! Arena) -> T {
     with arena { mk() }
 }
 
@@ -317,21 +329,108 @@ fn main() {
 
 ##### `! Arena` functions
 
-`! Arena` on a function says that it may take memory from the arena of its caller. A caller calls it in a `with arena { }` block, or declares `! Arena` itself. The two roots, `main` and a test block, may call it with no block (§4.6); its values are then ordinary garbage-collected values. Any other call is `error[UndeclaredEffect]` (E0500):
+`! Arena` on a function says that a block around a call of it covers the values that its body makes. It gives a caller no duty. When no block covers the call, the values are ordinary garbage-collected values:
 
-```blink
+```blink pending
 fn build(n: Int) -> List[Str] ! Arena { ["r_{n}"] }
 
-fn helper() -> Int { build(7).len() }              // error[UndeclaredEffect]: `helper` does not declare `! Arena`
-
-fn count() -> Int { with arena { build(7).len() } }    // OK: the block ends the need
+fn quiet(n: Int) -> Int { build(n).len() }           // OK. No block around a call of `quiet` covers the list
+fn loud(n: Int) -> Int ! Arena { build(n).len() }    // a block around a call of `loud` covers the list
+fn own(n: Int) -> Int { with arena { build(n).len() } }
 
 fn main() {
-    io.println("{build(7).len()}")                 // OK: `main` is a root. No arena, so no speed gain
+    let f: fn(Int) -> List[Str] = build              // OK. No block covers a call of `f`: its type has no `Arena`
+    io.println("{build(1).len()} {quiet(1)} {own(1)}")            // 1 1 1, with no block here
+    with arena {
+        io.println("{loud(1)} {quiet(1)} {f(1).len()}")           // 1 1 1: only the list of `loud` is covered
+    }
 }
 ```
 
+**A missing `Arena` in a row is never an error.** This holds for each comparison of two rows: at a call (E0500), where a function value or a handler meets a type (E0574, E0563), where an impl method meets its trait method (E0904), and inside a type argument (§4.15.1). It holds for `Arena` only. Every other effect keeps these errors. A rule that asks for an empty row, such as `@pure`, does not count `Arena` either (§4.16.3).
+
+The rule holds inside a type argument too. The type that the call reads still decides coverage:
+
+```blink pending
+fn build(n: Int) -> List[Str] ! Arena { ["r_{n}"] }
+
+fn main() {
+    let marked: List[fn(Int) -> List[Str] ! Arena] = [build]
+    let plain: List[fn(Int) -> List[Str]] = marked      // OK: `Arena` does not count
+    with arena {
+        let a = marked.get(0).unwrap()
+        let b = plain.get(0).unwrap()
+        io.println("{a(1).len()} {b(1).len()}")         // 1 1: only the list of `a(1)` is covered
+    }
+}
+```
+
+An impl method may have `! Arena` when the trait method has none. A call on a known type has the row of the impl method. A call through a bound has the row of the trait method, for every type:
+
+```blink pending
+trait Rows {
+    fn rows(self) -> List[Str]
+}
+
+type P { n: Int }
+
+impl Rows for P {
+    fn rows(self) -> List[Str] ! Arena { ["r_{self.n}"] }    // OK: only `! Arena` may be added
+}
+
+fn all[T: Rows](t: T) -> Int ! Arena {
+    t.rows().len()                                           // not covered, also when `T` is `P`
+}
+
+fn main() {
+    let p = P { n: 1 }
+    with arena {
+        io.println("{p.rows().len()} {all(p)}")              // 1 1: only the list of `p.rows()` is covered
+    }
+}
+```
+
+To cover the call in `all` too, write `! Arena` on `rows` in the trait.
+
 `! Arena` is a marker effect. It does not select a handler.
+
+**The standard library.** A function of `std` that makes a new value for its caller, and keeps it nowhere, has `! Arena`. A function that keeps what it makes, such as one with a cache, has no `! Arena`. So a block around `split_path` covers its list, and the signature shows it. The other sections can leave `Arena` out of a `std` signature; `blink doc` shows the full row.
+
+```blink pending
+import std.arena
+import std.http_dispatch.{split_path}    // pub fn split_path(path: Str) -> List[Str] ! Arena
+
+fn build(n: Int) -> List[Str] ! Arena { ["r_{n}"] }
+
+fn quiet(n: Int) -> Int { build(n).len() }
+
+fn main() {
+    let p = "/a/b/c"
+    with arena {
+        let a = arena.bytes_used()
+        let parts = split_path(p)
+        let b = arena.bytes_used()
+        let n = quiet(7)
+        let c = arena.bytes_used()
+        io.println("{b > a} {c > b} {parts.len()} {n}")    // true false 3 1
+    }
+}
+```
+
+A covered value lives until the `}`. So one block around a long loop can use more memory than no block. Put the block in the body of the loop to free the values of each turn:
+
+```blink
+import std.http_dispatch.{split_path}
+
+fn main() {
+    let mut n = 0
+    for i in 0..1000 {
+        let p = "/a/{i}"
+        with arena { n = n + split_path(p).len() }
+    }
+    io.println("{n}")    // 2000
+}
+```
 
 An `! Arena` function may keep a value too. The warning is then at the call or in the body of the function. In the body, the author of the block does not see it. So a function from another package, or one with `@allow(ArenaValueKept)`, can take away the speed gain with no sign at the block.
 
@@ -350,7 +449,106 @@ fn main() {
 }
 ```
 
-The counters of `std.arena` tell a program how much memory the arena holds. They are the only way to see an arena from a program. A function that reads them has `! Arena` in its row, and the numbers can change with the compiler.
+The counters of `std.arena` tell a program how much memory the arena holds. They are the only way to see an arena from a program, and the numbers can change with the compiler. A counter is state that changes between two calls, so a function that reads it has `State` in its row (§4.16), not `Arena`: `pub fn bytes_used() -> Int ! State`.
+
+`arena.bytes_used` reads the innermost arena that is open where it runs, also when no block covers the function that calls it. With no arena open it gives 0:
+
+```blink pending
+import std.arena
+
+fn build(n: Int) -> List[Str] ! Arena { ["r_{n}"] }
+
+fn used() -> Int { arena.bytes_used() }    // private, so `State` needs no declaration (§4.16.1)
+
+fn main() {
+    with arena {
+        let xs = build(7)
+        let inner = with arena { used() }    // 0: the inner arena holds nothing, and it gets the warning below
+        io.println("{arena.bytes_used() > 0} {used() > 0} {inner} {xs.len()}")    // true true 0 1
+    }
+    io.println("{used()}")    // 0
+}
+```
+
+So `used() > 0` does not say that a block covers the body of `used`. To see if a block covers a call, read the counter before and after the call, as in the `split_path` example above.
+
+##### A block that covers nothing
+
+A block that covers no value gives no speed gain. The compiler warns at `arena` (`ArenaCoversNothing`) when the text of the block makes no value that a block can cover, and no call in this text has `Arena`, `_` or a row parameter in its row:
+
+```blink pending
+fn build(n: Int) -> List[Str] ! Arena { ["r_{n}"] }
+
+fn quiet(n: Int) -> Int { build(n).len() }
+
+fn run(f: fn() -> Int ! _) -> Int ! _ {
+    with arena { f() }                         // no warning: `_` can hold `Arena`
+}
+
+fn main() {
+    let mut n = 0
+    with arena { n = n + quiet(1) }            // warning ArenaCoversNothing
+    with arena { io.println("{quiet(1)}") }    // no warning: the text interpolation makes a value
+    io.println("{n} {run(fn() { quiet(1) })}")
+}
+```
+
+```
+warning[ArenaCoversNothing]: this block covers no value
+  --> main.bl:11:10
+   |
+11 |     with arena { n = n + quiet(1) }
+   |          ^^^^^ nothing is freed at the `}`
+   |
+   = note: the row of `quiet` has no `Arena`
+   = help: write `! Arena` on `quiet`, or remove the block
+```
+
+*What the block covers* above says which values count. There is no warning when the text does not settle it: a part has a type parameter as its type, as in `Some(x)` with `x: T`, or the value can be old or new, as in `names.get(0)` on an older `List[Str]`. Examples:
+
+```blink pending
+type P { n: Int }
+
+type Named { name: Str }
+
+type Tree { Leaf, Node(left: Tree, right: Tree) }
+
+fn left_depth(t: Tree) -> Int {
+    match t {
+        Leaf => 0
+        Node(l, _) => 1 + left_depth(l)
+    }
+}
+
+fn main() {
+    let k = 3
+    let s = "s_{k}"
+    let mut grow: List[Int] = []
+    let mut n = 0
+
+    // Each of these blocks gets the warning ArenaCoversNothing
+    with arena { n = n + P { n: k }.n }
+    with arena { n = n + Some(k).unwrap() }
+    with arena { n = n + Named { name: s }.name.len() }    // the text of `s` is older than the block
+    with arena { n = n + grow.len() }
+    with arena { grow.push(1) }
+
+    // None of these gets it
+    with arena {
+        let xs: List[Int] = []                             // a list, also an empty one
+        n = n + xs.len()
+    }
+    with arena {
+        let f = fn() { k }                                 // captures `k`
+        n = n + f()
+    }
+    with arena { n = n + Named { name: "x_{k}" }.name.len() }
+    with arena { n = n + left_depth(Tree.Node(Tree.Leaf, Tree.Leaf)) }
+    io.println("{n} {grow.len()}")                         // 16 1
+}
+```
+
+This warning reads only the text of the block and the rows of its calls. An edit in the body of a called function cannot add it or remove it. The block of the second line covers one small string and not the list of `quiet`, and it gets no warning. So no warning here does not mean that the block covers your work. Use `arena.bytes_used` to check that.
 
 ##### Handler behavior
 
@@ -388,7 +586,7 @@ fn main() {
     with arena {
         let mut rows: List[List[Str]] = []
         let add = fn(n: Int) { rows.push(build(n)) }
-        with arena { add(7) }              // the inner block covers nothing here
+        with arena { add(7) }              // the inner block covers nothing here. No warning: `add` has `Arena` in its row
         io.println("{rows.get(0).unwrap().get(0).unwrap()}")    // r_7
     }                                      // `rows` and its list are freed here
 }
@@ -397,10 +595,11 @@ fn main() {
 ##### Warning codes
 
 - `W0711 ArenaValueKept` — the compiler cannot show that the `}` of a `with arena { }` block frees a value that the block covers. Fix: make the value the value of the block and store it after the block. For a task, put the block in the body of the task. If you must keep the value, no change is needed: the program is correct.
-- `W0701 ArenaEffectRedundant` — a function declares `! Arena` and holds a `with arena { }` block, and nothing outside the block makes a value that an arena can hold or makes a call with `Arena` in its row. The block ends the need, so the declaration adds nothing. Fix: remove `! Arena` from the signature. A function that uses `! Arena` only for its own literals, such as `build` above, gets no warning.
+- `ArenaCoversNothing` — a `with arena { }` block covers no value (*A block that covers nothing* above). Fix: write `! Arena` on the functions that the help names, or remove the block.
+- `W0701 ArenaEffectRedundant` — a function declares `! Arena` and holds a `with arena { }` block, and nothing outside the block makes a value that a block can cover (*What the block covers* above) or makes a call with `Arena` in its row. The block covers all these values itself, so the declaration adds nothing. Fix: remove `! Arena` from the signature. A function that uses `! Arena` only for its own literals, such as `build` above, gets no warning.
 
 ```blink
-fn width(n: Int) -> Int ! Arena {          // warning W0701: the block ends the need
+fn width(n: Int) -> Int ! Arena {          // warning W0701: `! Arena` adds nothing
     with arena { ["a_{n}"].len() }
 }
 

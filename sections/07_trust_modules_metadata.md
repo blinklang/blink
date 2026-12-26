@@ -777,6 +777,16 @@ fn c_usleep(us: U32) -> I32 ! Time.Sleep // a foreign wait
 fn c_abs(x: I32) -> I32 ! ()             // not a wait
 ```
 
+Both tests for `! ()`, this one and the lint `ZeroArgPureForeign`, do not count `Arena` (§4.16.3). So a call of an `@ffi` fn with the row `! Arena` is not a wait, and a slow one stops the other tasks. A C function that can wait needs the effect that says so: `! Arena, Net.Connect` is a wait.
+
+```blink fragment
+@ffi("shim", "shim_slow_copy")
+fn slow_copy(n: Int) -> Bytes ! Arena {}      // not a wait: other tasks stop while it runs
+
+@ffi("shim", "shim_new_buffer")
+fn new_buffer() -> Bytes ! Arena {}           // warning[ZeroArgPureForeign] (W0817), as with `! ()`
+```
+
 #### Hidden C State — Which Row
 
 When an `@ffi` decl reads state that no argument reaches, use the first of these three fixes that applies.
@@ -795,14 +805,14 @@ fn c_fs_stat_size() -> Int ! () {}            // warning[ZeroArgPureForeign], an
 fn c_fs_stat(path: Str, mut out: Bytes) -> Int ! FS.Read {}   // out: kind, size, mtime_ns
 ```
 
-**2. Use the effect that names the resource.** A built-in effect names the current arena (`Arena`), a file (`FS.*`) and a socket (`Net.*`). A reader of the counters of the current arena takes `! Arena`. It is discharged inside `with arena` (§5.2) and costs nothing there:
+**2. Use the effect that names the resource.** A built-in effect names a file (`FS.*`) and a socket (`Net.*`). `Arena` is not such an effect: it says where a value is placed, and a missing `Arena` is no error (§5.2.1). So a reader of the counters of the current arena takes `! State`, the fallback below:
 
-```blink
-@ffi("shim", "shim_arena_bytes_used") fn arena_bytes_used_ffi() -> Int ! Arena {}
-pub fn bytes_used() -> Int ! Arena { arena_bytes_used_ffi() }
+```blink package=nativelibs
+@ffi("shim", "shim_arena_bytes_used") fn arena_bytes_used_ffi() -> Int ! State {}
+pub fn bytes_used() -> Int ! State { arena_bytes_used_ffi() }
 
-with arena { let a = bytes_used(); let _ = Bytes.new(n); bytes_used() - a }   // ok
-fn f() -> Int { bytes_used() }   // E0500: missing Arena
+fn f() -> Int { bytes_used() }        // OK: a private function gets `State` in its row (§4.16.1)
+pub fn g() -> Int { bytes_used() }    // error[UndeclaredModuleState]: a `pub fn` declares `State`
 ```
 
 **3. Use `State`.** `State` is the fallback row. It covers foreign state, such as a C global, a thread-local or a process-wide buffer, that no argument reaches and that no built-in effect names (§4.16.1). It has no handler and no run-time cost. These bindings take `! State`:
@@ -1138,7 +1148,7 @@ The line is the type of the param. A `Bytes` is a Blink value. A `TcpHandle` and
 
 #### Lint — `ZeroArgPureForeign`
 
-An `@ffi` decl with no params, a non-Void return type and the row `! ()` gets `warning[ZeroArgPureForeign]` (W0817) at the decl. A call with no arguments and an empty row returns a constant. A function that reads hidden state has this shape. The help names the fix first, then the suppression:
+An `@ffi` decl with no params, a non-Void return type and the row `! ()` or `! Arena` gets `warning[ZeroArgPureForeign]` (W0817) at the decl. A call with no arguments and an empty row returns a constant. A function that reads hidden state has this shape. The help names the fix first, then the suppression:
 
 ```
 warning[ZeroArgPureForeign]: foreign function `c_fs_stat_size` has no params and the row `! ()`
@@ -4683,6 +4693,8 @@ pub fn issue_token(user: User) -> Token ! Crypto {
 }
 ```
 
+`State` and `Arena` are not capabilities, so no budget limits them (§4.8).
+
 Omitting `@capabilities` means "no restrictions" — the module can use any effect. This is the default for application code. Library authors should always set capability budgets.
 
 ### 10.4 Provenance Tracking (`@src`)
@@ -6337,7 +6349,7 @@ In the Target column, `type` means a declaration that creates a type: a struct, 
 | `@ensures(expr)` | fn, trait method | yes: all must hold | Postcondition. Must hold when the function returns. `result` refers to the return value. See §3b. | checked |
 | `@where(expr)` | fn, type | no | Constraint on generics, or a refinement. | checked |
 | `@invariant(expr)` | type | yes: all must hold | Must hold for every value of this type at all times. Checked statically, and at run time on construction and mutation. See §3b.2. | checked |
-| `@pure` | fn | no | The function's effective row is empty. A function whose row is not empty is `ImpureBodyForPureAnnotation` (E1307). See §3b.2, §4.16.3. | checked |
+| `@pure` | fn | no | The function's effective row is empty, or holds only `Arena`. A function with any other effect in its row is `ImpureBodyForPureAnnotation` (E1307). See §3b.2, §4.16.3. | checked |
 | `@perf(constraint)` | fn | yes: all must hold | Performance contract. A benchmark assertion, not statically provable. See §11.2. | tool-checked (`blink bench --check-contracts`) |
 | `@ffi("lib", "sym")` | module-level fn; module-level `let` (§9.1 *`@ffi let` — Foreign Constants*) | no | Declares a foreign function binding. A fn in an `impl` or `trait` block, and a type-scoped `fn T.name`, is not a target (E1110). See §9.1. | checked |
 | `@ffi.struct(header, name)` | type | no | The type mirrors the named C struct from the named header. See §9.1.3. | checked |

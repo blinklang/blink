@@ -3021,7 +3021,7 @@ test "load reads the count" {
 }
 ```
 
-A test is free of side effects only when its effective row is empty: it reaches no built-in effect and touches no module state (§4.16.1). A test that calls `fs.write`, or that uses `State`, is not free of side effects.
+A test is free of side effects only when its effective row is empty, or holds only `Arena` (§4.16.3): it reaches no built-in effect and touches no module state (§4.16.1). A test that calls `fs.write`, or that uses `State`, is not free of side effects.
 
 **Panel vote: 6-0** that a test block is a root that holds the built-in effects, and 6-0 that this rule does not set how the runner captures output. See [DECISIONS.md](../DECISIONS.md) and [decisions/test-root-effects.md](../decisions/test-root-effects.md).
 

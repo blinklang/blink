@@ -4258,8 +4258,8 @@ The spec names no algorithm. The default handler is suitable for secret material
 
 **Helpers in `std.random`.** Generic helpers are free functions in `std.random`, not methods on the handle:
 
-```blink
-pub fn shuffle[T](xs: List[T]) -> List[T] ! Rand
+```blink pending
+pub fn shuffle[T](xs: List[T]) -> List[T] ! Rand, Arena
 pub fn choice[T](xs: List[T]) -> Option[T] ! Rand
 ```
 
@@ -4615,7 +4615,7 @@ effect Process {
 | `process.can_limit` | `process.can_limit(which: LimitKind) -> Bool` | `Process.Spawn` |
 | `process.signal` | `process.signal(child: Child, sig: Int) -> Result[(), ProcessError]` | `Process.Signal` |
 | `process.trap` | `process.trap(sigs: List[Int]) -> Result[SignalTrap, ProcessError]` | `Process.Trap` |
-| `signal_name` | `signal_name(n: Int) -> Str` | none (a function of `std.process`, not an op) |
+| `signal_name` | `signal_name(n: Int) -> Str` | `Arena` (a function of `std.process`, not an op) |
 
 **`cmd` is a program, not a command line.** `process.run("git", ["status", "--short"])` runs `git` with two arguments. No shell reads the arguments, so a space or a `$` in an argument is not special. Blink has no shell op. To run a shell command line, run the shell:
 
@@ -5108,7 +5108,7 @@ fn run_forwarding(cmd: Str, args: List[Str]) -> Result[ProcessResult, ProcessErr
 // the child runs `trap 'echo cleaned; exit 3' INT` and gets the SIGINT: Ok, end == Exited(3), and the program goes on
 ```
 
-**Signal names.** `signal_name(n: Int) -> Str` is a pure function of `std.process`. It has no effect row. It gives the name of the signal for the number `n` on the host: `signal_name(SIGSEGV)` is `"SIGSEGV"`. For a number that the host has no name for, including a real-time signal, it gives `"SIG<n>"`, for example `"SIG34"`. This is the rule of §8.10.5 for the `signal` key of a test file, and `Display` of `ChildEnd` calls the same function, so the two never differ. Signal numbers differ between hosts (`SIGBUS` is 7 on Linux and 10 on macOS), so match on the constants and not on the names. `signal_name` is for text:
+**Signal names.** `signal_name(n: Int) -> Str ! Arena` is a pure function of `std.process` (§4.16.3). It gives the name of the signal for the number `n` on the host: `signal_name(SIGSEGV)` is `"SIGSEGV"`. For a number that the host has no name for, including a real-time signal, it gives `"SIG<n>"`, for example `"SIG34"`. This is the rule of §8.10.5 for the `signal` key of a test file, and `Display` of `ChildEnd` calls the same function, so the two never differ. Signal numbers differ between hosts (`SIGBUS` is 7 on Linux and 10 on macOS), so match on the constants and not on the names. `signal_name` is for text:
 
 ```blink
 import std.process.{signal_name, SIGSEGV}
@@ -6437,7 +6437,7 @@ error[CannotInferType]: cannot infer the type that `get` reads
 
 ### 4.5 Effect Composition Rules
 
-Effects propagate upward through the call graph. If function A calls function B, A must declare at least all of B's effects. The compiler enforces this transitively across the entire program.
+Effects propagate upward through the call graph. If function A calls function B, A must declare at least all of B's effects, except `Arena` (§5.2.1). The compiler enforces this transitively across the entire program.
 
 ```blink
 fn check_inventory(item_id: Int) -> Result[Int, DBError] ! DB.Read {
@@ -6508,7 +6508,17 @@ No Blink operation skips a handler that its row names; only an `@ffi` call does.
 
 This is the one normative statement of these rules. §9.1 (*The Effect Row*, *`@trusted`*) and §4.7 refer to it. An `@ffi` decl's row enters the program at the decl and from there propagates by the rules above, with no special case. `@trusted` does not discharge or narrow a row: a wrapper that calls an `@ffi` decl with row `! Net.Connect` must itself declare `Net.Connect` or discharge it in the usual way. The FFI regions of §9.1.1 (an `@ffi` or `@trusted` body, `with ffi.scope()`) decide where a `Ptr[T]` may appear; they do not change what any row says.
 
-**Effect rows on trait impls.** When a trait declares a method `m` with effect row `R_t`, every `impl` that provides `m` must declare a row `R_i` such that `R_i ⊆ R_t` under the lattice above. The rule covers required methods and overrides of open defaults alike. An impl may *narrow* the signature (drop effects the trait declares but the impl does not use) but may not *widen* it (introduce effects the trait does not declare). A trait method with no `!` has the empty row, so its impls must have no `!` either. This preserves the trait's stated capability contract for every implementation: callers parameterized over `T: Trait` can rely on the trait's row as a sound upper bound on `m`'s effects across all `T`, when that row has no `_`. The rule covers fixed and empty rows. A trait method whose row has `_` and no callback source lets each impl choose its row (§4.15.2). A widening impl is rejected with `error[TraitContractEffectMismatch]` (E0904). Sealed (`final`) defaults have no override site and are therefore effect-monomorphic at their declaration. See §3.6 *Effect-row subtype for trait impls* for an example and §3.6 *The `final` Modifier* for the override-prevention semantics.
+**`Arena` is the exception.** `Arena` says where the memory of a value comes from, and it changes no result. So a missing `Arena` in a row is never an error, at a call or in any other comparison of two rows (§5.2.1 *`! Arena` functions*):
+
+```blink pending
+fn build(n: Int) -> List[Str] ! Arena { ["r_{n}"] }
+
+fn quiet(n: Int) -> Int { build(n).len() }    // OK: `quiet` does not declare `Arena`
+
+fn main() { io.println("{quiet(1)}") }        // 1
+```
+
+**Effect rows on trait impls.** When a trait declares a method `m` with effect row `R_t`, every `impl` that provides `m` must declare a row `R_i` such that `R_i ⊆ R_t` under the lattice above. The rule covers required methods and overrides of open defaults alike. An impl may *narrow* the signature (drop effects the trait declares but the impl does not use) but may not *widen* it (introduce effects the trait does not declare). A trait method with no `!` has the empty row, so its impls must have no `!` either, except `! Arena` (§5.2.1). This preserves the trait's stated capability contract for every implementation: callers parameterized over `T: Trait` can rely on the trait's row as a sound upper bound on `m`'s effects across all `T`, when that row has no `_`. The rule covers fixed and empty rows. A trait method whose row has `_` and no callback source lets each impl choose its row (§4.15.2). A widening impl is rejected with `error[TraitContractEffectMismatch]` (E0904). Sealed (`final`) defaults have no override site and are therefore effect-monomorphic at their declaration. See §3.6 *Effect-row subtype for trait impls* for an example and §3.6 *The `final` Modifier* for the override-prevention semantics.
 
 ---
 
@@ -7006,7 +7016,7 @@ error[InvalidHandlerTypeParam]: invalid handler type parameter
 
 A handler type is `Handler[E]` or `Handler[E ! R]`. `R` is the **clause row**: the effects that the operation bodies of the handler perform outside the handler. `Handler[E]` means that `R` is empty. `R` is a concrete effect row, written as on a function type (§4.15.1): one effect bare, and two or more as `Handler[E ! (A, B)]`. The `]` ends `R`. In a parameter type it can also be `_` (§4.15.2). The compiler infers `R` for a `handler E { ... }` expression.
 
-`R` is part of the type, in the way the row of a function type is part of that type. A value of type `Handler[E ! R1]` fits where `Handler[E ! R2]` is expected only if every effect of `R1` is in `R2`. This is the same rule as for function types (§4.15.1). `Handler[DB]` fits where `Handler[DB ! IO.Log]` is expected. The reverse is a type error. Projection (*Effect projection* below) keeps `R`.
+`R` is part of the type, in the way the row of a function type is part of that type. A value of type `Handler[E ! R1]` fits where `Handler[E ! R2]` is expected only if every effect of `R1` except `Arena` is in `R2`. This is the same rule as for function types (§4.15.1). `Handler[DB]` fits where `Handler[DB ! IO.Log]` is expected. The reverse is a type error. Projection (*Effect projection* below) keeps `R`.
 
 **What `R` holds.** The body of an operation does not get `E` added to its row. Each of these performs `E` outside the handler, and `E` goes in `R`:
 
@@ -8120,6 +8130,18 @@ error[CapabilityBudgetExceeded]: capability budget exceeded
 Module budgets are a defense against both mistakes and malice. A module responsible for inventory reads should never perform network calls, spawn processes, or mutate the database. The budget makes this constraint explicit and compiler-enforced. When an AI generates code in this module, the compiler immediately rejects anything that exceeds the budget -- no human review needed to catch a misplaced `db.exec(...)` call in a read-only module.
 
 Module budgets are also the **audit surface** for security review. Instead of reviewing every function in a module, a reviewer checks the `@capabilities` declaration. If the budget is `DB.Read, DB.Write`, the reviewer knows -- with compiler-level certainty -- that nothing in this module touches the network, filesystem, process table, or database schema.
+
+**`Arena` and `State` are not in a budget.** `Arena` says only where a value is placed (§5.2.1), and it gives no access to anything. A budget, and the `capabilities` list of a package (§4.9), ignore it, as they ignore `State` (§4.16.1):
+
+```blink pending
+@capabilities(IO.Print)
+
+fn build(n: Int) -> List[Str] ! Arena { ["r_{n}"] }    // OK: `Arena` needs no entry
+
+fn main() { io.println("{build(1).len()}") }           // 1
+```
+
+A budget that names `Arena` is legal, and the name has no effect.
 
 ---
 
@@ -9517,7 +9539,7 @@ The runtime schedules tasks implicitly. Every other function that suspends must 
 **A task that waits does not stop other tasks.** A task waits in two ways:
 
 - A **Blink wait** waits for another task: `handle.await`, the exit of an `async.scope` while its tasks run, `ch.send` on a full buffer, and `ch.recv` or `ch.recv_timeout` on an empty channel.
-- A **foreign wait** is a call into foreign code that can wait for the world: each call of an `@ffi` fn whose row is not `! ()` (§9.1 *The Effect Row — Declared by the Author*). The built-in operations that reach the world, such as `time.sleep` and `process.run`, are foreign waits too. A call of an `@ffi` fn with the row `! ()` is not a wait. It runs as Blink code runs (§9.1 *What `! ()` Claims on an `@ffi` Decl*).
+- A **foreign wait** is a call into foreign code that can wait for the world: each call of an `@ffi` fn whose row, read without `Arena` (§4.16.3), is not `! ()` (§9.1 *The Effect Row — Declared by the Author*). The built-in operations that reach the world, such as `time.sleep` and `process.run`, are foreign waits too. A call of an `@ffi` fn with the row `! ()` is not a wait. It runs as Blink code runs (§9.1 *What `! ()` Claims on an `@ffi` Decl*).
 
 The rule: while a task waits, the other tasks that can run go on running. A task in a Blink wait holds no place that another task needs. So the number of tasks in Blink waits has no limit other than memory, and that number can change how long a program takes, but not whether it ends. Each task in this program waits in `h.await` for a task that it spawned:
 
@@ -10278,7 +10300,7 @@ fn for_each(items: List[T], f: fn(T) -> () ! IO.Log) ! IO.Log {
 for_each(names, fn(name) { let _ = name.len() })
 ```
 
-**When a function value fits a function type.** A value of type `fn(A) -> B ! R1` fits where `fn(A2) -> B2 ! R2` is expected when `A2` fits `A`, `B` fits `B2`, and each effect of `R1` is in `R2`. A sub-effect is in its parent (`IO.Log` is in `IO`), and a `_` in `R2` takes any row. The rule holds at each depth. In a parameter position it runs the other way, because the value calls what it receives:
+**When a function value fits a function type.** A value of type `fn(A) -> B ! R1` fits where `fn(A2) -> B2 ! R2` is expected when `A2` fits `A`, `B` fits `B2`, and each effect of `R1` is in `R2`. A sub-effect is in its parent (`IO.Log` is in `IO`), and a `_` in `R2` takes any row. A missing `Arena` in `R2` is no error (§5.2.1). The rule holds at each depth. In a parameter position it runs the other way, because the value calls what it receives:
 
 ```blink
 fn run_pure(cb: fn() -> Int) -> Int {
@@ -10348,7 +10370,7 @@ error[EffectMismatchInFnType]: effect mismatch in function type
   = help: or remove `IO.Log` from the callback
 ```
 
-**A function type inside a type argument.** In a type argument (of `List`, `Map`, `Option`, a tuple or any other type), the row of a function type must match the expected row exactly. Each element of a list or map literal fits on its own, by the rule above. The same rule holds for the row of a slot: a `List[Hold]` is not a `List[Hold[! IO.Print]]` (§4.15.5, *A slot inside a type argument*). A callback whose own parameter has a `! _`, such as middleware, follows §4.15.2 *Whose `_` it is*.
+**A function type inside a type argument.** In a type argument (of `List`, `Map`, `Option`, a tuple or any other type), the row of a function type must match the expected row exactly. `Arena` does not count here either: a `List[fn() -> Str ! Arena]` fits a `List[fn() -> Str]`, and the other way round (§5.2.1). Each element of a list or map literal fits on its own, by the rule above. The same rule holds for the row of a slot: a `List[Hold]` is not a `List[Hold[! IO.Print]]` (§4.15.5, *A slot inside a type argument*). A callback whose own parameter has a `! _`, such as middleware, follows §4.15.2 *Whose `_` it is*.
 
 ```blink
 fn pure_f() -> Int {
@@ -11629,7 +11651,7 @@ The repair is to remove `_`. It is a `help:` and not a `fix:`: a generic caller,
 
 #### 4.15.4 Interaction with Existing Features
 
-**Effect composition (§4.5):** Wildcard effects compose with explicit effects following the same propagation rules. A caller must declare at least all effects that resolve through `_`:
+**Effect composition (§4.5):** Wildcard effects compose with explicit effects following the same propagation rules. A caller must declare at least all effects that resolve through `_`, except `Arena` (§5.2.1):
 
 ```blink
 fn caller() ! DB.Read {
@@ -11911,7 +11933,7 @@ error[EffectMismatchInFnType]: effect mismatch in function type
 
 For a field of `Server`, the help names the method that makes the new value, for example `.with_error_handler(log_error)` (§4.4.2).
 
-**A slot inside a type argument.** A slotted value with a smaller row fits a larger one when each of its fields fits: a `Hold` whose callback is pure goes to a parameter `Hold[! IO.Print]`. Inside a type argument the two rows must be equal, as for a function type there (§4.15.1). A list can have two names, and a callback that one name adds is a callback that the other name calls:
+**A slot inside a type argument.** A slotted value with a smaller row fits a larger one when each of its fields fits: a `Hold` whose callback is pure goes to a parameter `Hold[! IO.Print]`. Inside a type argument the two rows must be equal, except for `Arena`, as for a function type there (§4.15.1). A list can have two names, and a callback that one name adds is a callback that the other name calls:
 
 ```blink pending
 type Hold[! _] {
@@ -12209,7 +12231,7 @@ pub fn next_id() -> Int ! State {    // public: `State` is declared
 
 - **No operations and no handler.** `State` has no handle and no operations. A `handler State { ... }`, or a `with` that names `State`, is `EffectNotHandleable` (E0545). Nothing discharges `State`: it stays in the row of every caller up to the root. E0545 covers each built-in effect that has no operations: `State`, and `Async` in v1 (§4.13 *`Async` has no handler*). It also covers a handler clause for `random_bytes`, because `Crypto.Random` has only the root handler (§4.4.12). The message names the effect that the program wrote, and the reason fits that effect. A user-declared effect with no operations is a label (§4.16.5), and E0545 does not apply to it.
 - **The roots hold it.** `main` (§4.6) and each test block (§2.20) hold `State`. `UnhandledEffect` (E0539) never fires for `State`.
-- **Not a capability.** Module capability budgets (§4.8, §4.9) ignore `State`. Module state stays inside its module and does not cross a trust boundary, so a package that declares `capabilities = []` can still use module-level `let mut`.
+- **Not a capability.** Module capability budgets (§4.8, §4.9) ignore `State`. Module state stays inside its module and does not cross a trust boundary, so a package that declares `capabilities = []` can still use module-level `let mut`. Budgets ignore `Arena` too (§4.8).
 - **No run-time cost.** `State` changes no generated code (§4.16.9).
 
 ```blink
@@ -12230,7 +12252,7 @@ error[EffectNotHandleable]: `State` has no handler
   = help: delete the `with handler State { ... }` and keep its body
 ```
 
-**Foreign state.** `State` also covers state that foreign code holds: a C global, a thread-local or a process-wide buffer. The state must be one that no argument of the call reaches and that a later call can see. `State` is the fallback row for such state. When a built-in effect names the resource, the decl uses that effect: the current arena is `Arena` (§5.2), a file is `FS.*` and a socket is `Net.*`. The `@ffi` author writes the row, and the compiler trusts it (§4.5 *Proven and assumed rows*; §9.1 *Hidden C State — Which Row*). E0552 applies to the caller as for any other `State`: a `pub fn` whose body calls a `! State` binding declares `State`.
+**Foreign state.** `State` also covers state that foreign code holds: a C global, a thread-local or a process-wide buffer. The state must be one that no argument of the call reaches and that a later call can see. `State` is the fallback row for such state. When a built-in effect names the resource, the decl uses that effect: a file is `FS.*` and a socket is `Net.*`. The counters of the current arena take `State`, because `Arena` says only where a value is placed (§5.2.1). The `@ffi` author writes the row, and the compiler trusts it (§4.5 *Proven and assumed rows*; §9.1 *Hidden C State — Which Row*). E0552 applies to the caller as for any other `State`: a `pub fn` whose body calls a `! State` binding declares `State`.
 
 The fd table is an example. A `pipe`, `memfd_create` or `socketpair` call makes an fd that no built-in effect names, and a later `open` sees the fd number that it took. Those calls take `! State` (§9.1 *fd-Table and Process-Control Calls — Which Row*).
 
@@ -12282,7 +12304,7 @@ Every rule that checks a row checks the effective row:
 - **Calls (§4.5).** A call puts the callee's effective row into the caller's row.
 - **Function values (§4.15.1).** The type of a function value carries its effective row. A closure literal whose body touches module state has a type with `! State`. The usual row checks then apply where the value goes. For example, a closure that reads `count` cannot be passed where `fn() -> Int` is expected; the parameter type must be `fn() -> Int ! State` or `fn() -> Int ! _`.
 - **Trait impls (§4.5).** `TraitContractEffectMismatch` (E0904) compares the impl method's effective row with the trait method's row. A trait method with no `!` cannot have an impl that touches module state (§4.16.6). A type that keeps a default has no impl method for it, so E0904 does not check it (*A trait default body*, below).
-- **`@pure` (§3b.2).** A `@pure` function has an empty effective row (§4.16.3).
+- **`@pure` (§3b.2).** A `@pure` function has an empty effective row, or one that holds only `Arena` (§4.16.3).
 
 **A trait default body.** The compiler checks a trait method's default body once, at the trait, against the row that the trait method declares. It never adds `State` to that row, in a `pub` trait or a private one. The row is a contract for each impl and for each call through `T: Tr` (§4.15.3), so an edit to a default body must not change it. A default body that touches module state, through its body or a call, when the row does not name `State`, is E0552. The compiler reports it once, at the trait, with the primary span on the method name. The notes are the same as for every other E0552: one for each binding, and the call it goes through when the access is in a callee. The rule is the same for an open default and a `final` default (§3.6 *The `final` Modifier*).
 
@@ -12376,7 +12398,44 @@ A function whose effective row is empty is **pure**: its result depends only on 
 
 An `@ffi` decl with the row `! ()` makes the same claim: its result depends only on its arguments and on data they reach, so it reads no hidden state between calls (§9.1 *What `! ()` Claims on an `@ffi` Decl*). The compiler cannot check this claim.
 
-`@pure` (§3b.2) asks the compiler to prove that a function is pure. A `@pure` function whose effective row is not empty, `State` included, is `ImpureBodyForPureAnnotation` (E1307).
+`@pure` (§3b.2) asks the compiler to prove that a function is pure. A `@pure` function with an effect other than `Arena` in its row, `State` included, is `ImpureBodyForPureAnnotation` (E1307).
+
+**`Arena` does not count.** `Arena` says only where a value is placed (§5.2.1). So each rule that asks for an empty row reads the row without `Arena`: a function whose row holds only `Arena` is pure, and `! Arena, IO.Print` is judged as `! IO.Print`. This holds for `@pure`, for a contract predicate (§3b.2), for `msg` of `trace.log` (§8.15), for `blink query --pure` and for the two tests for `! ()` on an `@ffi` fn (§9.1):
+
+```blink pending
+@pure
+fn build(n: Int) -> List[Str] ! Arena { ["r_{n}"] }    // OK
+
+@requires(build(n).len() == 1)                         // OK: `build` is `@pure`
+fn check(n: Int) -> Int {
+    trace.log("check", "{build(n).len()}")             // OK
+    n
+}
+
+fn main() { io.println("{check(1)}") }                 // 1
+```
+
+A dropped copy (W0606, §3.6) gets its warning too:
+
+```blink
+type Q { xs: List[Str] }
+
+trait Ops {
+    fn more(self, n: Int) -> Self ! Arena
+}
+
+impl Ops for Q {
+    fn more(self, n: Int) -> Q ! Arena { Q { xs: self.xs.append(["r_{n}"]) } }
+}
+
+fn main() {
+    let q = Q { xs: [] }
+    q.more(1)                                          // warning W0606: `q` is unchanged
+    io.println("{q.xs.len()}")                         // 0
+}
+```
+
+The tools still show `! Arena` in the row. A function that reads the counters of the arena has `State`, so it is not pure.
 
 ```blink
 let mut pos = 0
