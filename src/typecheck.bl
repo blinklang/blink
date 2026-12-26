@@ -14945,6 +14945,16 @@ pub fn tc_value_call_let_decl(call_node: Int) -> Int ! State {
     tc_global_read_decl.get(call_node) ?? -1
 }
 
+fn tc_names_unit_variant(type_name: Str, variant: Str) -> Bool ! State {
+    if type_name == "Option" && variant == "None" { return true }
+    let tid = lookup_named_type(type_name)
+    if tid == -1 { return false }
+    for slot in tc_enum_variant_slots(tid) {
+        if tc_evar_name(slot) == variant { return tc_evar_has_data(slot) == 0 }
+    }
+    false
+}
+
 // A call through a value of type `held`. A value declares no type parameters, so brackets
 // after it were meant as an index. A value whose type is still open is not yet known to be
 // uncallable, so only a settled non-Fn type is reported.
@@ -14954,16 +14964,24 @@ fn tc_call_through_value(held: Int, args_sl: Int, label: Str, node: Int) -> Int 
         let _ = tc_infer_arg_tids(args_sl)
         return tc_error_recovery_tid()
     }
+    // `label` is "" for a callee that has no name.
+    let called = if label == "" { "closure" } else { "function `{label}`" }
     if held >= 0 && type_kind(held) == TyKind.Fn {
-        return tc_check_call_against_fn_tid(held, args_sl, "function `{label}`", node)
+        return tc_check_call_against_fn_tid(held, args_sl, called, node)
     }
-    let opened = tc_call_open_callee(held, args_sl, "function `{label}`", node)
+    let opened = tc_call_open_callee(held, args_sl, called, node)
     if opened >= 0 { return opened }
     if held < 0 || type_kind(held) == TyKind.Unknown { return -1 }
+    if tc_resolve(held) == TYPE_NEVER {
+        let _ = tc_infer_arg_tids(args_sl)
+        let _ = tc_report_label_through_value(args_sl, "a `Never` value")
+        return TYPE_NEVER
+    }
     // A type parameter of this body is a value no bound can make callable; any other
     // typevar is still open here.
     if type_kind(held) == TyKind.Typevar && tc_typevar_binds_here(held) == 0 { return -1 }
-    tc_error_at("cannot call `{label}`: it has type {tc_type_shown(held)}, which is not a function", node)
+    let named = if label == "" { "this value" } else { "`{label}`" }
+    tc_error_at("cannot call {named}: it has type {tc_type_shown(held)}, which is not a function", node)
     tc_error_recovery_tid()
 }
 
@@ -18547,6 +18565,15 @@ fn tc_check_nested_value(expr: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report
     out
 }
 
+// A condition, a scrutinee or a guard is not part of the value around it, so that value's type is
+// no hint for an open `[]` or `None` inside it.
+fn tc_check_unhinted_value(expr: Int) -> Int ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    let f = tc_hint_enter(-1, tc_link_none())
+    let t = tc_check_nested_value(expr)
+    tc_hint_leave(f)
+    t
+}
+
 // A HOF whose closure must be bound and walked (check_closure_body) can hide anywhere a value
 // nests: the receiver of an outer method call (`a.map(f).collect()`), an interpolation part
 // (`"{a.fold(..)}"`), a binary operand, an argument. tc_check_body's arms walk only primary
@@ -18649,6 +18676,15 @@ fn tc_walk_nested_hof_bodies(expr: Int) ! TypeCheck.Resolve, TypeCheck.Report, D
     }
     if k == NodeKind.IfExpr || k == NodeKind.MatchExpr {
         tc_walk_nested_under_own_type(expr)
+        return
+    }
+    if k == NodeKind.RangeLit {
+        tc_walk_nested_hof_bodies(node_start(expr))
+        tc_walk_nested_hof_bodies(node_end(expr))
+        return
+    }
+    if k == NodeKind.WithBlock || k == NodeKind.AsyncScope {
+        tc_check_body(expr)
     }
 }
 
@@ -18674,6 +18710,7 @@ fn tc_walk_nested_value_body(expr: Int) ! TypeCheck.Resolve, TypeCheck.Report, D
     // in `take(if p { fn(x) { .. } } else { .. })` was never body-walked at all: its parameters
     // stayed unstamped and its return stayed Void, whatever the parameter declared.
     if k == NodeKind.IfExpr {
+        let _ = tc_check_unhinted_value(node_condition(expr))
         tc_walk_value_block(node_then_body(expr))
         tc_walk_value_block(node_else_body(expr))
         return
@@ -18687,7 +18724,7 @@ fn tc_walk_nested_value_body(expr: Int) ! TypeCheck.Resolve, TypeCheck.Report, D
             // The arm's pattern binds names its body reads, so the body is walked in the arm's
             // scope, as infer_arm_body infers it. The pattern reports again here only what
             // inference reported, which the diagnostic filter drops as a repeat.
-            let scrut_tid = infer_type(node_scrutinee(expr))
+            let scrut_tid = tc_check_unhinted_value(node_scrutinee(expr))
             let awaits = tc_scrutinee_awaits_walk(expr, scrut_tid)
             let subject = tc_match_subject(expr)
             let bool_repair = tc_bool_arms_repair_scrutinee(expr)
@@ -18700,6 +18737,7 @@ fn tc_walk_nested_value_body(expr: Int) ! TypeCheck.Resolve, TypeCheck.Report, D
                     if !tc_report_repairable_bool_arm(node_pattern(arm), bool_repair, scrut_tid) {
                         let _ = tc_check_pattern_types_against(node_pattern(arm), scrut_tid, awaits, subject, true)
                     }
+                    if node_guard(arm) != -1 { let _ = tc_check_unhinted_value(node_guard(arm)) }
                     let inner = if node_kind(b) == NodeKind.ExprStmt { node_value(b) } else { b }
                     if node_kind(inner) == NodeKind.Block { tc_walk_value_block(inner) } else { tc_walk_nested_hof_bodies(inner) }
                     nr_pop_scope()
@@ -48379,7 +48417,7 @@ pub fn type_merge(a0: Int, b0: Int) -> Int ! State {
 fn tc_check_arm_guard(arm: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     let g = node_guard(arm)
     if g == -1 { return }
-    let gt = tc_check_nested_value(g)
+    let gt = tc_check_unhinted_value(g)
     tc_require_condition("match guard must be Bool", g, gt)
 }
 
@@ -53609,6 +53647,10 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                     let label = if owner_t >= 0 && type_kind(owner_t) == TyKind.Struct { "field `{tc_tid_shown(owner_t)}.{node_name(callee)}`" } else { "field `{node_name(callee)}`" }
                     return tc_check_call_against_fn_tid(fa_fn_t, node_args(node), label, node)
                 }
+                let head = node_obj(callee)
+                if head != -1 && (node_kind(head) != NodeKind.Ident || nr_has_binding(node_name(head)) != 0 || tc_names_unit_variant(node_name(head), node_name(callee))) {
+                    return tc_call_through_value(fa_fn_t, node_args(node), "", node)
+                }
                 // Infer args so nested expressions in a module-qualified call
                 // (e.g. io.println(x.m())) are type-checked — otherwise this
                 // branch returns without descending, hiding E0522.
@@ -53654,12 +53696,7 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 // closure value like the two arms above, so it gets their treatment: its own
                 // type says what the call answers and checks the arguments. Without this the
                 // call returned unclaimed and nothing inside the callee was typed either.
-                let val_fn_t = infer_type(callee)
-                if type_kind(val_fn_t) == TyKind.Fn {
-                    return tc_check_call_against_fn_tid(val_fn_t, node_args(node), "closure", node)
-                }
-                let opened = tc_call_open_callee(val_fn_t, node_args(node), "closure", node)
-                if opened >= 0 { return opened }
+                return tc_call_through_value(infer_type(callee), node_args(node), "", node)
             }
         }
         // A call to an undefined function has its report, and the value it stands for has no
@@ -54705,15 +54742,9 @@ fn infer_type_uncached(node: Int, incoming: Int) -> Int ! TypeCheck.Resolve, Typ
                 // body, so the call answers the closure's own result, which the walk of the
                 // closure settles in the closure's scope. The name-resolution pass walks no
                 // bodies, so there the answer is "not yet known".
-                if ret_str == "" {
-                    if tc_boundary_check_active == 0 { return -1 }
-                    let wp_ret = tc_fn_tid_ret(infer_type(cls_node))
-                    if wp_ret < 0 { return -1 }
-                    return wp_ret
-                }
-                let rt = resolve_type_name(ret_str)
-                if rt == -1 { return TYPE_VOID }
-                return rt
+                if ret_str == "" && tc_boundary_check_active == 0 { return -1 }
+                // The closure's own type, not a reading of `ret_str`: a `-> fn(..)` names no type.
+                return tc_fn_tid_ret(infer_type(cls_node))
             }
         }
 
@@ -65034,18 +65065,9 @@ fn tc_check_body(node: Int) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
     // argument expression, and recursing unconditionally would surface the spurious errors
     // the ExprStmt arm's comment describes.
     if kind == NodeKind.Call {
-        // The CALLEE of an immediately-invoked closure is a body that needs walking too,
-        // and this arm reached only the arguments. Callee position joins call-argument
-        // and struct-literal-field position as places a closure body can hide. Without
-        // this, `fn() -> Int { "notint" }()` escaped to the C compiler.
-        let cb_callee = node_left(node)
-        if cb_callee != -1 && node_kind(cb_callee) == NodeKind.Closure {
-            tc_check_body(cb_callee)
-        }
-        // A callee that is itself a call holds closure arguments of its own: `mk(fn() { .. })(1)`.
-        if cb_callee != -1 && node_kind(cb_callee) == NodeKind.Call {
-            tc_check_body(cb_callee)
-        }
+        // A callee is a value child like an argument, of any kind: `fn() { .. }()`,
+        // `mk(fn() { .. })(1)`, `[f].get(0).unwrap()()`, `(if c { f } else { g })()`.
+        tc_walk_nested_hof_bodies(node_left(node))
         let walk_before = tc_report_mark()
         tc_check_callable_arg_bodies(node_args(node), -1)
         tc_check_alias_args(node)

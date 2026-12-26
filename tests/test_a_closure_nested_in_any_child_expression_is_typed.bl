@@ -1,0 +1,219 @@
+// Type checking walks the body of each closure and block, in every child position of an
+// expression: a condition, a scrutinee, a guard, a range bound and the callee of a call.
+
+type S { a: Int }
+
+type Hold[! _] { f: fn() -> () ! _ }
+
+fn hold(f: fn() -> () ! _) -> Hold[! _] { Hold { f: f } }
+
+fn th(f: fn() -> Int) -> Int { f() }
+
+fn mk(f: fn() -> Int) -> fn() -> Int { f }
+
+fn id(n: Int) -> Int { n }
+
+fn none_fn() -> Option[fn() -> Int] { None }
+
+fn one() -> Int {
+    th(fn() -> Int {
+        let q = 1
+        q
+    })
+}
+
+test "condition of a nested if" {
+    assert_eq(id(if th(fn() -> Int { 1 }) == 1 { 3 } else { 4 }), 3)
+    assert_eq(1 + (if one() == th(fn() -> Int { 1 }) { 3 } else { 4 }), 4)
+    assert_eq("{if th(fn() -> Int { 2 }) == 1 { 3 } else { 4 }}", "4")
+}
+
+test "scrutinee and guard of a nested match" {
+    let a = id(match th(fn() -> Int { 1 }) {
+        1 => 5
+        _ => 6
+    })
+    assert_eq(a, 5)
+    let b = id(match 1 {
+        _ if th(fn() -> Int { 1 }) == 1 => 7
+        _ => 8
+    })
+    assert_eq(b, 7)
+}
+
+test "bound of a range" {
+    let n = (0..th(fn() -> Int { 3 })).into_iter().count()
+    assert_eq(n, 3)
+    assert_eq((th(fn() -> Int { 1 })..3).into_iter().count(), 2)
+}
+
+test "callee read from a container" {
+    assert_eq([mk(fn() -> Int { 9 })].get(0).unwrap()(), 9)
+    assert_eq([1].map(fn(x) { fn() { x } }).get(0).unwrap()(), 1)
+    assert_eq(Some(fn() { fn() { 2 } }).unwrap()()(), 2)
+}
+
+test "callee that chooses a function" {
+    assert_eq((none_fn() ?? fn() -> Int { 10 })(), 10)
+    assert_eq((if one() == 1 { mk(fn() -> Int { 11 }) } else { mk(fn() -> Int { 12 }) })(), 11)
+    let v = (match one() {
+        1 => mk(fn() -> Int { 13 })
+        _ => mk(fn() -> Int { 14 })
+    })()
+    assert_eq(v, 13)
+}
+
+test "callee read from a field of a result" {
+    (hold(fn() { io.println("held {1}") }).f)()
+}
+
+test "a block that is a child keeps its own locals" {
+    assert_eq((async.scope { th(fn() -> Int { 4 }) }) + 1, 5)
+}
+
+test "a block operand of an operator keeps its own locals" {
+    let z = ({
+        let a = 1
+        a
+    }) + ({
+        let b = 2
+        b
+    })
+    assert_eq(z, 3)
+}
+
+fn fallback_call(o: Option[fn() -> Int]) -> Int {
+    (o ?? fn() -> Int { 2 })()
+}
+
+test "a closure behind ?? runs when the call chooses it" {
+    assert_eq(fallback_call(None), 2)
+}
+
+fn range_of_a_return(go: Bool, s: Int) -> Int {
+    if go { let _ = s..{ return 5 } }
+    s
+}
+
+test "a block that returns as the bound of a range" {
+    assert_eq(range_of_a_return(false, 3), 3)
+    assert_eq(range_of_a_return(true, 3), 5)
+}
+
+test "a block as the buffer of a channel" {
+    let ch = channel.new[Int](buffer: {
+        let k = 1
+        k
+    })
+    ch.send(8)
+    assert_eq(ch.recv().unwrap(), 8)
+}
+
+fn label(v: Int) -> Str { "label {v}" }
+
+test "a scope with a spawn as a child" {
+    assert_eq("a {async.scope { async.spawn(fn() -> Int { 41 + 1 }).await }}", "a 42")
+    let mut keep: List[Str] = []
+    keep.push(async.scope { async.spawn(fn() -> Str { label(7) }).await })
+    assert_eq(keep.join(","), "label 7")
+}
+
+fn adder() -> fn(Int) -> Int { fn(x: Int) -> Int { x + 1 } }
+
+test "a byte pin answers the function its closure returns" {
+    let data = Bytes.zeroed(4)
+    with ffi.scope() as _s {
+        assert_eq(data.with_ptr(fn(_p) -> fn(Int) -> Int { adder() })(3), 4)
+    }
+}
+
+test "a block as the operand of an await" {
+    async.scope {
+        let v = {
+            let h = async.spawn(fn() { 1 })
+            h
+        }.await
+        assert_eq(v, 1)
+    }
+}
+
+fn say() -> Int ! IO {
+    io.println("say")
+    3
+}
+
+fn quiet() -> Int { 4 }
+
+fn held(o: Option[fn() -> Int ! _]) -> (fn() -> Int ! _) { o.unwrap() }
+
+test "a callee that a fold over functions gives" {
+    assert_eq([Some(say)].fold(quiet, fn(_a, o) { held(o) })(), 3)
+    assert_eq([Some(quiet)].fold(quiet, fn(_a, o) { o.unwrap() })(), 4)
+}
+
+fn strs(x: List[Str]) -> List[Str] { x }
+
+test "an open literal in a nested condition, scrutinee or guard takes no type from the branches" {
+    assert_eq(strs(if [].contains(1) { ["a"] } else { [] }).len(), 0)
+    assert_eq(strs(match [].contains(1) { true => ["a"]
+        false => [] }).len(), 0)
+    assert_eq(strs(match 1 { _ if [].contains(1) => ["a"]
+        _ => [] }).len(), 0)
+}
+
+fn boom() -> Never { panic("boom") }
+
+fn through_never() -> Int { boom()() }
+
+fn never_param(c: Bool, f: Never) -> Int {
+    if c { f(1) } else { 7 }
+}
+
+test "a call of a value that never exists runs the callee and stops there" {
+    assert_panics { let _v: Int = boom()() }
+    assert_panics { let _v = through_never() }
+    assert_panics { let _ = panic("z")() }
+    assert_panics { panic("z")(fn() { 1 }) }
+}
+
+type Dead { never: Never }
+
+fn field_of(d: Dead) -> Int { (d.never)(1) }
+
+fn bang(x: Never) -> Bool { !x }
+
+fn mark(mut seen: List[Int]) -> Int {
+    seen.push(1)
+    1
+}
+
+fn once() -> Never { panic("once") }
+
+test "a call of a Never value has type Never wherever a value stands" {
+    assert_panics { let _x: Int = panic("z")(1) }
+    assert_panics { let _x: Str = panic("z")(1)(2) }
+    assert_panics { panic("z")(io.println("an argument ran")) }
+}
+
+test "a function that returns Never is called like any function" {
+    let f: fn() -> Never = once
+    assert_panics { f() }
+    assert_panics { once() }
+}
+
+test "no argument of a call of a Never value runs" {
+    let mut seen: List[Int] = []
+    assert_panics { panic("z")(mark(seen)) }
+    assert_eq(seen.len(), 0)
+}
+
+test "closures with no written types in the two branches of an if" {
+    let pick = true
+    let k = if pick { fn(x) { x + 1 } } else { fn(x) { x + 2 } }
+    assert_eq(k(1), 2)
+}
+
+test "a hole that reads a let in the argument of a built-in static" {
+    let n = 7
+    assert_eq(Bytes.from_str("ab{n}").len(), 3)
+}
