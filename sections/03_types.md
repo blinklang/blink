@@ -2980,6 +2980,9 @@ Blink has no tuple structs and no `newtype` keyword. A single-variant enum is an
 A form from another language gets an error that names the Blink form. No help line offers an enum form:
 
 ```blink
+type Errno { code: Int }
+let e = Errno { code: 5 }
+
 let a = Errno(5)
 // error[UndefinedFunction]: `Errno` has no constructor call
 //   help: build a value with a struct literal: `Errno { code: 5 }`
@@ -2991,9 +2994,11 @@ let b = e == 2
 let c = e.0
 // error[NoSuchField]: `Errno` has no field `0`
 //   help: the field is `code`: `e.code`
+```
 
+```blink
 type Errno(Int)
-// error[ParseError]: Blink has no tuple structs
+// error[UnexpectedToken]: Blink has no tuple structs
 //   help: write `type Errno { code: Int }`
 ```
 
