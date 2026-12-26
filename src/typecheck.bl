@@ -16126,6 +16126,12 @@ fn check_closure_param(closure_node: Int, param_idx: Int, expected_t: Int, metho
     if closure_node == -1 || node_kind(closure_node) != NodeKind.Closure { return }
     let params_sl = node_params(closure_node)
     if params_sl == -1 || param_idx >= sublist_length(params_sl) { return }
+    let is_fold = method == "fold"
+    // A result can add a row to the accumulator after the walk gave the parameter the row of the
+    // start value. A body that only hands the parameter back reads neither row.
+    if !is_fold || param_idx != 0 || !tc_fold_rows_open(expected_t, closure_node) {
+        tc_note_closure_param_flow(closure_node, param_idx, expected_t, tc_fr_arg_slot("{container_label}.{method}", -1, if is_fold { 1 } else { 0 }))
+    }
     let p = sublist_get(params_sl, param_idx)
     let ptid = resolve_param_type(p)
     if tc_tid_is_no_info(ptid) != 0 { return }
@@ -16136,6 +16142,22 @@ fn check_closure_param(closure_node: Int, param_idx: Int, expected_t: Int, metho
         // A written parameter type is the only word on an element that `[]` left open.
         let _ = tc_unify(expected_t, ptid)
     }
+}
+
+// A closure's parameter has the type that the source writes, or that the body gave it before the
+// receiver had one, and neither is compared with the row of the item. Each parameter is noted on
+// its own, so the flow of an earlier one is kept.
+fn tc_note_closure_param_flow(cls: Int, idx: Int, item: Int, slot: FnRowSlot) ! TypeCheck.Resolve {
+    if tc_boundary_check_active == 0 || !tc_fr_may_hold_fn(item) { return }
+    let n = sublist_length(node_params(cls))
+    let noted = tc_fn_tid_param_hints(tc_calls.fn_row_flows.get(cls) ?? -1)
+    let mut params: List[Int] = []
+    let mut i = 0
+    while i < n {
+        params.push(if i == idx { item } else if noted.len() == n { noted.get(i).unwrap() } else { TYPE_UNKNOWN })
+        i = i + 1
+    }
+    tc_note_fn_row_flow(cls, make_fn_type_with_row(TYPE_UNKNOWN, params, "_"), slot)
 }
 
 // Validate an explicitly-annotated closure return type against the type the HOF
@@ -16241,7 +16263,25 @@ fn tc_check_callback_value(label: Str, pos: Int, value: Int, params: List[Int], 
         tc_arg_mismatch(label, pos, value, want, got)
         return tc_error_recovery_tid()
     }
+    tc_note_callback_flow(label, pos, value, params, want_ret)
     tc_fn_tid_ret(got)
+}
+
+// The callback of a built-in method can have any row of its own (`! _`), but it takes the items
+// as they are and hands back what the method expects: no function in a parameter or in the
+// result has an effect that the other side does not name.
+fn tc_note_callback_flow(label: Str, pos: Int, value: Int, params: List[Int], ret: Int) ! TypeCheck.Resolve {
+    if tc_boundary_check_active == 0 { return }
+    let mut reads = tc_fr_may_hold_fn(ret)
+    for p in params {
+        if tc_fr_may_hold_fn(p) { reads = true }
+    }
+    if reads { tc_note_fn_row_flow(value, make_fn_type_with_row(ret, params, "_"), tc_fr_arg_slot(label, -1, pos - 1)) }
+}
+
+// Whether `t` holds a fn type, or has an open part that a later use can fill with one.
+fn tc_fr_may_hold_fn(t: Int) -> Bool {
+    tc_fr_holds_fn(t, 0) || tc_tid_has_unbound_metavar(t) != 0
 }
 
 // A byte pin's one parameter is positional (sections/07_trust_modules_metadata.md), and a label on
