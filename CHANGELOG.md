@@ -208,13 +208,12 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
   - A closure whose parameter has no written type, when the closure stands in a field, a list or a result, or goes to a method through a `let`, as `Cb { cb: fn(h) { look(h) } }` for a field `cb: fn(Hold[! IO.Print]) -> ()`, or `let f = fn(h) { keep(h) }` and then `xs.filter(f)`. The same closure is checked at an argument of a fn, also through a `let`.
   - A closure that gives back its parameter with no written type, when it goes to an argument through a `let`, as `let k = fn(h) { h }` and then `apply(k)` for a parameter `fn(Hold[! IO.Print]) -> Hold`.
-  - A closure that returns a list which another name also holds, for a parameter `fn() -> List[Hold[! IO.Print]]`.
+  - A closure that returns a list which starts empty and which another name also holds, as `let xs = []` and then `fn() { xs }`, for a parameter `fn() -> List[Hold[! IO.Print]]`.
   - A list that starts empty and gets its row only from a `push`, when names are assigned to each other in a cycle, as `a = b` and `b = a`.
   - An empty list that goes to a place whose type has a type parameter, as `Box { v: xs }`, or that gets a new value later, and then gets a `push` through its first name.
   - An empty list that goes inside another value or is a side of a `??`, as `PO { o: Some(xs) }`, `PT { t: (xs, 1) }`, `[xs]`, `m.insert("a", xs)` with a map `m` that has no type, or `P { xs: n ?? xs }`, and then gets a `push` through its first name.
   - A place whose type is not written, as `let mut xs = [hold(quiet)]` and then `xs = ys`.
   - A new value written to a whole module `let mut` whose type is not written, as `let mut h = Hold { f: quiet }` and then `h = Hold { f: loud }` in a fn.
-  - A closure in a `let` whose written type is `fn() -> Hold`, which gives back `Hold { f: loud }`.
   - A `let` or a list whose fn type takes `next` with `! _`, as `let k: fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _) = wfix`, for a `wfix` whose `next` states no row.
   - A value whose row the compiler cannot tell; the entry for arguments below lists them.
 
