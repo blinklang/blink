@@ -1,0 +1,427 @@
+// A function literal, the names that it changes, a handler and a task keep good values after the `}`.
+
+import std.process
+
+// Builds and runs one program. Gives what it prints and its number of W0711 warnings.
+fn ran(tag: Str, body: Str) -> (Str, Int) ! FS.Write, Process.Spawn {
+    let path = "build/{tag}.bl"
+    fs.write(path, CHURN.concat(body)).unwrap()
+    let r = process.run("build/blink", ["run", path]).unwrap()
+    assert(r.success(), "{tag}: ended {r.end}\n{r.out}{r.err_out}")
+    (r.out.trim(), r.err_out.split("warning[ArenaValueKept]").len() - 1)
+}
+
+// Uses the memory that an arena gave back, so a value that a `}` freed too early changes.
+const CHURN: Str = #"fn churn() {
+    for i in 0..300 {
+        with arena {
+            let xs = ["zzzzzzzzzzzzzzzzzzzzzzzzzzzzzz{i}", "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy{i}", "xxxxxxxxxxxxxxxxxxxxx{i}"]
+            assert(xs.len() == 3)
+        }
+    }
+}"#
+
+
+test "a literal that changes a name of the block keeps good values" {
+    let (out, warnings) = ran("arena_cb_cl_mut_local", #"
+fn go(n: Int) -> Int { with arena { let mut s = 0
+ let add = fn(x: Int) { s = s + x + n }
+ add(3)
+ add(4)
+ s } }
+fn main() { let k = go(1)
+ churn()
+ io.println("{k}") }
+"#)
+    assert_eq(out, "9")
+    assert_eq(warnings, 0)
+}
+
+test "a literal that captures a wide struct keeps good values" {
+    let (out, warnings) = ran("arena_cb_cl_wide_capture", #"
+type W { a: Str, b: Str, c: Int, d: Int, e: Int }
+fn go(n: Int) -> Str { with arena { let w = W { a: "a{n}", b: "b{n}", c: 3, d: 4, e: 5 }
+ let f = fn() { "{w.a}{w.b} {w.c}" }
+ f() } }
+fn main() { let k = go(1)
+ churn()
+ io.println(k) }
+"#)
+    assert_eq(out, "a1b1 3")
+    assert_eq(warnings, 0)
+}
+
+test "a literal that the block gives keeps good values" {
+    let (out, warnings) = ran("arena_cb_cl_given_by_block", #"
+fn counter(n: Int) -> fn() -> Int { with arena { let mut s = n
+ fn() { s = s + 1
+  s } } }
+fn main() { let c = counter(5)
+ churn()
+ let a = c()
+ churn()
+ let b = c()
+ churn()
+ io.println("{a} {b} {c()}") }
+"#)
+    assert_eq(out, "6 7 8")
+    assert_eq(warnings, 0)
+}
+
+// `q` is a value with no known body, so the block can not show that nothing keeps it.
+test "a literal from a function that has `Arena` in its row keeps good values" {
+    let (out, warnings) = ran("arena_cb_cl_given_by_arena_fn", #"
+fn counter(n: Int) -> (fn() -> Int) ! Arena { let mut s = n
+ fn() { s = s + 1
+  s } }
+fn main() { let c = with arena { let q = counter(1)
+  let _ = q()
+  counter(5) }
+ churn()
+ let a = c()
+ churn()
+ let b = c()
+ churn()
+ io.println("{a} {b} {c()}") }
+"#)
+    assert_eq(out, "6 7 8")
+    assert_eq(warnings, 1)
+}
+
+test "a literal in an older list keeps good values" {
+    let (out, warnings) = ran("arena_cb_cl_stored_outside", #"
+fn main() { let mut fs: List[fn() -> Int] = []
+ with arena { let mut s = [5].len() + 4
+  fs.push(fn() { s = s + 1
+   s }) }
+ churn()
+ let f = fs.get(0).unwrap()
+ let a = f()
+ churn()
+ io.println("{a} {f()}") }
+"#)
+    assert_eq(out, "6 7")
+    assert_eq(warnings, 1)
+}
+
+test "two literals that share a name that they change keeps good values" {
+    let (out, warnings) = ran("arena_cb_cl_two_share_cell", #"
+fn main() { let mut fs: List[fn() -> Int] = []
+ with arena { let mut s = [5].len()
+  let add = fn(x: Int) { s = s + x }
+  add(4)
+  fs.push(fn() { s })
+  add(10) }
+ churn()
+ let f = fs.get(0).unwrap()
+ io.println("{f()}") }
+"#)
+    assert_eq(out, "15")
+    assert_eq(warnings, 1)
+}
+
+test "a literal in a struct that the block gives keeps good values" {
+    let (out, warnings) = ran("arena_cb_cl_in_struct_given", #"
+type Box { f: fn() -> Int, k: Int }
+fn go(n: Int) -> Box { with arena { let mut s = n
+ Box { f: fn() { s = s + 1
+  s }, k: 1 } } }
+fn main() { let b = go(5)
+ churn()
+ let f = b.f
+ io.println("{f()}") }
+"#)
+    assert_eq(out, "6")
+    assert_eq(warnings, 0)
+}
+
+test "a literal in a literal that leaves keeps good values" {
+    let (out, warnings) = ran("arena_cb_cl_nested_leaves", #"
+fn main() { let mut fs: List[fn() -> Int] = []
+ with arena { let mut s = [5].len()
+  let outer = fn() { fs.push(fn() { s = s + 7
+    s }) }
+  outer() }
+ churn()
+ let f = fs.get(0).unwrap()
+ io.println("{f()}") }
+"#)
+    assert_eq(out, "8")
+    assert_eq(warnings, 1)
+}
+
+test "a literal that changes a text keeps good values" {
+    let (out, warnings) = ran("arena_cb_cl_text_cell", #"
+fn main() { let mut fs: List[fn() -> Str] = []
+ let n = [1].len()
+ with arena { let mut s = "a{n}"
+  let f = fn() { s }
+  s = "{s}x"
+  fs.push(f) }
+ churn()
+ let f = fs.get(0).unwrap()
+ io.println(f()) }
+"#)
+    assert_eq(out, "a1x")
+    assert_eq(warnings, 1)
+}
+
+test "a literal that captures the changed name of a loop keeps good values" {
+    let (out, warnings) = ran("arena_cb_cl_for_mut_cell", #"
+fn main() { let mut fs: List[fn() -> Int] = []
+ let n = [1].len()
+ with arena { for mut i in 0..2 { i = i + n * 10
+   fs.push(fn() { i }) } }
+ churn()
+ let f = fs.get(1).unwrap()
+ io.println("{f()}") }
+"#)
+    assert_eq(out, "11")
+    assert_eq(warnings, 1)
+}
+
+test "a literal that captures a name of a pattern keeps good values" {
+    let (out, warnings) = ran("arena_cb_cl_destructured_cell", #"
+fn main() { let mut fs: List[fn() -> Int] = []
+ let n = [1].len()
+ with arena { let (mut a, b) = (n, n + 1)
+   a = a + b
+   fs.push(fn() { a }) }
+ churn()
+ let f = fs.get(0).unwrap()
+ io.println("{f()}") }
+"#)
+    assert_eq(out, "3")
+    assert_eq(warnings, 1)
+}
+
+test "a literal that leaves with a name whose list changed keeps good values" {
+    let (out, warnings) = ran("arena_cb_cell_keeps_list_outside", #"
+fn main() { let n = [1].len()
+ let mut keep: List[fn() -> Str] = []
+ with arena { let mut xs = ["z"]
+  xs = ["a{n}", "b{n}"]
+  keep.push(fn() { "{xs.len()}:{xs.join(",")}" }) }
+ churn()
+ io.println(keep.get(0).unwrap()()) }
+"#)
+    assert_eq(out, "2:a1,b1")
+    assert_eq(warnings, 1)
+}
+
+test "a name of a function whose list changed after a literal took it keeps good values" {
+    let (out, warnings) = ran("arena_cb_cell_param_takes_list", #"
+fn fill(n: Int, mut keep: List[fn() -> Str]) ! Arena { let mut xs: List[Str] = []
+ keep.push(fn() { xs.join(",") })
+ xs = ["a{n}", "b{n}"] }
+fn main() { let n = [1].len()
+ let mut keep: List[fn() -> Str] = []
+ with arena { fill(n, keep) }
+ churn()
+ io.println(keep.get(0).unwrap()()) }
+"#)
+    assert_eq(out, "a1,b1")
+    assert_eq(warnings, 1)
+}
+
+test "a handler of the block keeps good values" {
+    let (out, warnings) = ran("arena_cb_h_installed", #"
+effect Note { effect Put { fn put(s: Str) } }
+fn work(s: Str) ! Note.Put { note.put(s) }
+
+fn main() { let n = [1].len()
+ let k = with arena { let mut c = 0
+  with handler Note.Put { fn put(_s: Str) { c = c + n } } { work("a")
+   work("b")
+   work("c") }
+  c }
+ churn()
+ io.println("{k}") }
+"#)
+    assert_eq(out, "3")
+    assert_eq(warnings, 0)
+}
+
+test "a handler that the block gives keeps good values" {
+    let (out, warnings) = ran("arena_cb_h_given_by_block", #"
+effect Note { effect Put { fn put(s: Str) } }
+fn work(s: Str) ! Note.Put { note.put(s) }
+
+fn mk(n: Int, mut out: List[Str]) -> Handler[Note.Put] { with arena { handler Note.Put { fn put(s: Str) { out.push("{s}+{n}") } } } }
+fn main() { let mut out: List[Str] = []
+ let h = mk(1, out)
+ churn()
+ with h { work("a") }
+ churn()
+ io.println(out.join(",")) }
+"#)
+    assert_eq(out, "a+1")
+    assert_eq(warnings, 0)
+}
+
+test "a name that gets a second handler keeps good values" {
+    let (out, warnings) = ran("arena_cb_h_replaced_plain", #"
+effect Note { effect Put { fn put(s: Str) } }
+fn work(s: Str) ! Note.Put { note.put(s) }
+
+fn main() { let n = [1].len()
+ let mut out: List[Str] = []
+ let mut h: Handler[Note.Put] = handler Note.Put { fn put(s: Str) { out.push(s) } }
+ with arena { h = handler Note.Put { fn put(s: Str) { out.push("{s}+{n}") } } }
+ churn()
+ with h { work("a") }
+ churn()
+ io.println(out.join(",")) }
+"#)
+    assert_eq(out, "a+1")
+    assert_eq(warnings, 0)
+}
+
+test "a name that gets a second handler that holds a list keeps good values" {
+    let (out, warnings) = ran("arena_cb_h_replaced_with_list", #"
+effect Note { effect Put { fn put(s: Str) } }
+fn work(s: Str) ! Note.Put { note.put(s) }
+
+fn main() { let n = [1].len()
+ let mut out: List[Str] = []
+ let mut h: Handler[Note.Put] = handler Note.Put { fn put(s: Str) { out.push(s) } }
+ with arena { let ks = ["k{n}"]
+  h = handler Note.Put { fn put(s: Str) { out.push("{s}+{ks.join(",")}") } } }
+ churn()
+ with h { work("a") }
+ churn()
+ io.println(out.join(",")) }
+"#)
+    assert_eq(out, "a+k1")
+    assert_eq(warnings, 1)
+}
+
+test "a task of an older scope that uses the handler of the block keeps good values" {
+    let (out, warnings) = ran("arena_cb_h_task_outer_scope", #"
+effect Note { effect Put { fn put(s: Str) } }
+fn work(s: Str) ! Note.Put { note.put(s) }
+
+
+fn main() { let n = [1].len()
+ let ch = channel.new[Int](buffer: 1)
+ let mut got: List[Str] = []
+ async.scope {
+  with arena { with handler Note.Put { fn put(s: Str) { got.push("{s}{n}") } } {
+    async.spawn(fn() { let _ = ch.recv()
+     work("a") }) } }
+  churn()
+  ch.send(1) }
+ io.println(got.join(",")) }
+"#)
+    assert_eq(out, "a1")
+    assert_eq(warnings, 1)
+}
+
+test "a task of an older scope whose handler holds a list of the block keeps good values" {
+    let (out, warnings) = ran("arena_cb_h_task_outer_scope_value", #"
+effect Tag { effect Get { fn tag() -> Str } }
+fn tagged(s: Str) -> Handler[Tag.Get] { handler Tag.Get { fn tag() -> Str { "tag-{s}" } } }
+fn main() { let go = channel.new[Int](buffer: 1)
+ with tagged("base") { async.scope { let mut h = async.spawn(fn() -> Str { "first" })
+  with arena { with tagged("arena") { h = async.spawn(fn() -> Str { let _ = go.recv()
+     tag.tag() }) } }
+  churn()
+  go.send(1)
+  io.println(h.await) } } }
+"#)
+    assert_eq(out, "tag-arena")
+    assert_eq(warnings, 1)
+}
+
+test "a task of a scope in the block that captures keeps good values" {
+    let (out, warnings) = ran("arena_cb_t_inner_scope_capture", #"
+fn go(n: Int) -> Int ! Async { with arena { let xs = [n, n + 1]
+ async.scope { let a = async.spawn(fn() { xs.len() + n })
+  let b = async.spawn(fn() { xs.get(1).unwrap() + n })
+  a.await + b.await } } }
+fn main() { let k = go(1)
+ churn()
+ io.println("{k}") }
+"#)
+    assert_eq(out, "6")
+    assert_eq(warnings, 0)
+}
+
+test "a task of a scope in the block that makes a list keeps good values" {
+    let (out, warnings) = ran("arena_cb_t_makes_list", #"
+fn go(n: Int) -> Int ! Async { with arena {
+ async.scope { let a = async.spawn(fn() { let xs = [n, n + 1]
+    xs.len() })
+  a.await } } }
+fn main() { let k = go(1)
+ churn()
+ io.println("{k}") }
+"#)
+    assert_eq(out, "2")
+    assert_eq(warnings, 1)
+}
+
+test "a literal that makes a text for itself keeps good values" {
+    let (out, warnings) = ran("arena_cb_tx_literal_scratch", #"
+type Buf { buf: List[Str], tag: Str }
+impl Closeable for Buf { fn close(self) { assert(self.buf.len() > 0) } }
+type Part { items: List[Str] }
+type Holder { part: Part }
+impl Closeable for Holder { fn close(self) { assert(self.part.items.len() > 0) } }
+fn open_buf(n: Int) -> Buf { Buf { buf: ["c{n}"], tag: "t{n}" } }
+let mut gsaved: List[Str] = []
+fn go(n: Int) -> Str { with arena { let k = "s{n}"
+  let f = fn(i: Int) { let t = "x{i}"
+    assert(k.len() == 2)
+    let u = "{t}y"
+    u }
+  f(n) } }
+fn main() { let x = go([1].len())
+ churn()
+ io.println(x) }
+"#)
+    assert_eq(out, "x1y")
+    assert_eq(warnings, 0)
+}
+
+test "a literal that leaves and makes texts later keeps good values" {
+    let (out, warnings) = ran("arena_cb_tx_literal_leaves_and_puts", #"
+type Buf { buf: List[Str], tag: Str }
+impl Closeable for Buf { fn close(self) { assert(self.buf.len() > 0) } }
+type Part { items: List[Str] }
+type Holder { part: Part }
+impl Closeable for Holder { fn close(self) { assert(self.part.items.len() > 0) } }
+fn open_buf(n: Int) -> Buf { Buf { buf: ["c{n}"], tag: "t{n}" } }
+let mut gsaved: List[Str] = []
+fn go(n: Int, mut out: List[Str]) -> (fn() -> ()) { with arena { let k = "s{n}"
+  fn() { if k.len() == 2 { out.push("x{n}") } } } }
+fn main() { let mut out: List[Str] = []
+ let f = go([1].len(), out)
+ churn()
+ f()
+ churn()
+ io.println(out.join(",")) }
+"#)
+    assert_eq(out, "x1")
+    assert_eq(warnings, 0)
+}
+
+test "a text of an inner block that goes in an older name keeps good values" {
+    let (out, warnings) = ran("arena_cb_tx_inner_block_text", #"
+type Buf { buf: List[Str], tag: Str }
+impl Closeable for Buf { fn close(self) { assert(self.buf.len() > 0) } }
+type Part { items: List[Str] }
+type Holder { part: Part }
+impl Closeable for Holder { fn close(self) { assert(self.part.items.len() > 0) } }
+fn open_buf(n: Int) -> Buf { Buf { buf: ["c{n}"], tag: "t{n}" } }
+let mut gsaved: List[Str] = []
+fn main() { let ext = ["a{[1].len()}"]
+ let mut s = ""
+ with arena { let c = with arena { ext.get(0).unwrap() }
+  s = c }
+ churn()
+ io.println(s) }
+"#)
+    assert_eq(out, "a1")
+    assert_eq(warnings, 0)
+}

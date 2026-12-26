@@ -9,14 +9,14 @@ import arena_flow.{builtin_method_of, call_builds_variant, is_container_ctor, it
 import ast.{NodeKind}
 import builtin_methods.{BuiltinMethod}
 import layout.{tid_holds_box, tid_is_opaque_handle}
-import mono.{instance_for_call, instances, recorded_node_tid}
+import mono.{instance_for_call, instances, recorded_node_tid, std_body_of}
 import parser.{
     get_annotation, node_is_mut, node_name, node_params,
     node_args, node_arms, node_body, node_condition, node_elements, node_else_body, node_guard, node_kind, node_left, node_obj, node_op,
     node_scrutinee, node_stmts, node_target, node_then_body, node_value, node_value_child_ids,
 }
 import typecheck.{
-    TyKind, tc_call_decl_node, tc_decl_is_trait_method, tc_decl_param_tid, tc_declared_field_tids, tc_ident_binder_node, tc_lookup_node_tid, tc_member_tid_at_instance, tc_resolve, tc_tid_child,
+    Decl, TyKind, tc_call_decl_node, tc_decl_is_trait_method, tc_decl_of, tc_decl_param_tid, tc_declared_field_tids, tc_ident_binder_node, tc_lookup_node_tid, tc_member_tid_at_instance, tc_resolve, tc_tid_child,
     tc_tid_child_count, tc_tid_decl_grows, tc_tid_has_bare_typevar, tc_tid_kind,
 }
 
@@ -207,6 +207,7 @@ fn add_part(node: Int, by_name: Bool, ways: Ways, mut parts: Parts) {
         NodeKind.BinOp => if node_op(node) == "??" {
             for child in node_value_child_ids(node) { add_part(child, by_name && child == node_left(node), ways, parts) }
         }
+        NodeKind.FieldAccess => add_field(node, by_name, ways, parts)
         NodeKind.WithBlock => {
             parts.seen.insert(node)
             if !with_opens_arena(node) { add_part(node_body(node), by_name, ways, parts) }
@@ -214,6 +215,66 @@ fn add_part(node: Int, by_name: Bool, ways: Ways, mut parts: Parts) {
         NodeKind.AsyncScope => add_part(node_body(node), by_name, ways, parts)
         NodeKind.Call | NodeKind.MethodCall => add_call(node, by_name, ways, parts)
         _ => { parts.seen.insert(node) }
+    }
+}
+
+// A field that is the only part of its struct with something to free stands for the struct. Of
+// any other struct the text must show the literal that made it.
+fn add_field(node: Int, by_name: Bool, ways: Ways, mut parts: Parts) {
+    parts.seen.insert(node)
+    if is_only_part(node, ways.inst) {
+        add_part(node_obj(node), by_name, ways, parts)
+    } else {
+        add_part(field_value(node, by_name, ways, parts), by_name, ways, parts)
+    }
+}
+
+fn is_only_part(node: Int, inst: Int) -> Bool {
+    let tid = node_type_at(node_obj(node), inst)
+    if tid < 0 || gives_plain(node, inst) { return false }
+    let whole = tc_resolve(tid)
+    if tid_holds_box(whole) { return false }
+    let mut fields: List[Int] = []
+    if tc_tid_kind(whole) == TyKind.Struct {
+        for f in tc_declared_field_tids(whole) { fields.push(tc_member_tid_at_instance(f, whole)) }
+    } else if tc_tid_kind(whole) == TyKind.Tuple {
+        for i in 0..tc_tid_child_count(whole) { fields.push(tc_tid_child(whole, i)) }
+    }
+    let mut held = 0
+    for f in fields { if !is_text_or_struct_of_it(tc_resolve(f)) { held = held + 1 } }
+    held == 1
+}
+
+// The node that gives the field its value, or -1.
+fn field_value(node: Int, by_name: Bool, ways: Ways, mut parts: Parts) -> Int {
+    let made = made_by_literal(node_obj(node), by_name, ways, parts)
+    if made == -1 { return -1 }
+    let name = node_name(node)
+    for (i, part) in node_value_child_ids(made).enumerate() {
+        if node_kind(made) == NodeKind.TupleLit {
+            if "{i}" == name { return part }
+        } else if node_kind(part) == NodeKind.StructLitField && node_name(part) == name {
+            return node_value(part)
+        }
+    }
+    -1
+}
+
+// The struct or tuple literal whose value `node` still is, or -1.
+fn made_by_literal(node: Int, by_name: Bool, ways: Ways, mut parts: Parts) -> Int {
+    if node == -1 { return -1 }
+    match node_kind(node) {
+        NodeKind.StructLit | NodeKind.TupleLit => node
+        NodeKind.FieldAccess => made_by_literal(field_value(node, by_name, ways, parts), by_name, ways, parts)
+        NodeKind.Ident => {
+            if !by_name { return -1 }
+            parts.names.insert(node)
+            let binder = tc_ident_binder_node(node)
+            if !names_one_value(binder, ways) || in_a_loop(binder, ways.body) { return -1 }
+            if !only_grows(ways.body, binder, ways, parts, []) { return -1 }
+            made_by_literal(node_value(binder), true, ways, parts)
+        }
+        _ => -1
     }
 }
 
@@ -317,7 +378,9 @@ fn literal_of(binder: Int, ways: Ways) -> Int {
 }
 
 fn names_one_value(binder: Int, ways: Ways) -> Bool {
-    if binder < 0 || node_kind(binder) != NodeKind.LetBinding || node_elements(binder) != -1 { return false }
+    if binder < 0 { return false }
+    let k = node_kind(binder)
+    if (k != NodeKind.LetBinding && k != NodeKind.WithResource) || node_elements(binder) != -1 { return false }
     !is_replaced(binder, ways.body)
 }
 
@@ -412,10 +475,13 @@ fn runs_once(node: Int, body: Int) -> Bool {
     }
 }
 
-pub fn is_replaced(binder: Int, node: Int) -> Bool ! State {
+pub fn is_replaced(binder: Int, node: Int) -> Bool ! State { !stores_in(binder, node).is_empty() }
+
+// The assignments in `node` to the name `binder` or to a field of it.
+pub fn stores_in(binder: Int, node: Int) -> List[Int] ! State {
     let mut stores: List[Int] = []
     note_stores_in(binder, node, stores)
-    !stores.is_empty()
+    stores
 }
 
 fn note_stores_in(binder: Int, node: Int, mut stores: List[Int]) {
@@ -483,6 +549,15 @@ pub fn impl_of(node: Int, decl: Int, inst: Int) -> Int ! State {
     if row < 0 { decl } else { instances().get(row).unwrap().base_decl_node }
 }
 
+// The declaration that a call names, or the one in std that a built-in method runs, or -1.
+pub fn called_decl(node: Int) -> Int ! State {
+    match tc_decl_of(node) {
+        Some(Decl.Node(decl)) => decl
+        Some(Decl.Row(_)) => std_body_of(node)
+        Some(Decl.Binder(_)) | Some(Decl.Ctor(_)) | Some(Decl.Intrinsic(_)) | Some(Decl.HandleOp(_)) | Some(Decl.BuiltinFn(_)) | None => -1
+    }
+}
+
 pub fn is_foreign(decl: Int) -> Bool ! State { get_annotation(decl, "ffi") != -1 || get_annotation(decl, "runtime") != -1 }
 
 pub fn takes_a_place(decl: Int) -> Bool ! State {
@@ -505,7 +580,10 @@ pub fn args_by_param(node: Int, decl: Int) -> List[Int] ! State {
     let params = items(node_params(decl))
     let mut args: List[Int] = []
     if params.is_empty() { return args }
-    if node_kind(node) == NodeKind.MethodCall && (node_name(params.get(0).unwrap()) == "self" || node_name(params.get(0).unwrap()) == "_self") && items(node_args(node)).len() + 1 == params.len() {
+    let first = node_name(params.get(0).unwrap())
+    // A built-in method gives its receiver to the first parameter of the function in std.
+    let has_self = first == "self" || first == "_self" || tc_call_decl_node(node) < 0
+    if node_kind(node) == NodeKind.MethodCall && has_self && items(node_args(node)).len() + 1 == params.len() {
         args.push(node_obj(node))
     }
     for arg in items(node_args(node)) {

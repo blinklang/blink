@@ -1,0 +1,241 @@
+// `sort` and `sort_by` change two merge buffers. The one that is garbage at the end can stay on
+// the heap with no warning when it stays inside the std body. No program can act on it.
+
+import std.process
+
+// Builds and runs one program. Gives what it prints and its number of W0711 warnings.
+fn ran(tag: Str, body: Str) -> (Str, Int) ! FS.Write, Process.Spawn {
+    let path = "build/{tag}.bl"
+    fs.write(path, CHURN.concat(body)).unwrap()
+    let r = process.run("build/blink", ["run", path]).unwrap()
+    assert(r.success(), "{tag}: ended {r.end}\n{r.out}{r.err_out}")
+    (r.out.trim(), r.err_out.split("warning[ArenaValueKept]").len() - 1)
+}
+
+// Uses the memory that an arena gave back, so a value that a `}` freed too early changes.
+const CHURN: Str = #"fn churn() {
+    for i in 0..300 {
+        with arena {
+            let xs = ["zzzzzzzzzzzzzzzzzzzzzzzzzzzzzz{i}", "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy{i}", "xxxxxxxxxxxxxxxxxxxxx{i}"]
+            assert(xs.len() == 3)
+        }
+    }
+}"#
+
+
+test "map, filter, sort_by, fold and find on values of the block give no warning" {
+    let (out, warnings) = ran("arena_cb_usual_chain", #"
+type W { a: Str, b: Int, c: Int, d: Int }
+fn main() { let n = [1].len()
+    let mut line = ""
+    with arena {
+        let xs = ["a{n}", "b{n}", "ccc"]
+        let ws = xs.map(fn(s) { W { a: "{s}!", b: s.len(), c: n, d: 4 } })
+        let long = ws.filter(fn(w) { w.b > 0 }).sort_by(fn(x, y) { x.b.cmp(y.b) })
+        let total = long.fold(0, fn(t, w) { t + w.b })
+        let f = ws.find(fn(w) { w.a.starts_with("b") }).unwrap()
+        let o = Some(f).map(fn(w) { W { a: w.a, b: 1, c: 2, d: 3 } }).unwrap()
+        line = "{long.len()} {total} {o.a}"
+    }
+    churn()
+    io.println(line) }
+"#)
+    assert_eq(out, "3 7 b1!")
+    assert_eq(warnings, 0)
+}
+
+test "`map` with a function that has `Arena` in its row" {
+    let (out, warnings) = ran("arena_cb_arena_named_fn_to_map", #"
+fn mk(s: Str) -> Str ! Arena { "{s}-long-long-long-long" }
+fn main() { let n = [1].len()
+ let k = with arena { ["a{n}", "b{n}"].map(mk).len() }
+ churn()
+ io.println("{k}") }
+"#)
+    assert_eq(out, "2")
+    assert_eq(warnings, 1)
+}
+
+test "`sort` with a `cmp` of the program that can keep its arguments names the method" {
+    let (out, warnings) = ran("arena_cb_sort_program_cmp_keeps", #"
+let mut seen: List[Row] = []
+@derive(Eq)
+type Row { k: Int, s: List[Str] }
+
+impl Ord for Row { fn cmp(self, other: Row) -> Ordering { self.s.get(0).unwrap().cmp(other.s.get(0).unwrap()) } }
+fn main() { let n = [1].len()
+ let r = with arena { let rows = [Row { k: 2, s: ["b{n}"] }, Row { k: 1, s: ["a{n}"] }]
+ rows.sort().get(0).unwrap().k }
+ churn()
+ io.println("{r}") }
+"#)
+    assert_eq(out, "1")
+    assert_eq(warnings, 0)
+}
+
+test "`sort` with a derived `cmp` gives no warning" {
+    let (out, warnings) = ran("arena_cb_sort_derived", #"
+@derive(Eq, Ord)
+type Row { k: Int, s: Str }
+fn main() { let n = [1].len()
+ let r = with arena { let rows = [Row { k: 2, s: "b{n}" }, Row { k: 1, s: "a{n}" }]
+ rows.sort().get(0).unwrap().k }
+ churn()
+ io.println("{r}") }
+"#)
+    assert_eq(out, "1")
+    assert_eq(warnings, 0)
+}
+
+test "a list that is garbage after its sorted copy leaves gives a warning" {
+    let (out, warnings) = ran("arena_cb_sort_is_the_value", #"
+fn go(n: Int) -> List[Str] { with arena { let xs = ["c{n}", "a{n}", "b{n}"]
+ xs.sort_by(fn(a, b) { a.cmp(b) }) } }
+fn main() { let r = go(1)
+ churn()
+ io.println(r.join(",")) }
+"#)
+    assert_eq(out, "a1,b1,c1")
+    assert_eq(warnings, 1)
+}
+
+test "a sorted list that goes in an older list gives a warning" {
+    let (out, warnings) = ran("arena_cb_sort_leaves", #"
+fn main() { let n = [1].len()
+ let mut out: List[List[Str]] = []
+ with arena { out.push(["c{n}", "a{n}", "b{n}"].sort()) }
+ churn()
+ io.println(out.get(0).unwrap().join(",")) }
+"#)
+    assert_eq(out, "a1,b1,c1")
+    assert_eq(warnings, 1)
+}
+
+test "`sort_by` of an older list with a named comparator gives no warning" {
+    let (out, warnings) = ran("arena_cb_sort_outer_by_named_fn", #"
+fn by_len(a: List[Str], b: List[Str]) -> Ordering { a.len().cmp(b.len()) }
+fn main() { let rows = [["a", "b"], ["c"], ["d"]]
+ let k = with arena { rows.sort_by(by_len).len() }
+ churn()
+ io.println("{k}") }
+"#)
+    assert_eq(out, "3")
+    assert_eq(warnings, 0)
+}
+
+test "a push of a new list in a sorted list of older parts gives a warning" {
+    let (out, warnings) = ran("arena_cb_sort_then_push_named", #"
+fn by_len(a: List[Str], b: List[Str]) -> Ordering { a.len().cmp(b.len()) }
+fn main() { let n = [1].len()
+ let rows = [["a", "b"]]
+ let k = with arena { let mut r = rows.sort_by(by_len)
+ r.push(["n{n}"])
+ r.len() }
+ churn()
+ io.println("{k} {rows.debug()}") }
+"#)
+    assert_eq(out, #"2 [["a", "b"]]"#)
+    assert_eq(warnings, 1)
+}
+
+test "the merge buffer of `sort_by` with a named comparator gives no warning" {
+    let (out, warnings) = ran("arena_cb_scratch_std_named", #"
+fn by_len(a: List[Str], b: List[Str]) -> Ordering { a.len().cmp(b.len()) }
+fn main() { let ys = [["c", "d"], ["b"], ["a", "x", "y"]]
+ let r = with arena { ys.sort_by(by_len) }
+ churn()
+ io.println(r.debug()) }
+"#)
+    assert_eq(out, #"[["b"], ["c", "d"], ["a", "x", "y"]]"#)
+    assert_eq(warnings, 0)
+}
+
+test "the merge buffer of `sort_by` with a literal gives no warning" {
+    let (out, warnings) = ran("arena_cb_scratch_std_literal", #"
+fn main() { let ys = [["c", "d"], ["b"], ["a", "x", "y"]]
+ let r = with arena { ys.sort_by(fn(a, b) { a.len().cmp(b.len()) }) }
+ churn()
+ io.println(r.debug()) }
+"#)
+    assert_eq(out, #"[["b"], ["c", "d"], ["a", "x", "y"]]"#)
+    assert_eq(warnings, 0)
+}
+
+test "the merge buffer of `sort` gives no warning" {
+    let (out, warnings) = ran("arena_cb_scratch_std_ints", #"
+fn main() { let ys = [3, 1, 2]
+ let r = with arena { ys.sort() }
+ churn()
+ io.println(r.debug()) }
+"#)
+    assert_eq(out, "[1, 2, 3]")
+    assert_eq(warnings, 0)
+}
+
+test "the merge buffer of a function of the program gives a warning" {
+    let (out, warnings) = ran("arena_cb_scratch_program", #"
+fn merged(xs: List[List[Str]]) -> List[List[Str]] ! Arena {
+    let mut src: List[List[Str]] = []
+    for x in xs { src.push(x) }
+    let mut round = 0
+    while round < 2 {
+        let mut dst: List[List[Str]] = []
+        for x in src { dst.push(x) }
+        src = dst
+        round = round + 1
+    }
+    src
+}
+fn main() { let ys = [["c", "d"], ["b"], ["a", "x", "y"]]
+ let r = with arena { merged(ys) }
+ churn()
+ io.println(r.debug()) }
+"#)
+    assert_eq(out, #"[["c", "d"], ["b"], ["a", "x", "y"]]"#)
+    assert_eq(warnings, 1)
+}
+
+test "a function of the program that only calls `sort_by` gives no warning" {
+    let (out, warnings) = ran("arena_cb_scratch_program_calls_std", #"
+fn by_len(a: List[Str], b: List[Str]) -> Ordering { a.len().cmp(b.len()) }
+fn mine(xs: List[List[Str]]) -> List[List[Str]] ! Arena { xs.sort_by(by_len) }
+fn main() { let ys = [["c", "d"], ["b"], ["a", "x", "y"]]
+ let r = with arena { mine(ys) }
+ churn()
+ io.println(r.debug()) }
+"#)
+    assert_eq(out, #"[["b"], ["c", "d"], ["a", "x", "y"]]"#)
+    assert_eq(warnings, 0)
+}
+
+test "two buffers that change places, one in an older list, give a warning" {
+    let (out, warnings) = ran("arena_cb_swap_held", #"
+fn go(mut held: List[List[Str]], n: Int) { with arena { let mut src: List[Str] = []
+ let dst: List[Str] = ["s{n}"]
+ held.push(dst)
+ src = dst
+ src.push("t{n}")
+ assert(src.len() == 2) } }
+fn main() { let mut h: List[List[Str]] = []
+ go(h, 1)
+ churn()
+ io.println(h.debug()) }
+"#)
+    assert_eq(out, #"[["s1", "t1"]]"#)
+    assert_eq(warnings, 1)
+}
+
+test "a name that gets the older list gives a warning for a push" {
+    let (out, warnings) = ran("arena_cb_swap_with_older", #"
+fn go(mut held: List[List[Str]], n: Int) { with arena { let mut src: List[List[Str]] = []
+ src = held
+ src.push(["t{n}"])
+ assert(src.len() == 2) } }
+fn main() { let mut h = [["a"]]
+ go(h, 1)
+ churn()
+ io.println(h.debug()) }
+"#)
+    assert_eq(out, #"[["a"], ["t1"]]"#)
+    assert_eq(warnings, 1)
+}

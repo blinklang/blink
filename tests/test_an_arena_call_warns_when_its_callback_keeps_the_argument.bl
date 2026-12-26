@@ -1,0 +1,579 @@
+// The `}` of an arena frees what a call lends to its callback. A callback that can keep the value
+// moves it to the heap, with a warning (sections/05_memory_compile_errors.md section 5.2.1).
+
+import std.process
+
+// Builds and runs one program. Gives what it prints and its number of W0711 warnings.
+fn ran(tag: Str, body: Str) -> (Str, Int) ! FS.Write, Process.Spawn {
+    let path = "build/{tag}.bl"
+    fs.write(path, CHURN.concat(body)).unwrap()
+    let r = process.run("build/blink", ["run", path]).unwrap()
+    assert(r.success(), "{tag}: ended {r.end}\n{r.out}{r.err_out}")
+    (r.out.trim(), r.err_out.split("warning[ArenaValueKept]").len() - 1)
+}
+
+// Uses the memory that an arena gave back, so a value that a `}` freed too early changes.
+const CHURN: Str = #"fn churn() {
+    for i in 0..300 {
+        with arena {
+            let xs = ["zzzzzzzzzzzzzzzzzzzzzzzzzzzzzz{i}", "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy{i}", "xxxxxxxxxxxxxxxxxxxxx{i}"]
+            assert(xs.len() == 3)
+        }
+    }
+}"#
+
+
+test "a function that gives its callback to itself keeps the argument in the module" {
+    let (out, warnings) = ran("arena_cb_l_rec_self", #"
+let mut kept: List[List[Str]] = []
+fn each(xs: List[Str], i: Int, f: fn(List[Str]) -> () ! _) ! Arena, _ {
+    if i < xs.len() {
+        f(["{xs.get(i).unwrap()}-made-in-each"])
+        each(xs, i + 1, f)
+    }
+}
+fn go(n: Int) ! State { with arena { each(["a{n}"], 0, fn(s) { kept.push(s) }) } }
+fn main() { go(1)
+ churn()
+ for k in kept { io.print(k.join(",")) }
+ io.println("") }
+"#)
+    assert_eq(out, "a1-made-in-each")
+    assert_eq(warnings, 1)
+}
+
+test "a function that gives a reading callback to itself gives no warning" {
+    let (out, warnings) = ran("arena_cb_rec_self_reads", #"
+fn each(xs: List[Str], i: Int, f: fn(Str) -> () ! _) ! Arena, _ {
+    if i < xs.len() {
+        f("{xs.get(i).unwrap()}-made-in-each")
+        each(xs, i + 1, f)
+    }
+}
+
+fn go(n: Int) -> Int { with arena { let mut t = 0
+ each(["a{n}", "b{n}"], 0, fn(s) { t = t + s.len() })
+ t } }
+fn main() { let t = go(1)
+ churn()
+ io.println("{t}") }
+"#)
+    assert_eq(out, "30")
+    assert_eq(warnings, 0)
+}
+
+test "two functions that call each other keep the argument of the callback" {
+    let (out, warnings) = ran("arena_cb_l_rec_mutual", #"
+let mut kept: List[List[Str]] = []
+fn ping(n: Int, f: fn(List[Str]) -> () ! _) ! Arena, _ { if n > 0 { f(["ping-made-{n}"])
+ pong(n - 1, f) } }
+fn pong(n: Int, f: fn(List[Str]) -> () ! _) ! Arena, _ { if n > 0 { f(["pong-made-{n}"])
+ ping(n - 1, f) } }
+fn go(n: Int) ! State { with arena { ping(n, fn(s) { kept.push(s) }) } }
+fn main() { go(2)
+ churn()
+ for k in kept { io.print(k.join(",")) }
+ io.println("") }
+"#)
+    assert_eq(out, "ping-made-2pong-made-1")
+    assert_eq(warnings, 1)
+}
+
+test "two functions that call each other with a reading callback give no warning" {
+    let (out, warnings) = ran("arena_cb_l_rec_mutual_reads", #"
+let mut kept: List[List[Str]] = []
+fn ping(n: Int, f: fn(List[Str]) -> () ! _) ! Arena, _ { if n > 0 { f(["ping-made-{n}"])
+ pong(n - 1, f) } }
+fn pong(n: Int, f: fn(List[Str]) -> () ! _) ! Arena, _ { if n > 0 { f(["pong-made-{n}"])
+ ping(n - 1, f) } }
+fn go(n: Int) ! State { let mut t = 0
+ with arena { ping(n, fn(s) { t = t + s.len() }) }
+ assert(t == 2) }
+fn main() { go(2)
+ io.println("ok")
+ churn()
+ for k in kept { io.print(k.join(",")) }
+ io.println("") }
+"#)
+    assert_eq(out, "ok")
+    assert_eq(warnings, 0)
+}
+
+test "a literal that puts its argument in a captured list outside the block gives a warning" {
+    let (out, warnings) = ran("arena_cb_l_capture", #"
+let mut kept: List[List[Str]] = []
+fn each(xs: List[Str], f: fn(List[Str]) -> () ! _) ! Arena, _ {
+    for x in xs { f(["{x}-made-in-each"]) }
+}
+fn go(n: Int) ! State { let mut out: List[List[Str]] = []
+ with arena { each(["a{n}"], fn(s) { out.push(s) }) }
+ churn()
+ kept.push(out.get(0).unwrap()) }
+fn main() { go(1)
+ churn()
+ for k in kept { io.print(k.join(",")) }
+ io.println("") }
+"#)
+    assert_eq(out, "a1-made-in-each")
+    assert_eq(warnings, 1)
+}
+
+test "a literal that puts its argument in a second name of the outer list gives a warning" {
+    let (out, warnings) = ran("arena_cb_l_capture_alias", #"
+let mut kept: List[List[Str]] = []
+fn each(xs: List[Str], f: fn(List[Str]) -> () ! _) ! Arena, _ {
+    for x in xs { f(["{x}-made-in-each"]) }
+}
+fn go(n: Int) ! State { let mut out: List[List[Str]] = []
+ with arena { let mut o = out
+ each(["a{n}"], fn(s) { o.push(s) }) }
+ churn()
+ kept.push(out.get(0).unwrap()) }
+fn main() { go(1)
+ churn()
+ for k in kept { io.print(k.join(",")) }
+ io.println("") }
+"#)
+    assert_eq(out, "a1-made-in-each")
+    assert_eq(warnings, 1)
+}
+
+test "a literal that goes through two names and puts its argument outside gives a warning" {
+    let (out, warnings) = ran("arena_cb_l_capture_second", #"
+let mut kept: List[List[Str]] = []
+fn each(xs: List[Str], f: fn(List[Str]) -> () ! _) ! Arena, _ {
+    for x in xs { f(["{x}-made-in-each"]) }
+}
+fn go(n: Int) ! State { let mut out: List[List[Str]] = []
+ with arena { let g = fn(s: List[Str]) { out.push(s) }
+ let h = g
+ each(["a{n}"], h) }
+ churn()
+ kept.push(out.get(0).unwrap()) }
+fn main() { go(1)
+ churn()
+ for k in kept { io.print(k.join(",")) }
+ io.println("") }
+"#)
+    assert_eq(out, "a1-made-in-each")
+    assert_eq(warnings, 2)
+}
+
+// `each` can run the outer literal at any time, so the literal that it makes is on the heap.
+test "a literal in a literal that puts the argument outside gives a warning" {
+    let (out, warnings) = ran("arena_cb_l_capture_two_deep", #"
+let mut kept: List[List[Str]] = []
+fn each(xs: List[Str], f: fn(List[Str]) -> () ! _) ! Arena, _ {
+    for x in xs { f(["{x}-made-in-each"]) }
+}
+fn go(n: Int) ! State { let mut out: List[List[Str]] = []
+ with arena { each(["a{n}"], fn(s) { let put = fn(t: List[Str]) { out.push(t) }
+ put(s) }) }
+ churn()
+ kept.push(out.get(0).unwrap()) }
+fn main() { go(1)
+ churn()
+ for k in kept { io.print(k.join(",")) }
+ io.println("") }
+"#)
+    assert_eq(out, "a1-made-in-each")
+    assert_eq(warnings, 1)
+}
+
+test "a literal that sends its argument to a channel gives a warning" {
+    let (out, warnings) = ran("arena_cb_callback_sends", #"
+fn each(xs: List[Str], f: fn(Str) -> () ! _) ! Arena, _ {
+    for x in xs { f("{x}-made-in-each") }
+}
+
+fn main() {
+    let ch = channel.new[List[Str]](buffer: 4)
+    let n = [1].len()
+    with arena { each(["a{n}"], fn(s) { ch.send([s]) }) }
+    churn()
+    io.println(ch.recv().unwrap().join(","))
+}
+"#)
+    assert_eq(out, "a1-made-in-each")
+    assert_eq(warnings, 1)
+}
+
+test "a literal that gives its argument to a task gives a warning" {
+    let (out, warnings) = ran("arena_cb_callback_spawns", #"
+fn each(xs: List[Str], f: fn(Str) -> () ! _) ! Arena, _ {
+    for x in xs { f("{x}-made-in-each") }
+}
+
+fn main() {
+    let n = [1].len()
+    let mut hs: List[Handle[Str]] = []
+    async.scope {
+        with arena { each(["a{n}"], fn(s) { hs.push(async.spawn(fn() { "{s}..." })) }) }
+        churn()
+        io.println("{hs.get(0).unwrap().await.len()}")
+    }
+}
+"#)
+    assert_eq(out, "18")
+    assert_eq(warnings, 1)
+}
+
+test "a literal that gives its argument to a handler gives a warning" {
+    let (out, warnings) = ran("arena_cb_l_handler", #"
+let mut kept: List[List[Str]] = []
+fn each(xs: List[Str], f: fn(List[Str]) -> () ! _) ! Arena, _ {
+    for x in xs { f(["{x}-made-in-each"]) }
+}
+effect Store { effect Put { fn put(s: List[Str]) } }
+fn go(n: Int) ! Store.Put { with arena { each(["a{n}"], fn(s) { store.put(s) }) } }
+fn main() { with handler Store.Put { fn put(s: List[Str]) { kept.push(s) } } { go(1) }
+ churn()
+ for k in kept { io.print(k.join(",")) }
+ io.println("") }
+"#)
+    assert_eq(out, "a1-made-in-each")
+    assert_eq(warnings, 1)
+}
+
+test "a callback from a struct field can keep its argument" {
+    let (out, warnings) = ran("arena_cb_l_field", #"
+let mut kept: List[List[Str]] = []
+fn each(xs: List[Str], f: fn(List[Str]) -> () ! _) ! Arena, _ {
+    for x in xs { f(["{x}-made-in-each"]) }
+}
+type Hook { run: fn(List[Str]) -> () ! State }
+fn go(h: Hook, n: Int) ! State { with arena { each(["a{n}"], h.run) } }
+fn main() { go(Hook { run: fn(s) { kept.push(s) } }, 1)
+ churn()
+ for k in kept { io.print(k.join(",")) }
+ io.println("") }
+"#)
+    assert_eq(out, "a1-made-in-each")
+    assert_eq(warnings, 1)
+}
+
+test "a callback from a list can keep its argument" {
+    let (out, warnings) = ran("arena_cb_l_list", #"
+let mut kept: List[List[Str]] = []
+fn each(xs: List[Str], f: fn(List[Str]) -> () ! _) ! Arena, _ {
+    for x in xs { f(["{x}-made-in-each"]) }
+}
+fn go(h: List[fn(List[Str]) -> () ! State], n: Int) ! State { with arena { each(["a{n}"], h.get(0).unwrap()) } }
+fn main() { go([fn(s: List[Str]) ! State { kept.push(s) }], 1)
+ churn()
+ for k in kept { io.print(k.join(",")) }
+ io.println("") }
+"#)
+    assert_eq(out, "a1-made-in-each")
+    assert_eq(warnings, 1)
+}
+
+test "a callback from a map can keep its argument" {
+    let (out, warnings) = ran("arena_cb_l_map", #"
+let mut kept: List[List[Str]] = []
+fn each(xs: List[Str], f: fn(List[Str]) -> () ! _) ! Arena, _ {
+    for x in xs { f(["{x}-made-in-each"]) }
+}
+fn go(h: Map[Str, fn(List[Str]) -> () ! State], n: Int) ! State { with arena { each(["a{n}"], h.get("k").unwrap()) } }
+fn main() { let mut m: Map[Str, fn(List[Str]) -> () ! State] = Map()
+ m.insert("k", fn(s: List[Str]) ! State { kept.push(s) })
+ go(m, 1)
+ churn()
+ for k in kept { io.print(k.join(",")) }
+ io.println("") }
+"#)
+    assert_eq(out, "a1-made-in-each")
+    assert_eq(warnings, 1)
+}
+
+test "a callback that is a parameter can keep its argument" {
+    let (out, warnings) = ran("arena_cb_l_param", #"
+let mut kept: List[List[Str]] = []
+fn each(xs: List[Str], f: fn(List[Str]) -> () ! _) ! Arena, _ {
+    for x in xs { f(["{x}-made-in-each"]) }
+}
+fn go(f: fn(List[Str]) -> () ! _, n: Int) ! _ { with arena { each(["a{n}"], f) } }
+fn main() { go(fn(s) { kept.push(s) }, 1)
+ churn()
+ for k in kept { io.print(k.join(",")) }
+ io.println("") }
+"#)
+    assert_eq(out, "a1-made-in-each")
+    assert_eq(warnings, 1)
+}
+
+test "a callback that is a parameter can keep its argument, with a statement after the call" {
+    let (out, warnings) = ran("arena_cb_l_param_not_last", #"
+let mut kept: List[List[Str]] = []
+fn each(xs: List[Str], f: fn(List[Str]) -> () ! _) ! Arena, _ {
+    for x in xs { f(["{x}-made-in-each"]) }
+}
+fn go(f: fn(List[Str]) -> () ! _, n: Int) ! _ { with arena { each(["a{n}"], f)
+ assert(n > 0) } }
+fn main() { go(fn(s) { kept.push(s) }, 1)
+ churn()
+ for k in kept { io.print(k.join(",")) }
+ io.println("") }
+"#)
+    assert_eq(out, "a1-made-in-each")
+    assert_eq(warnings, 1)
+}
+
+test "a callback that a call gives can keep its argument" {
+    let (out, warnings) = ran("arena_cb_l_returned_fn", #"
+let mut kept: List[List[Str]] = []
+fn each(xs: List[Str], f: fn(List[Str]) -> () ! _) ! Arena, _ {
+    for x in xs { f(["{x}-made-in-each"]) }
+}
+fn pick() -> (fn(List[Str]) -> () ! State) { fn(s: List[Str]) ! State { kept.push(s) } }
+fn go(n: Int) ! State { with arena { each(["a{n}"], pick()) } }
+fn main() { go(1)
+ churn()
+ for k in kept { io.print(k.join(",")) }
+ io.println("") }
+"#)
+    assert_eq(out, "a1-made-in-each")
+    assert_eq(warnings, 1)
+}
+
+test "a trait method with no known body can keep the argument" {
+    let (out, warnings) = ran("arena_cb_l_trait", #"
+let mut kept: List[List[Str]] = []
+fn each(xs: List[Str], f: fn(List[Str]) -> () ! _) ! Arena, _ {
+    for x in xs { f(["{x}-made-in-each"]) }
+}
+trait Sink { fn take(self, s: List[Str]) ! State }
+type A { k: Int }
+impl Sink for A { fn take(self, s: List[Str]) ! State { kept.push(s) } }
+fn go[T: Sink](t: T, n: Int) ! State { with arena { each(["a{n}"], fn(s) { t.take(s) }) } }
+fn main() { go(A { k: 1 }, 1)
+ churn()
+ for k in kept { io.print(k.join(",")) }
+ io.println("") }
+"#)
+    assert_eq(out, "a1-made-in-each")
+    assert_eq(warnings, 1)
+}
+
+test "a named callback that keeps its argument gives a warning" {
+    let (out, warnings) = ran("arena_cb_l_named", #"
+let mut kept: List[List[Str]] = []
+fn each(xs: List[Str], f: fn(List[Str]) -> () ! _) ! Arena, _ {
+    for x in xs { f(["{x}-made-in-each"]) }
+}
+fn put(s: List[Str]) ! State { kept.push(s) }
+fn go(n: Int) ! State { with arena { each(["a{n}"], put) } }
+fn main() { go(1)
+ churn()
+ for k in kept { io.print(k.join(",")) }
+ io.println("") }
+"#)
+    assert_eq(out, "a1-made-in-each")
+    assert_eq(warnings, 1)
+}
+
+test "a named callback that keeps its argument through a second function gives a warning" {
+    let (out, warnings) = ran("arena_cb_l_named_two", #"
+let mut kept: List[List[Str]] = []
+fn each(xs: List[Str], f: fn(List[Str]) -> () ! _) ! Arena, _ {
+    for x in xs { f(["{x}-made-in-each"]) }
+}
+fn put(s: List[Str]) ! State { kept.push(s) }
+fn via(s: List[Str]) ! State { put(s) }
+fn go(n: Int) ! State { with arena { each(["a{n}"], via) } }
+fn main() { go(1)
+ churn()
+ for k in kept { io.print(k.join(",")) }
+ io.println("") }
+"#)
+    assert_eq(out, "a1-made-in-each")
+    assert_eq(warnings, 1)
+}
+
+test "a named callback that only reads gives no warning" {
+    let (out, warnings) = ran("arena_cb_l_named_reads", #"
+let mut kept: List[List[Str]] = []
+fn each(xs: List[Str], f: fn(List[Str]) -> () ! _) ! Arena, _ {
+    for x in xs { f(["{x}-made-in-each"]) }
+}
+fn look(s: List[Str]) { assert(s.len() == 1) }
+fn go(n: Int) { with arena { each(["a{n}"], look) } }
+fn main() { go(1)
+ churn()
+ for k in kept { io.print(k.join(",")) }
+ io.println("") }
+"#)
+    assert_eq(out, "")
+    assert_eq(warnings, 0)
+}
+
+test "a function that lends a text and gives a list back frees neither too early" {
+    let (out, warnings) = ran("arena_cb_l_collect", #"
+let mut kept: List[List[Str]] = []
+fn each(xs: List[Str], f: fn(List[Str]) -> () ! _) ! Arena, _ {
+    for x in xs { f(["{x}-made-in-each"]) }
+}
+fn both(xs: List[Str], f: fn(Str) -> () ! _) -> List[Str] ! Arena, _ { let mut r: List[Str] = []
+ for x in xs { f("{x}-t")
+ r.push("{x}-r") }
+ r }
+let mut texts: List[Str] = []
+fn put(s: Str) ! State { texts.push(s) }
+fn go(n: Int) ! State { with arena { let r = both(["a{n}"], put)
+ assert(r.len() == 1) } }
+fn main() { go(1)
+ churn()
+ io.println(texts.join(","))
+ churn()
+ for k in kept { io.print(k.join(",")) }
+ io.println("") }
+"#)
+    assert_eq(out, "a1-t")
+    assert_eq(warnings, 1)
+}
+
+test "a value that goes in an older list through the result of a callback stays valid" {
+    let (out, warnings) = ran("arena_cb_callback_returns_outer", #"
+fn first(xs: List[Int], f: fn(Int) -> List[Str] ! _) -> List[Str] ! Arena, _ { f(xs.get(0).unwrap()) }
+fn main() {
+    let n = [1].len()
+    let rows = [["q{n}"]]
+    with arena { let mut r = first([0], fn(i) { rows.get(i).unwrap() })
+ r.push("new{n}") }
+    churn()
+    io.println(rows.debug())
+}
+"#)
+    assert_eq(out, #"[["q1", "new1"]]"#)
+    assert_eq(warnings, 0)
+}
+
+test "a list that a callback gives back and the call keeps gives a warning" {
+    let (out, warnings) = ran("arena_cb_callback_returns_what_it_got", #"
+let mut kept: List[List[Str]] = []
+fn thru(n: Int, f: fn(List[Str]) -> List[Str] ! _) ! Arena, _, State { let xs = ["a{n}x"]
+ kept.push(f(xs)) }
+fn main() {
+    let n = [1].len()
+    with arena { thru(n, fn(l) { l }) }
+    churn()
+    io.println(kept.get(0).unwrap().join(","))
+}
+"#)
+    assert_eq(out, "a1x")
+    assert_eq(warnings, 2)
+}
+
+test "a callback that puts a text in a list of the block gives no warning" {
+    let (out, warnings) = ran("arena_cb_callback_stores_into_arg", #"
+fn each(rows: List[List[Str]], f: fn(List[Str]) -> () ! _) ! Arena, _ { for r in rows { f(r) } }
+fn go(n: Int) -> Int { with arena {
+    let cap = "cap-{n}"
+    let mut rows: List[List[Str]] = [["a{n}", "b{n}"]]
+    each(rows, fn(mut r) { r.push(cap) })
+    rows.get(0).unwrap().len() } }
+fn main() { let k = go(1)
+ churn()
+ io.println("{k}") }
+"#)
+    assert_eq(out, "3")
+    assert_eq(warnings, 0)
+}
+
+// Section 5.2.1 gives no warning here: a Str that goes in an older list is a copy. The compiler does
+// not see that `r` holds only texts, so it gives one.
+test "a callback that puts a text in a list outside the block gives a copy" {
+    let (out, warnings) = ran("arena_cb_callback_stores_into_outer", #"
+fn each(rows: List[List[Str]], f: fn(List[Str]) -> () ! _) ! Arena, _ { for r in rows { f(r) } }
+fn main() { let n = [1].len()
+    let mut rows: List[List[Str]] = [["a"]]
+    with arena {
+    let cap = "cap-{n}"
+    each(rows, fn(mut r) { r.push(cap) }) }
+ churn()
+ io.println(rows.debug()) }
+"#)
+    assert_eq(out, #"[["a", "cap-1"]]"#)
+    assert_eq(warnings, 1)
+}
+
+// Section 5.2.1 gives no warning here: the block did not make `cap`. The compiler does not see which
+// list the callback pushes, so it gives one.
+test "a callback that puts an older list in an older list gives a good value" {
+    let (out, warnings) = ran("arena_cb_callback_stores_older_list_into_outer", #"
+fn each(rows: List[List[List[Str]]], f: fn(List[List[Str]]) -> () ! _) ! Arena, _ { for r in rows { f(r) } }
+fn main() { let n = [1].len()
+ let rows: List[List[List[Str]]] = [[["a"]]]
+ let cap = ["cap-{n}"]
+ with arena {
+ each(rows, fn(mut r) { r.push(cap) }) }
+ churn()
+ io.println(rows.debug()) }
+"#)
+    assert_eq(out, #"[[["a"], ["cap-1"]]]"#)
+    assert_eq(warnings, 1)
+}
+
+// Section 5.2.1 gives one warning here, for `cap`. The second one is the same fault as in the row above.
+test "a callback that puts a list of the block in an older list gives a good value" {
+    let (out, warnings) = ran("arena_cb_callback_stores_block_list_into_outer", #"
+fn each(rows: List[List[List[Str]]], f: fn(List[List[Str]]) -> () ! _) ! Arena, _ { for r in rows { f(r) } }
+fn main() { let n = [1].len()
+ let rows: List[List[List[Str]]] = [[["a"]]]
+ with arena {
+ let cap = ["cap-{n}"]
+ each(rows, fn(mut r) { r.push(cap) }) }
+ churn()
+ io.println(rows.debug()) }
+"#)
+    assert_eq(out, #"[[["a"], ["cap-1"]]]"#)
+    assert_eq(warnings, 2)
+}
+
+test "a named callback that gives a list of the module lets a store reach it" {
+    let (out, warnings) = ran("arena_cb_named_fn_gives_module_list", #"
+let mut kept: List[List[Str]] = []
+fn pick(_s: List[Str]) -> List[Str] ! State { kept.get(0).unwrap() }
+fn go(rows: List[List[Str]], n: Int) ! State { with arena { let mut r = rows.map(pick).get(0).unwrap()
+ r.push("m{n}")
+ assert(r.len() > 0) } }
+fn main() { kept.push([])
+ go([["a"]], 1)
+ churn()
+ io.println(kept.get(0).unwrap().join(",")) }
+"#)
+    assert_eq(out, "m1")
+    assert_eq(warnings, 1)
+}
+
+test "a named callback that gives its argument back gives no warning" {
+    let (out, warnings) = ran("arena_cb_named_fn_gives_its_arg", #"
+fn same(a: List[Str]) -> List[Str] { a }
+fn go(rows: List[List[Str]]) -> Int { with arena { let r = rows.map(same)
+ r.len() } }
+fn main() { let r = go([["a"], ["b"]])
+ churn()
+ io.println("{r}") }
+"#)
+    assert_eq(out, "2")
+    assert_eq(warnings, 0)
+}
+
+// `my_map` puts the text in a list on the heap or in the arena, and the literal can not know which one,
+// so it makes the text on the heap.
+test "a map function of the program gives a warning for the text that its callback makes" {
+    let (out, warnings) = ran("arena_cb_usual_with_program_fn", #"
+fn my_map[T, U](xs: List[T], f: fn(T) -> U ! _) -> List[U] ! Arena, _ {
+    let mut out: List[U] = []
+    for x in xs { out.push(f(x)) }
+    out
+}
+fn main() { let n = [1].len()
+    let mut line = ""
+    with arena { line = my_map(["a{n}"], fn(s) { "{s}x" }).join(",") }
+    churn()
+    io.println(line) }
+"#)
+    assert_eq(out, "a1x")
+    assert_eq(warnings, 1)
+}

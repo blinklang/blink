@@ -1,14 +1,20 @@
-// A closure promoted out of `with arena` carries one descriptor per capture, and the
-// runtime promotes each capture through the typed walker its descriptor names. A walker
-// spelled from a shape that stopped one level down (the inner list, the Option, the map's
-// value list, the struct element) would copy the element slot as a word and leave its
-// pointee in the dead arena. The walker symbol spells the whole capture type, so each row
-// pins the descriptor entry by the capture name and that symbol.
+// A function literal that leaves a `with arena` block is made on the heap, and it holds each
+// captured container by its own reference. So the C text gives the closure no table that says
+// how to copy a capture, and a value one or more levels down in the capture is still good
+// after the memory of the arena is in use again.
 
 import compile_test_helpers
 
-fn capture_src(decl: Str, use_expr: Str) -> Str {
-    "import std.io\n\nfn main() \{\n{decl}\n    let g = with arena \{\n        fn(i: Int) -> Int \{ {use_expr} + i }\n    }\n    io.println(\"a=\{g(0)}\")\n}\n"
+// The arena of `churn` takes the memory that the block before it gave back.
+fn capture_src(types: Str, decl: Str, use_expr: Str) -> Str {
+    "{types}fn churn() \{\n    with arena \{\n        let mut t: List[Int] = []\n        for _i in 0..4000 \{ t.push(-7) }\n        assert_eq(t.len(), 4000)\n    }\n}\n\nfn main() \{\n{decl}\n    let g = with arena \{\n        fn(i: Int) -> Int \{ {use_expr} + i }\n    }\n    churn()\n    io.println(\"a=\{g(0)}\")\n}\n"
+}
+
+fn check_capture(tag: Str, src: Str, want: Str) ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
+    let c = compile_test_helpers.compile_and_emit_c(src, "{tag}_c")
+    compile_test_helpers.expect_contains(c, ", NULL, 1, NULL)", "a closure with no table for its capture")
+    let r = compile_test_helpers.compile_and_run(src, "{tag}_run")
+    assert_eq(r.out.trim(), want)
 }
 
 fn nested_list_decl() -> Str {
@@ -18,9 +24,8 @@ fn nested_list_decl() -> Str {
     xs.push(inner)"#
 }
 
-test "a List[List[T]] capture descriptor keeps the inner list" {
-    let c = compile_test_helpers.compile_and_emit_c(capture_src(nested_list_decl(), "xs.len()"), "z6bhn4_nested")
-    compile_test_helpers.expect_contains(c, "\{ \"xs\", sizeof(blink_list*), NULL, blink_9capturecell_List_list_int }", "List[List[Int]] capture descriptor")
+test "a captured List[List[T]] keeps the inner list" {
+    check_capture("capture_nested_list", capture_src("", nested_list_decl(), "xs.get(0).unwrap().get(0).unwrap()"), "a=11")
 }
 
 fn option_elem_decl() -> Str {
@@ -28,9 +33,8 @@ fn option_elem_decl() -> Str {
     xs.push(Some(31))"#
 }
 
-test "a List[Option[T]] capture descriptor keeps the Option" {
-    let c = compile_test_helpers.compile_and_emit_c(capture_src(option_elem_decl(), "xs.len()"), "z6bhn4_option")
-    compile_test_helpers.expect_contains(c, "\{ \"xs\", sizeof(blink_list*), NULL, blink_9capturecell_List_Option_int }", "List[Option[Int]] capture descriptor")
+test "a captured List[Option[T]] keeps the Option" {
+    check_capture("capture_option_item", capture_src("", option_elem_decl(), "(xs.get(0).unwrap() ?? 0)"), "a=31")
 }
 
 fn map_val_decl() -> Str {
@@ -40,20 +44,17 @@ fn map_val_decl() -> Str {
     xs.insert("k", iv)"#
 }
 
-test "a Map[K, List[V]] capture descriptor keeps the value list" {
-    let c = compile_test_helpers.compile_and_emit_c(capture_src(map_val_decl(), "xs.len()"), "z6bhn4_mapval")
-    compile_test_helpers.expect_contains(c, "\{ \"xs\", sizeof(blink_map*), NULL, blink_9capturecell_Map_str_list_int }", "Map[Str, List[Int]] capture descriptor")
+test "a captured Map[K, List[V]] keeps the value list" {
+    check_capture("capture_map_list", capture_src("", map_val_decl(), "xs.get(\"k\").unwrap().get(0).unwrap()"), "a=7")
 }
 
-// The control: a one-level list names a different walker than a nested one.
 fn flat_list_decl() -> Str {
     #"    let mut xs: List[Int] = []
     xs.push(3)"#
 }
 
-test "a List[Int] capture descriptor is unchanged" {
-    let c = compile_test_helpers.compile_and_emit_c(capture_src(flat_list_decl(), "xs.len()"), "z6bhn4_flat")
-    compile_test_helpers.expect_contains(c, "\{ \"xs\", sizeof(blink_list*), NULL, blink_9capturecell_List_int }", "List[Int] capture descriptor")
+test "a captured List[Int] keeps its items" {
+    check_capture("capture_flat_list", capture_src("", flat_list_decl(), "xs.get(0).unwrap()"), "a=3")
 }
 
 fn struct_elem_decl() -> Str {
@@ -61,16 +62,12 @@ fn struct_elem_decl() -> Str {
     xs.push(CapPt { x: 4 })"#
 }
 
-test "a List[Struct] capture descriptor names the struct" {
-    let src = "import std.io\n\ntype CapPt \{ x: Int }\n\nfn main() \{\n{struct_elem_decl()}\n    let g = with arena \{\n        fn(i: Int) -> Int \{ xs.len() + i }\n    }\n    io.println(\"a=\{g(0)}\")\n}\n"
-    let c = compile_test_helpers.compile_and_emit_c(src, "z6bhn4_struct")
-    compile_test_helpers.expect_contains(c, "\{ \"xs\", sizeof(blink_list*), NULL, blink_9capturecell_List_4CapPt }", "List[CapPt] capture descriptor")
+test "a captured List[Struct] keeps the struct" {
+    check_capture("capture_struct_item", capture_src("type CapPt \{ x: Int }\n\n", struct_elem_decl(), "xs.get(0).unwrap().x"), "a=4")
 }
 
-// A descriptor naming a walker that is never emitted is a link error, not a wrong answer, so
-// the closure also has to run.
-test "the promoted closure still runs with the deeper descriptors" {
-    let r = compile_test_helpers.compile_and_run(capture_src(nested_list_decl(), "xs.len()"), "z6bhn4_run")
-    if !r.out.contains("a=1") { compile_test_helpers.expect_contains(r.out, "a=1", "promoted closure over List[List[Int]] — got '{r.err_out}'") }
+test "a closure that reads only the length of a captured nested list still runs" {
+    let r = compile_test_helpers.compile_and_run(capture_src("", nested_list_decl(), "xs.len()"), "capture_nested_len")
+    if !r.out.contains("a=1") { compile_test_helpers.expect_contains(r.out, "a=1", "closure over List[List[Int]] — got '{r.err_out}'") }
     assert(r.out.contains("a=1"))
 }

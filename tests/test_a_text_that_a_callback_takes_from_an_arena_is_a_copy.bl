@@ -1,0 +1,325 @@
+// A Str that leaves an arena is a copy (sections/05_memory_compile_errors.md section 5.2.1), also
+// when a callback puts it in the older place. Most of these functions give no value back.
+
+import std.process
+
+// Builds and runs one program. Gives what it prints and its number of W0711 warnings.
+fn ran(tag: Str, body: Str) -> (Str, Int) ! FS.Write, Process.Spawn {
+    let path = "build/{tag}.bl"
+    fs.write(path, CHURN.concat(body)).unwrap()
+    let r = process.run("build/blink", ["run", path]).unwrap()
+    assert(r.success(), "{tag}: ended {r.end}\n{r.out}{r.err_out}")
+    (r.out.trim(), r.err_out.split("warning[ArenaValueKept]").len() - 1)
+}
+
+// Uses the memory that an arena gave back, so a value that a `}` freed too early changes.
+const CHURN: Str = #"fn churn() {
+    for i in 0..300 {
+        with arena {
+            let xs = ["zzzzzzzzzzzzzzzzzzzzzzzzzzzzzz{i}", "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy{i}", "xxxxxxxxxxxxxxxxxxxxx{i}"]
+            assert(xs.len() == 3)
+        }
+    }
+}"#
+
+
+test "a text that a recursive call lends is a copy and gives no warning" {
+    let (out, warnings) = ran("arena_cb_rec_self_keeps", #"
+let mut kept: List[Str] = []
+fn each(xs: List[Str], i: Int, f: fn(Str) -> () ! _) ! Arena, _ {
+    if i < xs.len() {
+        f("{xs.get(i).unwrap()}-made-in-each")
+        each(xs, i + 1, f)
+    }
+}
+
+fn go(n: Int) ! State { with arena { each(["a{n}", "b{n}"], 0, fn(s) { kept.push(s) }) } }
+fn main() { go(1)
+ churn()
+ io.println(kept.join(",")) }
+"#)
+    assert_eq(out, "a1-made-in-each,b1-made-in-each")
+    assert_eq(warnings, 0)
+}
+
+test "a text that two functions that call each other lend is a copy and gives no warning" {
+    let (out, warnings) = ran("arena_cb_rec_mutual_keeps", #"
+let mut kept: List[Str] = []
+fn ping(n: Int, f: fn(Str) -> () ! _) ! Arena, _ { if n > 0 { f("ping-made-in-the-call-{n}")
+ pong(n - 1, f) } }
+fn pong(n: Int, f: fn(Str) -> () ! _) ! Arena, _ { if n > 0 { f("pong-made-in-the-call-{n}")
+ ping(n - 1, f) } }
+
+fn go(n: Int) ! State { with arena { ping(n, fn(s) { kept.push(s) }) } }
+fn main() { go(3)
+ churn()
+ io.println(kept.join(",")) }
+"#)
+    assert_eq(out, "ping-made-in-the-call-3,pong-made-in-the-call-2,ping-made-in-the-call-1")
+    assert_eq(warnings, 0)
+}
+
+test "a text that a literal puts in an outer list is a copy and gives no warning" {
+    let (out, warnings) = ran("arena_cb_capture_direct", #"
+fn each(xs: List[Str], f: fn(Str) -> () ! _) ! Arena, _ {
+    for x in xs { f("{x}-made-in-each") }
+}
+
+fn main() {
+    let mut out: List[Str] = []
+    let n = [1].len()
+    with arena {
+        let xs = ["a{n}", "b{n}"]
+        each(xs, fn(s) { out.push(s) })
+    }
+    churn()
+    io.println(out.join(","))
+}
+"#)
+    assert_eq(out, "a1-made-in-each,b1-made-in-each")
+    assert_eq(warnings, 0)
+}
+
+// The text is a copy. The warning is for `h`: the compiler follows a literal into `each`, but not a
+// second name of one.
+test "a text that a literal with two names puts outside is a copy, and the literal gives a warning" {
+    let (out, warnings) = ran("arena_cb_capture_second_name", #"
+fn each(xs: List[Str], f: fn(Str) -> () ! _) ! Arena, _ {
+    for x in xs { f("{x}-made-in-each") }
+}
+
+fn main() {
+    let mut out: List[Str] = []
+    let n = [1].len()
+    with arena {
+        let xs = ["a{n}", "b{n}"]
+        let g = fn(s: Str) { out.push(s) }
+ let h = g
+ each(xs, h)
+    }
+    churn()
+    io.println(out.join(","))
+}
+"#)
+    assert_eq(out, "a1-made-in-each,b1-made-in-each")
+    assert_eq(warnings, 1)
+}
+
+// `each` can run the outer literal at any time, so the literal that it makes is on the heap.
+test "a text that a literal in a literal puts outside is a copy, and the inner literal gives a warning" {
+    let (out, warnings) = ran("arena_cb_capture_two_deep", #"
+fn each(xs: List[Str], f: fn(Str) -> () ! _) ! Arena, _ {
+    for x in xs { f("{x}-made-in-each") }
+}
+
+fn main() {
+    let mut out: List[Str] = []
+    let n = [1].len()
+    with arena {
+        let xs = ["a{n}", "b{n}"]
+        each(xs, fn(s) { let put = fn(t: Str) { out.push(t) }
+ put(s) })
+    }
+    churn()
+    io.println(out.join(","))
+}
+"#)
+    assert_eq(out, "a1-made-in-each,b1-made-in-each")
+    assert_eq(warnings, 1)
+}
+
+test "a text that a second name of the outer list takes is a copy and gives no warning" {
+    let (out, warnings) = ran("arena_cb_capture_alias_list", #"
+fn each(xs: List[Str], f: fn(Str) -> () ! _) ! Arena, _ {
+    for x in xs { f("{x}-made-in-each") }
+}
+
+fn main() {
+    let mut out: List[Str] = []
+    let n = [1].len()
+    with arena {
+        let xs = ["a{n}", "b{n}"]
+        let mut o = out
+ each(xs, fn(s) { o.push(s) })
+    }
+    churn()
+    io.println(out.join(","))
+}
+"#)
+    assert_eq(out, "a1-made-in-each,b1-made-in-each")
+    assert_eq(warnings, 0)
+}
+
+test "a text that the literal of `map` puts in an outer list is a copy and gives no warning" {
+    let (out, warnings) = ran("arena_cb_builtin_capture", #"
+fn main() {
+    let mut out: List[Str] = []
+    let n = [1].len()
+    with arena {
+        let xs = ["a{n}", "b{n}"]
+        let ys = xs.map(fn(s) { let t = "{s}x"
+ out.push(t)
+ t })
+        assert(ys.len() == 2)
+    }
+    churn()
+    io.println(out.join(","))
+}
+"#)
+    assert_eq(out, "a1x,b1x")
+    assert_eq(warnings, 0)
+}
+
+test "a text that a handler takes is a copy and gives no warning" {
+    let (out, warnings) = ran("arena_cb_callback_handler_keeps", #"
+effect Store { effect Put { fn put(s: Str) } }
+let mut kept: List[Str] = []
+fn each(xs: List[Str], f: fn(Str) -> () ! _) ! Arena, _ {
+    for x in xs { f("{x}-made-in-each") }
+}
+
+fn go(n: Int) ! Store.Put { with arena { each(["a{n}"], fn(s) { store.put(s) }) } }
+fn main() {
+    with handler Store.Put { fn put(s: Str) { kept.push(s) } } { go(1) }
+    churn()
+    io.println(kept.join(","))
+}
+"#)
+    assert_eq(out, "a1-made-in-each")
+    assert_eq(warnings, 0)
+}
+
+test "a text that a callback from a field takes is a copy and gives no warning" {
+    let (out, warnings) = ran("arena_cb_fn_from_field", #"
+let mut kept: List[Str] = []
+fn each(xs: List[Str], f: fn(Str) -> () ! _) ! Arena, _ {
+    for x in xs { f("{x}-made-in-each") }
+}
+
+type Hook { run: fn(Str) -> () ! State }
+fn go(h: Hook, n: Int) ! State { with arena { each(["a{n}"], h.run) } }
+fn main() { go(Hook { run: fn(s) { kept.push(s) } }, 1)
+ churn()
+ io.println(kept.join(",")) }
+"#)
+    assert_eq(out, "a1-made-in-each")
+    assert_eq(warnings, 0)
+}
+
+test "a text that a callback from a list takes is a copy and gives no warning" {
+    let (out, warnings) = ran("arena_cb_fn_from_list", #"
+let mut kept: List[Str] = []
+fn each(xs: List[Str], f: fn(Str) -> () ! _) ! Arena, _ {
+    for x in xs { f("{x}-made-in-each") }
+}
+
+fn go(h: List[fn(Str) -> () ! State], n: Int) ! State { with arena { each(["a{n}"], h.get(0).unwrap()) } }
+fn main() { go([fn(s: Str) ! State { kept.push(s) }], 1)
+ churn()
+ io.println(kept.join(",")) }
+"#)
+    assert_eq(out, "a1-made-in-each")
+    assert_eq(warnings, 0)
+}
+
+test "a text that a callback from a map takes is a copy and gives no warning" {
+    let (out, warnings) = ran("arena_cb_fn_from_map", #"
+let mut kept: List[Str] = []
+fn each(xs: List[Str], f: fn(Str) -> () ! _) ! Arena, _ {
+    for x in xs { f("{x}-made-in-each") }
+}
+
+fn go(h: Map[Str, fn(Str) -> () ! State], n: Int) ! State { with arena { each(["a{n}"], h.get("k").unwrap()) } }
+fn main() { let mut m: Map[Str, fn(Str) -> () ! State] = Map()
+ m.insert("k", fn(s: Str) ! State { kept.push(s) })
+ go(m, 1)
+ churn()
+ io.println(kept.join(",")) }
+"#)
+    assert_eq(out, "a1-made-in-each")
+    assert_eq(warnings, 0)
+}
+
+test "a text that a callback parameter takes is a copy and gives no warning" {
+    let (out, warnings) = ran("arena_cb_fn_param_of_the_function", #"
+let mut kept: List[Str] = []
+fn each(xs: List[Str], f: fn(Str) -> () ! _) ! Arena, _ {
+    for x in xs { f("{x}-made-in-each") }
+}
+
+fn go(f: fn(Str) -> () ! _, n: Int) ! _ { with arena { each(["a{n}"], f) } }
+fn main() { go(fn(s) { kept.push(s) }, 1)
+ churn()
+ io.println(kept.join(",")) }
+"#)
+    assert_eq(out, "a1-made-in-each")
+    assert_eq(warnings, 0)
+}
+
+test "a text that a trait method takes is a copy and gives no warning" {
+    let (out, warnings) = ran("arena_cb_trait_method_default", #"
+let mut kept: List[Str] = []
+
+trait Sink { fn take(self, s: Str) ! State }
+type A { k: Int }
+impl Sink for A { fn take(self, s: Str) ! State { kept.push(s) } }
+fn go[T: Sink](t: T, n: Int) ! State { with arena { let s = ["a{n}"]
+ t.take(s.get(0).unwrap()) } }
+fn main() { go(A { k: 1 }, 1)
+ churn()
+ io.println(kept.join(",")) }
+"#)
+    assert_eq(out, "a1")
+    assert_eq(warnings, 0)
+}
+
+test "a text that a named callback takes is a copy and gives no warning" {
+    let (out, warnings) = ran("arena_cb_named_fn_keeps", #"
+let mut kept: List[Str] = []
+fn each(xs: List[Str], f: fn(Str) -> () ! _) ! Arena, _ {
+    for x in xs { f("{x}-made-in-each") }
+}
+
+fn put(s: Str) ! State { kept.push(s) }
+fn main() { let n = [1].len()
+ with arena { each(["a{n}"], put) }
+ churn()
+ io.println(kept.join(",")) }
+"#)
+    assert_eq(out, "a1-made-in-each")
+    assert_eq(warnings, 0)
+}
+
+test "two functions that call each other lend a text that the callback only reads" {
+    let (out, warnings) = ran("arena_cb_rec_mutual_reads", #"
+fn ping(n: Int, f: fn(Str) -> () ! _) ! Arena, _ { if n > 0 { f("ping-made-in-the-call-{n}")
+ pong(n - 1, f) } }
+fn pong(n: Int, f: fn(Str) -> () ! _) ! Arena, _ { if n > 0 { f("pong-made-in-the-call-{n}")
+ ping(n - 1, f) } }
+
+fn go(n: Int) -> Int { with arena { let mut t = 0
+ ping(n, fn(s) { t = t + s.len() })
+ t } }
+fn main() { let t = go(3)
+ churn()
+ io.println("{t}") }
+"#)
+    assert_eq(out, "69")
+    assert_eq(warnings, 0)
+}
+
+test "a named callback that only reads a text gives no warning" {
+    let (out, warnings) = ran("arena_cb_named_fn_reads", #"
+fn each(xs: List[Str], f: fn(Str) -> () ! _) ! Arena, _ {
+    for x in xs { f("{x}-made-in-each") }
+}
+
+fn look(s: Str) { assert(s.len() > 3) }
+fn main() { let n = [1].len()
+ with arena { each(["a{n}"], look) }
+ churn()
+ io.println("ok") }
+"#)
+    assert_eq(out, "ok")
+    assert_eq(warnings, 0)
+}

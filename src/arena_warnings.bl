@@ -5,7 +5,8 @@
 // `check` and `build` both run it, so both give the same warnings.
 
 import arena_flow.{is_async_spawn, with_opens_arena}
-import arena_sites.{Kept, Made, Summaries, block_kept, fn_kept, no_summaries, takes_arena_target}
+import arena_value.{called_decl}
+import arena_sites.{Kept, Made, MadeFrom, Summaries, block_kept, fn_kept, no_summaries, takes_arena_target}
 import ast.{NodeKind}
 import diagnostics.{Diag, ARENA_VALUE_KEPT, diag_clear_allows, diag_push_allows, diag_warn_label_at_notes, diag_warn_span_label_at_notes}
 import layout.{current_inst, set_current_inst}
@@ -15,7 +16,7 @@ import parser.{
     node_methods, node_module, node_name, node_obj, node_params, node_stmts, node_target, node_value, node_value_child_ids,
     sublist_get, sublist_length,
 }
-import typecheck.{tc_body_module, tc_call_decl_node, tc_decl_row_has, tc_ident_binder_node}
+import typecheck.{tc_body_module, tc_call_decl_node, tc_decl_row_has, tc_ident_binder_node, tc_module_in_std}
 import unparse.{unparse_covers, unparse_expr}
 
 type Pass {
@@ -33,6 +34,8 @@ pub fn warn_kept_arena_values(program: Int) ! State, Diag.Report {
     if !opens_an_arena() && !owners.any(fn(o) { takes_arena_target(o) }) { return }
     let mut found: List[(Int, List[Int])] = []
     for owner in owners {
+        // The judge puts a warning about a value of std at the call that the program wrote.
+        if tc_module_in_std(node_module(owner)) { continue }
         let mut blocks: List[Int] = []
         find_blocks(node_body(owner), blocks)
         if node_kind(owner) == NodeKind.LetBinding { find_blocks(node_value(owner), blocks) }
@@ -82,7 +85,7 @@ fn warn_kept(k: Kept, state: Map[Str, Int]) ! Diag.Report {
     let value = all_of(k.made)
     let one = k.made.len() == 1
     let it = if one { "it" } else { "them" }
-    let words = if k.left_behind { words_for_way_out(k.at, value, it) } else { words_for(k.at, value, state) }
+    let words = if k.left_behind { words_for_way_out(k.at, value, it) } else { words_for(k, value, state) }
     let message = if one { "{value} is not freed at the end of the arena" } else { "{value} are not freed at the end of the arena" }
     let stay = if one { "stays" } else { "stay" }
     let mut notes = ["{value} {stay} valid; the garbage collector frees {it} later"]
@@ -101,7 +104,7 @@ fn warn_kept(k: Kept, state: Map[Str, Int]) ! Diag.Report {
 fn all_of(made: List[Made]) -> Str ! Diag.Report {
     let mut text = ""
     for (i, m) in made.enumerate() {
-        let one = if m.name >= 0 { "`{node_name(m.name)}`" } else { made_by(m.site) }
+        let one = if m.name >= 0 { "`{node_name(m.name)}`" } else if m.from == MadeFrom.Lent || m.from == MadeFrom.Heap { made_inside(m.site) } else { made_by(m.site) }
         text = if i == 0 { one } else if i == made.len() - 1 { "{text} and {one}" } else { "{text}, {one}" }
     }
     text
@@ -121,6 +124,10 @@ fn made_by(site: Int) -> Str ! Diag.Report {
     if k == NodeKind.ListLit { "the list of line {node_line(site)}" } else { "the value of line {node_line(site)}" }
 }
 
+fn made_inside(call: Int) -> Str ! Diag.Report {
+    "a value that `{if node_kind(call) == NodeKind.MethodCall { node_method(call) } else { called_name(call) }}` makes"
+}
+
 fn shown(node: Int) -> Str ! Diag.Report {
     if unparse_covers(node) { "`{unparse_expr(node)}`" } else { "the value of line {node_line(node)}" }
 }
@@ -132,8 +139,13 @@ fn words_for_way_out(at: Int, value: Str, it: Str) -> Words {
     Words { label: "the value of the block can leave out {value}, or a part of {it}", help: "give a copy of the part that you need as the value of the block" }
 }
 
-fn words_for(at: Int, value: Str, state: Map[Str, Int]) -> Words ! Diag.Report {
+fn words_for(kept: Kept, value: Str, state: Map[Str, Int]) -> Words ! Diag.Report {
+    let at = kept.at
     let k = node_kind(at)
+    let later = kept.made.any(fn(m) { m.from == MadeFrom.Later })
+    if later && k != NodeKind.Closure {
+        return Words { label: "this makes {value} on the heap", help: "make {value} in the block itself" }
+    }
     if k == NodeKind.AsyncSpawn || is_async_spawn(at) {
         return Words { label: "the task can use {value} after the block", help: "put a `with arena \{ }` block in the body of the task" }
     }
@@ -144,11 +156,25 @@ fn words_for(at: Int, value: Str, state: Map[Str, Int]) -> Words ! Diag.Report {
     if k == NodeKind.WithResource {
         return Words { label: "this can keep {value} after the block", help: "put this `with` around the `with arena \{ }` block" }
     }
+    if kept.through != "" {
+        return Words { label: "{kept.through} can keep {value}", help: "write that method so that it only reads its arguments" }
+    }
+    if k == NodeKind.Closure {
+        return Words { label: "this function literal makes {value} on the heap", help: "make {value} outside the function literal, or write its code in the block" }
+    }
     if k != NodeKind.Call && k != NodeKind.MethodCall {
         return Words { label: "this can keep {value} after the block", help: "make {value} the value of the block, and store it after the block" }
     }
     let name = if k == NodeKind.MethodCall { node_method(at) } else { called_name(at) }
-    let decl = tc_call_decl_node(at)
+    match kept.made.get(0) {
+        Some(m) => if m.from == MadeFrom.Lent {
+            return Words { label: "a function that `{name}` calls can keep it", help: "call `{name}` after the block, with the value of the block" }
+        } else if m.from == MadeFrom.Heap {
+            return Words { label: "a function that `{name}` calls makes it on the heap", help: "write the code of that function in a function literal at this call" }
+        }
+        None => {}
+    }
+    let decl = called_decl(at)
     if decl < 0 && k == NodeKind.MethodCall {
         let place = shown(node_obj(at))
         return Words { label: "{place} keeps {value}", help: "call `{name}` after the block, with the value of the block" }

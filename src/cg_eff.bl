@@ -39,17 +39,17 @@ import ir.{
     ir_block, ir_box, ir_call_direct, ir_call_runtime, ir_cast,
     ir_closure_new, ir_const, ir_effect_perform, ir_evidence_address, ir_evidence_vector,
     ir_field_get, ir_handler_install, ir_handler_install_fill, ir_let, ir_struct_new, ir_unbox, ir_var_ref,
-    ir_expr_stmt, ir_return, ir_cell_let,
+    ir_expr_stmt, ir_return, ir_cell_let, ir_box_in, ir_mark_arena,
 }
 import cg_print.{
-    DefaultSlot, print_closure_thunk, print_handler_builder, print_resource_guard_support, print_spawn_pair_typedef,
+    DefaultSlot, print_arena_target, print_closure_thunk, print_handler_builder, print_resource_guard_support, print_spawn_pair_typedef,
     print_report_body_not_lowered, print_spawn_task_wrapper, print_vtable_slot_fn, print_vtable_slot_fn_decl,
     vtable_slot_self_spelling,
 }
 import mono.{instance_of_poly_method, instances, mark_instance_named, tid_in_instance}
 import cg_reg.{cg_reg_effect_root_decl, cg_reg_impl_decls, cg_reg_io_derived_decl}
 import arena_sites.{ArenaSites, no_arena_sites}
-import cg_promote.{cg_promote_capture_table, cg_promote_sites_here}
+import cg_promote.{cg_promote_capture_table, cg_promote_site_arena, cg_promote_sites_here}
 import cg_trace.{cg_trace_builtin_effect, cg_trace_closure_frame, cg_trace_effect, cg_trace_effect_path, cg_trace_frame_module, cg_trace_handler_frame, cg_trace_in_std, cg_trace_thunk_enter}
 import free_names.{closure_read_names}
 import escape.{closure_spawns_unowned}
@@ -534,7 +534,8 @@ fn lower_closure_thunk(node: Int, task_symbol: Str) -> Int ! Diag.Report {
     if !captures_are_buildable(node, free) { return -1 }
     let mut tids: List[Int] = []
     let mut celled: List[Int] = []
-    let words = capture_words(node, free, tids, celled)
+    let arena = cg_promote_site_arena(node)
+    let words = capture_words(node, free, arena, tids, celled)
     let symbol = c_mint_local("closure")
     let descs = cg_promote_capture_table(symbol, free, tids, celled, node)
     if descs == "" && free.len() > 0 { return -1 }
@@ -546,7 +547,9 @@ fn lower_closure_thunk(node: Int, task_symbol: Str) -> Int ! Diag.Report {
         trace_name: cg_trace_closure_frame(node), trace_module: cg_trace_frame_module(), trace_at: node,
         trace_in_std: cg_trace_in_std(), arena_sites: Some(cg_promote_sites_here()),
     })
-    ir_closure_new(tid, node, rec.c_spelling, symbol, descs, "", words)
+    let made = ir_closure_new(tid, node, rec.c_spelling, symbol, descs, "", words)
+    if arena != "" { ir_mark_arena(made, arena) }
+    made
 }
 
 fn closure_layout(tid: Int, node: Int) -> LayoutRecord ! Diag.Report {
@@ -627,7 +630,7 @@ fn cg_eff_lower_inlined_static_value(node: Int, enum_tid: Int, builtin_row: Opti
 // One capture word per captured name, in first-read order, built in the frame the literal
 // was written in because that is where the name still resolves. The thunk reads each word
 // back by the position it was built at. Every name is known buildable before this runs.
-fn capture_words(node: Int, free: List[Str], mut tids: List[Int], mut celled: List[Int]) -> List[Int] ! Diag.Report {
+fn capture_words(node: Int, free: List[Str], arena: Str, mut tids: List[Int], mut celled: List[Int]) -> List[Int] ! Diag.Report {
     let mut out: List[Int] = []
     for nm in free {
         let ntid = tid_of_binder(current_binder_scope(), nm)
@@ -655,7 +658,11 @@ fn capture_words(node: Int, free: List[Str], mut tids: List[Int], mut celled: Li
             // Too wide for the word, so the word holds the address of a heap copy. The
             // binding is not assignable -- the gate above refused it otherwise -- so the
             // copy answers what the original answers for as long as the closure lives.
-            out.push(ir_box(ntid, node, slot.c_spelling, loc.c_spelling, read))
+            out.push(if arena == "" {
+                ir_box(ntid, node, slot.c_spelling, loc.c_spelling, read)
+            } else {
+                ir_box_in(ntid, node, slot.c_spelling, loc.c_spelling, read, print_arena_target(node, arena))
+            })
         } else {
             // A pointer already is a word. Everything else goes through the integer bridge
             // ContainerSlot names, so the value that comes back out is the value that went in.
@@ -791,9 +798,10 @@ pub fn cg_eff_lower_handler_expr(node: Int) -> Int ! State, Diag.Report {
     }
     if !io_derived_bodies_loaded(tid, ops, node) { return -1 }
     let outer = c_mint_local("handler_outer")
+    let arena = cg_promote_site_arena(node)
     let mut built: List[HandlerOpBuild] = []
     for sig in sigs {
-        let b = handler_op_build(tid, node, rec.c_spelling, sig)
+        let b = handler_op_build(tid, node, rec.c_spelling, sig, arena)
         if b.descs == "" { return -1 }
         built.push(b)
     }
@@ -813,14 +821,18 @@ pub fn cg_eff_lower_handler_expr(node: Int) -> Int ! State, Diag.Report {
             arena_sites: Some(cg_promote_sites_here()),
         })
         print_vtable_slot_fn_decl(sig.ret, b.symbol, sig.params)
-        words.push(ir_closure_new(sig.fn_tid, sig.op, sig.closure_spelling, b.symbol, b.descs, "", b.kids))
+        let op = ir_closure_new(sig.fn_tid, sig.op, sig.closure_spelling, b.symbol, b.descs, "", b.kids)
+        if arena != "" { ir_mark_arena(op, arena) }
+        words.push(op)
         slots.push(sig.slot)
         userdata.push(c_vtable_userdata_member(sig.slot))
         symbols.push(b.symbol)
     }
     let symbol = c_mint_local("handler")
     print_handler_builder(rec.c_spelling, symbol, slots, userdata, symbols, omitted_derived_ops(tid, ops))
-    ir_call_direct(tid, node, rec.c_spelling, symbol, rec.slot_form, words)
+    let made = ir_call_direct(tid, node, rec.c_spelling, symbol, rec.slot_form, words)
+    if arena != "" { ir_mark_arena(made, arena) }
+    made
 }
 
 // The loader brings in std.io_derived whenever a module writes a handler that holds a derived
@@ -904,13 +916,13 @@ type HandlerOpBuild {
     descs: Str
 }
 
-fn handler_op_build(tid: Int, node: Int, spelling: Str, sig: HandlerOpSig) -> HandlerOpBuild ! Diag.Report {
+fn handler_op_build(tid: Int, node: Int, spelling: Str, sig: HandlerOpSig, arena: Str) -> HandlerOpBuild ! Diag.Report {
     let symbol = c_mint_local("handler_op")
     let captured = ir_const(tid, node, spelling, "NULL")
     let mut tids: List[Int] = []
     let mut celled: List[Int] = []
     let mut kids: List[Int] = [captured]
-    for w in capture_words(sig.op, sig.free, tids, celled) { kids.push(w) }
+    for w in capture_words(sig.op, sig.free, arena, tids, celled) { kids.push(w) }
     let mut names: List[Str] = ["handler"]
     let mut all_tids: List[Int] = [tid]
     let mut all_celled: List[Int] = [0]
@@ -1731,7 +1743,10 @@ pub fn cg_eff_declare_cell(scope: Int, name: Str, tid: Int, span: Int, decl: Int
     bind_binder_cell(scope, name, tid, decl)
     let bound = binder_c_local_name(scope, name, span)
     let c_name = if bound.is_empty() { c_local_name(name) } else { bound }
-    ir_cell_let(tid, span, rec.c_spelling, c_name, rec.slot_form, init)
+    let cell = ir_cell_let(tid, span, rec.c_spelling, c_name, rec.slot_form, init)
+    let arena = cg_promote_site_arena(decl)
+    if arena != "" { ir_mark_arena(cell, arena) }
+    cell
 }
 
 // Whether the binding of this name in the frame now lowering is shared with a closure, and
