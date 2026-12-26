@@ -98,6 +98,8 @@ BLINK_TEST_STORAGE int __blink_test_case_record_count;
 /* for_each cases that skipped: the test is skipped only when every case it
  * ran skipped. Reset per test. */
 BLINK_TEST_STORAGE int __blink_test_case_skip_count;
+/* Set when a stop left a case, which then has no record but did not skip. */
+BLINK_TEST_STORAGE int __blink_test_case_was_stopped;
 
 /* Skip state. Propagated via Result-sentinel (set globals + plain `return`)
  * so __attribute__((cleanup)) destructors fire for in-scope `with` blocks. */
@@ -346,6 +348,7 @@ BLINK_UNUSED static void __blink_test_case_records_reset(void) {
     }
     __blink_test_case_record_count = 0;
     __blink_test_case_skip_count = 0;
+    __blink_test_case_was_stopped = 0;
 }
 
 /* assert_eq failure: like __blink_assert_fail but also records the separately
@@ -887,6 +890,75 @@ BLINK_UNUSED static void __blink_test_settle_scopes(void* limit) {
     __blink_test_take_earlier(first, earlier, first_ns);
 }
 
+/* The state of the test around a for_each case. */
+typedef struct {
+    const char* label;
+    jmp_buf jmp;
+    size_t jmp_mark;
+    void* scopes;
+    int failed;
+    blink_test_fail_record record;
+    int skipped;
+    size_t skip_mark;
+    int skip_lost;
+    char skip_reason[sizeof(__blink_test_skip_reason)];
+} blink_test_case_outer;
+
+BLINK_UNUSED static void __blink_test_case_outer_save(blink_test_case_outer* o) {
+    memcpy(o->jmp, __blink_test_jmp, sizeof(jmp_buf));
+    o->jmp_mark = __blink_test_jmp_mark;
+    o->scopes = __blink_test_case_scopes;
+    o->failed = __blink_test_failed;
+    __blink_test_fail_record_save(&o->record);
+    o->skipped = __blink_test_skipped;
+    o->skip_mark = __blink_test_skip_mark;
+    o->skip_lost = __blink_test_skip_lost;
+    memcpy(o->skip_reason, __blink_test_skip_reason, sizeof(o->skip_reason));
+}
+
+/* No outcome of its own: a stop left the case. */
+#define BLINK_TEST_CASE_STOPPED (-1)
+
+/* Records the case and gives the test its state back. */
+BLINK_UNUSED static void __blink_test_case_end(blink_test_case_outer* o, int status) {
+    memcpy(__blink_test_jmp, o->jmp, sizeof(jmp_buf));
+    __blink_test_jmp_mark = o->jmp_mark;
+    __blink_test_case_scopes = o->scopes;
+
+    /* The parent takes the most severe case (spec §8.10.2); a case of the same
+     * severity as the parent's record does not replace it, so the first wins. */
+    int case_severity = status == BLINK_TEST_CASE_PANICKED ? 2 : status == BLINK_TEST_CASE_FAILED ? 1 : 0;
+    int prev_severity = !o->failed ? 0 : __blink_test_cause_is_panic(o->record.cause) ? 2 : 1;
+    const char* panic_message = status == BLINK_TEST_CASE_PANICKED ? __blink_test_fail_msg : NULL;
+    if (status == BLINK_TEST_CASE_STOPPED) __blink_test_case_was_stopped = 1;
+    else blink_record_case(o->label, status, panic_message);
+    if (case_severity > prev_severity) {
+        __blink_test_failed = 1;
+    } else {
+        __blink_test_failed = o->failed;
+        __blink_test_fail_record_restore(&o->record);
+    }
+    free(o->record.user_msg);
+    /* The cases ran in a cleanup of a skip: their failure is the first of the test. */
+    if (case_severity > 0 && o->skipped == BLINK_SKIP_IN_CLEANUP) o->skip_lost = 1;
+    __blink_test_skipped = o->skipped;
+    __blink_test_skip_mark = o->skip_mark;
+    __blink_test_skip_lost = o->skip_lost;
+    if (status != BLINK_TEST_CASE_SKIPPED || o->skip_reason[0]) {
+        memcpy(__blink_test_skip_reason, o->skip_reason, sizeof(o->skip_reason));
+    }
+}
+
+/* A stop of a scope around the for_each jumps past the end of the case. The scope raises its
+ * failure into the frame of the test, so that frame must be back by then. A failure that the
+ * case had before the stop still counts. */
+BLINK_UNUSED static void __blink_test_case_stopped_run(void* state, int ok) {
+    (void)ok;
+    __blink_test_case_end((blink_test_case_outer*)state,
+        !__blink_test_failed ? BLINK_TEST_CASE_STOPPED
+        : __blink_test_is_panicked() ? BLINK_TEST_CASE_PANICKED : BLINK_TEST_CASE_FAILED);
+}
+
 /* Run one for_each case in its own catch frame and record it (spec §8.10.2).
  * The frame is the one assert_panics opens, so `with` cleanups push while the
  * case runs and a panic drains them to the case's mark. A second frame on
@@ -904,19 +976,13 @@ BLINK_RT_FN void blink_test_run_case(const char* label, const char* duplicate, b
         ((void (*)(const blink_closure*))body->fn_ptr)(body);
         return;
     }
-    int prev_failed = __blink_test_failed;
-    int prev_skipped = __blink_test_skipped;
-    size_t prev_skip_mark = __blink_test_skip_mark;
-    int prev_skip_lost = __blink_test_skip_lost;
-    blink_test_fail_record prev_record;
-    __blink_test_fail_record_save(&prev_record);
-    char prev_reason[sizeof(__blink_test_skip_reason)];
-    memcpy(prev_reason, __blink_test_skip_reason, sizeof(prev_reason));
-    jmp_buf prev_jmp;
-    memcpy(prev_jmp, __blink_test_jmp, sizeof(jmp_buf));
-    size_t prev_jmp_mark = __blink_test_jmp_mark;
+    blink_test_case_outer outer;
+    outer.label = label;
+    __blink_test_case_outer_save(&outer);
     int prev_armed = __blink_panic_armed;
     size_t prev_top = __blink_panic_cleanup_top;
+    /* Below the marks of the case: a failure of the case itself does not run it. */
+    __blink_cleanup_push_restore(&outer, __blink_test_case_stopped_run);
 
     __blink_panic_frame frame;
     __blink_panic_frame_enter(&frame);
@@ -926,7 +992,6 @@ BLINK_RT_FN void blink_test_run_case(const char* label, const char* duplicate, b
     __blink_test_skipped = 0;
     BLINK_COPY_OR_EMPTY(__blink_test_case_label, label);
     int status;
-    void* prev_scopes = __blink_test_case_scopes;
     void* scopes_at_case = blink_scopes_mark();
     __blink_test_case_scopes = scopes_at_case;
     __blink_test_fail_ns = 0;
@@ -957,31 +1022,7 @@ BLINK_RT_FN void blink_test_run_case(const char* label, const char* duplicate, b
     __blink_panic_frame_leave(&frame);
     __blink_panic_armed = prev_armed;
     __blink_panic_cleanup_top = prev_top;
-    memcpy(__blink_test_jmp, prev_jmp, sizeof(jmp_buf));
-    __blink_test_jmp_mark = prev_jmp_mark;
-    __blink_test_case_scopes = prev_scopes;
-
-    /* The parent takes the most severe case (spec §8.10.2); a case of the same
-     * severity as the parent's record does not replace it, so the first wins. */
-    int case_severity = status == BLINK_TEST_CASE_PANICKED ? 2 : status == BLINK_TEST_CASE_FAILED ? 1 : 0;
-    int prev_severity = !prev_failed ? 0 : __blink_test_cause_is_panic(prev_record.cause) ? 2 : 1;
-    const char* panic_message = status == BLINK_TEST_CASE_PANICKED ? __blink_test_fail_msg : NULL;
-    blink_record_case(label, status, panic_message);
-    if (case_severity > prev_severity) {
-        __blink_test_failed = 1;
-    } else {
-        __blink_test_failed = prev_failed;
-        __blink_test_fail_record_restore(&prev_record);
-    }
-    free(prev_record.user_msg);
-    /* The cases ran in a cleanup of a skip: their failure is the first of the test. */
-    if (case_severity > 0 && prev_skipped == BLINK_SKIP_IN_CLEANUP) prev_skip_lost = 1;
-    __blink_test_skipped = prev_skipped;
-    __blink_test_skip_lost = prev_skip_lost;
-    __blink_test_skip_mark = prev_skip_mark;
-    if (status != BLINK_TEST_CASE_SKIPPED || prev_reason[0]) {
-        memcpy(__blink_test_skip_reason, prev_reason, sizeof(prev_reason));
-    }
+    __blink_test_case_end(&outer, status);
 }
 
 /* One test record as JSON text. The runner builds each record here once, then writes
@@ -1380,7 +1421,7 @@ BLINK_RT_FN void blink_test_run(const blink_test_entry* tests, int count, int ar
         if (__blink_test_skip_lost) __blink_test_skip_clear();
         /* A test whose for_each cases all skipped, and that did not fail
          * itself, is skipped with the reason of the first case that skipped. */
-        if (!__blink_test_failed && __blink_test_case_record_count > 0
+        if (!__blink_test_failed && !__blink_test_case_was_stopped && __blink_test_case_record_count > 0
             && __blink_test_case_skip_count == __blink_test_case_record_count) {
             __blink_test_skipped = 1;
         }

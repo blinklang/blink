@@ -1,0 +1,192 @@
+// sections/04 §4.13: a stop leaves the code that waits and goes to the scope that stopped.
+// Here that code is a for_each case (sections/06 §8.10.2) and the scope is around the for_each.
+// The failure of the scope is the result of the test, and the next test runs.
+// Each row runs a fixture, whose basename must be unique: the runner writes `build/<basename>`.
+
+import compile_test_helpers
+import std.process.{ChildEnd}
+
+type StopRun { text: Str, end: ChildEnd }
+
+fn run_test(tag: Str, body: Str) -> StopRun ! Process.Spawn, FS.Write, Env.Read {
+    let name = "case_stop_{tag}_{env.pid()}"
+    let dir = "{compile_test_helpers.scratch_root()}/{name}"
+    compile_test_helpers.sh("rm -rf {dir} && mkdir -p {dir}")
+    let head = #"
+import std.testing.{for_each}
+import std.time.{Duration}
+
+type Slow { closed: Channel[Int] }
+
+impl Closeable for Slow {
+    fn close(self) ! Async, Time.Sleep {
+        time.sleep(Duration.ms(400))
+        self.closed.send(1)
+    }
+}
+
+test "stopped" {
+    let never = channel.new[Int](buffer: 1)
+"#
+    let tail = #"
+}
+
+test "the next test" {
+    assert_panics(matching: "own") { panic("own") }
+    for_each([("c", 3)], fn(v: Int) { assert_eq(v, 3) })
+}
+"#
+    fs.write("{dir}/{name}.bl", "{head}{body}{tail}").unwrap()
+    let r = process.run("timeout", ["60", "build/blink", "test", "--json", "{dir}/{name}.bl"]).unwrap()
+    compile_test_helpers.sh("rm -rf {dir}")
+    StopRun { text: "{r.out}{r.err_out}", end: r.end }
+}
+
+fn expect_next_passed(r: StopRun) {
+    assert(r.text.contains(#""name":"the next test","status":"passed""#), "the next test did not pass; {r.text}")
+}
+
+test "a panic of a task beside for_each is the result of the test" {
+    let r = run_test("panic", #"
+    async.scope {
+        async.spawn(fn() { time.sleep(Duration.ms(30)) panic("boom") })
+        for_each([("a", 1), ("b", 2)], fn(_n: Int) { let _ = never.recv() })
+    }"#)
+    assert_eq(r.end, ChildEnd.Exited(1), r.text)
+    assert(r.text.contains(#""name":"stopped","status":"panicked""#), r.text)
+    assert(r.text.contains("boom"), r.text)
+    assert(!r.text.contains(#""case":"a""#), "the panic is not of a case; {r.text}")
+    expect_next_passed(r)
+}
+
+test "a failed assertion of a task beside for_each is the result of the test" {
+    let r = run_test("assert", #"
+    async.scope {
+        async.spawn(fn() { time.sleep(Duration.ms(30)) assert(1 == 2, "beside") })
+        for_each([("a", 1), ("b", 2)], fn(_n: Int) { let _ = never.recv() })
+    }"#)
+    assert_eq(r.end, ChildEnd.Exited(1), r.text)
+    assert(r.text.contains(#""name":"stopped","status":"failed""#), r.text)
+    assert(r.text.contains(#""user_message":"beside""#), r.text)
+    assert(!r.text.contains(#""case":"a""#), "the failure is not of a case; {r.text}")
+    expect_next_passed(r)
+}
+
+test "assert_panics around the scope takes the panic that stopped a case" {
+    let r = run_test("caught", #"
+    assert_panics(matching: "boom") {
+        async.scope {
+            async.spawn(fn() { time.sleep(Duration.ms(30)) panic("boom") })
+            for_each([("a", 1)], fn(_n: Int) { let _ = never.recv() })
+        }
+    }
+    assert_eq(1, 1)"#)
+    assert_eq(r.end, ChildEnd.Exited(0), r.text)
+    assert(r.text.contains(#""name":"stopped","status":"passed""#), r.text)
+    expect_next_passed(r)
+}
+
+test "a stop leaves a case inside a case" {
+    let r = run_test("nested", #"
+    async.scope {
+        async.spawn(fn() { time.sleep(Duration.ms(30)) panic("boom") })
+        for_each([("o", 1)], fn(_o: Int) {
+            for_each([("i", 1)], fn(_n: Int) { let _ = never.recv() })
+        })
+    }"#)
+    assert_eq(r.end, ChildEnd.Exited(1), r.text)
+    assert(r.text.contains(#""name":"stopped","status":"panicked""#), r.text)
+    assert(r.text.contains("boom"), r.text)
+    assert(!r.text.contains(#"{"label":"o"#), "no case has an outcome; {r.text}")
+    expect_next_passed(r)
+}
+
+test "a case that failed before the stop keeps its failure" {
+    let r = run_test("failed_first", #"
+    async.scope {
+        async.spawn(fn() { time.sleep(Duration.ms(300)) panic("boom") })
+        for_each([("a", 1), ("b", 2)], fn(n: Int) {
+            assert(n == 2, "case {n} is wrong")
+            let _ = never.recv()
+        })
+    }"#)
+    assert_eq(r.end, ChildEnd.Exited(1), r.text)
+    assert(r.text.contains(#"{"label":"a","status":"failed""#), r.text)
+    expect_next_passed(r)
+}
+
+test "a case that failed and waits for its own scope at the stop keeps its failure" {
+    let r = run_test("failing", #"
+    let closed = channel.new[Int](buffer: 1)
+    async.scope {
+        async.spawn(fn() { time.sleep(Duration.ms(150)) panic("boom") })
+        for_each([("a", 1)], fn(_n: Int) {
+            async.scope {
+                async.spawn(fn() { with Slow { closed: closed } as _s { let _ = never.recv() } })
+                time.sleep(Duration.ms(50))
+                assert_eq(1, 2)
+            }
+        })
+    }"#)
+    assert_eq(r.end, ChildEnd.Exited(1), r.text)
+    assert(r.text.contains(#"{"label":"a","status":"failed""#), r.text)
+    expect_next_passed(r)
+}
+
+test "a cleanup around for_each runs when a stop leaves the case" {
+    let r = run_test("cleanup", #"
+    let closed = channel.new[Int](buffer: 1)
+    assert_panics(matching: "boom") {
+        async.scope {
+            async.spawn(fn() { time.sleep(Duration.ms(30)) panic("boom") })
+            with Slow { closed: closed } as _s {
+                for_each([("a", 1)], fn(_n: Int) { let _ = never.recv() })
+            }
+        }
+    }
+    let _ = closed.recv()"#)
+    assert_eq(r.end, ChildEnd.Exited(0), r.text)
+    expect_next_passed(r)
+}
+
+test "a scope inside a case gets that case back when it stops an inner case" {
+    let r = run_test("inner_scope", #"
+    for_each([("o", 1), ("p", 2)], fn(_o: Int) {
+        async.scope {
+            async.spawn(fn() { time.sleep(Duration.ms(30)) panic("boom") })
+            for_each([("i", 1)], fn(_n: Int) { let _ = never.recv() })
+        }
+    })"#)
+    assert_eq(r.end, ChildEnd.Exited(1), r.text)
+    assert(r.text.contains(#"{"label":"o","status":"panicked""#), r.text)
+    assert(r.text.contains(#"{"label":"p","status":"panicked""#), r.text)
+    expect_next_passed(r)
+}
+
+test "a skip of a task beside for_each skips the test" {
+    let r = run_test("skip", #"
+    async.scope {
+        async.spawn(fn() { time.sleep(Duration.ms(30)) skip("not here") })
+        for_each([("a", 1)], fn(_n: Int) { let _ = never.recv() })
+    }"#)
+    assert_eq(r.end, ChildEnd.Exited(0), r.text)
+    assert(r.text.contains(#""name":"stopped","status":"skipped""#), r.text)
+    assert(r.text.contains("not here"), r.text)
+    expect_next_passed(r)
+}
+
+test "a case that a stop left did not skip" {
+    let r = run_test("not_all_skipped", #"
+    assert_panics(matching: "boom") {
+        async.scope {
+            async.spawn(fn() { time.sleep(Duration.ms(100)) panic("boom") })
+            for_each([("a", 1), ("b", 2)], fn(n: Int) {
+                if n == 1 { skip("only a") }
+                let _ = never.recv()
+            })
+        }
+    }"#)
+    assert_eq(r.end, ChildEnd.Exited(0), r.text)
+    assert(r.text.contains(#""name":"stopped","status":"passed""#), r.text)
+    expect_next_passed(r)
+}
