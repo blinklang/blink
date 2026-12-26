@@ -1,0 +1,102 @@
+// A `[]` that a destructuring `let` takes out of a tuple grows as a `let` of `[]` does, so it takes
+// the items of a `! _` list (sections/04_effects.md §4.15.5). Another list in the tuple does not.
+
+import std.process.{ProcessResult, ChildEnd}
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/an_empty_list_in_a_tuple_takes_the_items_put_in_it"
+
+fn sh(cmd: Str) -> ProcessResult ! Process.Spawn {
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+// The corpus variables would point the child at the corpus's own archive and module set.
+fn check_in_dir(name: Str, src: Str) -> ProcessResult ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    sh("B=$(pwd)/build/blink; cd {DIR} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE timeout 120 $B check {name}.bl")
+}
+
+fn expect_checks(name: Str, src: Str) -> Str ! FS.Write, Process.Spawn {
+    let r = check_in_dir(name, src)
+    if r.end != ChildEnd.Exited(0) { return "{name}: want exit 0, got {r.end}\n{r.out}{r.err_out}" }
+    ""
+}
+
+// An E0574 whose report starts at `site`, the text the caret line marks.
+fn expect_refused(name: Str, src: Str, site: Str) -> Str ! FS.Write, Process.Spawn {
+    let r = check_in_dir(name, src)
+    let out = "{r.out}{r.err_out}"
+    if r.end != ChildEnd.Exited(1) || !out.contains("error[EffectMismatchInFnType]") || !out.contains(site) { return "{name}: want E0574 at {site}, got {r.end}\n{out}" }
+    ""
+}
+
+// The push checks, and the call of an item is charged to the fn that says no row.
+fn expect_charged(name: Str, src: Str) -> Str ! FS.Write, Process.Spawn {
+    let r = check_in_dir(name, src)
+    let out = "{r.out}{r.err_out}"
+    if r.end != ChildEnd.Exited(1) || !out.contains("error[UndeclaredEffect]") || out.contains("error[EffectMismatchInFnType]") { return "{name}: want E0500 alone, got {r.end}\n{out}" }
+    ""
+}
+
+fn report(problems: List[Str]) ! IO.Eprint {
+    let mut bad = false
+    for p in problems {
+        if p != "" {
+            io.eprintln(p)
+            bad = true
+        }
+    }
+    assert(!bad)
+}
+
+fn expect_runs(name: Str, src: Str, want: Str) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let r = sh("B=$(pwd)/build/blink; cd {DIR} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE timeout 120 $B run {name}.bl")
+    if r.end != ChildEnd.Exited(0) || !r.out.contains(want) { return "{name}: want {want}, got {r.end}\n{r.out}{r.err_out}" }
+    ""
+}
+
+test "an empty list from a tuple takes the items of a wild list" {
+    let _ = sh("mkdir -p {DIR}")
+    report([
+        expect_runs("ok_let", "import std.io\nfn say() ! IO.Print \{ io.println(\"loud\") \}\nfn run_all(xs: List[fn() -> ()]) \{ for x in xs \{ x() \} \}\nfn g(q: List[fn() -> () ! _]) -> List[fn() -> () ! _] \{\n    let t = ([], 0)\n    let (mut m, _n) = t\n    for x in q \{ m.push(x) \}\n    m\n\}\nfn main() ! IO \{ for x in g([say]) \{ x() \} \}\n", "loud"),
+        expect_runs("ok_nested", "import std.io\nfn say() ! IO.Print \{ io.println(\"loud\") \}\nfn run_all(xs: List[fn() -> ()]) \{ for x in xs \{ x() \} \}\nfn g(q: List[fn() -> () ! _]) -> List[fn() -> () ! _] \{\n    let t = (([], 0), 1)\n    let ((mut m, _a), _b) = t\n    for x in q \{ m.push(x) \}\n    m\n\}\nfn main() ! IO \{ for x in g([say]) \{ x() \} \}\n", "loud"),
+        expect_runs("ok_direct", "import std.io\nfn say() ! IO.Print \{ io.println(\"loud\") \}\nfn run_all(xs: List[fn() -> ()]) \{ for x in xs \{ x() \} \}\nfn g(q: List[fn() -> () ! _]) -> List[fn() -> () ! _] \{\n    let (mut m, _n) = ([], 0)\n    for x in q \{ m.push(x) \}\n    m\n\}\nfn main() ! IO \{ for x in g([say]) \{ x() \} \}\n", "loud"),
+    ])
+}
+
+test "a list from elsewhere in the tuple does not take the items" {
+    let _ = sh("mkdir -p {DIR}")
+    report([
+        expect_refused("leak_let", "import std.io\nfn say() ! IO.Print \{ io.println(\"loud\") \}\nfn run_all(xs: List[fn() -> ()]) \{ for x in xs \{ x() \} \}\nfn g(q: List[fn() -> () ! _], mut o: List[fn() -> ()]) \{\n    let t = (o, 0)\n    let (mut m, _n) = t\n    for x in q \{ m.push(x) \}\n\}\nfn main() \{\n    let mut o: List[fn() -> ()] = []\n    g([say], o)\n    run_all(o)\n\}\n", "m.push(x)"),
+        expect_refused("leak_nested", "import std.io\nfn say() ! IO.Print \{ io.println(\"loud\") \}\nfn run_all(xs: List[fn() -> ()]) \{ for x in xs \{ x() \} \}\nfn g(q: List[fn() -> () ! _], mut o: List[fn() -> ()]) \{\n    let t = (([], o), 1)\n    let ((_a, mut m), _b) = t\n    for x in q \{ m.push(x) \}\n\}\nfn main() \{\n    let mut o: List[fn() -> ()] = []\n    g([say], o)\n    run_all(o)\n\}\n", "m.push(x)"),
+        expect_refused("leak_direct", "import std.io\nfn say() ! IO.Print \{ io.println(\"loud\") \}\nfn run_all(xs: List[fn() -> ()]) \{ for x in xs \{ x() \} \}\nfn g(q: List[fn() -> () ! _], mut o: List[fn() -> ()]) \{\n    let (_n, mut m) = ([], o)\n    for x in q \{ m.push(x) \}\n\}\nfn main() \{\n    let mut o: List[fn() -> ()] = []\n    g([say], o)\n    run_all(o)\n\}\n", "m.push(x)"),
+        expect_refused("leak_reassigned", "import std.io\nfn say() ! IO.Print \{ io.println(\"loud\") \}\nfn run_all(xs: List[fn() -> ()]) \{ for x in xs \{ x() \} \}\nfn g(q: List[fn() -> () ! _], mut o: List[fn() -> ()]) \{\n    let t = ([], 0)\n    let (mut m, _n) = t\n    m = o\n    for x in q \{ m.push(x) \}\n\}\nfn main() \{\n    let mut o: List[fn() -> ()] = []\n    g([say], o)\n    run_all(o)\n\}\n", "m.push(x)"),
+        expect_refused("leak_mut_tuple", "import std.io\nfn say() ! IO.Print \{ io.println(\"loud\") \}\nfn run_all(xs: List[fn() -> ()]) \{ for x in xs \{ x() \} \}\nfn g(q: List[fn() -> () ! _], mut o: List[fn() -> ()]) \{\n    let mut t = ([], 0)\n    t = (o, 0)\n    let (mut m, _n) = t\n    for x in q \{ m.push(x) \}\n\}\nfn main() \{\n    let mut o: List[fn() -> ()] = []\n    g([say], o)\n    run_all(o)\n\}\n", "m.push(x)"),
+    ])
+}
+
+test "an item called out of the list is charged, and no other way out of the list is open" {
+    let _ = sh("mkdir -p {DIR}")
+    report([
+        expect_charged("loud_call_one", "import std.io\nfn say() ! IO.Print \{ io.println(\"loud\") \}\nfn run_all(xs: List[fn() -> ()]) \{ for x in xs \{ x() \} \}\nfn g(f: fn() -> () ! _) \{\n    let t = ([], 0)\n    let (mut m, _n) = t\n    m.push(f)\n    for h in m \{ h() \}\n\}\nfn main() \{ g(say) \}\n"),
+        expect_charged("loud_call_all", "import std.io\nfn say() ! IO.Print \{ io.println(\"loud\") \}\nfn run_all(xs: List[fn() -> ()]) \{ for x in xs \{ x() \} \}\nfn g(q: List[fn() -> () ! _]) \{\n    let t = ([], 0)\n    let (mut m, _n) = t\n    for x in q \{ m.push(x) \}\n    for f in m \{ f() \}\n\}\nfn main() \{ g([say]) \}\n"),
+        expect_charged("loud_call_in_closure", "import std.io\nfn say() ! IO.Print \{ io.println(\"loud\") \}\nfn run_all(xs: List[fn() -> ()]) \{ for x in xs \{ x() \} \}\nfn g(q: List[fn() -> () ! _]) \{\n    let t = ([], 0)\n    let (mut m, _n) = t\n    let c = fn() \{ for x in q \{ m.push(x) \} \}\n    c()\n    for f in m \{ f() \}\n\}\nfn main() \{ g([say]) \}\n"),
+        expect_refused("leak_tuple_read_again", "import std.io\nfn say() ! IO.Print \{ io.println(\"loud\") \}\nfn run_all(xs: List[fn() -> ()]) \{ for x in xs \{ x() \} \}\nfn g(q: List[fn() -> () ! _]) \{\n    let t = ([], 0)\n    let (mut m, _n) = t\n    for x in q \{ m.push(x) \}\n    let (o, _k) = t\n    run_all(o)\n\}\nfn main() \{ g([say]) \}\n", "m.push(x)"),
+        expect_refused("leak_tuple_field", "import std.io\nfn say() ! IO.Print \{ io.println(\"loud\") \}\nfn run_all(xs: List[fn() -> ()]) \{ for x in xs \{ x() \} \}\nfn g(q: List[fn() -> () ! _]) \{\n    let t = ([], 0)\n    let (mut m, _n) = t\n    for x in q \{ m.push(x) \}\n    for f in t.0 \{ f() \}\n\}\nfn main() \{ g([say]) \}\n", "m.push(x)"),
+        expect_refused("leak_tuple_second_name", "import std.io\nfn say() ! IO.Print \{ io.println(\"loud\") \}\nfn run_all(xs: List[fn() -> ()]) \{ for x in xs \{ x() \} \}\nfn g(q: List[fn() -> () ! _]) \{\n    let t = ([], 0)\n    let u = t\n    let (mut m, _n) = u\n    for x in q \{ m.push(x) \}\n    let (o, _k) = t\n    for f in o \{ f() \}\n\}\nfn main() \{ g([say]) \}\n", "m.push(x)"),
+        expect_refused("leak_alias", "import std.io\nfn say() ! IO.Print \{ io.println(\"loud\") \}\nfn run_all(xs: List[fn() -> ()]) \{ for x in xs \{ x() \} \}\nfn g(q: List[fn() -> () ! _]) \{\n    let t = ([], 0)\n    let (mut m, _n) = t\n    let o = m\n    for x in q \{ m.push(x) \}\n    run_all(o)\n\}\nfn main() \{ g([say]) \}\n", "m.push(x)"),
+        expect_refused("leak_passed", "import std.io\nfn say() ! IO.Print \{ io.println(\"loud\") \}\nfn run_all(xs: List[fn() -> ()]) \{ for x in xs \{ x() \} \}\nfn g(q: List[fn() -> () ! _]) \{\n    let t = ([], 0)\n    let (mut m, _n) = t\n    for x in q \{ m.push(x) \}\n    run_all(m)\n\}\nfn main() \{ g([say]) \}\n", "m.push(x)"),
+        expect_refused("leak_read_out", "import std.io\nfn say() ! IO.Print \{ io.println(\"loud\") \}\nfn run_all(xs: List[fn() -> ()]) \{ for x in xs \{ x() \} \}\nfn g(q: List[fn() -> () ! _]) \{\n    let t = ([], 0)\n    let (mut m, _n) = t\n    for x in q \{ m.push(x) \}\n    m.get(0).unwrap()()\n\}\nfn main() \{ g([say]) \}\n", "m.push(x)"),
+        expect_refused("leak_pure_result", "import std.io\nfn say() ! IO.Print \{ io.println(\"loud\") \}\nfn run_all(xs: List[fn() -> ()]) \{ for x in xs \{ x() \} \}\nfn g(q: List[fn() -> () ! _]) -> List[fn() -> ()] \{\n    let t = ([], 0)\n    let (mut m, _n) = t\n    for x in q \{ m.push(x) \}\n    m\n\}\nfn main() \{ run_all(g([say])) \}\n", "m.push(x)"),
+    ])
+}
+
+test "a list that takes its own items ends, and a list of lists does not take rows" {
+    let _ = sh("mkdir -p {DIR}")
+    report([
+        expect_charged("loud_self_push", "import std.io\nfn say() ! IO.Print \{ io.println(\"loud\") \}\nfn quiet() \{\}\nfn g(q: List[fn() -> () ! _]) \{\n    let t = ([], 0)\n    let (mut m, _n) = t\n    for x in q \{ m.push(x) \}\n    for a in m \{ m.push(a) \}\n    for f in m \{ f() \}\n\}\nfn main() \{ g([say]) \}\n"),
+        expect_charged("loud_two_lists", "import std.io\nfn say() ! IO.Print \{ io.println(\"loud\") \}\nfn quiet() \{\}\nfn g(q: List[fn() -> () ! _]) \{\n    let t = ([], [])\n    let (mut m, mut k) = t\n    for x in q \{ m.push(x) \}\n    for a in m \{ k.push(a) \}\n    for b in k \{ m.push(b) \}\n    for f in k \{ f() \}\n\}\nfn main() \{ g([say]) \}\n"),
+        expect_refused("leak_list_item", "import std.io\nfn say() ! IO.Print \{ io.println(\"loud\") \}\nfn quiet() \{\}\nfn g(q: List[fn() -> () ! _]) \{\n    let t = ([], 0)\n    let (mut m, _n) = t\n    m.push([])\n    for inner in m \{\n        let mut a = inner\n        for x in q \{ a.push(x) \}\n    \}\n    for inner in m \{ for f in inner \{ f() \} \}\n\}\nfn main() \{ g([say]) \}\n", "a.push(x)"),
+    ])
+}

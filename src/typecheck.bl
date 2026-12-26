@@ -76448,6 +76448,23 @@ fn tc_er_held_row_of_parts(program: Int, v: Int, owner: ErOwner, mut memo: Map[S
         let read = tc_er_wild_field_read_row(program, v, owner, memo)
         if read.is_some() { return read.unwrap() }
     }
+    // A `[]` taken out of a tuple holds what is pushed into it.
+    let taken = if k == NodeKind.Ident { tc_ident_binder_node(v) } else { -1 }
+    if taken >= 0 && node_kind(taken) != NodeKind.LetBinding && node_kind(taken) != NodeKind.Param && tc_er_is_empty_element(taken, owner) {
+        // A list may take its own items, so a read of it under way adds nothing.
+        let key = "taken.{taken}"
+        if memo.contains(key) { return [] }
+        memo.insert(key, [])
+        let mut out: List[Str] = []
+        let mut puts: List[Int] = []
+        let _ = tc_er_local_uses_unknown(taken, -1, true, owner, puts)
+        for m in puts {
+            let margs = node_args(m)
+            if margs != -1 && sublist_length(margs) > 0 { tc_er_push_all(out, tc_er_held_row(program, sublist_get(margs, sublist_length(margs) - 1), owner, memo)) }
+        }
+        memo.remove(key)
+        return out
+    }
     // A local `let` that holds a field read holds the row of that field.
     let held = if k == NodeKind.Ident { tc_tm_let_of(v) } else { -1 }
     if held >= 0 {
@@ -78305,7 +78322,16 @@ fn tc_er_place_slots(program: Int, place: Int, owner: ErOwner, depth: Int, whole
     }
     let scrut = tc_local_binder.match_scrutinee.get(b) ?? -1
     if scrut >= 0 { return tc_er_place_slots(program, scrut, owner, depth + 1, whole, seen) }
-    if bk != NodeKind.LetBinding { return tc_er_acc_element_slots(program, cur, b, owner) }
+    if bk != NodeKind.LetBinding {
+        // A `[]` that a destructuring `let` takes out of a tuple grows as a `let` of `[]` does.
+        if tc_er_is_empty_element(b, owner) {
+            let mut srcs: List[Int] = []
+            if !whole { for v in owner.assigns.get(b) ?? [] { srcs.push(v) } }
+            for v in tc_er_growth_sources(program, b, owner) { srcs.push(v) }
+            return tc_er_places_slots(program, srcs, owner, depth + 1, whole, seen)
+        }
+        return tc_er_acc_element_slots(program, cur, b, owner)
+    }
     if node_target(b) != -1 || node_type_name(b) != "" { return tc_er_declared_slots(program, cur) }
     let init = node_value(b)
     if init < 0 { return None }
@@ -78601,6 +78627,105 @@ fn tc_er_is_plain_literal(v: Int) -> Bool ! TypeCheck.Resolve {
         // Another module `let`, or a leaf of one, is a second name, not a fn.
         let decl = tc_global_read_decl.get(fv) ?? -1
         if decl >= 0 && node_kind(decl) != NodeKind.FnDef { return false }
+    }
+    true
+}
+
+// Whether `b` is a name that a `let` pattern takes out of a tuple as a `[]` whose every item the
+// row walk can follow. Nothing else may reach that list: not another read of a tuple that holds
+// it, and not a use of `b` that hands it on.
+fn tc_er_is_empty_element(b: Int, owner: ErOwner) -> Bool {
+    if owner.decl < 0 || node_kind(owner.decl) != NodeKind.FnDef { return false }
+    let n = node_count()
+    let mut i = 0
+    while i < n {
+        if node_kind(i) == NodeKind.LetBinding && node_elements(i) != -1 && tc_pattern_holds(node_elements(i), b) != 0 {
+            let mut path: List[Int] = []
+            if !tc_er_pattern_path(node_elements(i), b, path) { return false }
+            let v = tc_er_tuple_element(node_value(i), path, owner)
+            if v < 0 || node_kind(v) != NodeKind.ListLit || (node_elements(v) != -1 && sublist_length(node_elements(v)) != 0) { return false }
+            return tc_er_list_stays(b, owner)
+        }
+        i = i + 1
+    }
+    false
+}
+
+// The expression at tuple `path` of value `v`, read through blocks and immutable names; -1 when
+// it is not written there.
+fn tc_er_tuple_element(v: Int, path: List[Int], owner: ErOwner) -> Int {
+    if v < 0 || path.len() == 0 { return v }
+    let k = node_kind(v)
+    if k == NodeKind.Block { return tc_er_tuple_element(tc_arm_tail_value_node(v), path, owner) }
+    if k == NodeKind.TupleLit {
+        let els = node_elements(v)
+        let at = path.get(0).unwrap()
+        if els == -1 || at >= sublist_length(els) { return -1 }
+        return tc_er_tuple_element(sublist_get(els, at), path.slice(1, path.len()), owner)
+    }
+    if k != NodeKind.Ident { return -1 }
+    let b = tc_ident_binder_node(v)
+    if b < 0 || node_kind(b) != NodeKind.LetBinding || node_elements(b) != -1 || node_is_mut(b) != 0 { return -1 }
+    // A second read of the tuple is a second name for the same list.
+    let mut reads: List[List[Int]] = []
+    tc_er_binder_reads(owner.decl, b, [], reads)
+    if reads.len() != 1 { return -1 }
+    tc_er_tuple_element(node_value(b), path, owner)
+}
+
+// Each read of binder `b` under `n`, as the nodes from the top down to the name itself.
+fn tc_er_binder_reads(n: Int, b: Int, mut above: List[Int], mut out: List[List[Int]]) {
+    if n < 0 { return }
+    above.push(n)
+    if node_kind(n) == NodeKind.Ident && tc_ident_binder_node(n) == b {
+        out.push(above.slice(0, above.len()))
+    } else {
+        for kid in node_value_child_ids(n) { tc_er_binder_reads(kid, b, above, out) }
+    }
+    above.pop()
+}
+
+// Whether push call `call` puts in a fn that holds no other callback. A container item, or one
+// that a fn gives back, can be written later through a name the walk does not follow.
+fn tc_er_pushes_bare_fn(call: Int) -> Bool {
+    let args = node_args(call)
+    if args == -1 || sublist_length(args) != 1 { return false }
+    let a = sublist_get(args, 0)
+    let v = if node_kind(a) == NodeKind.NamedArg { node_value(a) } else { a }
+    let t = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(v)))
+    if t < 0 || tc_tid_is_no_info(t) != 0 || tc_tid_kind(t) != TyKind.Fn { return false }
+    let n = tc_tid_child_count(t)
+    let mut i = 0
+    while i < n {
+        if tc_er_type_holds_callback(tc_tid_child(t, i), 0) { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Whether each use of list `b` keeps it where the row walk reads it: a `push` or a size read on
+// it, a `for` over it, or the result of the fn when the fn writes the list with a `! _` row.
+fn tc_er_list_stays(b: Int, owner: ErOwner) -> Bool {
+    let mut reads: List[List[Int]] = []
+    tc_er_binder_reads(owner.decl, b, [], reads)
+    let ret = node_type_ann(owner.decl)
+    let wild = ret != -1 && tc_ann_row_wild_site(ret) != -1
+    let tail = tc_arm_tail_value_node(node_body(owner.decl))
+    for r in reads {
+        let name = r.get(r.len() - 1).unwrap()
+        let up = if r.len() > 1 { r.get(r.len() - 2).unwrap() } else { -1 }
+        if up < 0 { return false }
+        let k = node_kind(up)
+        if k == NodeKind.MethodCall && node_obj(up) == name {
+            let m = node_method(up)
+            if m == "len" || m == "is_empty" { continue }
+            if m == "push" && tc_er_pushes_bare_fn(up) { continue }
+            return false
+        }
+        if k == NodeKind.ForIn && node_iterable(up) == name { continue }
+        // Inside a closure the result is the closure's, which the walk does not follow.
+        if !wild || r.any(fn(x: Int) -> Bool { node_kind(x) == NodeKind.Closure }) { return false }
+        if name != tail && !(k == NodeKind.Return && node_value(up) == name) { return false }
     }
     true
 }
