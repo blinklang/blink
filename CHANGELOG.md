@@ -20,6 +20,15 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **The repairs of `E0534 TemplateHoleType` change for times, durations and lists (section 3b.5).** An `Instant` hole now names only `{at.display()}`, not the private field `{at.nanos}`. A `Duration` hole and a `List[T]` hole have a note and no help (a `List[U8]` hole keeps `{Bytes.from_list(xs)}`), so `blink check --json` gives no `help` for them: the right form depends on the column and the database. An `Option` of a type whose text is its repair now has the help `{v.map(fn(x) { x.display() })}`. A tuple hole no longer has a `.display()` help, which did not compile. No program that passed before fails now.
 
+- **A callback that a built-in such as `map`, `filter` or `fold` runs is charged the row of the items it gets (section 4.15.2).** An item also has the row that its written type names, as in `fs.map(app)` for `fs: List[fn() -> Int ! IO]`. A function with no effects could run one, and it now gives `E0500`.
+
+  ```blink fragment
+  fn app(f: fn() -> Int ! _) -> Int ! _ { f() }
+  fn c() -> Int { [say].map(app).len() }   // E0500 -- say has ! IO
+  ```
+
+  To fix it, declare the effect on the function.
+
 - **The default of `??` gives the type of a left side that has no type yet (section 3.4).** With `let f = fn(o) { o ?? 200 }`, `o` is an `Option[Int]`, and a later call does not change that. These calls are now `E0300`:
 
   - `f(a)` with `a: U8? = Some(3)`. It ran and gave `3`.

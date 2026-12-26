@@ -71110,8 +71110,105 @@ fn tc_er_check_fn_values_run(program: Int, node: Int, held: List[Str], mut owner
     for a in args {
         let v = if node_kind(a) == NodeKind.NamedArg { node_value(a) } else { a }
         let subject = if node_kind(v) == NodeKind.Ident { "`{node_name(v)}`" } else { "the callback" }
-        tc_er_report_run(program, node, held, owner, shown, "{subject} has the row", tc_er_run_misses(program, [v], owner, v))
+        let mut misses = tc_er_run_misses(program, [v], owner, v)
+        // The `_` of a named fn is what its callbacks do, and here those are the items the
+        // built-in hands it (§4.15.2). A closure reads its own parameters for this.
+        if node_kind(node) == NodeKind.MethodCall && tc_call_decl_node(node) < 0 && tc_tm_value_walk([v], owner.assigns, []).any(fn(x: Int) -> Bool { tc_er_runs_wild_param(x) }) {
+            let mut sources = tc_er_receiver_sources(node, owner.assigns)
+            if node_method(node) == "fold" { sources.push(sublist_get(node_args(node), 0)) }
+            let mut row: List[Str] = []
+            tc_er_push_item_rows(program, sources, row, owner, Map())
+            let own = tc_er_row_is_callers_own(node_obj(node))
+            for t in tc_er_given_tids(node) { tc_er_item_type_row(t, own, row, 0) }
+            if node_method(node) == "fold" {
+                let init = sublist_get(node_args(node), 0)
+                tc_er_item_type_row(tc_lookup_node_tid(init), tc_er_row_is_callers_own(init), row, 0)
+            }
+            for e in row { misses.push(ErRunMiss { eff: e, site: -1, what: "", holder: "" }) }
+        }
+        tc_er_report_run(program, node, held, owner, shown, "{subject} has the row", misses)
     }
+}
+
+// Whether `x` is a named fn that runs what a `! _` parameter of it is given: it takes one and
+// its own row has `_`. One with no `_` may only keep the value.
+fn tc_er_runs_wild_param(x: Int) -> Bool {
+    node_kind(x) == NodeKind.FnDef && tc_er_takes_wild_param(x) && node_effects(x) != -1 && tc_er_fn_row(x).contains("_")
+}
+
+// A `for` binder, and a parameter that a built-in such as `map` fills, are bound to items of
+// `sources`, so each holds what those hold. A -1 is a source with no node.
+fn tc_er_push_item_rows(program: Int, sources: List[Int], mut row: List[Str], owner: ErOwner, mut memo: Map[Str, List[Str]]) ! TypeCheck.Resolve, Diag.Report {
+    for x in sources {
+        if x >= 0 { tc_er_push_all(row, tc_er_held_row(program, x, owner, memo)) }
+    }
+}
+
+// The values whose items built-in method call `node` hands its callback. `Result.map` does not
+// read an `Err`, so a receiver built as one gives it nothing.
+fn tc_er_receiver_sources(node: Int, assigns: Map[Int, List[Int]]) -> List[Int] ! TypeCheck.Resolve {
+    let obj = node_obj(node)
+    let t = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(obj)))
+    if node_method(node) != "map" || t < 0 || tc_tid_kind(t) != TyKind.Result { return [obj] }
+    let mut leaves: List[Int] = []
+    let mut out = tc_tm_value_walk([obj], assigns, leaves)
+    if !leaves.any(fn(x: Int) -> Bool { tc_carrier_variant_of_call(x) == "Err" }) { return [obj] }
+    for x in leaves {
+        if tc_carrier_variant_of_call(x) != "Err" { out.push(x) }
+    }
+    out
+}
+
+// The types of the items that built-in method call `node` hands its callback from its
+// receiver. A `Result` hands `map` its Ok value and `map_err` its Err value alone.
+fn tc_er_given_tids(node: Int) -> List[Int] ! TypeCheck.Resolve {
+    let t = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(node_obj(node))))
+    if t < 0 || t >= ty_pool.len() || tc_tid_is_no_info(t) != 0 { return [] }
+    let e = ty_pool.get(t).unwrap()
+    if e.kind == TyKind.Result { return [if node_method(node) == "map_err" { e.inner2 } else { e.inner1 }] }
+    if e.kind == TyKind.Map { return [e.inner1, e.inner2] }
+    if e.kind == TyKind.List || e.kind == TyKind.Option || e.kind == TyKind.Set || e.kind == TyKind.Iterator { return [e.inner1] }
+    []
+}
+
+// The effects that the fn types in `t0` name, through containers: a parameter or a call result
+// may hold items that only its written type describes. A `_` is kept only for `own_wild`; else
+// the value that gave it says what it stands for.
+fn tc_er_item_type_row(t0: Int, own_wild: Bool, mut out: List[Str], depth: Int) {
+    let t = resolve_alias_tid(tc_resolve(t0))
+    if depth > 8 || t < 0 || t >= ty_pool.len() || tc_tid_is_no_info(t) != 0 { return }
+    let e = ty_pool.get(t).unwrap()
+    let k = e.kind
+    if k == TyKind.Fn {
+        for x in tc_row_key_effects(t) {
+            if (own_wild || x != "_") && !out.contains(x) { out.push(x) }
+        }
+    } else if k == TyKind.List || k == TyKind.Option || k == TyKind.Set || k == TyKind.Channel || k == TyKind.Iterator || k == TyKind.Result || k == TyKind.Map {
+        tc_er_item_type_row(e.inner1, own_wild, out, depth + 1)
+        if k == TyKind.Result || k == TyKind.Map { tc_er_item_type_row(e.inner2, own_wild, out, depth + 1) }
+    } else if k == TyKind.Tuple {
+        let mut i = 0
+        while i < e.params_count {
+            tc_er_item_type_row(ty_param_list.get(e.params_start + i).unwrap(), own_wild, out, depth + 1)
+            i = i + 1
+        }
+    }
+}
+
+// Whether a `_` in the type of `x` is the `_` of the fn `x` is in: `x` is one of its parameters,
+// or a `let` of one.
+fn tc_er_row_is_callers_own(x: Int) -> Bool {
+    let mut n = x
+    let mut hops = 0
+    while n >= 0 && node_kind(n) == NodeKind.Ident && hops < 8 {
+        let b = tc_ident_binder_node(n)
+        if b < 0 { return false }
+        if node_kind(b) == NodeKind.Param { return true }
+        if node_kind(b) != NodeKind.LetBinding { return false }
+        n = node_value(b)
+        hops = hops + 1
+    }
+    false
 }
 
 // An effect a run of a fn value needs. `site` and `what` name the op that brings it in and
@@ -74950,7 +75047,16 @@ fn tc_er_derived_row(program: Int, v: Int, owner: ErOwner, mut memo: Map[Str, Li
             } else if tc_er_fn_body_visible(a, owner) {
                 // A builtin method keeps what its fn argument returns, as `map` does; the value
                 // holds the rows of the values that fn returns.
-                if tc_er_type_holds_callback(ty_pool.get(at).unwrap().inner1, 0) { tc_er_push_all(given, tc_er_returned_rows(program, a, owner, memo)) }
+                let ret = ty_pool.get(at).unwrap().inner1
+                if tc_er_type_holds_callback(ret, 0) {
+                    tc_er_push_all(given, tc_er_returned_rows(program, a, owner, memo))
+                    // A `_` in what a named fn returns is what it is given: the items.
+                    let mut ignored: List[Str] = []
+                    if k == NodeKind.MethodCall && tc_er_nested_wild_fn_rows(ret, ignored) && tc_tm_value_walk([a], owner.assigns, []).any(fn(x: Int) -> Bool { node_kind(x) == NodeKind.FnDef }) {
+                        let own = tc_er_row_is_callers_own(node_obj(v))
+                        for t in tc_er_given_tids(v) { tc_er_item_type_row(t, own, given, 0) }
+                    }
+                }
             } else if tc_er_type_holds_slot(ty_pool.get(at).unwrap().inner1) {
                 // The fn is not in view, so the slotted values it returns are charged `_`.
                 wild = true
@@ -75585,7 +75691,13 @@ fn tc_er_held_row_of_parts(program: Int, v: Int, owner: ErOwner, mut memo: Map[S
                 let rv = node_value(rb)
                 if rv >= 0 && node_kind(rv) == NodeKind.Ident && !res.contains(rv) { res.push(rv) }
             }
-            if !res.contains(v) && (vt < 0 || tc_tid_kind(vt) == TyKind.Fn || tc_er_type_holds_callback(vt, 0)) { return [FR_ROW_UNKNOWN] }
+            if !res.contains(v) && (vt < 0 || tc_tid_kind(vt) == TyKind.Fn || tc_er_type_holds_callback(vt, 0)) {
+                let mut row = [FR_ROW_UNKNOWN]
+                let given = tc_er_closure_call_args(c0, tc_param_index(c0, pb0), owner) ?? []
+                tc_er_push_item_rows(program, given, row, owner, memo)
+                tc_er_item_type_row(tc_lookup_node_tid(callee0), given.any(fn(x: Int) -> Bool { tc_er_row_is_callers_own(x) }), row, 0)
+                return row
+            }
         }
     }
     // A param of a closure holds what each call of the closure gives it: its `_` is the closure's.
@@ -75679,7 +75791,8 @@ fn tc_er_held_row_of_parts(program: Int, v: Int, owner: ErOwner, mut memo: Map[S
     // A `for` binder holds an item of what the loop walks, and a match binder a part of what
     // the match reads.
     if b >= 0 && node_kind(b) == NodeKind.ForIn {
-        tc_er_push_all(out, tc_er_held_row(program, node_iterable(b), owner, memo))
+        tc_er_push_item_rows(program, [node_iterable(b)], out, owner, memo)
+        tc_er_item_type_row(vt, tc_er_row_is_callers_own(node_iterable(b)), out, 0)
         return out
     }
     let scrut = if b >= 0 { tc_local_binder.match_scrutinee.get(b) ?? -1 } else { -1 }
@@ -75904,7 +76017,11 @@ fn tc_er_returned_rows(program: Int, f: Int, owner: ErOwner, mut memo: Map[Str, 
         let mut vals: List[Int] = []
         tc_er_closure_results(c, vals)
         for x in vals {
-            tc_er_push_all(out, tc_er_held_row(program, x, owner, memo))
+            // The `_` of a named fn is open until a call: the caller of this adds the rows of
+            // the args or the receiver. A `_` from inside a container parameter is not there.
+            for e in tc_er_held_row(program, x, owner, memo) {
+                if (e != "_" || node_kind(c) != NodeKind.FnDef) && !out.contains(e) { out.push(e) }
+            }
             if !out.contains("State") && tc_state_value_notes(x, owner.assigns).len() > 0 { out.push("State") }
         }
     }
