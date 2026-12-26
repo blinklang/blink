@@ -224,27 +224,73 @@ BLINK_ROOT=x BLINK_COMPILER_ARCHIVE=x BLINK_PER_MODULE=1 BLINK_ONLY_MODULE=x BLI
 # A signal ends the sweep at once, as a failfast sibling in the gate needs. TERM,
 # as a shell's background job ignores INT and cannot trap it.
 reset; prog hang check=0 build=0 binary=1 hang=1
-mkdir "$WORK/tmp"; : > "$WORK/pids"
-TMPDIR="$WORK/tmp" FAKE_PIDS="$WORK/pids" CHECK_CLEAN_ROOT="$T" CHECK_CLEAN_BLINK="$WORK/blink" "$script" > /dev/null 2>&1 &
-row=$!
-for _ in $(seq 1 100); do [ -s "$WORK/pids" ] && break; sleep 0.1; done
-kill -TERM "$row"
-wait "$row"; rc=$?
-# The KILLed worker's parent dies with it, so the user's systemd reaps it, and a
-# busy systemd reaps late. kill -0 still finds a zombie, but a zombie does not
-# run. A worker that the KILL reached may still be in its exit, so this waits
-# for that a short time.
-alive() {
-    local st
-    st=$(ps -o stat= -p "$1" 2> /dev/null) && [ "${st#Z}" = "$st" ]
-}
-worker=$(cat "$WORK/pids")
-for _ in $(seq 1 20); do alive "$worker" || break; sleep 0.1; done
-if [ "$rc" = 143 ] && [ -n "$worker" ] && ! alive "$worker" && [ -z "$(ls -A "$WORK/tmp")" ]; then
-    echo "PASS: a signal stops the sweep's workers and removes its temp dir"
+# The find on this PATH sends the row a second TERM, once, after the first one.
+mkdir "$WORK/again"
+cat > "$WORK/again/find" <<EOF
+#!/bin/bash
+mv "$WORK/again_to" "$WORK/again_sent" 2>/dev/null && kill -TERM "\$(cat "$WORK/again_sent")"
+exec $(type -P find) "\$@"
+EOF
+chmod +x "$WORK/again/find"
+for times in one "a second"; do
+    path=$PATH
+    [ "$times" = one ] || path="$WORK/again:$PATH"
+    rm -rf "$WORK/tmp" "$WORK/again_to" "$WORK/again_sent"
+    mkdir "$WORK/tmp"; : > "$WORK/pids"
+    PATH="$path" TMPDIR="$WORK/tmp" FAKE_PIDS="$WORK/pids" CHECK_CLEAN_ROOT="$T" CHECK_CLEAN_BLINK="$WORK/blink" "$script" > /dev/null 2>&1 &
+    row=$!
+    for _ in $(seq 1 100); do [ -s "$WORK/pids" ] && break; sleep 0.1; done
+    echo "$row" > "$WORK/again_to"
+    kill -TERM "$row"
+    wait "$row"; rc=$?
+    # The KILLed worker's parent dies with it, so the user's systemd reaps it, and a
+    # busy systemd reaps late. kill -0 still finds a zombie, but a zombie does not
+    # run. A worker that the KILL reached may still be in its exit, so this waits
+    # for that a short time.
+    alive() {
+        local st
+        st=$(ps -o stat= -p "$1" 2> /dev/null) && [ "${st#Z}" = "$st" ]
+    }
+    worker=$(cat "$WORK/pids")
+    for _ in $(seq 1 20); do alive "$worker" || break; sleep 0.1; done
+    if [ "$rc" = 143 ] && { [ "$times" = one ] || [ -e "$WORK/again_sent" ]; } && [ -n "$worker" ] && ! alive "$worker" && [ -z "$(ls -A "$WORK/tmp")" ]; then
+        echo "PASS: $times TERM stops the sweep's workers and removes its temp dir"
+    else
+        echo "FAIL: $times TERM stops the sweep (exit $rc, pids $worker, state $(ps -o stat= -p "$worker" 2> /dev/null), temp: $(ls -A "$WORK/tmp"))"
+        fail=1
+    fi
+done
+
+reset
+# A HUP to the whole group while the row removes its temp dir at a normal end. The rm on
+# this PATH sends it, once, when the row's own temp dir is what it must remove.
+mkdir "$WORK/hup"
+cat > "$WORK/hup/rm" <<EOF
+#!/bin/bash
+case "\$*" in
+    "-rf $WORK/tmp/"*/*) ;;
+    "-rf $WORK/tmp/"*) [ -e "$WORK/hup_sent" ] || { : > "$WORK/hup_sent"; kill -HUP 0; } ;;
+esac
+exec $(type -P rm) "\$@"
+EOF
+chmod +x "$WORK/hup/rm"
+rm -rf "$WORK/tmp"; mkdir "$WORK/tmp"
+# A test that starts with HUP ignored hands that on to the row, and then the HUP does nothing.
+if env --default-signal=HUP true 2> /dev/null; then
+    # Job control gives the job a process group of its own.
+    set -m
+    PATH="$WORK/hup:$PATH" TMPDIR="$WORK/tmp" CHECK_CLEAN_ROOT="$T" CHECK_CLEAN_BLINK="$WORK/blink" env --default-signal=HUP "$script" > /dev/null 2>&1 &
+    row=$!
+    set +m
+    wait "$row" 2> /dev/null; rc=$?
+    if [ "$rc" = 0 ] && [ -e "$WORK/hup_sent" ] && [ -z "$(ls -A "$WORK/tmp")" ]; then
+        echo "PASS: a HUP in the cleanup of a green row keeps exit 0 and removes its temp dir"
+    else
+        echo "FAIL: a HUP in the cleanup of a green row (exit $rc, temp: $(ls -A "$WORK/tmp"))"
+        fail=1
+    fi
 else
-    echo "FAIL: a signal stops the sweep (exit $rc, pids $worker, state $(ps -o stat= -p "$worker" 2> /dev/null), temp: $(ls -A "$WORK/tmp"))"
-    fail=1
+    echo "SKIP: env has no --default-signal; the HUP case did not run"
 fi
 
 reset; prog fixed check=0 build=0 binary=1

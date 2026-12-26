@@ -154,7 +154,13 @@ sweep_out=$(mktemp)
 # test puts a socket under the scratch dir, and a socket path has a length limit.
 sweep_tmp=$(mktemp -d "${TMPDIR:-/tmp}/bcs-XXXXXX") || exit 2
 export BLINK_CORPUS_SWEEP_TMP="$sweep_tmp"
-trap 'rm -f "$list" "$slice_list" "$rows" "$sweep_out"; rm -rf "$sweep_tmp"' EXIT
+cleanup() {
+    # A second signal must not end the cleanup.
+    trap '' HUP INT TERM
+    rm -f "$list" "$slice_list" "$rows" "$sweep_out"
+    rm -rf "$sweep_tmp"
+}
+trap cleanup EXIT
 
 # A ci step that fails beside the corpus makes task stop it with INT, then kill it
 # about 2 s later; the builds and the sweep below would run on to the end with no
@@ -181,7 +187,8 @@ tree() {
         }'
 }
 stop_running() {
-    trap - TERM INT
+    # A second signal here would leave the rows stopped and not killed.
+    trap '' HUP INT TERM
     local seen="" now p mine=()
     # A step that ended has a pid the system may give to another process.
     for p in "${running[@]}"; do
@@ -200,7 +207,7 @@ stop_running() {
         seen=$now
     done
     [ -n "$seen" ] && kill -KILL $seen 2>/dev/null
-    rm -rf "$sweep_tmp"
+    cleanup
     echo "corpus: stopped by signal, $(echo $seen | wc -w) process(es) killed" >&2
     exit "$1"
 }

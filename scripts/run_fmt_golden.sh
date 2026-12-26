@@ -6,10 +6,13 @@ name=$(basename "$input" .bl | sed 's/^input_//')
 expected="tests/fmt/expected_${name}.bl"
 [ ! -f "$expected" ] && exit 0
 work=$(mktemp -d "${TMPDIR:-/tmp}/fmt-golden-XXXXXX") || exit 2
-trap 'rm -rf "$work"' EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
+# A second signal must not end the cleanup: see scripts/run_fmt_semantic.sh.
+cleanup() { trap '' HUP INT TERM; rm -rf "$work"; }
+stop() { cleanup; trap - EXIT; exit "$1"; }
+trap cleanup EXIT
+trap 'stop 129' HUP
+trap 'stop 130' INT
+trap 'stop 143' TERM
 actual="$work/actual"
 # child <command...>: run the command as a capped child (scripts/capped.sh
 # --child). When a cap ends it, $limit_file holds the line that names the cap,

@@ -11,14 +11,20 @@ src_dir=$(dirname "$f")
 # A build leaves a C file and a units dir beside its -o path, so every path the
 # run writes outside tests/ lies in one dir, which goes on each way out.
 work=$(mktemp -d "${TMPDIR:-/tmp}/fmt-sem-XXXXXX") || exit 2
-fmt_src=
-trap 'rm -rf "$work"; rm -f "$fmt_src"' EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
 # The formatted copy ends in the original file name, so a test that matches its
-# own file name in a panic location or diagnostic still matches.
-fmt_src=$(mktemp --suffix="_$name.bl" "$src_dir/fmt-sem-XXXXXX")
+# own file name in a panic location or diagnostic still matches. The name is known
+# before the file exists: a signal that ends a mktemp leaves a file with no known name.
+fmt_src="$src_dir/fmt-sem-$$_$name.bl"
+# A second signal in the middle of the cleanup would run its trap and end the script
+# there, so the cleanup ignores signals from its start, and so do the rm it runs. The
+# second one needs no second sender: a bash that SIGHUP ends in a command substitution
+# sends SIGHUP to the whole process group.
+cleanup() { trap '' HUP INT TERM; rm -rf "$work"; rm -f "$fmt_src"; }
+stop() { cleanup; trap - EXIT; exit "$1"; }
+trap cleanup EXIT
+trap 'stop 129' HUP
+trap 'stop 130' INT
+trap 'stop 143' TERM
 fmt_bin="$work/fmt"
 orig_bin="$work/orig"
 # child <command...>: run the command as a capped child (scripts/capped.sh

@@ -78,17 +78,23 @@ remove_worktree() {
     git worktree prune
 }
 cleanup() {
+    # A second signal must not end the cleanup.
+    trap '' HUP INT TERM
+    # A step that fails must not skip the rest or change the exit status.
+    set +e
     cd "$ROOT_DIR"
     remove_worktree
     if [ -z "${BLINK_GEN0_WORK:-}" ]; then
         rm -rf "$WORK"
     fi
 }
-# A signal trap that only cleans up would let the script run on; exit
-# instead so the EXIT trap does the cleanup once.
+# A signal trap that only cleans up would let the script run on, so it also exits. It
+# cleans up first: a signal can come as the EXIT trap starts, and an exit there ends
+# that trap.
+stop() { cleanup; trap - EXIT; exit "$1"; }
 trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+trap 'stop 130' INT
+trap 'stop 143' TERM
 
 # The compiler takes the FIRST /src/ in a path as the module root.
 case "$WT/" in

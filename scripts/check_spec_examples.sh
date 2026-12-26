@@ -76,7 +76,12 @@ stop() { echo "spec-examples: $*" >&2; exit 2; }
 command -v jq > /dev/null || stop "jq is not installed"
 start=$(date +%s.%N)
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+cleanup() {
+    # A second signal must not end the cleanup.
+    trap '' HUP INT TERM
+    rm -rf "$work"
+}
+trap cleanup EXIT
 
 # A line with no known stop cannot say what the row accepts, and a key listed
 # twice would let one removal leave it listed.
@@ -159,13 +164,14 @@ workers=$("$script_dir/default_jobs.sh") || exit 2
 
 # As in scripts/check_clean.sh: each child has its cwd under $work.
 stop_sweep() {
-    trap - INT TERM
+    # A second signal must not end this before the workers are dead.
+    trap '' HUP INT TERM
     for _ in 1 2 3 4 5; do
         pids=$(find /proc/[0-9]*/cwd -maxdepth 0 \( -lname "$work" -o -lname "$work/*" \) 2>/dev/null | awk -F/ '{ print $3 }')
         [ -n "$pids" ] || break
         kill -KILL $pids 2>/dev/null
     done
-    rm -rf "$work"
+    cleanup
     exit "$1"
 }
 trap 'stop_sweep 130' INT

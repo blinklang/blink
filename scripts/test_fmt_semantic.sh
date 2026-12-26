@@ -238,15 +238,32 @@ left_behind "a run that ended"
 defsig=()
 env --default-signal=HUP,INT true 2>/dev/null && defsig=(--default-signal=HUP,INT)
 
-# kill_job <signal> <status> <runner> <fixture path>: a signal to the whole job,
-# as a cancelled gate sends, once the child says it runs.
+# Stand-ins on the PATH of a job. This rm sends the job's group the signal again before
+# it removes anything, but only after the first signal: a runner also calls rm before.
+# This mktemp stops between the file it makes and the name it prints.
+mkdir -p "$WORK/again" "$WORK/slow_mktemp"
+cat > "$WORK/again/rm" <<EOF
+#!/bin/bash
+[ -e "$WORK/first_sent" ] && { : > "$WORK/second_sent"; kill -"\$SELFTEST_SIG" 0; }
+exec $(type -P rm) "\$@"
+EOF
+cat > "$WORK/slow_mktemp/mktemp" <<EOF
+#!/bin/bash
+made=\$($(type -P mktemp) "\$@") || exit
+[ -d "\$made" ] || { : > "\$SELFTEST_MARK"; sleep 30; }
+echo "\$made"
+EOF
+chmod +x "$WORK/again/rm" "$WORK/slow_mktemp/mktemp"
+
+# kill_job <signal> <status> <runner> <fixture path> [<stand-in dir>]: a signal to the
+# whole job, as a cancelled gate sends, once the child says it runs.
 kill_job() {
-    local sig="$1" want="$2" runner="$3" path="$4" job rc
+    local sig="$1" want="$2" runner="$3" path="$4" standin="${5:-}" job rc
     local mark="$WORK/mark"
-    rm -f "$mark"
+    rm -f "$mark" "$WORK/first_sent" "$WORK/second_sent"
     # Job control gives the job a process group of its own.
     set -m
-    (cd "$R" && SELFTEST_MARK="$mark" BLINK_CHILD_CAP=0 BLINK_CHILD_TIMEOUT=0 exec env ${defsig[@]+"${defsig[@]}"} "./scripts/$runner" "$path" "$R/fake/blinkc" /dev/null >/dev/null 2>&1) &
+    (cd "$R" && PATH="${standin:+$WORK/$standin:}$PATH" SELFTEST_SIG="$sig" SELFTEST_MARK="$mark" BLINK_CHILD_CAP=0 BLINK_CHILD_TIMEOUT=0 exec env ${defsig[@]+"${defsig[@]}"} "./scripts/$runner" "$path" "$R/fake/blinkc" /dev/null >/dev/null 2>&1) &
     job=$!
     set +m
     for _ in $(seq 600); do
@@ -257,6 +274,7 @@ kill_job() {
         echo "test_fmt_semantic: $runner $path: the child never ran"
         fail=1
     fi
+    : > "$WORK/first_sent"
     kill -"$sig" -- "-$job" 2>/dev/null
     wait "$job" 2>/dev/null
     rc=$?
@@ -264,7 +282,11 @@ kill_job() {
         echo "test_fmt_semantic: $runner $path: want exit $want after SIG$sig, got $rc"
         fail=1
     fi
-    left_behind "$runner after SIG$sig"
+    if [ "$standin" = again ] && [ ! -e "$WORK/second_sent" ]; then
+        echo "test_fmt_semantic: $runner $path: no second SIG$sig came in the cleanup"
+        fail=1
+    fi
+    left_behind "$runner after SIG$sig${standin:+ ($standin)}"
 }
 rows=TERM:143
 if [ ${#defsig[@]} -gt 0 ]; then
@@ -273,9 +295,12 @@ else
     echo "SKIP: env has no --default-signal; the SIGINT and SIGHUP cases did not run"
 fi
 for row in $rows; do
-    kill_job "${row%:*}" "${row#*:}" run_fmt_semantic.sh tests/test_run_hangs.bl
-    kill_job "${row%:*}" "${row#*:}" run_fmt_idempotent.sh tests/test_fmt_hangs.bl
-    kill_job "${row%:*}" "${row#*:}" run_fmt_golden.sh tests/fmt/input_hangs.bl
+    for standin in "" again; do
+        kill_job "${row%:*}" "${row#*:}" run_fmt_semantic.sh tests/test_run_hangs.bl $standin
+        kill_job "${row%:*}" "${row#*:}" run_fmt_idempotent.sh tests/test_fmt_hangs.bl $standin
+        kill_job "${row%:*}" "${row#*:}" run_fmt_golden.sh tests/fmt/input_hangs.bl $standin
+    done
+    kill_job "${row%:*}" "${row#*:}" run_fmt_semantic.sh tests/test_run_hangs.bl slow_mktemp
 done
 
 if [ "$fail" -eq 0 ]; then

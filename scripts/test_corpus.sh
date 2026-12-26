@@ -57,7 +57,7 @@ elif grep -q SELFTEST_PRINTS_FAIL "$src"; then
 elif grep -q SELFTEST_PRINTS_PASS_LINE "$src"; then
     printf '#!/bin/sh\necho "PASS: no FAIL here"\nexit 0\n' > "$out"
 elif grep -q SELFTEST_RUN_HANGS "$src"; then
-    printf '#!/bin/sh\nexec sleep 30\n' > "$out"
+    printf '#!/bin/sh\n[ -z "${SELFTEST_MARK:-}" ] || : > "$SELFTEST_MARK"\nexec sleep 30\n' > "$out"
 elif grep -q SELFTEST_RUN_HOG "$src"; then
     # A command substitution holds its whole output in memory.
     printf '#!/bin/bash\nx=$(head -c 512M /dev/zero | tr "\\0" a)\necho "${#x}"\n' > "$out"
@@ -993,6 +993,52 @@ if command -v systemd-run >/dev/null 2>&1 &&
 else
     echo "SKIP run-memory-cap: no systemd user scope with delegation on this machine"
 fi
+
+# A stopped sweep leaves no row and no temp file, also when a second signal comes in the
+# middle of the stop. TERM, as a shell's background job ignores INT and cannot trap it.
+# The ps on this PATH sends the sweep a second TERM, once, after the first one.
+mkdir "$WORK/again"
+cat > "$WORK/again/ps" <<EOF
+#!/bin/bash
+mv "$WORK/again_to" "$WORK/again_sent" 2>/dev/null && kill -TERM "\$(cat "$WORK/again_sent")"
+exec $(type -P ps) "\$@"
+EOF
+chmod +x "$WORK/again/ps"
+echo '// SELFTEST_RUN_HANGS' > "$R/tests/test_selftest_run_hangs.bl"
+printf 'tests/test_selftest_run_hangs.bl\n' > "$WORK/one_hang.txt"
+# Each process of a row has its cwd in the sweep's work dir.
+rows_left() { find /proc/[0-9]*/cwd -maxdepth 0 -lname "$R/build/corpus/work/*" 2>/dev/null | awk -F/ '{ print $3 }'; }
+stops=(one "a second")
+[ -e /proc/self/cwd ] || { echo "SKIP stop: no /proc on this machine to find a row's processes"; stops=(); }
+for times in ${stops[@]+"${stops[@]}"}; do
+    path=$PATH
+    [ "$times" = one ] || path="$WORK/again:$PATH"
+    rm -rf "$WORK/stop_tmp" "$WORK/again_to" "$WORK/again_sent" "$WORK/row_runs"
+    mkdir "$WORK/stop_tmp"
+    (cd "$R" && PATH="$path" TMPDIR="$WORK/stop_tmp" SELFTEST_MARK="$WORK/row_runs" CORPUS_COMPILER=fakec CORPUS_JOBS=2 exec ./scripts/corpus.sh --only "$WORK/one_hang.txt" --no-lint) > "$WORK/out.log" 2>&1 &
+    sweep=$!
+    for _ in $(seq 300); do
+        [ -e "$WORK/row_runs" ] && break
+        sleep 0.1
+    done
+    [ -e "$WORK/row_runs" ] || { echo "FAIL stop: $times TERM: the row never ran"; fail=1; }
+    echo "$sweep" > "$WORK/again_to"
+    kill -TERM "$sweep"
+    wait "$sweep"; got=$?
+    for _ in $(seq 20); do
+        left=$(rows_left)
+        [ -z "$left" ] && break
+        sleep 0.1
+    done
+    if [ "$got" = 143 ] && { [ "$times" = one ] || [ -e "$WORK/again_sent" ]; } && [ -z "$left" ] && [ -z "$(ls -A "$WORK/stop_tmp")" ]; then
+        echo "PASS stop: $times TERM leaves no row and no temp file"
+    else
+        echo "FAIL stop: $times TERM: exit $got, rows left: $(echo $left), temp: $(ls -A "$WORK/stop_tmp" | tr '\n' ' ')"
+        sed 's/^/    /' "$WORK/out.log"
+        [ -z "$left" ] || kill -KILL $left 2>/dev/null
+        fail=1
+    fi
+done
 
 if [ "$fail" -ne 0 ]; then
     echo "test_corpus: FAILED"

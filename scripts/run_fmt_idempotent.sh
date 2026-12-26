@@ -6,10 +6,13 @@ skip_file="$3"
 name=$(basename "$f" .bl)
 [ -f "$skip_file" ] && grep -qw "$name" "$skip_file" && { echo "SKIP idem_${name}"; exit 0; }
 work=$(mktemp -d "${TMPDIR:-/tmp}/fmt-idem-XXXXXX") || exit 2
-trap 'rm -rf "$work"' EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
+# A second signal must not end the cleanup: see scripts/run_fmt_semantic.sh.
+cleanup() { trap '' HUP INT TERM; rm -rf "$work"; }
+stop() { cleanup; trap - EXIT; exit "$1"; }
+trap cleanup EXIT
+trap 'stop 129' HUP
+trap 'stop 130' INT
+trap 'stop 143' TERM
 fmt1="$work/first"
 fmt2="$work/second"
 # child <command...>: run the command as a capped child (scripts/capped.sh

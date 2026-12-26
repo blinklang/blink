@@ -97,7 +97,12 @@ if [ ! -f "$rejects" ]; then
 fi
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+cleanup() {
+    # A second signal must not end the cleanup.
+    trap '' HUP INT TERM
+    rm -rf "$work"
+}
+trap cleanup EXIT
 start=$(date +%s.%N)
 
 # Each line is `<path> <stop>: <what fails>`. A line with no stop name cannot say
@@ -242,13 +247,14 @@ export GC_MARKERS="${GC_MARKERS:-1}"
 # in a group of its own, so this finds them by cwd and not by group. Xargs is one
 # of them, so a pass stops new workers, and the next pass takes what the last forked.
 stop_sweep() {
-    trap - INT TERM
+    # A second signal must not end this before the workers are dead.
+    trap '' HUP INT TERM
     for _ in 1 2 3 4 5; do
         pids=$(find /proc/[0-9]*/cwd -maxdepth 0 \( -lname "$work" -o -lname "$work/*" \) 2>/dev/null | awk -F/ '{ print $3 }')
         [ -n "$pids" ] || break
         kill -KILL $pids 2>/dev/null
     done
-    rm -rf "$work"
+    cleanup
     exit "$1"
 }
 trap 'stop_sweep 130' INT
