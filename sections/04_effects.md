@@ -4702,7 +4702,7 @@ A child that catches SIGTERM and exits with code 0 during the grace period ends 
 
 **Bad values and unsupported limits.** A `timeout` that is zero or negative, a `memory` that is zero or negative, a `processes` that is less than 1, and a negative `grace` give `Err` with `EINVAL`, and no child starts. A `grace` of zero is legal: the runtime sends SIGKILL at the deadline and no SIGTERM. A limit that the host cannot enforce gives `Err(ProcessError { op, cmd, code })` with `code` equal to `ENOTSUP`, and no child starts. `ENOTSUP` means exactly that `process.can_limit` is `false` for a kind that the call asks for. When the host supports a limit but applying it fails (for example `EACCES`, `EBUSY`, `ENOSPC` or `EMFILE` from the cgroup), the call gives the real errno of the failed step, not `ENOTSUP`, and no child starts. A caller can retry a failure that may pass, and a fallback that drops a limit on `ENOTSUP` never drops a limit that the host supports. The check of the values comes first: a call with both a bad value and a limit that the host cannot enforce gives `EINVAL`, so a bad call fails the same way on every host. A limit is never dropped without notice, and the runtime never uses a weaker mechanism in its place. In particular, `memory` and `processes` do not use `RLIMIT_AS` or `RLIMIT_NPROC`, and the runtime does not poll the memory use of the child.
 
-**Process groups. A terminal Ctrl-C does not reach a limited child.** A child that has any limit starts in its own process group. The runtime sends its signals to that group, or to the cgroup of the child when it has one, so grandchildren end too: `sh -c "make test"` with a timeout ends `make` and all that `make` started. The group is not the foreground group of the terminal, so the interrupt that a user types goes to this program only (see *A limited child does not outlive this program* for what the runtime does then). A child with no limit stays in the process group of this program, as before.
+**Process groups. A terminal Ctrl-C does not reach a limited child.** A child that has any limit starts in its own process group. The runtime sends its signals to that group, or to the cgroup of the child when it has one, so grandchildren end too: `sh -c "make test"` with a timeout ends `make` and all that `make` started. The group is not the foreground group of the terminal, so the interrupt that a user types goes to this program only (see *A limited child does not outlive this program* for what the runtime does then). A child with no limit stays in the process group of this program, so a terminal Ctrl-C reaches it.
 
 **The leader exits first.** A limited child is a unit: its tree ends with its leader. When `run` or `wait` sees the leader exit, the runtime ends the rest of the leader's process group (or cgroup): SIGTERM, then SIGKILL after `grace`. It then reads the pipes to end of file and returns. `end` is the end of the leader, so ending only the leftovers never changes `end`. Output that a leftover writes after the leader exits is lost. A process outside the group, such as one that called `setsid`, can still hold a pipe. `run` does not wait for that process: it closes the pipe at the bound, as Go's `WaitDelay` does. The bound is the exit of the leader plus `grace` plus δ, and never later than `timeout + grace + δ`.
 
@@ -4852,7 +4852,7 @@ The `Err` returns as soon as the runtime knows that it cannot signal the leader,
 
 After the `Err`, a later `process.wait` on that child blocks with no bound, as for a child with no limit, and returns the real end of the child. For `run`, the runtime reaps the child in the background when it ends, so no zombie stays. The program may end while the child is alive (*A limited child does not outlive this program*).
 
-**A limited child does not outlive this program.** When this program ends by a return from `main`, by `exit`, by a panic, or by SIGINT, SIGTERM or SIGHUP, the runtime first ends each limited process group (or cgroup) that is still alive: SIGTERM, then SIGKILL after the `grace` of that child. Then the program ends with its exit code. Every limited group or cgroup that is still populated at that point is ended. Under *The leader exits first* it is almost always empty. A child with no limit has no such rule: it stays in the process group of this program, as before.
+**A limited child does not outlive this program.** When this program ends by a return from `main`, by `exit`, by a panic, or by SIGINT, SIGTERM or SIGHUP, the runtime first ends each limited process group (or cgroup) that is still alive: SIGTERM, then SIGKILL after the `grace` of that child. Then the program ends with its exit code. Every limited group or cgroup that is still populated at that point is ended. Under *The leader exits first* it is almost always empty. This rule does not cover a child with no limit (*A child with no limit gets no signal from the runtime*).
 
 - A second SIGINT or SIGTERM during this exit grace sends SIGKILL to every limited group at once. A child with a `grace` of 30 seconds does not hold the program for 30 seconds after a user types Ctrl-C twice.
 - SIGHUP starts the exit path only when its action would end the program anyway, that is, when it has its default disposition. If SIGHUP is ignored when the program starts (as under `nohup`), the runtime keeps it ignored. The same holds for SIGINT and SIGTERM.
@@ -4877,6 +4877,65 @@ $ nohup ./runner &    # SIGHUP is ignored at start: the runtime keeps it ignored
 ```
 
 If SIGKILL ends this program, the runtime cannot act, and nothing ends the descendants of a limited child, on any OS, with or without a cgroup. On Linux the direct child gets SIGKILL from its parent-death signal, except after it runs a set-user-ID, set-group-ID or file-capability program (Linux clears the signal then). Its descendants keep running. A cgroup of the child stays while it holds processes, and its `memory` and `processes` limits still hold on them, but no deadline applies. On macOS the whole group keeps running. To make sure that the tree ends, run the program under a unit that ends all of its processes when it stops, such as a systemd service or scope, or a container.
+
+**A child with no limit gets no signal from the runtime.** This program ends as if the child did not exist. The runtime sends the child nothing and does not wait for it. This holds for `run` and `spawn`, and it does not depend on what the child does with its output or with the signal:
+
+```blink
+fn main() {
+    let _ = process.run("sh", ["-c", "sleep 2; touch done.txt"])
+    io.println("still here")
+}
+```
+
+| While `run` waits | The child | The program |
+|---|---|---|
+| `kill -INT` with the pid of the program | gets nothing; `done.txt` comes after 2 s | ends at once, 130 |
+| `kill -TERM` or `kill -HUP` with that pid | gets nothing; `done.txt` comes after 2 s | ends at once, 143 or 129 |
+| Ctrl-C in a terminal | gets one SIGINT, from the terminal, because it is in the same group | ends at once, 130, also when the child ignores SIGINT |
+| `kill -INT`, and SIGINT was ignored when the program started | gets nothing | goes on |
+| `kill -INT`, and a trap on SIGINT is open | gets nothing | goes on; the trap has the signal, and `run` still waits |
+
+"still here" prints only in the last two rows. The action that is in force when the signal arrives decides. A trap or a `serve` that would start later never sees that signal:
+
+```
+SIGINT at 1 s; another task would open process.trap([SIGINT]) at 2 s; the child ends at 3 s
+the program ends at 1 s with 130, and the trap never opens
+```
+
+When limited children are alive too, the program first ends them, as above, and a trap that opens in that time does not stop the end. The child with no limit adds no wait and gets nothing, also at a second signal.
+
+So a signal to the pid of this program alone leaves the child running, and nothing reports it. A child that must end with the program needs a limit. The runtime then ends its whole group:
+
+```blink
+import std.process.{ChildLimits}
+import std.time.{Duration}
+
+fn main() {
+    let _ = process.run("sh", ["-c", "sleep 2; touch done.txt"],
+        limits: ChildLimits { timeout: Some(Duration.minutes(30)) })
+}
+// kill -TERM with the pid of the program: the child ends, the program ends with 143, and no done.txt comes
+```
+
+A program that must pass a signal on and stay until the child ends opens a trap and calls `process.signal`. That reaches the direct child only, and only for the signals in the trap:
+
+```blink
+import std.process.{ProcessError, ProcessResult, SIGINT}
+
+fn run_forwarding(cmd: Str, args: List[Str]) -> Result[ProcessResult, ProcessError] ! Process, Async {
+    async.scope {
+        with process.trap([SIGINT])? as trap {
+            let sigs = trap.channel()
+            let child = process.spawn(cmd, args)?
+            async.spawn(fn() {
+                for s in sigs { let _ = process.signal(child, s) }
+            })
+            process.wait(child)
+        }
+    }
+}
+// the child runs `trap 'echo cleaned; exit 3' INT` and gets the SIGINT: Ok, end == Exited(3), and the program goes on
+```
 
 **Signal names.** `signal_name(n: Int) -> Str` is a pure function of `std.process`. It has no effect row. It gives the name of the signal for the number `n` on the host: `signal_name(SIGSEGV)` is `"SIGSEGV"`. For a number that the host has no name for, including a real-time signal, it gives `"SIG<n>"`, for example `"SIG34"`. This is the rule of §8.10.5 for the `signal` key of a test file, and `Display` of `ChildEnd` calls the same function, so the two never differ. Signal numbers differ between hosts (`SIGBUS` is 7 on Linux and 10 on macOS), so match on the constants and not on the names. `signal_name` is for text:
 
