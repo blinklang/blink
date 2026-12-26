@@ -4331,6 +4331,24 @@ The module name is derived from the file path relative to `src/`. The directory 
 
 The file that declares `fn main` is an ordinary module. It takes its name by the same rule: from its path under `src/`. Any file under `src/` may declare `fn main`, and the file given to `blink build` or `blink run` keeps its path-derived name. So `src/main.bl` is the module `main`, a legal ordinary module, and the package entry is `src/<name>.bl` (§10.5 *Package Entry Resolution*). A file is one module however the build reaches it: the file given to `blink build` or `blink run` and an import of that file name the same module, with one copy of each module-level binding and one set of types.
 
+A `fn main` takes no parameters in any module (§2.1), so the error is the same for the file alone and as an import:
+
+```blink fragment
+// src/helper.bl
+pub fn main(n: Int) ! IO {        // error[MainTakesNoParameters]: rename it, for example `run`
+    io.println("helper {n}")
+}
+
+// src/app.bl
+import helper
+
+fn main() {
+    helper.main(3)
+}
+```
+
+`blink check src/helper.bl` and `blink check src/app.bl` both report the error in `src/helper.bl`.
+
 A sibling imports that file like any other module, selectively or by qualifier (intra-package cycles are allowed, §10.5 *Cycle Detection*):
 
 ```blink

@@ -1186,7 +1186,7 @@ The test suite of the compiler holds the promise. Each file of the check-clean c
 
 #### 6.7.7 A Program With No `fn main`
 
-A program has an entry point when its entry file declares `fn main` (§2.2). The entry file is the file that you give to `blink build` or `blink run`, or, for a package, the entry module `src/<name>.bl` (§10.5 *Package Entry Resolution*). A `fn main` in a module that the entry file imports is not the entry point. Whether `fn main` exists is a fact of the source, and `blink check` has seen it. The four commands treat it as follows:
+A program has an entry point when its entry file declares `fn main` (§2.2). The entry file is the file that you give to `blink build` or `blink run`, or, for a package, the entry module `src/<name>.bl` (§10.5 *Package Entry Resolution*). A `fn main` in a module that the entry file imports is not the entry point. A file whose `fn main` has a parameter or a type parameter does declare `fn main`: it gets the error `MainTakesNoParameters` (§2.1), and not the note below. Whether `fn main` exists is a fact of the source, and `blink check` has seen it. The four commands treat it as follows:
 
 | Command | A file, an empty file or a package with no `fn main` |
 |---------|------------------------------------------------------|

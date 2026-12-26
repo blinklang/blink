@@ -27,6 +27,78 @@ fn main() {
 
 `env.args()` returns the argument list. `.get(1)` returns `Str?` (i.e. `Option[Str]`). The `??` operator supplies a default when `None`. The `greet` function declares `! IO` because it prints; `main` doesn't need to because its effects are implicit.
 
+**`main` takes no parameters.** The program starts at `main`, and nothing passes a value to it. A top-level `fn main` with a parameter or a type parameter is `MainTakesNoParameters`:
+
+```blink pending
+fn main(args: List[Str]) {          // error[MainTakesNoParameters]
+    io.println(args.get(1) ?? "none")
+}
+```
+
+```
+error[MainTakesNoParameters]: `fn main` takes no parameters
+  --> app.bl:1:9
+  |
+1 | fn main(args: List[Str]) {
+  |         ^^^^ nothing passes a value to `args`
+  |
+  = help: write `fn main()` and read the command line with `env.args()`; item 0 is the program
+  = help: for flags and options, use `std.args`
+  = help: if this function is not the start of a program, give it another name, such as `run`
+```
+
+A function that needs a value gets another name, and `main` calls it:
+
+```blink
+fn run(n: Int) ! IO.Print {
+    io.println("n = {n}")
+}
+
+fn main() {
+    match env.args().get(1) {
+        Some(s) => match s.parse_int() {
+            Ok(n) => run(n)
+            Err(_) => io.println("not a number: {s}")
+        }
+        None => io.println("usage: app <n>")
+    }
+}
+```
+
+The error is the same from `blink check`, `blink build`, `blink run` and `blink test`, with exit code `1`. `blink test` reports the file as `BUILD FAILED` (§8.10.5), also when no test calls `main`. Each `fn main` gets one report, at its first parameter, or at its first type parameter when it has no other:
+
+| Declaration | Errors |
+|-------------|--------|
+| `fn main(n: Int)` | `MainTakesNoParameters` at `n` |
+| `fn main(a: Int, b: Int)` | `MainTakesNoParameters` at `a` |
+| `fn main(*, n: Int = 1)` | `MainTakesNoParameters` at `n` |
+| `fn main(n: Int = 1)` | `MainTakesNoParameters` at `n`, and no `PositionalParamDefault`: a `*` before `n` does not make it legal |
+| `fn main[T]()` | `MainTakesNoParameters` at `T` |
+| `fn main[T](x: T)` | `MainTakesNoParameters` at `x`; the help shows `fn main()`, so `[T]` goes too |
+| `fn main()` and `fn main(n: Int)` in one file | `DuplicateModuleBinding` at the second `main`, and `MainTakesNoParameters` at `n` |
+
+The rule holds in every module, also one that another file imports (§10.1). It is about a `fn` at the top level of a file. A method, a type-scoped function and a local `let` with the name `main` are not in it:
+
+```blink
+type App {
+    n: Int
+}
+
+trait Start {
+    fn main(self, extra: Int) -> Int
+}
+
+impl Start for App {
+    fn main(self, extra: Int) -> Int {      // OK: a method
+        self.n + extra
+    }
+}
+
+fn main() {
+    io.println("{App { n: 1 }.main(2)}")    // prints 3
+}
+```
+
 ### 2.2 Locked Syntax Decisions
 
 All decided through independent design and cross-team voting. None are revisitable.
@@ -34,7 +106,7 @@ All decided through independent design and cross-team voting. None are revisitab
 | Element | Choice | Rationale |
 |---------|--------|-----------|
 | Function keyword | `fn` | 2 chars, 1 token. Unambiguous start-of-declaration. Rust/Zig normalized it. Sigils (`~`/`+`) were rejected 5-0 — they conflate visibility with declaration and are unfamiliar to both humans and LLM training data. |
-| Entry point | `fn main()` | Convention-based. Compiler looks for `main`. No decorator, no annotation, no magic. A program with no `fn main` is not an error: `blink build` writes no binary and `blink run` stops with exit `2` (§6.7.7). |
+| Entry point | `fn main()` | Convention-based. Compiler looks for `main`. No decorator, no annotation, no magic. It takes no parameters (§2.1). A program with no `fn main` is not an error: `blink build` writes no binary and `blink run` stops with exit `2` (§6.7.7). |
 | Blocks | `{ }` braces | Unambiguous nesting. LLMs produce brace errors far less often than indentation errors. Enables incremental parsing of broken code. See [2.3](#23-contested-braces-vs-indentation). |
 | Statement terminator | Newline | No semicolons. Canonical formatting makes them redundant. Saves 1 token per line across every file. See [2.5](#25-contested-no-semicolons). |
 | String delimiter | `"double quotes"` only | One string syntax. No single quotes, no backticks, no raw strings. Zero style debates. A prefix (`#`, `t`) changes how the content is read, never the delimiter. See [2.4.3](#243-template-literals-t). |
