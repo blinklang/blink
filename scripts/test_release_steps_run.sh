@@ -34,6 +34,8 @@ awk '
 for s in scripts/*.sh; do printf '#!/bin/sh\nexit 0\n' > "$R/$s"; done
 # The steps source this one, so a stub that exits would end them.
 cp scripts/link_opt.sh "$R/scripts/"
+# Each gate runs its command through this one, so a stub that exits would skip the gate.
+cp scripts/zig_gate_cache.sh "$R/scripts/"
 printf '#!/bin/sh\necho 2\n' | tee "$R/scripts/default_jobs.sh" > "$R/scripts/inner_jobs.sh"
 printf '#!/bin/bash\nshift 2\nBLINK_GATE_SCOPE=fake exec "$@"\n' > "$R/scripts/capped.sh"
 printf '#!/bin/sh\necho corpus >> "$MARKS"\n' > "$R/scripts/corpus.sh"

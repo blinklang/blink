@@ -354,6 +354,8 @@ for s in scripts/*.sh; do printf '#!/bin/bash\nexit 0\n' > "$G/$s"; done
 printf '#!/bin/bash\necho 2\n' > "$G/scripts/default_jobs.sh"
 printf '#!/bin/bash\nshift 2\nBLINK_GATE_SCOPE=fake exec "$@"\n' > "$G/scripts/capped.sh"
 printf '#!/bin/bash\necho "form=${BLINK_GEN1_PER_UNIT:-whole}" >> form\nexit 1\n' > "$G/scripts/gen1.sh"
+# Real, because each gate runs its command through it.
+cp scripts/zig_gate_cache.sh "$G/scripts/"
 # What the release gate runs before it reaches gen1.
 mkdir -p "$G/bootstrap" "$G/build"
 printf '#!/bin/bash\necho "Bootstrap verified"\n' > "$G/bootstrap/bootstrap.sh"
