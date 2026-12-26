@@ -4,6 +4,16 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 ## Breaking Changes (unreleased)
 
+- **The default of `??` gives the type of a left side that has no type yet (section 3.4).** With `let f = fn(o) { o ?? 200 }`, `o` is an `Option[Int]`, and a later call does not change that. These calls are now `E0300`:
+
+  - `f(a)` with `a: U8? = Some(3)`. It ran and gave `3`.
+  - `f(b)` with a `Float?` or a `U64?`. It ran, and could give a wrong value: `3.5` came out as `3`.
+  - `f(Some("s"))` and `f(Ok(1))`. The compiler stopped with an internal error, or gave `E0301`.
+
+  `xs.push(5)` after `xs.get(0).unwrap() ?? "a"` is `E0300` too. With `fn(o) { o ?? fn() { 1 } }`, a call with a closure that prints is now `EffectMismatchInFnType`; it ran before. A `match` on `o` with the same default already gave these errors.
+
+  To fix it, write the type of the parameter: `fn(o: U8?) { o ?? 200 }`. For a `Result`, use a `match`.
+
 - **A variant with the name of its own enum is `E0518 NameCollision` (section 3.4).** To wrap one value, use a one-field struct. An enum with several variants keeps them: rename the one that has the enum's name.
 
   Before:
@@ -393,6 +403,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 - **An argument that never completes does not type a parameter that is still open (section 3.2).** With `let id = fn(x) { x }`, a first call `id(panic("x"))` made `x` a `Never`, and `id(3)` after it passed the check and crashed. Now a later call gives the type. A `let` in an inner block that holds the result of the first call, as `if go { let s = id(panic("x")) }`, still needs a written type (`E0301`). An argument of type `Never` also fits a parameter that is open in part: `second(xs, panic("x"))` with `let mut xs = []` was `TypeError` (`expects List[?], got Never`).
 
 - **A default that never completes does not type the `Option` that it reads (section 3.2).** With `let c = None`, a first `c ?? panic("x")` made the value of `c` a `Never`: `c ?? 5` after it passed the check and crashed, and `c = Some(2)` was `TypeError` (`cannot assign Option[Int] to Option[Never]`). In the same way, `xs.get(0) ?? panic("x")` on an empty `xs` made `xs.push(3)` an error. Now the other use gives the type. A `let` in an inner block that holds the result of the first read, as `if go { let s = c ?? panic("x") }`, still needs a written type (`E0301` at `s`), and so does a closure there, as `let f = fn() { c ?? panic("x") }`.
+
+- **The left side of `??` is an `Option` from the first time the compiler reads it (section 3.4).** With `let g = fn(o) { o ?? panic("g") }`, a call `g(Some(3))` had the type `()`, so `let r: Int = g(Some(3))` was `TypeError`. It now gives `3`. Some programs that disagree with the default are now errors: see Breaking Changes.
 
 - **`T??` in a type is `Option[Option[T]]`, and `(A, B)?` is an optional tuple (section 3.4).** The parser stopped at each with "expected IDENT". `??` in an expression is still the default operator.
 
