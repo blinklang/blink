@@ -13581,6 +13581,10 @@ type HoleParts {
     raw_nodes: List[Int]
     raw_interp: List[Int]
     raw_consumed: Map[Int, Int]
+    // The arguments of `Raw` calls that are E0534.
+    raw_rejected: Map[Int, Int]
+    // Per part, the closure parameter names of a repair that the scope at the hole already binds.
+    taken_params: Map[Int, List[Str]]
     f32_nodes: List[Int]
     f32_interp: List[Int]
     f32_seen: Map[Int, Int]
@@ -13599,7 +13603,7 @@ type HoleParts {
 }
 
 fn new_hole_parts() -> HoleParts {
-    HoleParts { raw_nodes: [], raw_interp: [], raw_consumed: Map(), f32_nodes: [], f32_interp: [], f32_seen: Map(), template_interps: Map(), hole_interp: Map(), hole_nodes: [], hole_tids: [], hole_deferred: Map(), hole_seen: Map(), test_node: -1, audit_verdicts: Map() }
+    HoleParts { raw_nodes: [], raw_interp: [], raw_consumed: Map(), raw_rejected: Map(), taken_params: Map(), f32_nodes: [], f32_interp: [], f32_seen: Map(), template_interps: Map(), hole_interp: Map(), hole_nodes: [], hole_tids: [], hole_deferred: Map(), hole_seen: Map(), test_node: -1, audit_verdicts: Map() }
 }
 
 let mut tc_holes: HoleParts = new_hole_parts()
@@ -13661,7 +13665,17 @@ fn tc_f32_report_unconsumed() ! TypeCheck.Resolve, Diag.Report {
     }
 }
 
+// The report runs after the scopes are gone, so this reads them at the hole.
+fn tc_note_taken_params(part: Int) {
+    let mut taken: List[Str] = []
+    for name in ["x", "i", "inner", "value", "item", "wrapped"] {
+        if nr_top_index(name) != -1 { taken.push(name) }
+    }
+    if taken.len() > 0 { tc_holes.taken_params.insert(part, taken) }
+}
+
 fn tc_note_hole(part: Int, t: Int) {
+    tc_note_taken_params(part)
     match tc_holes.hole_seen.get(part) {
         Some(at) => { tc_holes.hole_tids.set(at, t) }
         None => {
@@ -13734,17 +13748,65 @@ fn tc_hole_param_leaf(t0: Int) -> Int ! TypeCheck.Resolve {
     -1
 }
 
-// The repair for a value of type `t` that is not a template value, written for the name of
-// the value at `part`; "" when no repair is known. One place for the hole and the `Raw` wrap.
-fn tc_template_value_repair(part: Int, t0: Int) -> Str ! TypeCheck.Resolve, Diag.Report {
-    let t = resolve_alias_tid(tc_resolve(t0))
-    // A help reads `v.display()`, so `v` must be an expression that takes a postfix: any other
-    // hole is bound to a name first.
+// A repair reads `v.display()`, so `v` must be an expression that takes a postfix: any other
+// hole is bound to a name first, and `pre` says so.
+type HoleSubject {
+    v: Str
+    pre: Str
+}
+
+fn tc_hole_subject(part: Int) -> HoleSubject ! Diag.Report {
     let text = tc_index_text(part)
     let pk = if part >= 0 { node_kind(part) } else { NodeKind.IntLit }
     let postfix = text != "" && (pk == NodeKind.Ident || pk == NodeKind.FieldAccess || pk == NodeKind.IndexExpr || pk == NodeKind.Call || pk == NodeKind.MethodCall)
-    let v = if postfix { text } else { "value" }
-    let pre = if postfix { "" } else { "bind it first with `let value = <the hole>`, then " }
+    if postfix {
+        HoleSubject { v: text, pre: "" }
+    } else {
+        HoleSubject { v: "value", pre: "bind it first with `let value = <the hole>`, then " }
+    }
+}
+
+// Whether a repair may say `v.display()`. Not the same as having Display: a tuple has it for
+// interpolation and bounds, and no such method.
+fn tc_display_call_resolves(t: Int) -> Bool ! TypeCheck.Resolve, Diag.Report {
+    type_kind(t) != TyKind.Tuple && tc_type_id_has_display(t) != 0
+}
+
+// The first parameter name that shadows neither a name in scope at `part` nor `v`.
+fn tc_repair_param(part: Int, v: Str, first: Str) -> Str {
+    let taken = tc_holes.taken_params.get(part) ?? []
+    for name in [first, "inner", "value", "item"] {
+        if name != v && !taken.contains(name) { return name }
+    }
+    "wrapped"
+}
+
+// §3b.5: a type with no repair that is always right takes a note in place of a help. "" for
+// every other type.
+fn tc_template_value_note(part: Int, t0: Int) -> Str ! TypeCheck.Resolve, Diag.Report {
+    let mut t = resolve_alias_tid(tc_resolve(t0))
+    let optional = type_kind(t) == TyKind.Option
+    if optional { t = resolve_alias_tid(tc_resolve(tc_tid_child(t, 0))) }
+    if type_kind(t) == TyKind.List {
+        if type_kind(resolve_alias_tid(tc_resolve(tc_tid_child(t, 0)))) == TyKind.U8 { return "" }
+        return "a list is not one value; a database package can have a function that makes one value from a list"
+    }
+    if tc_std_time_type_name(t) != "Duration" { return "" }
+    let s = tc_hole_subject(part)
+    let p = tc_repair_param(part, s.v, "x")
+    let count = if optional { "{s.v}.map(fn({p}) \{ {p}.to_nanos() \})" } else { "{s.v}.to_nanos()" }
+    "a Duration has no one database form. For an integer column that holds nanoseconds, {s.pre}send `\{{count}\}`. For an interval column, use a function of the database package"
+}
+
+// The repair for a value of type `t` that is not a template value, written for the name of
+// the value at `part`; "" when no repair is known. One place for the hole and the `Raw` wrap.
+// A caller asks `tc_template_value_note` first.
+fn tc_template_value_repair(part: Int, t0: Int) -> Str ! TypeCheck.Resolve, Diag.Report {
+    let t = resolve_alias_tid(tc_resolve(t0))
+    let pk = if part >= 0 { node_kind(part) } else { NodeKind.IntLit }
+    let subject = tc_hole_subject(part)
+    let v = subject.v
+    let pre = subject.pre
     let k = type_kind(t)
     let leaf = tc_hole_param_leaf(t)
     if leaf >= 0 {
@@ -13762,12 +13824,18 @@ fn tc_template_value_repair(part: Int, t0: Int) -> Str ! TypeCheck.Resolve, Diag
     if k == TyKind.Option {
         let inner = resolve_alias_tid(tc_resolve(tc_tid_child(t, 0)))
         if type_kind(inner) == TyKind.Option { return "{pre}match `{v}` down to one level of Option first" }
-        return ""
+        // Only where the text of the inner value is its repair: a U64 converts instead, and a
+        // List[U8] sends bytes.
+        let ik = type_kind(inner)
+        if ik == TyKind.U64 || ik == TyKind.List || !tc_display_call_resolves(inner) { return "" }
+        let p = tc_repair_param(part, v, if tc_std_time_type_name(inner) == "Instant" { "i" } else { "x" })
+        return "{pre}send its text: `\{{v}.map(fn({p}) \{ {p}.display() \})\}`"
     }
     let mut lines: List[Str] = []
-    if tc_type_id_has_display(t) != 0 { lines.push("{pre}send its text: `\{{v}.display()\}`") }
+    if tc_display_call_resolves(t) { lines.push("{pre}send its text: `\{{v}.display()\}`") }
     let shown = lines.len()
-    if k == TyKind.Struct {
+    // The std.time types are opaque (§2.12.2), so a repair names no field of one.
+    if k == TyKind.Struct && tc_std_time_type_name(t) == "" {
         for slot in tc_struct_field_slots(t) {
             if lines.len() == shown && tc_hole_value_ok(tc_sfield_tid(slot)) && tc_hole_param_leaf(tc_sfield_tid(slot)) < 0 {
                 let lead = if shown == 0 { "{pre}send one of its fields" } else { "or send its fields" }
@@ -13780,15 +13848,17 @@ fn tc_template_value_repair(part: Int, t0: Int) -> Str ! TypeCheck.Resolve, Diag
 
 fn tc_report_hole_type(part: Int, t: Int) ! TypeCheck.Resolve, Diag.Report {
     let ts = type_to_str(t)
-    let leaf = tc_hole_param_leaf(t)
+    let note = tc_template_value_note(part, t)
+    // A list is refused as a list, whatever its element is.
+    let leaf = if note == "" { tc_hole_param_leaf(t) } else { -1 }
     let label = if leaf >= 0 && tc_is_projection(leaf) {
         "`{type_to_str(leaf)}` is an associated type of type parameter `{tc_projection_owner(leaf)}`; an impl may set it to any type"
     } else if leaf >= 0 {
         "`{type_to_str(leaf)}` is a type parameter; a caller may set it to any type"
     } else { "`{ts}` is not a Template value type" }
     diag_error_label_at_notes("TemplateHoleType", TEMPLATE_HOLE_TYPE, "`{ts}` cannot be a Template value", part, label,
-        tc_template_value_repair(part, t),
-        ["Template values are Int, Float, Bool, Str, Bytes, the narrower integers, F32, and Option of these"])
+        if note == "" { tc_template_value_repair(part, t) } else { "" },
+        [if note == "" { "Template values are Int, Float, Bool, Str, Bytes, the narrower integers, F32, and Option of these" } else { note }])
 }
 
 // Last, because a literal's caller may be checked after the literal itself.
@@ -13853,7 +13923,9 @@ fn tc_raw_consume_template(interp: Int) ! Diag.Report {
                 // level. No function means no audit to find, so the warning stands.
                 let item = tc_audit_item()
                 let tagged = item != -1 && has_annotation(item, "trusted") != 0 && trusted_audit_id(get_annotation(item, "trusted")) != ""
-                if !tagged || !audit_holds(tc_holes.audit_verdicts, item) {
+                // A `Raw` that is E0534 folds nothing, and its repair is in that error.
+                let rejected = tc_holes.raw_rejected.contains(tc_raw_call_arg(part))
+                if !rejected && (!tagged || !audit_holds(tc_holes.audit_verdicts, item)) {
                     let input = tc_raw_call_arg_name(part)
                     let parameterize = if input == "" { "if this value comes from user input, parameterize it instead of passing it through `Raw()`" } else { "if `{input}` comes from user input, parameterize it instead: `\{{input}\}`" }
                     let lapse = tc_audit_lapse(item)
@@ -13873,17 +13945,22 @@ fn tc_raw_consume_template(interp: Int) ! Diag.Report {
     }
 }
 
+// The argument of a part written `Raw(x)`, else -1.
+fn tc_raw_call_arg(part: Int) -> Int {
+    if node_kind(part) != NodeKind.Call { return -1 }
+    let callee = node_left(part)
+    if callee == -1 || node_kind(callee) != NodeKind.Ident || node_name(callee) != "Raw" { return -1 }
+    let args_sl = node_args(part)
+    if args_sl == -1 || sublist_length(args_sl) != 1 { return -1 }
+    sublist_get(args_sl, 0)
+}
+
 // `x` when the part is written `Raw(x)` with `x` a name, else "". Only then is `{x}` known to
 // be the parameterized form: a part that names a bound Raw would still be Raw once braced, and
 // an expression node carries no end position to quote it by.
 fn tc_raw_call_arg_name(part: Int) -> Str {
-    if node_kind(part) != NodeKind.Call { return "" }
-    let callee = node_left(part)
-    if callee == -1 || node_kind(callee) != NodeKind.Ident || node_name(callee) != "Raw" { return "" }
-    let args_sl = node_args(part)
-    if args_sl == -1 || sublist_length(args_sl) != 1 { return "" }
-    let arg = sublist_get(args_sl, 0)
-    if node_kind(arg) != NodeKind.Ident { return "" }
+    let arg = tc_raw_call_arg(part)
+    if arg == -1 || node_kind(arg) != NodeKind.Ident { return "" }
     node_name(arg)
 }
 
@@ -13904,6 +13981,7 @@ fn tc_raw_report_unconsumed() ! Diag.Report {
 // open here is settled to Str, so a later use that wants another type reports there. A
 // diverging argument never yields a value, so it has no type to reject.
 fn tc_raw_require_str(arg: Int, t: Int) ! TypeCheck.Resolve, Diag.Report {
+    tc_note_taken_params(arg)
     let r = tc_resolve(t)
     if tc_is_unbound_metavar(r) != 0 {
         tc_unify(r, TYPE_STR)
@@ -13911,9 +13989,15 @@ fn tc_raw_require_str(arg: Int, t: Int) ! TypeCheck.Resolve, Diag.Report {
     }
     let k = tc_tid_kind(r)
     if k == TyKind.Str || k == TyKind.Unknown || k == TyKind.Never { return }
+    tc_holes.raw_rejected.insert(arg, 1)
+    let message = "`Raw` wraps only a `Str`, found `{type_to_str(r)}`"
+    let note = tc_template_value_note(arg, r)
+    if note != "" {
+        diag_error_at_notes("TemplateHoleType", TEMPLATE_HOLE_TYPE, message, arg, "", [note])
+        return
+    }
     let repair = if tc_hole_value_ok(r) { "" } else { tc_template_value_repair(arg, r) }
-    diag_error_at("TemplateHoleType", TEMPLATE_HOLE_TYPE,
-        "`Raw` wraps only a `Str`, found `{type_to_str(r)}`", arg,
+    diag_error_at("TemplateHoleType", TEMPLATE_HOLE_TYPE, message, arg,
         if repair == "" { "send it as a parameter instead of wrapping it in `Raw`" } else { repair })
 }
 

@@ -302,3 +302,182 @@ test "a template hole and a plain Str hole of one type give E0534 and E0523" {
     assert(!r.success() && r.out.contains("error[TemplateHoleType]") && r.out.contains("error[MissingDisplayImpl]"))
     assert(r.out.split("error[").len() == 3 && !r.out.contains("internal compiler error"))
 }
+
+// Instant has one repair, its text. Duration and List have a note and no help, because the
+// compiler does not know the column or the database.
+fn note_only(body: Str, what: Str, notes: List[Str]) ! IO, FS.Write, Process.Spawn {
+    let r = check(body)
+    let mut ok = !r.success() && r.out.contains("error[TemplateHoleType]") && r.out.contains(what)
+    ok = ok && !r.out.contains("help:") && !r.out.contains("internal compiler error")
+    ok = ok && r.out.split("error[").len() == 2
+    for n in notes {
+        if !r.out.contains(n) { ok = false }
+    }
+    if !ok { io.eprintln("want a note and no help for {what}\n{r.out}") }
+    assert(ok)
+}
+
+fn helps_without_field(body: Str, what: Str, helps: List[Str]) ! IO, FS.Write, Process.Spawn {
+    let r = check(body)
+    let mut ok = !r.success() && r.out.contains("error[TemplateHoleType]") && r.out.contains(what)
+    ok = ok && !r.out.contains(".nanos}") && !r.out.contains(".days}") && !r.out.contains("field")
+    for h in helps {
+        if !r.out.contains(h) { ok = false }
+    }
+    if !ok { io.eprintln("want {what}\n{r.out}") }
+    assert(ok)
+}
+
+test "an Instant hole has its text as the one help" {
+    helps_without_field(#"fn f(at: Instant) -> Int { sink(t"{at}") }
+fn main() {}
+"#, "`Instant` cannot be a Template value", [#"{at.display()}"#])
+}
+
+test "an Option of an Instant hole maps to its text" {
+    helps_without_field(#"fn f(done: Instant?) -> Int { sink(t"{done}") }
+fn main() {}
+"#, "`Option[Instant]` cannot be a Template value", [#"{done.map(fn(i) { i.display() })}"#])
+}
+
+test "an Option of a Char hole maps to its text" {
+    rejects(#"fn f(c: Char?) -> Int { sink(t"{c}") }
+fn main() {}
+"#, "cannot be a Template value", [#"{c.map(fn(x) { x.display() })}"#])
+}
+
+test "a Duration hole has a note and no help" {
+    note_only(#"fn f(d: Duration) -> Int { sink(t"{d}") }
+fn main() {}
+"#, "`Duration` cannot be a Template value",
+        ["a Duration has no one database form", #"{d.to_nanos()}"#, "database package"])
+}
+
+test "an Option of a Duration hole has the Duration note" {
+    note_only(#"fn f(d: Duration?) -> Int { sink(t"{d}") }
+fn main() {}
+"#, "`Option[Duration]` cannot be a Template value",
+        ["a Duration has no one database form", #"{d.map(fn(x) { x.to_nanos() })}"#])
+}
+
+test "a list hole has a note and no help" {
+    let note = "a list is not one value; a database package can have a function that makes one value from a list"
+    for ty in ["List[Int]", "List[Str]", "List[List[Int]]", "Option[List[Int]]"] {
+        note_only("fn f(ids: {ty}) -> Int \{ sink(t\"\{ids}\") }\nfn main() \{}\n",
+            "`{ty}` cannot be a Template value", [note])
+    }
+}
+
+test "a list of a type parameter hole has the list note" {
+    note_only(#"fn f[T](ids: List[T]) -> Int { sink(t"{ids}") }
+fn main() {}
+"#, "`List[T]` cannot be a Template value", ["a list is not one value"])
+}
+
+test "Raw of a Duration or a list gives the note" {
+    note_only(#"fn f(d: Duration) -> Int { sink(t"{Raw(d)}") }
+fn main() {}
+"#, "`Raw` wraps only a `Str`", ["a Duration has no one database form"])
+    note_only(#"fn f(ids: List[Int]) -> Int { sink(t"{Raw(ids)}") }
+fn main() {}
+"#, "`Raw` wraps only a `Str`", ["a list is not one value"])
+}
+
+test "a help never names a field of a std.time type" {
+    helps_without_field(#"import std.time.{Date}
+fn f(day: Date) -> Int { sink(t"{day}") }
+fn main() {}
+"#, "`Date` cannot be a Template value", [#"{day.display()}"#])
+    helps_without_field(#"fn f(m: Monotonic) -> Int { sink(t"{m}") }
+fn main() {}
+"#, "`Monotonic` cannot be a Template value", [])
+}
+
+test "a user type named Date keeps the field help" {
+    let r = check(#"type Date { days: Int }
+fn f(day: Date) -> Int { sink(t"{day}") }
+fn main() {}
+"#)
+    assert(r.out.contains(#"{day.days}"#))
+}
+
+test "each repair that a hole diagnostic names checks" {
+    let r = check(#"fn f(at: Instant, done: Instant?, d: Duration, od: Duration?, c: Char?) -> Int {
+    sink(t"{at.display()}{done.map(fn(i) { i.display() })}{d.to_nanos()}{od.map(fn(x) { x.to_nanos() })}{c.map(fn(x) { x.display() })}")
+}
+fn main() {}
+"#)
+    if !r.success() { io.eprintln(r.out) }
+    assert(r.success())
+}
+
+test "a tuple hole has no help that calls display" {
+    for ty in ["(Int, Int)", "(Int, Int)?"] {
+        let r = check("fn f(t: {ty}) -> Int \{ sink(t\"\{t}\") }\nfn main() \{}\n")
+        let ok = !r.success() && r.out.contains("error[TemplateHoleType]") && !r.out.contains(".display()")
+        if !ok { io.eprintln("want no display help for {ty}\n{r.out}") }
+        assert(ok)
+    }
+}
+
+test "the closure parameter of a repair does not take the name of the value" {
+    for ty in ["x: Char?", "i: Instant?", "x: Duration?"] {
+        let name = ty.substring(0, 1)
+        let r = check("fn f({ty}) -> Int \{ sink(t\"\{{name}}\") }\nfn main() \{}\n")
+        let ok = !r.success() && r.out.contains("{name}.map(fn(inner)")
+        if !ok { io.eprintln("want the parameter `inner` for {ty}\n{r.out}") }
+        assert(ok)
+    }
+}
+
+// Puts the text that the diagnostic says to send into the hole, and wants a check with no
+// error and no warning.
+fn apply_repair(decls: Str, param: Str, ty: Str) ! IO, FS.Write, Process.Spawn {
+    let body = fn(hole: Str) { "{decls}fn f({param}: {ty}) -> Int \{ sink(t\"{hole}\") }\nfn main() \{}\n" }
+    let refused = check(body("\{{param}}"))
+    let after = refused.out.split("send its text: `")
+    let after_note = refused.out.split("send `")
+    let tail = if after.len() > 1 { after.get(1) } else { after_note.get(1) }
+    let repair = match tail {
+        Some(s) => s.split("`").get(0) ?? ""
+        None => ""
+    }
+    let r = check(body(repair))
+    let ok = repair != "" && r.success() && !r.out.contains("warning[")
+    if !ok { io.eprintln("repair for {param}: {ty} is `{repair}`\n{refused.out}\n{r.out}") }
+    assert(ok)
+}
+
+test "the repair text of a hole diagnostic applies with no warning" {
+    apply_repair("", "at", "Instant")
+    apply_repair("", "i", "Instant?")
+    apply_repair("", "done", "Instant?")
+    apply_repair("", "c", "Char")
+    apply_repair("", "x", "Char?")
+    apply_repair("", "d", "Duration")
+    apply_repair("", "x", "Duration?")
+    apply_repair("import std.time.\{Date}\n", "x", "Date?")
+    let p = "type P \{ n: Int }\nimpl Display for P \{ fn fmt(self, mut sb: StringBuilder) \{ sb.write(\"\{self.n}\") } }\n"
+    apply_repair(p, "x", "P?")
+}
+
+// As `apply_repair`, for a program that has other names in scope: `HOLE` stands in `src` where
+// the hole expression goes.
+fn apply_in_scope(src: Str, hole: Str) ! IO, FS.Write, Process.Spawn {
+    let refused = check(src.replace("HOLE", "\{{hole}}"))
+    let repair = match refused.out.split("send its text: `").get(1) {
+        Some(s) => s.split("`").get(0) ?? ""
+        None => ""
+    }
+    let r = check(src.replace("HOLE", repair))
+    let ok = repair != "" && r.success() && !r.out.contains("warning[")
+    if !ok { io.eprintln("repair for {src} is `{repair}`\n{refused.out}\n{r.out}") }
+    assert(ok)
+}
+
+test "the closure parameter of a repair shadows no name in scope" {
+    apply_in_scope("fn f(x: Int, c: Char?) -> Int \{ sink(t\"HOLE\") + x }\nfn main() \{}\n", "c")
+    apply_in_scope("fn g(n: Int) -> Char? \{ if n > 0 \{ Some('a') } else \{ None } }\nfn f(x: Int) -> Int \{ sink(t\"HOLE\") }\nfn main() \{}\n", "g(x)")
+    apply_in_scope("fn f(x: Int, inner: Int, c: Char?) -> Int \{ sink(t\"HOLE\") + x + inner }\nfn main() \{}\n", "c")
+    apply_in_scope("fn f(i: Int, at: Instant?) -> Int \{ sink(t\"HOLE\") + i }\nfn main() \{}\n", "at")
+}
