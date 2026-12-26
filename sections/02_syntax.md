@@ -1794,6 +1794,7 @@ The cost is one test at each write to a shared cell. §2.8 *Shared cells in a sp
 - An enum variant whose payloads are static.
 - An empty-collection constructor with no arguments: `[]`, `Map.new()`, `Set.new()`, `Map.new[K, V]()`, `Set.new[T]()` (§3.2.2 *Construction and Mutability*).
 - A function literal. Its body does not run at initialization. The compiler checks the body as it checks any function body, and the body's effects go in the literal's type, not in the initializer. A body that reads a `let mut` gives the literal `State` in its row (§4.16).
+- A handler literal (§4.7), for the same reason: to make it runs no code. No clause runs at initialization. The compiler checks each clause as it checks any handler clause, and the effects of the clauses go in the literal's type (§4.7.1 *The clause row*), not in the initializer. A clause that reads or writes a `let mut` gives the literal `State` in its clause row (§4.16).
 - A foreign constant (§9.1, *`@ffi let` — Foreign Constants*), as a bare leaf only: the name alone, or the name as an element of a list literal, tuple literal, struct literal or variant literal. The target's C compiler sets its value, so the front end cannot fold it. An operator over it is not static.
 
 Nothing else is static. In particular, these are not:
@@ -1899,6 +1900,126 @@ fn ports() -> Map[Str, Int] ! State {
 ```
 
 The second form reads a `let mut`, so `ports` and each function that calls it have `State` in their row (§4.16.2), and a `pub` function among them must declare it (E0552).
+
+**A handler at module level.** A clause runs when the program calls the operation inside a `with`. By then, each module binding has its value, so a clause may read one. The type of the binding shows what the clauses do:
+
+```blink
+effect Ping { effect Op { fn ping() -> Int } }
+fn ask() -> Int ! Ping { ping.ping() }
+
+let BASE = 5
+let mut n = 0
+
+let FIXED = handler Ping.Op { fn ping() -> Int { 7 } }           // Handler[Ping.Op]
+let NEXT = handler Ping.Op { fn ping() -> Int { BASE + 1 } }     // Handler[Ping.Op]
+let COUNT = handler Ping.Op {                                    // Handler[Ping.Op ! State]
+    fn ping() -> Int {
+        n += 1
+        n
+    }
+}
+let LOUD = handler Ping.Op {                                     // Handler[Ping.Op ! IO.Print]
+    fn ping() -> Int {
+        io.println("in")
+        7
+    }
+}
+
+type Box { h: Handler[Ping.Op] }
+let BOX = Box { h: handler Ping.Op { fn ping() -> Int { 7 } } }  // a static field value
+
+fn main() {
+    with FIXED { io.println("{ask()}") }                         // 7
+    with NEXT { io.println("{ask()}") }                          // 6
+    with COUNT { io.println("{ask()}") }                         // 1
+    with COUNT { io.println("{ask()}") }                         // 2: each `with COUNT` counts on the same `n`
+    with LOUD { io.println("{ask()}") }                          // in, then 7
+    with BOX.h { io.println("{ask()}") }                         // 7
+}
+```
+
+The program has one value of each binding. For a count that starts again at each `with`, write a function that makes the handler, with the count in a local `let mut`.
+
+The effects of the clauses count in the row of the function that has the `with`, as for any other handler (§4.7.1 *Charge at the `with`*). A private function infers `State`, and a `pub` function declares it (§4.16.1):
+
+```blink pending
+effect Ping { effect Op { fn ping() -> Int } }
+fn ask() -> Int ! Ping { ping.ping() }
+let mut n = 0
+let COUNT = handler Ping.Op {
+    fn ping() -> Int {
+        n += 1
+        n
+    }
+}
+let LOUD = handler Ping.Op {
+    fn ping() -> Int {
+        io.println("in")
+        7
+    }
+}
+
+pub fn total() -> Int ! State { with COUNT { ask() } }           // OK
+fn local() -> Int { with COUNT { ask() } }                       // OK: `State` is inferred
+pub fn hidden() -> Int { with COUNT { ask() } }                  // error[UndeclaredModuleState] (E0552)
+fn quiet() -> Int { with LOUD { ask() } }                        // error[UndeclaredEffect] (E0500): IO.Print
+let T: Handler[Ping.Op] = handler Ping.Op {                      // error[TypeError] (E0300): found `Handler[Ping.Op ! State]`
+    fn ping() -> Int {
+        n += 1
+        n
+    }
+}
+```
+
+An operation that the literal leaves out goes to the handler around the `with`, not to a handler at the `let` (§4.7.1 *Where a forward goes*). So one binding can forward to a different handler at each `with`:
+
+```blink
+effect Ping {
+    effect Op {
+        fn ping() -> Int
+        fn pong() -> Int
+    }
+}
+let PONG = handler Ping.Op { fn pong() -> Int { 2 } }            // leaves out `ping`
+
+fn both() -> Int ! Ping { ping.ping() * 10 + ping.pong() }
+
+fn fixed(k: Int) -> Handler[Ping.Op] {
+    handler Ping.Op {
+        fn ping() -> Int { k }
+        fn pong() -> Int { 1 }
+    }
+}
+
+fn main() {
+    with fixed(1), PONG { io.println("{both()}") }               // 12
+    with fixed(3), PONG { io.println("{both()}") }               // 32
+}
+```
+
+A call is not static, also when it gives a handler. When the initializer has a `Handler` type, the help does not offer a `const` or a `let mut`. When the whole initializer is a call, as in `H` below, the help says to make the call at the `with`. There is no `fix:`, because `mk` can make new state at each call, and only the author knows if one shared handler is right:
+
+```blink pending
+effect Ping { effect Op { fn ping() -> Int } }
+fn mk() -> Handler[Ping.Op] { handler Ping.Op { fn ping() -> Int { 9 } } }
+const DEBUG = false
+
+let H = mk()                                                     // error[NonInitExpr]: function call
+let M = if DEBUG { mk() } else { handler Ping.Op { fn ping() -> Int { 0 } } }
+                                                                 // error[NonInitExpr]: `if` expression
+```
+
+```
+error[NonInitExpr]: the initializer of module-level `H` is not static
+ --> src/main.bl:5:9
+  |
+5 | let H = mk()
+  |         ^^^^ function call
+  |
+  = note: a module-level initializer cannot run code before `main`
+  = help: call `mk()` where you use it: `with mk() { .. }`,
+          or write the handler literal here
+```
 
 **Function-local shadowing is unaffected.** Within function bodies, `let` shadowing remains allowed (§2.2). This distinction reflects different scoping models: function bodies use sequential lexical scoping (each `let` opens a new scope), while modules use a flat namespace (all bindings coexist).
 
@@ -4569,7 +4690,7 @@ let share = 100 / SHARDS                        // error[ConstEvalPanic]: divisi
 let sizes = [1, 64 % SHARDS]                    // error[ConstEvalPanic]: division by zero, at the list element
 ```
 
-A module-level `let` or `let mut` initializer is a static expression (§2.12.1). The rule applies to each const expression in it: the whole initializer, a list or tuple element, a struct field, a variant payload, and a `const` reference. The body of a function literal is not part of the initializer and does not run at initialization, so the rule does not reach it. A literal that is out of range is E0318, not E0546, as in the other contexts (§3.2, *Integer literal range*).
+A module-level `let` or `let mut` initializer is a static expression (§2.12.1). The rule applies to each const expression in it: the whole initializer, a list or tuple element, a struct field, a variant payload, and a `const` reference. The body of a function literal or of a handler clause is not part of the initializer and does not run at initialization, so the rule does not reach it. A literal that is out of range is E0318, not E0546, as in the other contexts (§3.2, *Integer literal range*).
 
 The error points at the subexpression that fails. It has one `note:` for each `const` reference that leads to the failing value, so the reader can find the const that holds the 0:
 
@@ -4613,7 +4734,7 @@ There is no `const mut` — constants are inherently immutable. `const mut` is a
 | Mutability | Never | `let mut` allowed |
 | `pub` export | Yes | Yes (immutable only) |
 
-Module-level `let` holds module state. Its initializer must be a static expression (§2.12.1). That set is wider than the const expressions: it adds list and tuple literals, empty-collection constructors and function literals. No other call is static.
+Module-level `let` holds module state. Its initializer must be a static expression (§2.12.1). That set is wider than the const expressions: it adds list and tuple literals, empty-collection constructors, function literals and handler literals. No other call is static.
 
 ```blink
 // Compile-time constant
