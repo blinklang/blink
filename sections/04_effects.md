@@ -11967,7 +11967,7 @@ A field that is not `pub` counts too. So the author of a slotted type who adds a
 
 In the type of a callback, a parameter `List[Hold[! _]]` takes a list of any row (§4.15.2, *Whose `_` it is*). A fn that takes only one row does not fit it:
 
-```blink pending
+```blink
 type Hold[! _] {
     f: fn() -> () ! _
 }

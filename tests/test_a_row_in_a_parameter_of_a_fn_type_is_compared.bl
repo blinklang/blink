@@ -1,0 +1,133 @@
+// sections/04_effects.md §4.15.1: in a parameter position the fit runs the other way, because the
+// value calls what it receives. The row that the callback names for a slot (§4.15.5) covers the
+// row that the fn type names, and a `_` there takes a callback of any row only.
+
+import compile_test_helpers.{e0574_sites_via_cli}
+
+let HEAD = #"type Hold[! _] { f: fn() -> () ! _ }
+fn quiet() {}
+fn loud() ! IO.Print { io.println("LOUD") }
+fn hold(f: fn() -> () ! _) -> Hold[! _] { Hold { f: f } }
+fn look(h: Hold) { (h.f)() }
+fn look_print(h: Hold[! IO.Print]) ! IO.Print { (h.f)() }
+fn look_io(h: Hold[! IO]) ! IO { (h.f)() }
+fn keep_print(h: Hold[! IO.Print]) {}
+fn keep_io(h: Hold[! IO]) {}
+fn count(xs: List[Hold[! _]]) -> Int { xs.len() }
+fn fill(mut xs: List[Hold[! IO.Print]]) -> Int {
+    xs.push(Hold { f: loud })
+    xs.len()
+}
+type Cell[T] { v: T }
+type Cleanup[! _] { action: fn() -> () ! _ }
+fn cleanup(action: fn() -> () ! _) -> Cleanup[! _] { Cleanup { action: action } }
+fn w[T](x: T, k: fn(T) -> ()) { k(x) }
+fn wide[T](x: T, k: fn(T) -> () ! _) ! _ { k(x) }
+fn counted[T](x: T, k: fn(T) -> Int) -> Int { k(x) }
+fn cell[T](x: Cell[T], k: fn(T) -> ()) { k(x.v) }
+fn flip[T](k: fn(T) -> (), x: T) { k(x) }
+fn use1(h: Hold) {}
+type Feeder {}
+trait Feeds { fn feed[T](self, x: T, k: fn(T) -> ()) }
+impl Feeds for Feeder { fn feed[T](self, x: T, k: fn(T) -> ()) { k(x) } }"#
+
+// The lines of each E0574 of `body` under HEAD, counted from the first line of `body`.
+fn lines_of(body: Str, tag: Str) -> List[Int] ! FS.Write, Process.Spawn, FS.Delete, Env.Read {
+    let base = HEAD.split("\n").len()
+    let mut at: List[Int] = []
+    for site in e0574_sites_via_cli("{HEAD}\n{body}\n", "param_row_{tag}_{env.pid()}") {
+        at.push((site.split(":").get(0) ?? "").trim().parse_int().unwrap() - base)
+    }
+    at.sort()
+}
+
+test "a callback that names a narrower row in a parameter is E0574" {
+    let cases: List[(Str, Str)] = [
+        ("closure", #"fn ap(k: fn(Hold[! IO.Print]) -> ()) { k(hold(loud)) }
+fn go() { ap(fn(h: Hold) { look(h) }) }"#),
+        ("named_fn", #"fn feed(put: fn(Hold[! IO.Print]) -> (), h: Hold[! IO.Print]) { put(h) }
+fn go() { feed(look, Hold { f: loud }) }"#),
+        ("any_row_place", #"fn feed(put: fn(Hold[! _]) -> (), h: Hold[! _]) { put(h) }
+fn go() { feed(look, Hold { f: loud }) }"#),
+        ("one_row_into_any_row", #"fn feed(put: fn(Hold[! _]) -> ()) {}
+fn go() { feed(keep_print) }"#),
+        ("narrower_row_that_is_not_called", #"fn feed(put: fn(Hold[! IO]) -> ()) {}
+fn go() { feed(keep_print) }"#),
+        ("flipped_twice", #"fn feed(put: fn(fn(Hold[! IO.Print]) -> ()) -> ()) {}
+fn go(g: fn(fn(Hold[! IO]) -> ()) -> ()) { feed(g) }"#),
+        ("returned", #"fn pick() -> fn(Hold[! IO]) -> () {
+    keep_print }"#),
+        ("stored_in_a_field", #"type Sink { put: fn(Hold[! IO]) -> () }
+fn go() { let s = Sink { put: keep_print } }"#),
+        ("bare_is_the_empty_row", #"fn ap(k: fn(Hold[! IO.Print]) -> () ! IO.Print) ! IO.Print { k(hold(loud)) }
+fn go() ! IO.Print { ap(fn(h: Hold) {}) }"#),
+        ("wider_row_in_a_list", #"fn feed(put: fn(List[Hold[! IO.Print]]) -> ()) {}
+fn go(k: fn(List[Hold[! IO]]) -> ()) { feed(k) }"#),
+        ("annotated_let", #"fn ok() {}
+fn go() { let k: fn(Hold[! IO.Print]) -> () = look }"#),
+        ("list_in_a_parameter", #"fn run(k: fn(List[Hold[! _]]) -> Int) -> Int { k([Hold { f: quiet }]) }
+fn go() { run(fill) }"#),
+        ("written_any_row_given_a_pure_value", #"fn v(x: Hold[! _], k: fn(Hold[! _]) -> () ! _) ! _ { k(x) }
+fn go() { v(hold(quiet), use1) }"#),
+        ("row_of_a_call_result_closure", #"
+fn go() { w(hold(loud), fn(h: Hold) { look(h) }) }"#),
+        ("row_of_a_call_result_named_fn", #"
+fn go() { w(hold(loud), use1) }"#),
+        ("row_of_a_struct_literal", #"
+fn go() { w(Hold { f: loud }, fn(h: Hold) { look(h) }) }"#),
+        ("row_of_a_let", #"fn go() { let h = hold(loud)
+    w(h, fn(g: Hold) { look(g) }) }"#),
+        ("row_of_a_value_given_after_the_callback", #"
+fn go() { flip(fn(h: Hold) { look(h) }, hold(loud)) }"#),
+        ("row_of_a_list_element", #"
+fn go() { let _ = counted([hold(loud)], count_pure) }
+fn count_pure(hs: List[Hold]) -> Int { hs.len() }"#),
+        ("row_of_a_cell", #"
+fn go() { cell(Cell { v: hold(loud) }, fn(h: Hold) { look(h) }) }"#),
+        ("row_of_a_receiver_of_map", #"
+fn go() { let _ = Some(hold(loud)).map(fn(h: Hold) -> Int { 1 }) }"#),
+        ("row_of_a_trait_method_argument", #"
+fn go() { Feeder {}.feed(hold(loud), fn(h: Hold) { look(h) }) }"#),
+    ]
+    let mut bad: List[Str] = []
+    for case in cases {
+        let (tag, body) = case
+        let at = lines_of(body, tag)
+        if at != [2] { bad.push("{tag}: want one E0574 on line 2, got {at.debug()}") }
+    }
+    assert_eq(bad.join("\n"), "")
+}
+
+test "a callback that names the same or a wider row in a parameter fits" {
+    let body = #"fn a(k: fn(Hold[! IO.Print]) -> () ! IO.Print) ! IO.Print { k(hold(loud)) }
+fn any(k: fn(Hold[! _]) -> ()) {}
+fn run(k: fn(List[Hold[! _]]) -> Int) -> Int { k([Hold { f: quiet }]) }
+fn pure_place(k: fn(Hold) -> ()) { k(hold(quiet)) }
+fn narrow(put: fn(Hold[! IO.Print]) -> ()) {}
+fn nested(put: fn(fn(Hold[! IO]) -> ()) -> ()) {}
+fn same(g: fn(fn(Hold[! IO]) -> ()) -> ()) { nested(g) }
+fn wider(g: fn(fn(Hold[! IO.Print]) -> ()) -> ()) { nested(g) }
+fn go() ! IO {
+    a(look_print)
+    a(fn(h: Hold[! IO.Print]) { (h.f)() })
+    a(fn(h) { (h.f)() })
+    any(fn(h: Hold[! _]) {})
+    narrow(keep_print)
+    narrow(keep_io)
+    let _ = run(count)
+    pure_place(look)
+    w(hold(quiet), fn(h: Hold) { (h.f)() })
+    let q = hold(quiet)
+    w(q, fn(h: Hold) { (h.f)() })
+    let _ = counted([hold(quiet)], count_pure)
+    cell(Cell { v: hold(quiet) }, fn(h: Hold) { (h.f)() })
+    w(cleanup(fn() {}), fn(c: Cleanup) { (c.action)() })
+    let _ = Some(hold(quiet)).map(fn(h: Hold) -> Int { 1 })
+    wide(hold(loud), fn(h: Hold[! IO.Print]) { (h.f)() })
+    w(hold(quiet), use1)
+    flip(fn(h: Hold) { (h.f)() }, hold(quiet))
+    Feeder {}.feed(hold(quiet), fn(h: Hold) { (h.f)() })
+}
+fn count_pure(hs: List[Hold]) -> Int { hs.len() }"#
+    assert_eq(lines_of(body, "fits").debug(), "[]")
+}

@@ -4,6 +4,40 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 ## Breaking Changes (unreleased)
 
+- **The row of a slot in a parameter of a function type is checked (sections 4.15.1 and 4.15.5).** A function or closure that names `Hold`, the empty row, no longer fits `fn(Hold[! IO.Print]) -> ()`: the function type can give it a `Hold` with an effect that it did not name, and the effect ran undeclared. It is now `E0574`. A `_` there (`fn(Hold[! _]) -> ()`) takes only a function that takes any row, and inside a type argument (`fn(List[Hold[! IO.Print]]) -> ()`) the two rows must be equal. Where a type parameter gives the type, as in `fn w[T](x: T, k: fn(T) -> ())`, the row is that of the value of `x`, so `w(hold(quiet), fn(h: Hold) {})` fits. To fix it, name the row in the parameter and declare the effect:
+
+  ```blink
+  type Hold[! _] {
+      f: fn() -> () ! _
+  }
+
+  fn loud() ! IO.Print {
+      io.println("loud")
+  }
+
+  fn ap(k: fn(Hold[! IO.Print]) -> () ! IO.Print) ! IO.Print {
+      k(Hold { f: loud })
+  }
+
+  fn main() ! IO.Print {
+      ap(fn(h: Hold[! IO.Print]) { (h.f)() })    // was: fn(h: Hold)
+  }
+  ```
+
+  The same holds when the parameter of the function names more in a list than the function type does. Here `run_all` names `IO` where `ap` passes a list of `Hold[! IO.Print]`, and `ap(run_all)` was accepted. Name the row that `ap` passes:
+
+  ```blink
+  fn run_all(xs: List[Hold[! IO.Print]]) ! IO.Print {    // was: List[Hold[! IO]]) ! IO
+      for h in xs { (h.f)() }
+  }
+
+  fn ap(k: fn(List[Hold[! IO.Print]]) -> () ! IO) ! IO {
+      k([Hold { f: loud }])
+  }
+  ```
+
+  Known limit: where a type parameter takes its type from a call result, and a later function value gets that type, the compiler can refuse a correct program, with help that names `Hold[! _]`. It does so for a returned closure that holds the value (`mk(hold(quiet))(fn(h: Hold) { ... })`), for a variant with the value and the callback (`E.A(hold(quiet), fn(h: Hold) {})`), and for the value in a field of a generic struct. To repair, bind the value with its type first: `let x: Hold = hold(quiet)`, then pass `x`.
+
 - **A call is charged the row of the fns that go in inside a list, an option, a tuple or a result (section 4.15.4).** A call with `same([say]).map(app)`, where `same` is `fn(List[fn() -> Int ! _]) -> List[fn() -> Int ! _]`, now needs the effects of `say`. Before, `blink check` passed it and the effect ran. To fix it, add the effect that the error names. Known limit: `[Some(quiet)].fold(quiet, fn(a, o) { un(o) })`, where `un` takes an `Option[fn() -> Int ! _]` and returns the fn, is refused although `quiet` has no effects. Written types on the closure parameters do not help. Pass a named fn, `fn step(a: fn() -> Int, o: Option[fn() -> Int]) -> (fn() -> Int) { un(o) }`, or use a `for` loop. Also refused, with `needs effect `?``: a closure with no written parameter type that goes to a `_` fn, calls its parameter, keeps the result in a local, runs that local and gives it out. It is refused even when the values have no effects. A written type on the local does not help. Write the type of the closure parameter, such as `fn(f: fn() -> List[fn() -> Int])`.
 
   Not checked yet. These programs pass `blink check`, and an effect in such a value can run undeclared: a local closure whose list parameter writes a row, called with a list of effectful fns; a list of effectful fns that a destructuring `let` takes out; a call through a fn value, such as `let r = run_all` then `r([say])`; and a named fn with `! _` given where the callback gets an effectful fn, such as `run_all_of(app)` or `each([say], app)`.
