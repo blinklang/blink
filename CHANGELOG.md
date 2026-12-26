@@ -14,6 +14,13 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
   To fix it, write the type of the parameter: `fn(o: U8?) { o ?? 200 }`. For a `Result`, use a `match`.
 
+- **A value of a type parameter does not fit a `Never` slot (section 3.2).** A call, a return, a `let`, an assignment, a field and a type argument such as `List[T]` against `List[Never]` now give `E0300`. Before, `blink check` passed them, so a program could put a real value in a `Never` slot.
+
+  ```blink fragment
+  fn n(a: Never) -> Int { a }
+  fn g[T](x: T) -> Int { n(x) }   // E0300 -- expects Never, got T
+  ```
+
 - **A function value with a `Never` parameter takes no value there (section 3.2).** A call through a closure or a function value now gives `E0300`, as a call of the named function does. Before, `blink check` passed it and the program stopped with a core dump.
 
   ```blink fragment
