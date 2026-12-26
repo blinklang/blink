@@ -59,13 +59,13 @@ fn main() {
 "#), 1)
 }
 
-test "what the literal makes after the block ended keeps its warning" {
+test "what the literal makes after the block ended is a part of the value" {
     assert_eq(warned("arena_value_late_body", #"
 fn made(n: Int) -> fn(Int) -> Str {
     with arena { fn(i: Int) -> Str { "{n} {i}" } }
 }
 fn main() { io.println(made(4)(0)) }
-"#), 1)
+"#), 0)
 }
 
 test "the result of an arena function gives a warning only when it leaves the block" {
@@ -120,14 +120,22 @@ fn main() {
     assert_eq(warned("arena_foreign_number", program.replace("PARAM", "b: Int").replace("reads(b)", "reads(b.len())")), 0)
 }
 
+// The function can keep the literal and with it each text that the literal makes. One warning at
+// the call stands for all of them.
 test "a foreign function that takes a function gives a warning" {
-    assert_eq(warned("arena_foreign_callback", #"
+    let program = #"
 @ffi("c", "blink_test_no_such_symbol")
-fn runs(f: fn(Int) -> Str) -> Int ! Arena {}
+fn runs(f: fn(Int) -> Str) -> Int ROW {}
 fn main() {
-    with arena { let _ = runs(fn(i: Int) -> Str { "n{i}" }) }
+    let part = "a"
+    with arena { let _ = runs(fn(i: Int) -> Str { BODY }) }
 }
-"#), 2)
+"#
+    let text = "\"n\{i}\""
+    assert_eq(warned("arena_foreign_callback", program.replace("ROW", "! Arena").replace("BODY", text)), 1)
+    assert_eq(warned("arena_foreign_callback_text", program.replace("ROW", "! ()").replace("BODY", text)), 1)
+    assert_eq(warned("arena_foreign_callback_capture", program.replace("ROW", "! ()").replace("BODY", "part")), 1)
+    assert_eq(warned("arena_foreign_callback_none", program.replace("ROW", "! ()").replace("BODY", "\"n\"")), 0)
 }
 
 test "a literal that an arena function runs keeps the warning for what it makes" {
@@ -204,6 +212,7 @@ fn main() {
 "#
     assert_eq(warned("arena_channel_reads", program.replace("WRITE", "")), 0)
     assert_eq(warned("arena_channel_writes", program.replace("WRITE", "xs.push(\"x\{xs.len()}\")")), 0)
+    assert_eq(warned("arena_channel_writes_by_call", program.replace("fn main()", "fn put(mut l: List[Str], s: Str) \{ l.push(s) }\nfn main()").replace("WRITE", "put(xs, \"x\{xs.len()}\")")), 0)
     assert_eq(warned("arena_channel_writes_list", program.replace("List[Str]", "List[List[Str]]").replace("WRITE", "xs.push([\"x\{xs.len()}\"])")), 1)
 }
 
@@ -301,4 +310,182 @@ fn main() {
 "#
     assert_eq(warned("arena_loop_pattern_stays", program.replace("USE", "io.println(\"\{a.len()} \{n}\")")), 0)
     assert_eq(warned("arena_loop_pattern_leaves", program.replace("USE", "old.push(a)")), 1)
+}
+
+test "what a function literal holds or makes later gives a warning only when another place keeps it" {
+    let program = #"
+let mut hooks: List[fn(Int) -> Str] = []
+fn made(n: Int) -> fn(Int) -> Str {
+    with arena {
+        let xs = ["x{n}"]
+        let f = fn(i: Int) -> Str { "{xs.len()} {i}" }
+        USE
+        f
+    }
+}
+fn main() { io.println("{made(4)(0)} {hooks.len()}") }
+"#
+    assert_eq(warned("arena_literal_is_value", program.replace("USE", "let _ = f(1)")), 0)
+    assert_eq(warned("arena_literal_is_kept", program.replace("USE\n        f", "hooks.push(f)\n        fn(i: Int) -> Str \{ \"\" }")), 1)
+}
+
+test "a value of the block that holds an older list gives no warning" {
+    let program = #"
+fn made(older: List[List[Str]], n: Int) -> Int {
+    let kept = with arena {
+        let l = [[["x{n}"]], older]
+        USE
+    }
+    kept
+}
+fn main() { io.println("{made([["a"]], 4)}") }
+"#
+    let value = program.replace("USE\n    }\n    kept", "l\n    }\n    kept.len()")
+    assert_eq(warned("arena_value_holds_older", value), 0)
+    assert_eq(warned("arena_holds_older_stays", program.replace("USE", "l.len()")), 0)
+    let store = "let mut o = l.get(1).unwrap()\n        o.push([\"y\{n}\"])\n        l.len()"
+    assert_eq(warned("arena_store_in_older_part", program.replace("USE", store)), 1)
+}
+
+test "a store that a callee makes in an older part of its argument gives a warning" {
+    let program = #"
+fn add(mut rows: List[List[List[Str]]], item: List[Str]) {
+    let mut o = rows.get(1).unwrap()
+    o.push(item)
+}
+fn look(rows: List[List[List[Str]]], item: List[Str]) -> Int { rows.len() + item.len() }
+fn made(older: List[List[Str]], n: Int) -> Int {
+    with arena {
+        let mut l = [[["x{n}"]], older]
+        USE(l, ["y{n}"])
+        l.len()
+    }
+}
+fn main() { io.println("{made([["a"]], 4)}") }
+"#
+    assert_eq(warned("arena_callee_reads_older_part", program.replace("USE", "let _ = look")), 0)
+    assert_eq(warned("arena_callee_stores_in_older_part", program.replace("USE", "add")), 1)
+}
+
+test "a literal that calls itself or changes a name of the block gives no warning as the value" {
+    assert_eq(warned("arena_value_recursive", #"
+fn main() {
+    let g = with arena {
+        let mut fact = fn(n: Int) -> Int { n }
+        fact = fn(n: Int) -> Int { if n <= 1 { 1 } else { n * fact(n - 1) } }
+        fn(n: Int) -> Int { fact(n) }
+    }
+    io.println("{g(5)}")
+}
+"#), 0)
+    assert_eq(warned("arena_value_changes_name", #"
+fn main() {
+    let g = with arena {
+        let mut s = "a"
+        fn() -> Int {
+            s = s.concat("b")
+            s.len()
+        }
+    }
+    io.println("{g()}")
+}
+"#), 0)
+}
+
+test "a literal that changes a name from outside the block gives no warning for a text" {
+    assert_eq(warned("arena_value_changes_older_name", #"
+fn main() {
+    let mut s = "a"
+    let g = with arena {
+        fn() -> Int {
+            s = s.concat("b")
+            s.len()
+        }
+    }
+    io.println("{g()} {s}")
+}
+"#), 0)
+}
+
+test "a literal that puts a list in a name from outside the block gives a warning" {
+    assert_eq(warned("arena_value_stores_older_name", #"
+fn main() {
+    let mut old = ["a"]
+    let g = with arena {
+        fn(n: Int) -> Int {
+            old = ["b{n}"]
+            old.len()
+        }
+    }
+    io.println("{g(1)} {old.len()}")
+}
+"#), 1)
+}
+
+test "a handler or a template that the value of the block holds gives no warning" {
+    let program = #"
+pub effect Rd { effect Read { fn read(t: Template[Rd]) -> Str } }
+effect Cnt { effect Get { fn get(i: Int) -> Int } }
+fn through(h: Handler[Cnt], i: Int) -> Int { with h { cnt.get(i) } }
+fn tpl(t: Template[Rd]) -> Template[Rd] ! Arena { t }
+fn made(n: Int) -> fn(Int) -> Int {
+    with arena {
+        let xs = [n, 2]
+        LET
+    }
+}
+fn main() { io.println("{made(4)(0)}") }
+"#
+    let made_by = "let h = handler Cnt \{ fn get(i: Int) -> Int \{ xs.get(i).unwrap() } }\n        "
+    assert_eq(warned("arena_value_holds_handler", program.replace("LET", made_by.concat("fn(i: Int) -> Int \{ through(h, i) }"))), 0)
+    assert_eq(warned("arena_handler_in_block", program.replace("LET", made_by.concat("let k = with h \{ cnt.get(0) }\n        fn(i: Int) -> Int \{ i + k }"))), 0)
+    assert_eq(warned("arena_value_holds_template", program.replace("LET", "let t = tpl(t\"id=\{n}\")\n        fn(i: Int) -> Int \{ t.parts().len() + i }")), 0)
+}
+
+test "a list that a handler operation gives to any code keeps its warning" {
+    assert_eq(warned("arena_handler_gives_list", #"
+effect Src { effect Get { fn rows() -> List[Str] } }
+let mut kept: List[List[Str]] = []
+fn keep() ! Src.Get { kept.push(src.rows()) }
+fn main() {
+    let n = 7
+    with arena {
+        let xs = ["x{n}"]
+        with handler Src.Get { fn rows() -> List[Str] { xs } } { keep() }
+    }
+    io.println("{kept.len()}")
+}
+"#), 1)
+}
+
+test "the value of a trait method that gives its argument back gives no warning" {
+    assert_eq(warned("arena_value_trait_method", #"
+trait Echoer[T] { fn echo_one(self, x: T) -> T }
+impl[T] Echoer[T] for List[T] { fn echo_one(_self, x: T) -> T { x } }
+type P { tags: List[Str] }
+fn main() {
+    let n = 7
+    let e = with arena {
+        let ps = [P { tags: ["a{n}"] }]
+        ps.echo_one(P { tags: ["b{n}"] })
+    }
+    io.println("{e.tags.len()}")
+}
+"#), 0)
+}
+
+test "the outer block covers the value of an inner block" {
+    let program = #"
+let mut kept: List[List[Str]] = []
+fn main() {
+    let n = 7
+    with arena {
+        let xs = with arena { ["x{n}"] }
+        USE
+    }
+    io.println("{kept.len()}")
+}
+"#
+    assert_eq(warned("arena_inner_value_stays", program.replace("USE", "io.println(\"\{xs.len()}\")")), 0)
+    assert_eq(warned("arena_inner_value_leaves", program.replace("USE", "kept.push(xs)")), 1)
 }

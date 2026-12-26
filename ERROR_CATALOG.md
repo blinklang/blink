@@ -236,9 +236,6 @@ ICE codes use the `I` prefix. `@allow` and `[lints]` take warning names only, so
 | SpawnOutsideScope | E0652 | An `async.spawn` with no `async.scope` written around it in the same function. A scope of the caller, around a `with handler`, or around the task that spawns does not count. The help depends on the place of the spawn | Closures | §4.13 |
 | ArenaValueEscapes | E0700 | Arena-scoped value escapes arena scope | Arena | §5.2 |
 | ArenaTypeContainsCycle | E0701 | Type crossing `with arena { }` boundary contains a cycle; the compiler judges a type that holds a type parameter on each instance, at the first call with no type parameter | Arena | §5.2, §3.6 |
-| ArenaClosureTailUnsupported | E0702 | Closure-typed arena tail cannot be promoted (umbrella) | Arena | §5.2 |
-| ArenaClosureTailNonLiteral | E0702a | Closure-typed arena tail isn't a literal bound in this block | Arena | §5.2 |
-| ArenaClosureUnsupportedCapture | E0702d | Closure-tail capture kind unsupported by descriptor walker | Arena | §5.2 |
 | SealedMethodOverride | E0731 | `impl` overrides a trait default method declared `final` | Trait sealing | §3.6 |
 | FinalRequiresBody | E0732 | `final` modifier applied to a body-less (required) trait method | Trait sealing | §3.6 |
 | TypeNotTrait | E0740 | A name that resolves to a type stands where a trait is expected: a bound, a `where` constraint, the trait of an impl header, a supertrait clause, the argument of `@derive(...)`, or the left side of `for` in an impl-qualified call head `(Trait for Type)`. The name may carry a module qualifier. In a call head, when the left side is a type and the right side is a trait, the note says which side is the trait and the help gives the swapped head; otherwise the help suggests no swap | Method resolution | §3c.4, §10.1 |
@@ -472,6 +469,9 @@ A retired code and its name are never reused (see *Conventions*). `blink explain
 | AmbiguousConstruction | E0519 | It reported a bare variant that two or more enums declare, with no expected type. A bare user variant in an expression is now always an error, and the help lists each enum | UnqualifiedVariant (E0554) |
 | UnknownMethod | W0501 | It warned on a call whose receiver type was not known, and the build then stopped on a C compiler error. A clean `blink check` now promises the build (§6.7), so such a call is an error. A poison receiver gets no diagnostic (§6.3.5) | UnresolvedMethod (E0505), or CannotInferType (E0301) when that fires first |
 | StateNotHandleable | — | It named one effect. E0545 now covers each built-in effect that has no handler of its own, so the name says the rule. Its code lives on under the new name | EffectNotHandleable (E0545) |
+| ArenaClosureTailUnsupported | E0702 | The value of a `with arena { }` block was a copy, and the copy could not take some closures. The value is no copy now (§5.2.1) | None |
+| ArenaClosureTailNonLiteral | E0702a | The same copy could not take a closure that a call made | None |
+| ArenaClosureUnsupportedCapture | E0702d | The same copy could not take some captures | None |
 
 ---
 

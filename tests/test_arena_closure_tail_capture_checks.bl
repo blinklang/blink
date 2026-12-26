@@ -1,8 +1,5 @@
-// Spec 05 §5.2.1: a closure tail of `with arena { }` is promoted through its capture
-// descriptors, so each capture must have a walker (E0701 when its type holds itself),
-// the closure must be a literal bound in the block
-// (E0702a otherwise), and a block-local value a promoted closure captures is promoted
-// with it rather than reported as an escape (E0700).
+// Spec 05 §5.2.1: a closure can be the value of a `with arena { }` block, also when a call made
+// it. What it captures belongs to the value, so it stays valid after the block.
 
 import compile_test_helpers
 
@@ -11,11 +8,6 @@ import compile_test_helpers
 fn run_after_clobber(body: Str, tag: Str) -> compile_test_helpers.RunResult ! FS.Delete, FS.Read, FS.Write, Process.Spawn, Env.Read {
     let src = "import std.io\nfn clobber() \{\n    with arena \{\n        let mut t: List[Int] = []\n        let mut i = 0\n        while i < 4000 \{\n            t.push(-7)\n            i = i + 1\n        }\n    }\n}\nfn main() ! IO \{\n{body}\n}\n"
     compile_test_helpers.compile_and_run(src, tag)
-}
-
-test "a tail closure capturing a recursive type reports E0701" {
-    let src = "type Tree \{ Leaf, Node(l: Tree, v: Int, r: Tree) }\nfn main() \{\n    let t = Tree.Node(Tree.Leaf, 4, Tree.Leaf)\n    let g = with arena \{ fn() -> Int \{ match t \{ Leaf => 0\n Node(_, v, _) => v } } }\n    let _ = g\n}\n"
-    compile_test_helpers.expect_compile_error(src, "arena_tail_capture_recursive", "E0701")
 }
 
 test "a tail closure capturing a Template is promoted with it" {
@@ -32,14 +24,69 @@ test "a tail closure capturing a handler is promoted with it" {
     assert_eq(r.out, "1\n")
 }
 
-test "a closure made by a call leaving the arena through ? reports E0702a" {
-    let src = "fn mk() -> Result[Int, fn() -> Int] \{ Err(fn() -> Int \{ 1 }) }\nfn pick() -> Result[Int, fn() -> Int] \{\n    with arena \{\n        let v = mk()?\n        Ok(v)\n    }\n}\nfn main() \{\n    let _ = pick()\n}\n"
-    compile_test_helpers.expect_compile_error(src, "arena_tail_question_call_origin", "E0702a")
+fn refused(n: Int) -> Result[Int, fn() -> Int] {
+    let xs = [n, n + 1]
+    Err(fn() -> Int { xs.get(1).unwrap() })
 }
 
-test "a call result reaching the tail through two let aliases reports E0702a" {
-    let src = "fn make() -> fn(Int) -> Int \{ fn(x: Int) -> Int \{ x + 1 } }\nfn main() \{\n    let g = with arena \{\n        let a = make()\n        let b = a\n        b\n    }\n    let _ = g\n}\n"
-    compile_test_helpers.expect_compile_error(src, "arena_tail_alias_chain_call_origin", "E0702a")
+fn pick(n: Int) -> Result[Int, fn() -> Int] {
+    with arena {
+        let v = refused(n)?
+        Ok(v)
+    }
+}
+
+fn make(n: Int) -> fn(Int) -> Int {
+    let xs = [n, n + 1]
+    fn(i: Int) -> Int { xs.get(i).unwrap() }
+}
+
+fn reuse_chunks() {
+    with arena {
+        let mut t: List[Int] = []
+        for i in 0..4000 { t.push(-7 - i) }
+        assert_eq(t.len(), 4000)
+    }
+}
+
+type Tree { Leaf, Node(l: Tree, v: List[Int], r: Tree) }
+
+fn sum(t: Tree) -> Int {
+    match t {
+        Leaf => 0
+        Node(l, v, r) => sum(l) + v.get(0).unwrap() + sum(r)
+    }
+}
+
+test "a closure of the block that captures a type that holds itself stays valid" {
+    let n = 4
+    let g = with arena {
+        let low = Tree.Node(Tree.Leaf, [n], Tree.Leaf)
+        let t = Tree.Node(low, [n + 1], Tree.Leaf)
+        fn() -> Int { sum(t) }
+    }
+    reuse_chunks()
+    assert_eq(g(), 9)
+}
+
+test "a closure that a call makes leaves the arena through ?" {
+    let r = pick(7)
+    reuse_chunks()
+    match r {
+        Ok(_) => assert(false, "the call gives Err")
+        Err(f) => assert_eq(f(), 8)
+    }
+}
+
+test "a closure that a call makes is the value of the block through two names" {
+    let g = with arena {
+        let a = make(7)
+        let b = a
+        b
+    }
+    reuse_chunks()
+    assert_eq(g(0), 7)
+    assert_eq(g(1), 8)
 }
 
 test "a closure literal reaching the tail through two let aliases is promoted" {

@@ -1936,15 +1936,6 @@ still destroys the inner arena), then propagate. See spec §5.2.1 pt 2.
     note: `Node` holds itself through field `next: Option[Node]`
     help: build this value outside the `with arena { }` block, or return a part of it whose type does not hold itself
   ```
-- `E0702a ArenaClosureTailNonLiteral` — the tail evaluates to a closure whose
-  origin isn't a closure literal bound in this block (e.g. returned from a
-  call, or reassigned through a variable). Fix: construct the closure outside
-  the `with arena { }` block, or bind it via
-  `let f = fn(…) { … }` immediately inside the block.
-- `E0702d ArenaClosureUnsupportedCapture` — a closure-tail capture is of a
-  kind the descriptor walker can't materialize. Rare after the nested-closure
-  capture work (see "Nested closure captures" above); fix by constructing the
-  closure outside the arena block.
 
 See §5.2.1 "Expression-form semantics" point 3 for the spec cross-reference.
 
