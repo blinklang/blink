@@ -569,6 +569,7 @@ Traits, no import needed:
 - `Joinable`: `join(self, separator: Str) -> Str`.
 - `Closeable`: `close(self) ! _`.
 - `BlockHandler`: `type Context`, `enter(self) -> Self.Context ! _` and `exit(self, ok: Bool) ! _`.
+- `BitAnd` (`&`), `BitOr` (`|`), `BitXor` (`^`), `BitNot` (`~`), `Shl` (`<<`), `Shr` (`>>`): bounds for a bit operator on a type parameter. Only the integer types have them. A shift amount is `U32`.
 - `From[T]`: `from(value: T) -> Self` (no `self`). `Into[T]`: `into(self) -> T`.
 - `TryFrom[T]`: `try_from(value: T) -> Result[Self, ConversionError]`. `TryInto[T]`: `try_into(self) -> Result[T, ConversionError]`.
 - `StrOps`, `ListOps[T]`, `MapOps[K, V]`, `SetOps[T]`, `BytesOps`, `StringBuildOps`: the method sets of the built-in types.

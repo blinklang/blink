@@ -1124,7 +1124,7 @@ match r.end {
 `process.trap(sigs)` takes each listed signal from its default action until the `with` ends (effect `Process.Trap`). The signal then arrives on a channel as its number:
 
 ```blink fragment
-import std.process.{SIGINT, SIGTERM}
+import std.process.{SIGINT, SIGTERM, signal_name}
 with process.trap([SIGINT, SIGTERM])? as trap {
     let sigs = trap.channel()        // Channel[Int]
     match sigs.recv() {              // waits for Ctrl-C or SIGTERM
@@ -1436,7 +1436,7 @@ fn main() {
 }                          // note: `Counter.Inc` comes from `counter.inc` at app.bl:2:25, in the closure `make` returns
 ```
 
-- A value never changes its row after it exists, and a list of slotted values never widens in place. A builder that adds a callback returns a new value with the union row: `std.http_server`'s `s.get(path, h)` (also `.post`, `.route(method, path, h)`, `.add(route)`, `.use(mw)`) returns a new `Server` with copied route lists, and `s` keeps its old row and its old routes. `server_serve(s)` is charged `Net.Listen, IO` and the slot of `s`, not the row of a route added later.
+- A value never changes its row after it exists, and a list of slotted values never widens in place. A builder that adds a callback returns a new value with the union row: `std.http_server`'s `s.get(path, h)` (also `.post`, `.route(method, path, h)`, `.add(route)`, `.use(mw)`) returns a new `Server` with copied route lists, and `s` keeps its old row and its old routes. `net.serve(s)` is charged `Net.Listen` and the slot of `s`, not the row of a route added later.
 - A fn type's row is part of the type. A fn value with an effect that the expected row lacks is `E0574 EffectMismatchInFnType`: `apply(logger, 42)` where `apply` takes `f: fn(Int) -> Int` and `logger` does `IO.Log`. A pure fn fits an effectful fn type, and `_` takes any row. A closure or fn that touches a module `let mut` has `State` in its row, so it fits `fn() -> Int ! State` or `! _`, not `fn() -> Int`. In a parameter of a fn type the rule is reversed, and in a type argument (`List[fn() -> Int ! IO]`) the rows must match exactly. Widen the parameter to `! _` (and give the fn `! _`), give a struct a row slot, or remove the effect from the callback. A fn that returns a fn type with `! _` may not return a literal with an effect of its own: write `! (IO.Print, _)`.
 
 ## with, Closeable and BlockHandler: Details (closeable, blockhandler, on_panic)
@@ -1524,8 +1524,6 @@ Run `blink doc --list` to list available modules.
 ## Gotchas: Processes and Ranges (gotchas)
 
 - `process.spawn` gives `Err` EAGAIN when too many children are not yet waited: wait on every `Child` you spawn. EMFILE comes at about 510 children at `ulimit -n 1024`: raise `ulimit -n`
-- `(0..3) == (0..=2)` is `false`: `==` on ranges compares start, end and kind (`..` or `..=`), not the elements. Collect both sides to compare elements: `let a: List[Int] = (0..3).into_iter().collect()`. `Range[T]` is `Eq` for every `T`, and `Debug` and `Clone` when `T` is. It has no `Hash` (E1400 as a `Map` key or `Set` element), no `Ord` and no `Display` (E0523).
-- A range with no end or no start (`0..`, `..5`) is E1100. `0..<n` gets a fix and `0...n` gets help. `0..1..2` is E1141. `@derive(Hash)` or `@derive(Ord)` over a `Range` field is E1401.
 - `(0..3) == (0..=2)` is `false`: `==` on ranges compares start, end and kind (`..` or `..=`), not the elements. Collect both sides to compare elements: `let a: List[Int] = (0..3).into_iter().collect()`. `Range[T]` is `Eq` for every `T`, and `Debug` and `Clone` when `T` is. It has no `Hash` (E1400 as a `Map` key or `Set` element), no `Ord` and no `Display` (E0523).
 - A range with no end or no start (`0..`, `..5`) is E1100. `0..<n` gets a fix and `0...n` gets help. `0..1..2` is E1141. `@derive(Hash)` or `@derive(Ord)` over a `Range` field is E1401.
 
@@ -1962,7 +1960,7 @@ Run `blink doc --list` to list modules, `blink doc <module>` for details.
 
 ## HTTP Messages (http, request, response, headers)
 
-`import std.http` gives `Request`, `Response` and `Headers`. Each method returns a value or a changed copy; none changes the receiver. The traits `RequestOps`, `ResponseOps` and `HeadersOps` are not sealed.
+`import std.http` gives `Request`, `Response`, `Headers` and `ServerError`. Each method returns a value or a changed copy; none changes the receiver. The traits `RequestOps`, `ResponseOps` and `HeadersOps` are not sealed.
 
 ```blink fragment
 Request.new(method, url)          // no header lines, empty body
@@ -1985,7 +1983,7 @@ req.with_header(name, v)  // replaces each line of this name with one line
 req.with_added_header(name, v)  // adds one more line
 req.with_query(name, v)   // encodes the pair and adds it to the query of url
 req.with_param(name, v)   // sets a route parameter; does not change url
-req.with_timeout(ms)
+req.with_timeout(ms)      // ms of 0 or less: the send gives Err(NetError.Timeout)
 
 resp.header(name) / resp.json() / resp.with_header(name, v) / resp.with_added_header(name, v)
 resp.is_ok()              // status is 2xx
