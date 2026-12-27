@@ -20,7 +20,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
   fn main() { run() }
   ```
-- **A closure with no written parameter type can be `E0574` before an argument with an effect (section 4.15.2).** The closure takes the type of its parameter from an earlier argument that is pure, before the compiler reads the later one. Give the earlier value the type with the effect:
+- **A closure with no written parameter type can be `E0574` before an argument with an effect (section 4.15.2).** The closure takes the type of its parameter from an earlier argument that is pure, before the compiler reads the later one. Give each earlier value the type with the effect. With `fn m4[T, U](x: T, f: fn(T) -> U ! _, y: U, w: T)`, `m4(quiet, fn(y) { y }, quiet, fn() { say() })` needs the typed `q` for both `quiet` values:
 
   ```blink
   // Refused: three(quiet, [fn(y) { y }], say)
@@ -87,6 +87,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   If the closure body calls the field, `app` also needs `! _` on itself and on `k`. A second shape says "needs effect `?`": the parameter is a producer, as `hof(fn() { [quiet] }, fn(f) { let b = f()  let y = b  run_all(y)  y })`. Write `fn(f: fn() -> List[fn() -> Int])`.
 
   The same applies when the parameter holds fn values in a container or in a mixed `if`, and the result goes directly to a `! _` function, as `take(r1(Some(p), fn(a) { a }).unwrap())`. Write the type of the result in a `let`: `let h: Option[fn() -> Int] = r1(Some(p), fn(a) { a })`.
+- **A closure whose written parameter type has no effect is `E0574` when another value of that type parameter has one (section 4.15.1).** With `fn ap3[T](x: T, f: fn(T) -> T, y: T)`, `ap3(quiet, fn(g: fn() -> Int) { g }, say)` ran before, also in a caller with `! IO.Print`, but the written type is false for `say`. Write the effect: `fn(g: fn() -> Int ! IO.Print) { g }`.
 
 - **A C compiler that cannot start, or that a signal ends, is `CCompilerDidNotRun` (E0860) with exit 1 (section 6.7.3).** Before, `blink build`, `blink run` and `blink test` gave `GeneratedCDidNotCompile` (I0017) with exit 101 and called it a compiler bug, or `LinkFailed` (E0857) or `NativeDependencyBuildFailed` (E0858) when the link or a native dependency stopped so. A missing `cc`, or `zig` for `--target`, is now reported once, before any unit compiles. The help says to install the tool, or to check the memory of the host. A build of one C unit no longer passes after a signal ended its compile: before, the link compiled the C again. A C compiler that runs and exits non-zero, with any status, gives the same error as before. A script that reads exit 101 for a missing or killed C compiler must read the code E0860 and exit 1.
 
