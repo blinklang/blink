@@ -15519,8 +15519,15 @@ fn tc_check_arg_types_with_binds(fn_name: Str, sig: Int, args_sl: Int, self_offs
     let ffi_call = tc_decl_is_ffi_fn(fs.decl)
     let n = sublist_length(args_sl)
     let mut blanked: List[Int] = []
-    let mut i = 0
-    while i < n {
+    let mut order: List[Int] = []
+    for k in 0..n {
+        order.push(k)
+        tids.push(-1)
+    }
+    let mut at = 0
+    while at < order.len() {
+        let i = order.get(at).unwrap()
+        at = at + 1
         let arg_node = sublist_get(args_sl, i)
         // -1 is a keyword no parameter has, which tc_check_keyword_args reports as
         // InvalidKeywordArg; skipping leaves that one error standing.
@@ -15528,6 +15535,16 @@ fn tc_check_arg_types_with_binds(fn_name: Str, sig: Int, args_sl: Int, self_offs
         let mut arg_t = -1
         if pidx >= 0 && pidx < param_count {
             let formal = fnsig_param_list.get(param_start + pidx).unwrap()
+            // Read the closure after the values that can still add rows to its parameter.
+            if at <= n && tc_waits_for_rows(sig, args_sl, i, self_offset, formal, seen, blanked) {
+                order.push(i)
+                continue
+            }
+            // A closure that waited takes what the second read of a generic fn gives.
+            if at > n {
+                tc_reread_blanked_args(fn_name, sig, args_sl, tids, self_offset, binds, blanked)
+                blanked.clear()
+            }
             // The second substitution is not skipped when nothing is bound: it still resolves
             // the metavariables in the formal.
             // A later argument can add to the rows that the earlier ones gave, so they are unknown
@@ -15578,8 +15595,7 @@ fn tc_check_arg_types_with_binds(fn_name: Str, sig: Int, args_sl: Int, self_offs
                 // the formal, so it binds no type parameter: tc_seed_closure_args_with_binds
                 // gives it the formal again once the call's binds are complete.
                 tc_publish_node_tid(arg_node, ptid)
-                tids.push(ptid)
-                i = i + 1
+                tids.set(i, ptid)
                 continue
             } else if tc_tid_is_no_info(ptid) == 0 {
                 // A fn type that only a type parameter binds is the type of an earlier
@@ -15605,13 +15621,46 @@ fn tc_check_arg_types_with_binds(fn_name: Str, sig: Int, args_sl: Int, self_offs
         // build_typevar_binds reads a tid for each argument, so a position with a parameter
         // needs one even where the check above had no parameter type to hint it from.
         if arg_t < 0 && i + self_offset < param_count { arg_t = tc_infer_unhinted(arg_node) }
-        tids.push(arg_t)
-        i = i + 1
+        tids.set(i, arg_t)
     }
     tc_reread_blanked_args(fn_name, sig, args_sl, tids, self_offset, binds, blanked)
     tc_note_joined_flows(fn_name, sig, args_sl, tids, self_offset, binds, seen)
     tc_arg_binds_free.push(seen)
     tids
+}
+
+// Whether argument `i` is a closure literal that takes a parameter type from a type parameter
+// which a later argument can add rows to (§4.15.1), or which an earlier argument in `unread`
+// gives and is not yet read with its rows. It keeps its place when a later argument names a type
+// parameter of its result that no earlier argument fixed, since that argument can take its type
+// from it.
+fn tc_waits_for_rows(sig: Int, args_sl: Int, i: Int, self_offset: Int, formal: Int, seen: Map[Str, Int], unread: List[Int]) -> Bool ! TypeCheck.Resolve {
+    let arg = sublist_get(args_sl, i)
+    let v = if node_kind(arg) == NodeKind.NamedArg { node_value(arg) } else { arg }
+    let fixed = tc_fixed_closure_params(v, formal)
+    if fixed.len() == 0 { return false }
+    let fs = fnsig_pool.get(sig).unwrap()
+    let mut keys: List[Str] = []
+    let mut gives: List[Str] = []
+    tc_note_typevar_keys(tc_tid_child(formal, 0), gives, 0)
+    for p in fixed {
+        let takes = tc_tid_child(formal, p + 1)
+        if tc_fr_holds_fn(substitute_typevar_tid(takes, seen), 0) { tc_note_typevar_keys(takes, keys, 0) }
+    }
+    let mut waits = false
+    for j in (i + 1)..sublist_length(args_sl) {
+        let pidx = tc_arg_param_index(args_sl, j, fs.params_start, fs.params_count, self_offset)
+        if pidx < 0 || pidx >= fs.params_count { continue }
+        let later = fnsig_param_list.get(fs.params_start + pidx).unwrap()
+        if gives.any(fn(k) { !seen.contains(k) && tc_tid_mentions_typevar_key(later, k) }) { return false }
+        if keys.any(fn(k) { tc_tid_mentions_typevar_key(later, k) }) { waits = true }
+    }
+    for j in unread {
+        let pidx = tc_arg_param_index(args_sl, j, fs.params_start, fs.params_count, self_offset)
+        let earlier = fnsig_param_list.get(fs.params_start + pidx).unwrap()
+        if keys.any(fn(k) { tc_tid_mentions_typevar_key(earlier, k) }) { waits = true }
+    }
+    waits
 }
 
 // Whether a block with statements in `n` gives a closure from its tail.
