@@ -884,6 +884,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **The stop of a scope no longer hangs or crashes when a `time.sleep` in it ends at the same moment.** The stop locked a mutex on the stack of the sleeping task after that task had gone on. In a stress run about 1 of 50 programs hung.
 
+- **A new `Server` does not share a list with the old one.** `add`, `route`, `get`, `post` and `with_error_handler` gave the new server the `middleware` list of the old one, and `with_limits` and `stop_on` gave it the `routes` list too. A push to a list of the new server changed the old server.
 - **A read or write that `set_timeout` ends gives `NetError.Timeout` on `TcpStream` and `TcpConn`.** `read_bytes` and `write_bytes` gave `NetError.IoError`, so a program could not tell a timeout from a broken connection. `std.http` client calls get the same result.
 
 - **A `skip()` in a task is no longer lost (section 4.13).** The test that opened the scope could pass, about 1 time in 40, because the scope could see that the task was done before it saw the skip. A task that calls `skip()` has no value, so an `await` on it from outside its scope panics as for any stopped task. A failed assertion and a panic were not lost.
