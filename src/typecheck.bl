@@ -9450,19 +9450,22 @@ fn tc_join_givers(sig: Int, args_sl: Int, arg_tids: List[Int], self_offset: Int,
             continue
         }
         // A closure literal gives its results: the result in its own type can come from the
-        // expected type that another argument gave, not from its body.
+        // expected type that another argument gave, not from its body. A written result type
+        // is the closure's own, so it gives its type even where a result has none.
         let formal_fn = tc_tid_kind(ptid) == TyKind.Fn
-        if !formal_fn { tc_collect_givers(ptid, arg_t, givers, names) }
+        let written = node_type_ann(v) != -1
+        if !formal_fn || written { tc_collect_givers(ptid, arg_t, givers, names) }
         let fixed = tc_fixed_closure_params(v, ptid)
         let mut given: Map[Str, List[Int]] = Map()
         let mut leaves: List[Int] = []
         for r in results {
             // A join without one of the results can take away a row that the call already has.
             // A result that must fit what its parameter takes gives none, so it takes none away.
-            if !tc_push_typed_tails(v, r, leaves) {
+            if !tc_push_typed_tails(v, r, leaves) && !written {
                 if formal_fn && fixed.any(fn(p) { tc_tid_child(ptid, p + 1) == tc_tid_child(ptid, 0) }) {
                     held_is_partial = true
-                } else {
+                } else if formal_fn {
+                    // A closure that gives the type parameter itself has a type of its own to join.
                     for k in tc_closure_given_keys(ptid) { unread.push(k) }
                 }
             }
@@ -15534,12 +15537,22 @@ fn tc_check_arg_types_with_binds(fn_name: Str, sig: Int, args_sl: Int, self_offs
             // local gets none, so its own type stays open for the joined flows.
             let value = if node_kind(arg_node) == NodeKind.NamedArg { node_value(arg_node) } else { arg_node }
             let open = tc_binds_at_first_read(value, 0)
-            let concrete = if seen.len() == 0 || (open && node_kind(value) != NodeKind.Ident) {
+            let concrete = if seen.len() == 0 {
                 tc_no_binds
+            } else if open && node_kind(value) != NodeKind.Ident {
+                // A first read keeps a row for good, so it gets only the types that hold none.
+                tc_rowless_binds(seen)
             } else if node_kind(tc_closure_tail(value)) == NodeKind.Closure && (tc_closure_tail(value) != value || !tc_formal_takes_typevar(substitute_typevar_tid(formal, binds))) {
                 // Its result is what its body gives, and no hint puts a row in it. No later
                 // read finds the closure behind the statements of a block.
-                tc_no_binds
+                tc_rowless_binds(seen)
+            } else if node_kind(tc_closure_tail(value)) != NodeKind.Closure && tc_holds_closure(value) && !tc_holds_closure_to_type(value) && !tc_holds_statements(value, 0) {
+                // A closure inside a value keeps the row of its body, which the join needs. One
+                // with a parameter to type still needs the hint.
+                tc_rowless_binds(seen)
+            } else if tc_holds_statements(value, 0) && !tc_statements_give_closure(value, 0) {
+                // A later read keeps what this one gave, so it gets no row, known or open.
+                tc_rowless_binds(seen)
             } else if open || tc_value_holds_call(value, 0) || (node_kind(value) != NodeKind.Closure && tc_gives_hinted_closure(value, substitute_typevar_tid(formal, binds), 0)) {
                 // No later read gives a closure inside a list or a tuple new parameter types,
                 // so they need the known rows.
@@ -15601,6 +15614,13 @@ fn tc_check_arg_types_with_binds(fn_name: Str, sig: Int, args_sl: Int, self_offs
     tids
 }
 
+// Whether a block with statements in `n` gives a closure from its tail.
+fn tc_statements_give_closure(n: Int, depth: Int) -> Bool ! State, TypeCheck.Resolve {
+    if n < 0 || depth > 16 || node_kind(n) == NodeKind.Closure { return false }
+    if node_kind(n) == NodeKind.Block && tc_holds_statements(n, depth) && tc_holds_closure(tc_arm_tail_value_node(n)) { return true }
+    node_value_child_ids(n).any(fn(kid: Int) -> Bool { tc_statements_give_closure(kid, depth + 1) })
+}
+
 // The closure literal that a block gives, or the value itself.
 fn tc_closure_tail(n: Int) -> Int {
     if node_kind(n) != NodeKind.Block { return n }
@@ -15615,6 +15635,14 @@ fn tc_binds_at_first_read(n: Int, depth: Int) -> Bool ! TypeCheck.Resolve {
     if node_kind(n) == NodeKind.Ident { return tc_tid_has_unbound_metavar(nr_get_type(node_name(n))) != 0 }
     if node_kind(n) == NodeKind.FieldAccess && node_kind(node_obj(n)) == NodeKind.Ident && tc_head_names_trait(node_name(node_obj(n))) { return true }
     node_value_child_ids(n).any(fn(kid: Int) -> Bool { tc_binds_at_first_read(kid, depth + 1) })
+}
+
+// A second read of a block with statements keeps the types of the first one, so an unknown row
+// in the hint of the first read stays in what the block gives.
+fn tc_holds_statements(n: Int, depth: Int) -> Bool ! State {
+    if n < 0 || depth > 16 || node_kind(n) == NodeKind.Closure { return false }
+    if node_kind(n) == NodeKind.Block && node_stmts(n) != -1 && sublist_length(node_stmts(n)) > 1 { return true }
+    node_value_child_ids(n).any(fn(kid: Int) -> Bool { tc_holds_statements(kid, depth + 1) })
 }
 
 fn tc_value_holds_call(n: Int, depth: Int) -> Bool {
@@ -15638,6 +15666,14 @@ fn tc_formal_takes_typevar(formal: Int) -> Bool {
         if tc_tid_holds_typevar(tc_tid_child(formal, i)) { return true }
     }
     false
+}
+
+fn tc_rowless_binds(binds: Map[Str, Int]) -> Map[Str, Int] {
+    let mut out: Map[Str, Int] = Map()
+    for (k, v) in binds {
+        if bind_target_is_concrete(v) != 0 && !tc_fr_holds_fn(v, 0) { out.insert(k, v) }
+    }
+    out
 }
 
 fn tc_unknown_row_binds(binds: Map[Str, Int]) -> Map[Str, Int] {
@@ -19306,6 +19342,15 @@ fn tc_read_gives_effect(n: Int, own: List[NameEffect]) -> Option[Bool] ! TypeChe
 
 fn tc_holds_closure(n: Int) -> Bool ! TypeCheck.Resolve {
     n >= 0 && (node_kind(n) == NodeKind.Closure || node_value_child_ids(n).any(fn(kid: Int) -> Bool { tc_holds_closure(kid) }))
+}
+
+// Whether `n` holds, at any depth, a closure literal with a parameter whose rows the type hint
+// decides.
+fn tc_holds_closure_to_type(n: Int) -> Bool ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    if n < 0 { return false }
+    // A closure has its own answer, at no expected type.
+    if node_kind(n) == NodeKind.Closure { return tc_gives_hinted_closure(n, -1, 0) }
+    node_value_child_ids(n).any(fn(kid: Int) -> Bool { tc_holds_closure_to_type(kid) })
 }
 
 // Whether `n` gives a closure literal with a parameter whose rows the type hint decides: one
@@ -79509,6 +79554,10 @@ fn tc_er_generic_result_rows_of(program: Int, call: Int, decl: Int, owner: ErOwn
     out
 }
 
+fn tc_er_returns_own_tparam(d: Int) -> Bool {
+    node_kind(d) == NodeKind.FnDef && tc_er_is_bare_type_param(node_type_ann(d), node_type_params(d))
+}
+
 // A fn given as a middleware, one that takes a callback and returns a fn, adds the effects its
 // result names to the `_` of the call that takes it, as `(IO, _)` adds `IO` (§4.15.2).
 fn tc_er_middleware_row(program: Int, v: Int, owner: ErOwner, mut memo: Map[Str, List[Str]]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
@@ -79516,14 +79565,18 @@ fn tc_er_middleware_row(program: Int, v: Int, owner: ErOwner, mut memo: Map[Str,
     let t = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(v)))
     if t < 0 || tc_tid_kind(t) != TyKind.Fn { return out }
     let r = resolve_alias_tid(tc_resolve(tc_fn_tid_ret(t)))
-    if r >= 0 && tc_tid_kind(r) == TyKind.Fn {
+    // A generic fn that gives back a bare type parameter names no effect in its result: the row
+    // there is that of the argument, which only a call of the result runs.
+    let cs = tc_tm_closures_of([v], owner.assigns)
+    let hands_back = node_kind(v) == NodeKind.Ident && tc_ident_binder_node(v) < 0 && cs.len() > 0 && !cs.any(fn(c: Int) -> Bool { !tc_er_returns_own_tparam(c) })
+    if !hands_back && r >= 0 && tc_tid_kind(r) == TyKind.Fn {
         for e in tc_row_key_effects(r) {
             if e != "_" { out.push(e) }
         }
     }
     // A literal's inferred result type names no effect its returned literal performs, so the
     // returned values give the row.
-    for c in tc_tm_closures_of([v], owner.assigns) {
+    for c in cs {
         if node_kind(c) != NodeKind.Closure { continue }
         let mut vals: List[Int] = []
         tc_er_closure_results(c, vals)

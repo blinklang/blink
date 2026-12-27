@@ -11,12 +11,14 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
   fn made[T, U](x: T, f: fn(T) -> U ! _) -> U ! _ { f(x) }
 
-  fn main() {
+  fn run() {
       // Refused: let h = fn(y: fn() -> Int) { y }
       //          let r = made(quiet, h)
       let r = made(quiet, fn(y) { y })
       let _n = r()
   }
+
+  fn main() { run() }
   ```
 - **A closure with no written parameter type can be `E0574` before an argument with an effect (section 4.15.2).** The closure takes the type of its parameter from an earlier argument that is pure, before the compiler reads the later one. Give the earlier value the type with the effect:
 
@@ -31,11 +33,13 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   //          two(one, j)
   ```
 - **A block or an `if` that gives a closure is `E0500` as a callback (section 4.15.2).** `made(say, { let z = 1  fn(y) { y } })` needs effect `?`. Put the statements inside the closure: `made(say, fn(y) { let z = 1  y })`.
-- **A closure with effects in an enum payload is `E0574` after a pure payload (section 4.15.2).** `pick(W.A(quiet), W.A(fn() { say() }), true)` is refused. Give the first payload the type with the effect: `let a: W[fn() ! IO.Print] = W.A(quiet)`.
 - **`keepr` can be `E0574` with a pure value and a value with effects (section 4.15.2).** `keepr[A](a: A, b: A) -> A` needs one type for both: `[say].fold(quiet, keepr)`. Write `let q: fn() ! IO.Print = quiet` and pass `q`. A call of the result then needs the effect.
 - **A generic function that the call does not name can be `E0574` (section 4.15.2).** This holds after `let h = itself` for `tg(quiet, say, h)`, and for `tm(quiet, choose(1, itself), say)` and `to(quiet, Some(count), say)`. Write `let q: fn() ! IO.Print = quiet` and pass `q`. A call of the result then needs the effect.
 - **A closure callback between a pure value and a value with effects is `E0574` (section 4.15.2).** `tm(quiet, fn(y) { y }, say)` is refused. Write the type on `y`: `fn(y: fn() ! IO.Print) { y }`.
-- **A block with statements before a closure hides the closure from a generic callback (section 4.15.2).** `pass(quiet, itself, { let z = 1  fn() { say() } })` is `E0574`. Put the statements before the call.
+- **A closure inside a tuple or a list, before a value with effects, can be `E0574` (section 4.15.2).** `in3t(quiet, (fn(y) { y }, 1), say)` and `three(quiet, [fn(y) { y }], say)` are refused. Write the type on `y`: `fn(y: fn() -> Int ! IO.Print) { y }`, for a `quiet` and a `say` that give `Int`.
+- **A closure that gives back a function with an effect can be `E0574` beside a pure one (section 4.15.2).** `cal(fn(x) { x() }, fn(_i: Int) { let q = say  q }, quiet)` is refused, also when the caller declares the effect. Give the pure value the type with the effect: `let b: fn() -> Int ! IO.Print = quiet`, then pass `b`.
+- **A closure literal that gives a type parameter adds its row to it (section 4.15.1).** After `let q: fn() = quiet`, the result of `pass(q, itself, fn() { say() })` can run `say`, so a call of the result needs the effect. This holds also for a closure inside `Some(..)`, a list or a call. Declare the effect on the function that makes the call.
+- **A block with statements before a closure hides the closure from a generic callback (section 4.15.2).** `pass(quiet, itself, { let z = 1  fn() { say() } })` is `E0574`. Put the statements and the closure in a `let` before the call: `let k = fn() { say() }`, then `pass(quiet, itself, k)`. A call of the result then needs the effect. A block with statements that gives a generic function with no type parameter in its result, such as `count`, is `E0301` (`CannotInferType`) in the same place: put the statements in a `let` before the call.
 - **A type parameter that several values give takes the rows of all of them (section 4.15.1).** This holds for the arguments of a call and for the fields of a struct literal. A call of the result is charged every effect that one of the values can have. A parameter of the result takes only the effects that each of the values takes. `blink check` now refuses programs that ran an effect from a function with a pure type. Declare the effect on the function that makes the call, or pass only values that are pure. A generic function that is a callback, as `itself` in `made(say, itself)`, keeps the row of what it takes and gives back.
 
   Because a parameter takes only what each value takes, `pick0(t1, t0)(say)` is `E0574` when `t1` takes `fn() -> Int ! IO.Print`, `t0` takes `fn() -> Int`, and `say` prints, although `pick0` gives back `t1`. Give each value a parameter that takes the effect:
