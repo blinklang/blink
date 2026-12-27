@@ -6405,6 +6405,14 @@ fn tc_node_judged_as_value(node: Int) -> Bool {
 // A reference to a generic function's name, with the type it has as a value and the metavars
 // it minted for the binders. Its binders are judged once inference is done, as a call's are.
 fn tc_note_fn_value(node: Int, sig: Int, tid: Int, binders: List[Int]) {
+    let g = tc_fn_value_group(node)
+    if g >= 0 {
+        tc_calls.open_tids.set(g + 2, tid)
+        for i in 0..binders.len() {
+            tc_calls.open_tids.set(g + 4 + i, binders.get(i).unwrap())
+        }
+        return
+    }
     tc_calls.open_calls.push(node)
     tc_calls.open_group.insert(node, tc_calls.open_tids.len())
     tc_calls.open_tids.push(-4)
@@ -9247,7 +9255,7 @@ fn tc_fs_fn_tid(fs: FnSigEntry) -> Int {
 // reference mints once.
 fn tc_generic_fn_value_tid(node: Int, sig: Int, decl_tid: Int) -> Int {
     let g = tc_fn_value_group(node)
-    if g >= 0 { return tc_calls.open_tids.get(g + 2).unwrap() }
+    if g >= 0 && tc_calls.open_tids.get(g + 2).unwrap() >= 0 { return tc_calls.open_tids.get(g + 2).unwrap() }
     let fs = fnsig_pool.get(sig).unwrap()
     let mut binds: Map[Str, Int] = Map()
     let mut mints: List[Int] = []
@@ -9426,11 +9434,15 @@ fn tc_join_givers(sig: Int, args_sl: Int, arg_tids: List[Int], self_offset: Int,
     let mut held_is_partial = false
     for i in 0..arg_tids.len() {
         let pidx = tc_arg_param_index(args_sl, i, fs.params_start, fs.params_count, self_offset)
-        let arg_t = arg_tids.get(i).unwrap()
-        if pidx < 0 || pidx >= fs.params_count || arg_t < 0 || tc_fill_at(args_sl, i) { continue }
+        let read_t = arg_tids.get(i).unwrap()
+        if pidx < 0 || pidx >= fs.params_count || read_t < 0 || tc_fill_at(args_sl, i) { continue }
         let ptid = fnsig_param_list.get(fs.params_start + pidx).unwrap()
         let arg = sublist_get(args_sl, i)
         let v = if node_kind(arg) == NodeKind.NamedArg { node_value(arg) } else { arg }
+        // The type of a block with statements does not say what its closure does.
+        let tail = tc_closure_tail(v)
+        if tail != v { tc_collect_givers(ptid, tc_lookup_node_tid(tail), givers, names) }
+        let arg_t = read_t
         let mut results: List[Int] = []
         if node_kind(v) == NodeKind.Closure { tc_er_closure_results(v, results) }
         if results.len() == 0 {
@@ -12458,7 +12470,11 @@ fn tc_seed_closure_args_with_binds(sig: Int, args_sl: Int, arg_tids: List[Int], 
                 tc_seed_expected_into_value(arg, formal)
                 // A formal that is the argument's own type, as the `T` of `wrap(x: T)` is, gave the
                 // argument nothing new. Reading it again doubles the work at each nested call.
-                if tc_formal_reaches_closure(formal) != 0 && tc_resolve(formal) != tc_resolve(tids.get(i).unwrap()) { tids.set(i, infer_type(arg)) }
+                if tc_formal_reaches_closure(formal) != 0 && tc_resolve(formal) != tc_resolve(tids.get(i).unwrap()) {
+                    let held = tids.get(i).unwrap()
+                    let again = infer_type(arg)
+                    tids.set(i, if tc_fr_has_unknown_row(again, 0) { tc_fr_fill_rows(again, held, 0) } else { again })
+                }
             }
         }
         i = i + 1
@@ -15499,6 +15515,7 @@ fn tc_check_arg_types_with_binds(fn_name: Str, sig: Int, args_sl: Int, self_offs
     seen.clear()
     let ffi_call = tc_decl_is_ffi_fn(fs.decl)
     let n = sublist_length(args_sl)
+    let mut blanked: List[Int] = []
     let mut i = 0
     while i < n {
         let arg_node = sublist_get(args_sl, i)
@@ -15518,9 +15535,16 @@ fn tc_check_arg_types_with_binds(fn_name: Str, sig: Int, args_sl: Int, self_offs
             let open = node_kind(value) == NodeKind.Ident && tc_tid_has_unbound_metavar(nr_get_type(node_name(value))) != 0
             let concrete = if seen.len() == 0 {
                 tc_no_binds
-            } else if open || tc_value_holds_call(value, 0) {
+            } else if node_kind(tc_closure_tail(value)) == NodeKind.Closure && (tc_closure_tail(value) != value || !tc_formal_takes_typevar(substitute_typevar_tid(formal, binds))) {
+                // Its result is what its body gives, and no hint puts a row in it. No later
+                // read finds the closure behind the statements of a block.
+                tc_no_binds
+            } else if open || tc_value_holds_call(value, 0) || (node_kind(value) != NodeKind.Closure && tc_gives_hinted_closure(value, substitute_typevar_tid(formal, binds), 0)) {
+                // No later read gives a closure inside a list or a tuple new parameter types,
+                // so they need the known rows.
                 tc_concrete_binds(seen)
             } else {
+                blanked.push(i)
                 tc_unknown_row_binds(tc_concrete_binds(seen))
             }
             let bound = substitute_typevar_tid(formal, binds)
@@ -15570,9 +15594,17 @@ fn tc_check_arg_types_with_binds(fn_name: Str, sig: Int, args_sl: Int, self_offs
         tids.push(arg_t)
         i = i + 1
     }
+    tc_reread_blanked_args(fn_name, sig, args_sl, tids, self_offset, binds, blanked)
     tc_note_joined_flows(fn_name, sig, args_sl, tids, self_offset, binds, seen)
     tc_arg_binds_free.push(seen)
     tids
+}
+
+// The closure literal that a block gives, or the value itself.
+fn tc_closure_tail(n: Int) -> Int {
+    if node_kind(n) != NodeKind.Block { return n }
+    let tail = tc_arm_tail_value_node(n)
+    if tail >= 0 && node_kind(tail) == NodeKind.Closure { tail } else { n }
 }
 
 fn tc_value_holds_call(n: Int, depth: Int) -> Bool {
@@ -15602,6 +15634,50 @@ fn tc_unknown_row_binds(binds: Map[Str, Int]) -> Map[Str, Int] {
     let mut out: Map[Str, Int] = Map()
     for (k, v) in binds { out.insert(k, tc_fr_unknown_rows(v, 0)) }
     out
+}
+
+// The names of generic fns in `n` get new type parameters at the next read.
+fn tc_forget_fn_value_types(n: Int) ! TypeCheck.Resolve {
+    if n < 0 { return }
+    if node_kind(n) == NodeKind.Ident {
+        let g = tc_fn_value_group(n)
+        if g >= 0 && tc_calls.open_tids.get(g).unwrap() == -4 { tc_calls.open_tids.set(g + 2, -1) }
+        return
+    }
+    for kid in node_value_child_ids(n) { tc_forget_fn_value_types(kid) }
+}
+
+// A value hinted with unknown rows can take them into its own type, as a generic fn does when
+// it gives back what it takes. Such an argument is read again once the others say what each
+// type parameter is, so the type system puts each row in its own place.
+fn tc_reread_blanked_args(fn_name: Str, sig: Int, args_sl: Int, mut tids: List[Int], self_offset: Int, binds: Map[Str, Int], blanked: List[Int]) ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    let fs = fnsig_pool.get(sig).unwrap()
+    let mut pending = blanked.filter(fn(i: Int) -> Bool { tc_fr_has_unknown_row(tids.get(i) ?? -1, 0) })
+    while !pending.is_empty() {
+        let known: List[Int] = tids.map(fn(t: Int) -> Int { if tc_fr_has_unknown_row(t, 0) { -1 } else { t } })
+        let mut joined: Map[Str, Int] = Map()
+        let _ = tc_join_givers(sig, args_sl, known, self_offset, joined)
+        let mut left: List[Int] = []
+        for i in pending {
+            let pidx = tc_arg_param_index(args_sl, i, fs.params_start, fs.params_count, self_offset)
+            let bound = substitute_typevar_tid(fnsig_param_list.get(fs.params_start + pidx).unwrap(), binds)
+            let hint = substitute_typevar_tid(bound, tc_concrete_binds(joined))
+            if hint == bound {
+                left.push(i)
+                continue
+            }
+            let arg = sublist_get(args_sl, i)
+            let formal = fnsig_param_list.get(fs.params_start + pidx).unwrap()
+            // A second walk of a closure body keeps what the first one inferred, and the
+            // names beside it would be read with no hint.
+            if !tc_holds_closure(arg) { tc_forget_fn_value_types(arg) }
+            let again = check_one_arg_shape_at(fn_name, i, arg, hint, tc_handler_effect_of(bound) != "", false, tc_link_param(fs.decl, pidx, formal, arg))
+            if tc_fr_has_unknown_row(again, 0) { left.push(i) }
+            tids.set(i, again)
+        }
+        if left.len() == pending.len() { return }
+        pending = left
+    }
 }
 
 // Each argument holds to its parameter at the type parameters all the arguments give, so a
@@ -19220,6 +19296,23 @@ fn tc_read_gives_effect(n: Int, own: List[NameEffect]) -> Option[Bool] ! TypeChe
 
 fn tc_holds_closure(n: Int) -> Bool ! TypeCheck.Resolve {
     n >= 0 && (node_kind(n) == NodeKind.Closure || node_value_child_ids(n).any(fn(kid: Int) -> Bool { tc_holds_closure(kid) }))
+}
+
+// Whether `n` gives a closure literal with a parameter whose rows the type hint decides: one
+// with no written type, or a fn type. A closure that a statement or a condition holds is not
+// part of the value.
+fn tc_gives_hinted_closure(n: Int, expected: Int, depth: Int) -> Bool ! TypeCheck.Resolve, TypeCheck.Report, Diag.Report {
+    if n < 0 || depth > 16 { return false }
+    if node_kind(n) == NodeKind.Closure {
+        let ps = node_params(n)
+        for i in 0..sublist_length(ps) {
+            let p = sublist_get(ps, i)
+            let ann = node_type_ann(p)
+            if tc_closure_param_unwritten(p) || (ann >= 0 && node_name(ann) == "Fn") { return true }
+        }
+        return false
+    }
+    tc_expected_parts(n, expected).any(fn(p) { tc_gives_hinted_closure(p.value, p.expected, depth + 1) })
 }
 
 // Whether `call` is a call of an operation through the handle of its effect.
