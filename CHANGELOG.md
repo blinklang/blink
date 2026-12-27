@@ -4,108 +4,35 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 ## Breaking Changes (unreleased)
 
-- **Some closures in a `let` are refused as the callback's value (section 4.15.1).** A closure in a `let` that takes a function and gives it back, and goes to a generic callback `fn(T) -> U ! _`, is now `E0500` with effect `?`, although no value has an effect. A written type on the closure parameter does not help. Write the closure in the call:
+- **A closure from a `let`, a block or an `if` can be refused as a generic callback (section 4.15.1).** With `fn made[T, U](x: T, f: fn(T) -> U ! _) -> U ! _`, a closure that takes a function and gives it back is refused with effect `?`, although no value has an effect: `let h = fn(y) { y }` and `made(quiet, h)`, or `made(say, { let z = 1  fn(y) { y } })`. The code is `E0500`, or `E0539` in `main`. A written type on `y` does not help. Write the closure in the call, and put the statements in its body: `made(say, fn(y) { let z = 1  y })`.
 
-  ```blink
-  fn quiet() -> Int { 1 }
+- **A value with effects that comes after a pure one, for the same type parameter, can be `E0574` (sections 4.15.1 and 4.15.2).** A closure or a generic function takes the type of the first value, before the compiler reads the later one. To repair, give each pure value the type with the effect, and pass the name: `let q: fn() -> Int ! IO.Print = quiet`. A call of the result then needs the effect. These shapes are refused:
+  - A closure with no written parameter type: `m4(quiet, fn(y) { y }, quiet, fn() { say() })` with `fn m4[T, U](x: T, f: fn(T) -> U ! _, y: U, w: T)` (both `quiet` need `q`), and `three(quiet, [fn(y) { y }], say)`.
+  - The same inside an inner call: `two(one, ap3(one, fn(y) { y }, say))`. Also bind the inner call: `let j = ap3(a, fn(y) { y }, say)`, then `two(one, j)`.
+  - A pure value in the outer call: `pick(fn() { 1 }, ap3(fn() { 1 }, fn(y) { y }, say))`, also with `Some(..)` or a tuple. Write `let q = ap3(fn() { 1 }, fn(y) { y }, say)`, then `pick(fn() { 1 }, q)`.
+  - A generic function as the callback: `tg(quiet, say, h)` after `let h = itself`, `tm(quiet, choose(1, itself), say)`, `to(quiet, Some(count), say)`, and, with `fn m[T, U](x: T, f: fn(T) -> U ! _, y: U)`, `m(quiet, some_of, Some(say))` and `m(quiet, list_of, [say])`. With `y: T`, also an `if` that gives the callback: `m(quiet, if c { fn(g) { g() } } else { fn(g) { g() } }, say)`.
+  - `keepr[A](a: A, b: A) -> A` as a `fold` callback: `[say].fold(quiet, keepr)`.
+  - A closure in a tuple or a list: `in3t(quiet, (fn(y) { y }, 1), say)`. When the callback is `fn(T) -> U`, a written type also repairs it: `fn(y: fn() -> Int ! IO.Print) { y }`. When it is `fn(T) -> T`, use `let q` as above.
+  - A closure that gives back a function with an effect: `cal(fn(x) { x() }, fn(_i: Int) { let q = say  q }, quiet)`, also when the caller declares the effect.
 
-  fn made[T, U](x: T, f: fn(T) -> U ! _) -> U ! _ { f(x) }
+- **A block with statements hides its closure or function name from a generic callback (section 4.15.2).** `pass(quiet, itself, { let z = 1  fn() { say() } })` and `pass(quiet, itself, { let z = 1  say })` are `E0574`. Bind the value first: `let k = fn() { say() }`, then `pass(quiet, itself, k)`. A call of the result then needs the effect. A block whose `if` or `match` gives a generic function with no type parameter in its result, such as `count`, is `E0301` there. Move only the statements before the call.
 
-  fn run() {
-      // Refused: let h = fn(y: fn() -> Int) { y }
-      //          let r = made(quiet, h)
-      let r = made(quiet, fn(y) { y })
-      let _n = r()
-  }
+- **A written type with no effect is `E0574` when another value of that type parameter has one (section 4.15.1).** With `fn ap3[T](x: T, f: fn(T) -> T, y: T)`, `ap3(quiet, fn(g: fn() -> Int) { g }, say)` ran before. So did `step(fn(_a: fn() -> Int) { loud }, pure)` with `fn step[T](f: fn(T) -> T, x: T) -> T`. Write the effect: `fn(g: fn() -> Int ! IO.Print) { g }`.
 
-  fn main() { run() }
-  ```
-- **A closure with no written parameter type can be `E0574` before an argument with an effect (section 4.15.2).** The closure takes the type of its parameter from an earlier argument that is pure, before the compiler reads the later one. Give each earlier value the type with the effect. With `fn m4[T, U](x: T, f: fn(T) -> U ! _, y: U, w: T)`, `m4(quiet, fn(y) { y }, quiet, fn() { say() })` needs the typed `q` for both `quiet` values:
+- **A closure parameter with no written type does not get wider from the closure body (section 4.15.1).** When another argument or the expected type fixes the type parameter, a result of the closure must fit it: `step(fn(_a) { loud }, fn() { 1 })` is now `E0574`. Write the type of the parameter, `fn(_a: fn() -> Int ! IO.Print)`, or the type of the result: `let h: fn() -> Int ! IO.Print = step(..)`.
 
-  ```blink
-  // Refused: three(quiet, [fn(y) { y }], say)
-  // Write:   let a: fn() -> Int ! IO.Print = quiet
-  //          three(a, [fn(y) { y }], say)
+- **Some closure parameters need a written type (section 4.15.1).** The compiler cannot read the row of the parameter before it reads the body. There are three shapes:
+  - The closure gives a slot type back, as `app(Hold { f: say }, fn(x) { if true { x } else { x } })` with `type Hold[! _] { f: fn() -> Int ! _ }`. Write `fn(x: Hold[! IO.Print])`. If the body calls the field, `app` also needs `! _` on itself and on `k`.
+  - The parameter is a producer, as `hof(fn() { [quiet] }, fn(f) { let b = f()  let y = b  run_all(y)  y })`. The error says `needs effect ?`. Write `fn(f: fn() -> List[fn() -> Int])`.
+  - The parameter holds fn values in a container or a mixed `if`, and the result goes directly to a `! _` function, as `take(r1(Some(p), fn(a) { a }).unwrap())`. Write the type of the result: `let h: Option[fn() -> Int] = r1(Some(p), fn(a) { a })`.
 
-  // Refused: two(one, ap3(one, fn(y) { y }, say))
-  // Write:   let a: fn() -> Int ! IO.Print = one
-  //          let j = ap3(a, fn(y) { y }, say)
-  //          two(one, j)
-  ```
+- **A type parameter that several values give takes the rows of all of them (section 4.15.1).** This applies to call arguments and struct literal fields. A call of the result needs each effect that one value can have. A parameter of the result takes only the effects that each value takes. Before, a program could run an effect from a function with a pure type. Declare the effect, or pass only pure values. A generic callback such as `itself` in `made(say, itself)` keeps the row of what it takes. With `fn pick0[T](a: T, _b: T) -> T`, `pick0(t1, t0)(say)` is `E0574` when `t1` takes `fn() -> Int ! IO.Print` and `t0` takes `fn() -> Int`. Give each one the parameter type with the effect.
 
-  The same holds when the earlier argument is in the outer call: `pick(fn() { 1 }, ap3(fn() { 1 }, fn(y) { y }, say))` is refused, also with each argument in `Some(..)` or in a tuple. Write `let q = ap3(fn() { 1 }, fn(y) { y }, say)` first, then `pick(fn() { 1 }, q)`.
-- **A block or an `if` that gives a closure is `E0500` as a callback (section 4.15.2).** `made(say, { let z = 1  fn(y) { y } })` needs effect `?`. Put the statements inside the closure: `made(say, fn(y) { let z = 1  y })`.
-- **`keepr` can be `E0574` with a pure value and a value with effects (section 4.15.2).** `keepr[A](a: A, b: A) -> A` needs one type for both: `[say].fold(quiet, keepr)`. Write `let q: fn() ! IO.Print = quiet` and pass `q`. A call of the result then needs the effect.
-- **A generic function as a callback can be `E0574` beside a value with effects (section 4.15.2).** This holds after `let h = itself` for `tg(quiet, say, h)`, and for `tm(quiet, choose(1, itself), say)` and `to(quiet, Some(count), say)`. It also holds for a function that the call names: with `fn m[T, U](x: T, f: fn(T) -> U ! _, y: U)`, `m(quiet, some_of, Some(say))` and `m(quiet, list_of, [say])` are refused. An `if` that gives the callback closure, `m(quiet, if c { fn(g) { g() } } else { fn(g) { g() } }, say)`, is refused too. Write `let q: fn() ! IO.Print = quiet` and pass `q`. A call of the result then needs the effect.
-- **A closure inside a tuple or a list, before a value with effects, can be `E0574` (section 4.15.2).** `in3t(quiet, (fn(y) { y }, 1), say)` and `three(quiet, [fn(y) { y }], say)` are refused. Write the type on `y`: `fn(y: fn() -> Int ! IO.Print) { y }`, for a `quiet` and a `say` that give `Int`. When the parameter of the generic function is `fn(T) -> T`, that type is `E0574` too. Write `let a: fn() -> Int ! IO.Print = quiet` and pass `a` for `quiet`.
-- **A closure that gives back a function with an effect can be `E0574` beside a pure one (section 4.15.2).** `cal(fn(x) { x() }, fn(_i: Int) { let q = say  q }, quiet)` is refused, also when the caller declares the effect. Give the pure value the type with the effect: `let b: fn() -> Int ! IO.Print = quiet`, then pass `b`.
-- **A closure literal that gives a type parameter adds its row to it (section 4.15.1).** After `let q: fn() = quiet`, the result of `pass(q, itself, fn() { say() })` can run `say`, so a call of the result needs the effect. This holds also for a closure inside `Some(..)`, a list or a call. It holds also for a closure that a callback's other type parameter takes, as in `fn pass[T, U](x: T, f: fn(T) -> U ! _, y: T) -> U ! _`, with the closure before or after the first value. Declare the effect on the function that makes the call.
-- **A block with statements hides its closure or function name from a generic callback (section 4.15.2).** `pass(quiet, itself, { let z = 1  fn() { say() } })` and `pass(quiet, itself, { let z = 1  say })` are `E0574`. Put the statements and the closure in a `let` before the call: `let k = fn() { say() }`, then `pass(quiet, itself, k)`. A call of the result then needs the effect. A block with statements whose `if` or `match` gives a generic function with no type parameter in its result, such as `count`, is `E0301` (`CannotInferType`) in the same place. Put only the statements before the call, and keep the `if` or `match` in the call.
-- **A type parameter that several values give takes the rows of all of them (section 4.15.1).** This holds for the arguments of a call and for the fields of a struct literal. A call of the result is charged every effect that one of the values can have. A parameter of the result takes only the effects that each of the values takes. `blink check` now refuses programs that ran an effect from a function with a pure type. Declare the effect on the function that makes the call, or pass only values that are pure. A generic function that is a callback, as `itself` in `made(say, itself)`, keeps the row of what it takes and gives back.
+- **A closure literal that gives a type parameter adds its row to it (section 4.15.1).** With `let q: fn() = quiet`, `pass(q, fn(v) { v }, fn() { say() })` can run `say`, so a call of the result needs the effect. Before, a function with no effects could make the call. The same applies to a closure inside `Some(..)`, a list or a call. Declare the effect. If the error then says `needs effect ?`, the first value has a written type in a container, as `let q: Option[fn()] = Some(quiet)`. Remove that type, or write the value in the call.
 
-  Because a parameter takes only what each value takes, `pick0(t1, t0)(say)` is `E0574` when `t1` takes `fn() -> Int ! IO.Print`, `t0` takes `fn() -> Int`, and `say` prints, although `pick0` gives back `t1`. Give each value a parameter that takes the effect:
+- **A `with arena { }` block does not give a program effect named `Arena` (section 5.2).** With `effect Arena { effect Grow { fn grow() -> Int } }`, a call in the block that needs `Arena.Grow` is now `E0500`. Write the effect in the row, or install a handler.
 
-  ```blink
-  fn say() -> Int ! IO.Print {
-      io.println("say")
-      1
-  }
-
-  fn pick0[T](a: T, _b: T) -> T { a }
-
-  fn t1(f: fn() -> Int ! IO.Print) -> Int ! IO.Print { f() }
-
-  fn t0(f: fn() -> Int ! IO.Print) -> Int ! IO.Print { f() }    // was: fn() -> Int
-
-  fn main() ! IO.Print {
-      let _n = pick0(t1, t0)(say)
-  }
-  ```
-- **A closure parameter with no written type does not get wider from the closure body (section 4.15.1).** When a type parameter gives the parameter its type, and another argument or the expected type fixes that type parameter, a result of the closure must fit it. With `fn step[T](f: fn(T) -> T, x: T) -> T`, `step(fn(_a) { loud }, pure)` is now `E0574`. Write the type of the parameter: `fn(_a: fn() -> Int ! IO.Print)`.
-- **Some closure parameters need a written type (section 4.15.1).** A closure parameter with no written type, in a callback to a generic function, can get a row that the compiler cannot read before it reads the body. `blink check` then refuses a program that it passed before. When the closure gives a slot type back, as `app(Hold { f: say }, fn(x) { if true { x } else { x } })`, write the row on the parameter:
-
-  ```blink
-  type Hold[! _] {
-      f: fn() -> Int ! _
-  }
-
-  fn say() -> Int ! IO.Print {
-      io.println("say")
-      1
-  }
-
-  fn app[A, T](a: A, k: fn(A) -> T) -> T {
-      k(a)
-  }
-
-  fn main() ! IO.Print {
-      let h = app(Hold { f: say }, fn(x: Hold[! IO.Print]) { if true { x } else { x } })    // was: fn(x)
-      let _n = (h.f)()
-  }
-  ```
-
-  If the closure body calls the field, `app` also needs `! _` on itself and on `k`. A second shape says "needs effect `?`": the parameter is a producer, as `hof(fn() { [quiet] }, fn(f) { let b = f()  let y = b  run_all(y)  y })`. Write `fn(f: fn() -> List[fn() -> Int])`.
-
-  The same applies when the parameter holds fn values in a container or in a mixed `if`, and the result goes directly to a `! _` function, as `take(r1(Some(p), fn(a) { a }).unwrap())`. Write the type of the result in a `let`: `let h: Option[fn() -> Int] = r1(Some(p), fn(a) { a })`.
-- **A closure whose written parameter type has no effect is `E0574` when another value of that type parameter has one (section 4.15.1).** With `fn ap3[T](x: T, f: fn(T) -> T, y: T)`, `ap3(quiet, fn(g: fn() -> Int) { g }, say)` ran before, also in a caller with `! IO.Print`, but the written type is false for `say`. Write the effect: `fn(g: fn() -> Int ! IO.Print) { g }`.
-
-- **A C compiler that cannot start, or that a signal ends, is `CCompilerDidNotRun` (E0860) with exit 1 (section 6.7.3).** Before, `blink build`, `blink run` and `blink test` gave `GeneratedCDidNotCompile` (I0017) with exit 101 and called it a compiler bug, or `LinkFailed` (E0857) or `NativeDependencyBuildFailed` (E0858) when the link or a native dependency stopped so. A missing `cc`, or `zig` for `--target`, is now reported once, before any unit compiles. The help says to install the tool, or to check the memory of the host. A build of one C unit no longer passes after a signal ended its compile: before, the link compiled the C again. A C compiler that runs and exits non-zero, with any status, gives the same error as before. A script that reads exit 101 for a missing or killed C compiler must read the code E0860 and exit 1.
-
-- **`std.arena.bytes_used` has the row `State`, not `Arena` (section 9.1, *Hidden C State*).** The count is state that no argument shows. A private function gets `State` in its row by itself. A `pub fn` that calls `bytes_used` and has no `State` in its row is now `E0552 UndeclaredModuleState`. To repair, write `State` in the row, in place of `Arena` if the function makes no value for its caller:
-
-  ```blink
-  import std.arena.{bytes_used}
-
-  pub fn in_use() -> Int ! State {    // was: ! Arena
-      bytes_used()
-  }
-  ```
-
-  A task may not have `State` (section 4.16.6), so `bytes_used` in the function that `async.spawn` takes is now `E0651 SpawnTouchesModuleState`. To repair, read the count before the spawn and after the `await`, outside the task.
-
-- **A `with arena { }` block does not give an effect that the program declares with the name `Arena` (section 5.2).** With `effect Arena { effect Grow { fn grow() -> Int } }`, a call in the block that needs `Arena.Grow` had no error when the function did not declare it. It is now `E0500`. Write the effect in the row of the function, or install a handler for it.
-
-- **The row of a slot in a parameter of a function type is checked (sections 4.15.1 and 4.15.5).** A function or closure that names `Hold`, the empty row, no longer fits `fn(Hold[! IO.Print]) -> ()`: the function type can give it a `Hold` with an effect that it did not name, and the effect ran undeclared. It is now `E0574`. A `_` there (`fn(Hold[! _]) -> ()`) takes only a function that takes any row, and inside a type argument (`fn(List[Hold[! IO.Print]]) -> ()`) the two rows must be equal. Where a type parameter gives the type, as in `fn w[T](x: T, k: fn(T) -> ())`, the row is that of the value of `x`, so `w(hold(quiet), fn(h: Hold) {})` fits. To fix it, name the row in the parameter and declare the effect:
+- **The row of a slot in a parameter of a function type is checked (sections 4.15.1 and 4.15.5).** A function that names `Hold`, with the empty row, no longer fits `fn(Hold[! IO.Print]) -> ()`: it could run the effect undeclared. It is `E0574`. A `_` there (`fn(Hold[! _]) -> ()`) takes only a function that takes any row. Inside a type argument (`fn(List[Hold[! IO.Print]]) -> ()`) the two rows must be equal. Where a type parameter gives the type, as `fn w[T](x: T, k: fn(T) -> ())`, the row is that of `x`. Name the row and declare the effect:
 
   ```blink
   type Hold[! _] {
@@ -125,442 +52,186 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   }
   ```
 
-  The same holds when the parameter of the function names more in a list than the function type does. Here `run_all` names `IO` where `ap` passes a list of `Hold[! IO.Print]`, and `ap(run_all)` was accepted. Name the row that `ap` passes:
+  For a list, `fn run_all(xs: List[Hold[! IO]]) ! IO` no longer fits `fn(List[Hold[! IO.Print]]) -> () ! IO`. Write `List[Hold[! IO.Print]]`.
 
-  ```blink
-  fn run_all(xs: List[Hold[! IO.Print]]) ! IO.Print {    // was: List[Hold[! IO]]) ! IO
-      for h in xs { (h.f)() }
-  }
+- **A value that a closure argument returns has the rows of what the closure returns (section 4.15.1).** With `fn call[T](k: fn() -> T) -> T`, `let h = call(fn() { Hold { f: say } })` and then `(h.f)()` now needs the effects of `say`. So does a closure in a `let`. Before, the effect ran undeclared. Add the effect that the error names.
 
-  fn ap(k: fn(List[Hold[! IO.Print]]) -> () ! IO) ! IO {
-      k([Hold { f: loud }])
-  }
-  ```
+- **A call through a `match` binder that holds a trait method is charged the rows of its callbacks (section 4.15.2).** With `match Some(Apply.apply) { Some(f) => f(b, iof) .. }`, the caller now needs the effects of `iof`. Before, they ran undeclared. Add the effect.
 
-  Known limit: where a type parameter takes its type from a call result, and a later function value gets that type, the compiler can refuse a correct program, with help that names `Hold[! _]`. It does so for a returned closure that holds the value (`mk(hold(quiet))(fn(h: Hold) { ... })`), for a variant with the value and the callback (`E.A(hold(quiet), fn(h: Hold) {})`), and for the value in a field of a generic struct. To repair, bind the value with its type first: `let x: Hold = hold(quiet)`, then pass `x`.
+- **A call is charged the row of the fns that go in inside a list, an option or a result (section 4.15.4).** With `same: fn(List[fn() -> Int ! _]) -> List[fn() -> Int ! _]`, `same([say]).map(app)` now needs the effects of `say`. Add the effect that the error names.
 
-- **A value that a closure argument returns has the rows of what the closure returns (section 4.15.1).** With `fn call[T](k: fn() -> T) -> T`, a call such as `(call(fn() { Hold { f: say } }).f)()` now needs the effects of `say`. So does the form with the closure in a local. Before, `blink check` passed it and the effect ran. To fix it, add the effect that the error names.
+- **A callback that `map`, `filter`, `fold` or another built-in runs is charged the row of its items (section 4.15.2).** This includes the row that the written item type names, as `fs.map(app)` for `fs: List[fn() -> Int ! IO]`. `fn c() -> Int { [say].map(app).len() }` is `E0500`. Declare the effect.
 
-  Not checked yet. These programs pass `blink check`, and the effect can run undeclared: the callback comes out of a list, as `call(ks.get(0).unwrap())`, or out of a `match` or `for` binder; the fn takes a list of callbacks, as `first(ks: List[fn() -> T])`; the callback is a field of a struct, as `made(Mk { k: fn() { .. } })`; or a fn gives back a closure over its type parameter, as `call(mkc(Hold { f: say }))` with `fn mkc[T](x: T) -> fn() -> T`. Also not checked: a built-in gives a slotted value to a closure that runs it, as `[Box { g: say }].map(fn(b) { rb(b) })`; and a generic fn with a `! _` callback gets the fn that runs as data, as `ap([say], runs)` with `fn ap[T, U](xs: List[T], f: fn(T) -> U ! _)`.
+- **A callback of a `List` or `Iterator` method takes each item with its effects (section 4.15.5).** With `fn run(f: fn(Int) -> Int) -> Int`, `[loud].map(run)` is now `E0574`. So is a closure with a written pure type, as `[loud].map(fn(g: fn(Int) -> Int) { g(1) })`, in `map`, `filter`, `flat_map`, `fold` and `sort_by`, and a `fold` callback that returns a function with more effects than its start. Remove the type of the closure parameter, or add the effect to it. Two more shapes:
+  - A container item must have the same effects as the parameter: `[[plain]].map(step)`, where `step` takes `List[fn(Int) -> Int ! IO]`, is `E0574`. Write `let s: List[List[fn(Int) -> Int ! IO]] = [[plain]]`.
+  - With `let step = fn(_a, g) { g }`, `[loud].fold(plain, step)` is `E0574`. Write `let s: fn(Int) -> Int ! IO = plain`, then `[loud].fold(s, step)`.
 
-- **A call through a `for` or `match` binder is charged the rows of the callbacks it gets (section 4.15.2).** With `for f in [runs] { f(iof) }`, the caller now needs the effects of `iof`. Before, the program passed `blink check` and the effect ran undeclared. To fix it, add the effect to the caller. The same is true when the binder goes to a built-in that runs it, as `[iof].map(f)`.
+- **A call before the value of an open place has the effects of that value (section 4.15.5).** With `let mut xs = []`, a loop that calls each `f` in `xs` and then does `xs.push(loud)` is now `E0500` in a function with no `! IO`. The same applies to `insert`, a push to a field or a map, an `if` or `match` that joins the value, a second place (`a = b`, later `b = Some(loud)`), `Ok(loud)` after `Err`, and a `mut List[fn(Int) -> Int ! IO]` parameter. Add the effect. The place keeps the effects of its first value: `push(plain)` then `push(loud)` is `E0574`, as with no loop. Give `xs` a written type with `! IO`.
 
-- **A call is charged the row of the fns that go in inside a list, an option, a tuple or a result (section 4.15.4).** A call with `same([say]).map(app)`, where `same` is `fn(List[fn() -> Int ! _]) -> List[fn() -> Int ! _]`, now needs the effects of `say`. Before, `blink check` passed it and the effect ran. To fix it, add the effect that the error names. Some correct programs are still refused, also when the values have no effects. (1) A closure with no written parameter type that calls its parameter and then uses the result, as `fn(f) { let b = f(); app(b); b }`: the error is `needs effect `?``. The closure `fn(f) { f() }` is accepted. A written type on the local or on the result of the call does not help. Write the type of the closure parameter, such as `fn(f: fn() -> List[fn() -> Int])`, or `fn(f: fn() -> List[fn() -> Int ! IO])` where the fn declares the effect. (2) A closure that gets a fn and gives it back, when it also calls that fn or passes it on, as `fn(next) { let y = next; y(); y }`. A second name alone, `let y = next; y`, is accepted, but not when a different variable in the closure has the name `y`. A written type on the parameter does not help. Pass a named fn, `fn step(next: fn() -> Int ! _) -> (fn() -> Int ! _) ! _ { .. }`. (3) `[Some(quiet)].fold(quiet, fn(a, o) { un(o) })`, where `un` takes an `Option[fn() -> Int ! _]` and returns the fn, is accepted, but it is refused when you write the type of `a`, when a `let` with a written type takes the result, or when an `if` arm of the closure gives `a`. Leave out those types, or use a `for` loop. (4) `let fs = [fn() { }]` then `num(fs, fn(x) { x.len() })`, where `num` takes `fn(A) -> Int ! _`: the error is `needs effect `?``. Written types do not help. Put the list in the call, `num([fn() { }], fn(x) { x.len() })`, or take the list as a parameter of the function that makes the call. (5) A callback with a result type of its own, as `fn run[A, T](a: A, cb: fn(A) -> T ! _) -> T ! _`, is refused also when nothing calls the result: `run([say], fn(f) { f })` needs `IO`, and the same call with `let fs = [fn() { }]` needs `?`. Declare the effect that the error names, or, if the callback gives back its argument, write one type parameter: `fn run[A](a: A, cb: fn(A) -> A ! _) -> A ! _`.
+- **A `fold` with an open start value has the effects of the functions that its closure returns (section 4.15.5).** With `let v = [1].fold([], fn(_a, _i) { [loud] })`, a use of `v` as `List[fn(Int) -> Int]` is `E0574`, and a call in a function with no `! IO` is `E0500`. An early `return` counts too. Effects join in a function and in one container of functions, not in a container in a container: `[Some(loud)]` and `[Some(plain)]` are `E0574`. These are now `E0574` also in a function with `! IO`. In the repairs, `F` is `fn(Int) -> Int ! IO`:
+  - A named callback with an effect that the start does not have: `[1].fold([plain], step)`. Write `let s: List[F] = [plain]`, then `[1].fold(s, step)`.
+  - `[loud].fold(fn(x: Int) { x }, fn(a, g) { fn(x: Int) { g(a(x)) } })`. Write `a: F`.
+  - `let k = fn(s, t) { [1].fold(s, fn(_a, _i) { t }) }`, then `k(plain, loud)`. Write the type of `s` or `t`.
+  - A closure whose parameter `t` a `fold` in it returns, from the callback or from the start: `fn(t) { [1].fold(fn(_z: Int) { plain }, fn(_a, _i) { fn(_z: Int) { t } }) }`, then `k(loud)`. Write `t: F`.
+  - A start closure that returns a function in a tuple: `[1].fold(fn(_z: Int) { (plain, 1) }, fn(_a, _i) { fn(_z: Int) { (loud, 1) } })`. Write `fn(_z: Int) -> (F, Int) { (plain, 1) }`.
+  - `let s = fn(_z: Int) { plain }`, then `[1].fold(s, fn(a, _i) { fn(z: Int) { if z > 5 { loud } else { a(z) } } })`. Write `fn(_z: Int) -> (F) { plain }`.
+  - `[1].fold((fn(_z: Int) { idg([plain]) }, 1), fn(_a, _i) { (fn(_z: Int) { [loud] }, 1) })` with `fn idg[T](x: T) -> T`. A return type on the start closure is not sufficient. Write `let s: List[F] = [plain]`, then `idg(s)`.
+  - `let mut v = [1].fold([], fn(_a, _i) { [plain] })`, then `v.push(loud)`. Write `let mut v: List[F] = ...`.
 
-  Not checked yet. These programs pass `blink check`, and an effect in such a value can run undeclared: a local closure whose list parameter writes a named row, as `fn(xs: List[fn() -> Int ! IO])`, called with a list of effectful fns; a list of effectful fns that a destructuring `let` takes out; a call through a fn value, such as `let r = run_all` then `r([say])`; and a named fn with `! _` given where the callback gets an effectful fn, such as `run_all_of(app)`. The same is true of a local closure that returns the list, as `let k = fn() { a }` then `run_all(k())`. It is also true of a named fn or a closure whose written parameter type is a fn with no effects, given to a built-in method of a list that holds an effectful fn, as `[say].map(r)` with `fn r(o: fn() -> Int) -> Int { o() }`. The same holds for a list that starts as `[]`, gets the items of a `! _` list, and is returned as a list of pure fns. Also not checked: a closure with an inner `{ }` block that fills a local list or map with effectful fns and gives it back.
+- **Two closures that return functions with different effects do not join (section 4.15.5).** `if c { fn(_z: Int) { plain } } else { fn(_z: Int) { loud } }` is `E0574` when the pure one is first, also with `! IO`. The same applies to `match` arms, list items, `push`, `??`, enum payloads, `fn two[T](a: T, b: T)` and a second value for a `let mut` name. Write the inner return type: `fn(_z: Int) -> (fn(Int) -> Int ! IO) { plain }`. Two cases join: the start and closure of a `fold` (except as in the entry above), and closure arguments whose results have a type before the compiler reads the bodies, as `cb(fn() { plain }, fn() { loud })`. A `fold` callback that pushes a closure to its accumulator, `fn(mut a, _i) { a.push(..)  a }`, does not join. Write the return type on the closure in the start.
 
-- **A use of `|>` is one error that says Blink has no pipe operator (section 2.19).** No program with `|>` built before. It gave "unexpected token" and then errors about the right side. A chain is now one `E1100` at the first `|>`. To fix it, write `f(x)`, a method chain or one `let` for each step.
+- **A closure that returns a function with an effect early, and a pure one at its end, needs a written return type (section 4.15.5).** `fn(z: Int) { if z > 0 { return loud }  plain }` is `E0574`, also with `! IO`. Before, `k(1)(1)` could print in a pure function. The same applies to a list, a tuple or an `Option`, and when each result is a `return` and the first is pure. Write `fn(z: Int) -> (fn(Int) -> Int ! IO)`, or `-> List[fn(Int) -> Int ! IO]`. A closure whose effectful function is the last value, with no `return`, passes as before.
 
-- **A `Map` key or `Set` element that a program writes in a type needs `Hash` from the bounds that it writes (section 3.6).** `fn size[K, V](m: Map[K, V])`, `type Bag[T] { s: Set[T] }`, `type M[K] = Map[K, Int]` and the same types in a return, a `fn` type, a variant payload, a local annotation, an `impl` header and a trait method are now `E1400`. Before, `blink check` passed them, and a `Hash` bound that nobody wrote was checked at each caller. To fix it, add `: Hash` to the parameter that the error names: `fn size[K: Hash, V](m: Map[K, V])`. A type that writes the bound, `type Bag[T: Hash]`, needs it from each user: `Bag[U]` with no `U: Hash` is `E0306`.
+- **The default of `??` gives the type of a left side that has no type yet (section 3.4).** With `let f = fn(o) { o ?? 200 }`, `o` is `Option[Int]`. These calls are now `E0300`: `f(a)` with `a: U8?` (it gave `3`); `f(b)` with `Float?` or `U64?` (`3.5` came out as `3`); `f(Some("s"))` and `f(Ok(1))` (the build failed). So is `xs.push(5)` after `xs.get(0).unwrap() ?? "a"`. With `o ?? fn() { 1 }`, a call with a closure that prints is now `E0574`. Write the type: `fn(o: U8?) { o ?? 200 }`. For a `Result`, use a `match`.
 
-- **A call that comes before the value of an open place has the effects of that value (section 4.15.5).** With `let mut xs = []`, a loop `for f in xs { let r: Int = f(1) }` and then `xs.push(loud)`, where `loud` has `! IO`, a function with no `! IO` passed the check, and on the next turn of an outer loop the program printed. It is now `E0500 UndeclaredEffect`. The same is true when an `if`, a `match`, a list literal or an early `return` of a closure joins the open place with `loud`, and when the value comes through a second place: `a = b` and later `b = Some(loud)`. It is also true for `insert`, for a push to a field, for an `Ok(loud)` that comes after `Err`, and for a list that goes to a `mut List[fn(Int) -> Int ! IO]` parameter. Add the effect to the row. The place also keeps the effects of its first value: after such a loop, `xs.push(plain)` and then `xs.push(loud)` is `E0574 EffectMismatchInFnType`, as it was with no loop before it. Give `xs` a written type with `! IO`. A closure that joins its parameter `f` with `loud` and after that gives `f` to a parameter that takes a pure function is `E0574`, as in 0.66.0. Write `f: fn(Int) -> Int` on the closure parameter. Two correct shapes are also `E0574`, as in 0.66.0. In the first, a closure calls its two parameters and joins them, as `fn(f, k)` with `let h = if c { f } else { k }` and then `f(1) + k(1) + h(1)`, and its first argument has no effect but its second one has. In the second, a closure joins its parameter with an inner closure that calls it, as `let h = if c { f } else { w }` where `w` calls `f`, and its argument has an effect that `w` does not have of its own. In both, write the row on the parameters: `fn(f: fn(Int) -> Int ! IO)`.
+- **A range bound, a literal pattern and `?` give the type of a value that has no type yet (section 3.4).** A closure parameter `s` with no written type is `Int` with `0..s` or a pattern such as `1`. With `s?`, it is the `Option` or `Result` that the closure returns. These are now `E0300`:
+  - `f(n)` with `n: U8`. It ran before. Write `fn(s: U8)` (in a range, use `i.to_int()` to add to an `Int`).
+  - `0..p.x` or `match p.x` with an `Int` pattern, where `x` is `U8`. The error is at the field. Write `fn(p: P)`.
+  - `f(2.5)`. A range dropped the fraction. A pattern gave an internal error.
 
-- **An element of a tuple literal that never completes has one type (section 3.2).** With `let v = (1, panic("x"))`, `let a: Int = v.1` and then `let b: Str = v.1` passed the check, because the element was a `Never` at each use. The first use now gives the type, so the second one is a `TypeError`. Write `panic("x")` at each place, or make one tuple for each type.
+- **A literal pattern of a different type than its value is `E0300` (section 3.4).** A `'a'` pattern on a `U8` ran before. `"a"` on a `Str?`, or `1` on a `Str`, passed `blink check` and stopped the build. Write a literal of the value's type, or `Some("a")` for an `Option`.
 
-- **A `fold` with an open start value has the effect of the functions that its closure returns (section 4.15.5).** With `let v = [1].fold([], fn(_a, _i) { [loud] })`, where `loud` has `! IO`, a call of `v.get(0).unwrap()(1)` in a function with no `! IO` passed the check, and the program printed. It is now `E0500 UndeclaredEffect`. A place that names a type with no effect, as `let g: List[fn(Int) -> Int] = v`, is `E0574 EffectMismatchInFnType`. The value has the effects of each result, so a closure whose tail is `[plain]` and whose early `return [loud]` has an effect also gives `E0500` at the call. Add the effect to the row. The effects join in a function and in one container of functions, not in a container in a container: two results `[Some(loud)]` and `[Some(plain)]` are `E0574`. These programs were accepted, and are now `E0574` also in a function with `! IO`:
-  - A named callback that states an effect which the start does not have: `[1].fold([plain], step)`, where `step` takes and gives a `List[fn(Int) -> Int ! IO]`. Write the type of the start: `let s: List[fn(Int) -> Int ! IO] = [plain]`, then `[1].fold(s, step)`.
-  - A closure whose new function calls its accumulator and a function with an effect: `[loud].fold(fn(x: Int) { x }, fn(a, g) { fn(x: Int) { g(a(x)) } })`. Write the type of the accumulator: `a: fn(Int) -> Int ! IO`.
-  - A closure with two parameters that a `fold` in it joins: `let k = fn(s, t) { [1].fold(s, fn(_a, _i) { t }) }`, then `k(plain, loud)`. Write the type of `s` or of `t`: `t: fn(Int) -> Int ! IO`.
-  - A closure with a parameter that a `fold` in it returns: `let k = fn(t) { [1].fold(fn(_z: Int) { plain }, fn(_a, _i) { fn(_z: Int) { t } }) }`, then `k(loud)`. Write the type of `t`: `t: fn(Int) -> Int ! IO`. The same is true when the start returns `t` and the callback returns `plain`, and for a function in an item of such a parameter, as `[t].fold(plain, fn(_a, g) { g })`.
-  - A start closure that returns a function in a tuple: `[1].fold(fn(_z: Int) { (plain, 1) }, fn(_a, _i) { fn(_z: Int) { (loud, 1) } })`. Write the return type of the start: `fn(_z: Int) -> (fn(Int) -> Int ! IO, Int) { (plain, 1) }`.
-  - A start closure in a `let`, with a callback that calls its accumulator and also returns a function with an effect that the start does not have: `let s = fn(_z: Int) { plain }`, then `[1].fold(s, fn(a, _i) { fn(z: Int) { if z > 5 { loud } else { a(z) } } })`. Write the return type of the start: `let s = fn(_z: Int) -> (fn(Int) -> Int ! IO) { plain }`.
-  - Two closures in a tuple, where the start gives its list to a generic function: `[1].fold((fn(_z: Int) { idg([plain]) }, 1), fn(_a, _i) { (fn(_z: Int) { [loud] }, 1) })`, with `fn idg[T](x: T) -> T { x }`. A return type on the start closure is not sufficient, because `idg([plain])` keeps the type of `[plain]`. Write the type of the list: `let s: List[fn(Int) -> Int ! IO] = [plain]`, then `idg(s)`.
-  - A write into the result: `let mut v = [1].fold([], fn(_a, _i) { [plain] })`, then `v.push(loud)`. Write the type of `v`: `let mut v: List[fn(Int) -> Int ! IO] = ...`.
+- **A value of a type parameter does not fit a `Never` slot (section 3.2).** A call, return, `let`, assignment, field or type argument now gives `E0300`: `fn g[T](x: T) -> Int { n(x) }` with `fn n(a: Never)`. A `?` with an error that is not `Never`, in a function with a `Never` error type, is `QuestionMarkErrorMismatch`.
 
-- **Two closures that return functions with different effects do not join (section 4.15.5).** `if c { fn(_z: Int) { plain } } else { fn(_z: Int) { loud } }` is `E0574`, also in a function with `! IO`, when the closure with no effect is first. The same is true for the arms of a `match`, the items of a list, a `push`, a `??`, an enum payload, the arguments of a generic function that takes the closures as values (`fn two[T](a: T, b: T)`), and a second value for a `let mut` name: `let mut v = fn(_z: Int) { plain }`, then `v = fn(_z: Int) { loud }`. The start value and the closure of a `fold` do join, in each order, but not in the forms that the entry about `fold` names. The results of closures that a callback parameter takes also join when each result has a type before the compiler reads the closure body, as the name of a function does, or an `if` of such names: with `fn cb[T](a: fn() -> T, b: fn() -> T)`, `cb(fn() { plain }, fn() { loud })` gives `T` the row of `loud`. Other results, such as two calls, do not join, and are `E0574`. Write the inner return type: `fn(_z: Int) -> (fn(Int) -> Int ! IO) { plain }`. A `fold` whose callback pushes a closure to its accumulator does not join them. `[1].fold([fn(_z: Int) { plain }], fn(mut a, _i) { a.push(fn(_z: Int) { loud })  a })` was a correct program in a function with `! IO`, and it is now `E0574` too. Write the same return type on the closure in the start: `[fn(_z: Int) -> (fn(Int) -> Int ! IO) { plain }]`.
+- **A function value with a `Never` parameter takes no value there (section 3.2).** `let f = fn(x: Never) -> Int { x }` then `f(3)` is now `E0300`. Before, the program stopped with a core dump.
 
-- **A closure that returns a function with an effect early, and a function with no effect at its end, needs a written return type (section 4.15.5).** With `let k = fn(z: Int) { ... }`, whose body is `if z > 0 { return loud }` and then `plain`, the call `k(1)(1)` in a function with no `! IO` passed the check, and the program printed. The closure is now `E0574 EffectMismatchInFnType`, also in a function with `! IO`. The same is true when the results are a list, a tuple or an `Option`, as `return [loud]` and then `[plain]`. Write the return type: `fn(z: Int) -> (fn(Int) -> Int ! IO) { ... }`, or `fn(z: Int) -> List[fn(Int) -> Int ! IO] { ... }` for a list. When each result is a `return`, the first one gives the type: `if z > 0 { return plain }` and then `return loud` is `E0574` too, with the same repair. When the last value, with no `return`, is the function with the effect, the program passes as before.
+- **An element of a tuple literal that never completes has one type (section 3.2).** With `let v = (1, panic("x"))`, `let a: Int = v.1` then `let b: Str = v.1` is now a `TypeError`. Write `panic("x")` at each place, or make one tuple for each type.
 
-- **A callback of a `List` or `Iterator` method takes each item with its effects (section 4.15.5).** With `fn run(f: fn(Int) -> Int) -> Int { f(1) }` and `loud` with `! IO`, the call `[loud].map(run)` in a function with no `! IO` passed the check, and the program printed. It is now `E0574 EffectMismatchInFnType`, as it was for `Option`, `Result` and `Map`. The same is true for a closure with a written parameter type, as `[loud].map(fn(g: fn(Int) -> Int) { g(1) })`, and for `filter`, `flat_map`, `fold` and `sort_by`. It is also true for what a callback in a value returns: `fold((plain, 1), step)`, where `step` returns `(loud, 2)`. Leave out the type of the closure parameter, or add the effect to it. An item that is a container of functions must have the same effects as the parameter: `[[plain]].map(step)`, where `step` takes a `List[fn(Int) -> Int ! IO]`, is `E0574` too. Write the type of the receiver: `let s: List[List[fn(Int) -> Int ! IO]] = [[plain]]`. A callback in a `let` that returns its item takes the type of the start: with `let step = fn(_a, g) { g }`, the call `[loud].fold(plain, step)` is `E0574`, also in a function with `! IO`. Write the type of the start: `let s: fn(Int) -> Int ! IO = plain`, then `[loud].fold(s, step)`.
+- **A `Map` key or `Set` element in a written type needs `Hash` from a written bound (section 3.6).** `fn size[K, V](m: Map[K, V])`, `type Bag[T] { s: Set[T] }`, an alias, a return type, a `fn` type, a variant payload, an `impl` header and a trait method are now `E1400`. Add the bound: `fn size[K: Hash, V](m: Map[K, V])`. A type that writes `type Bag[T: Hash]` needs it from each user, or `E0306`.
 
-- **A function that goes to a late field or method result keeps its effects (section 4.15.5).** With `let f = fn(p) { p.get(0).unwrap()(loud) }`, where `loud` has `! IO`, and `f([fn(k: fn(Int) -> Int) -> Int { k(1) }])` after it, the check passed and the program printed. The parameter `k` has no effect, so it is now `E0574 EffectMismatchInFnType`. Add the effect to the type of `k`.
+- **A written `Range` type needs `T: Ord` (section 3.6).** `Range[Bool]`, `fn f[T](r: Range[T])` and `type S[T] { r: Range[T] }` are now `E0306`. Write `T: Ord`. A type with no `Ord` needs `@derive(Eq, Ord)` or `impl Ord`. A trait's own parameter and `Self.Item` take no bound, so a trait can write `Range` over them. An impl that writes the `Range` type then needs `Ord`.
 
-- **A `Range` type that a program writes needs `T: Ord` (section 3.6).** `Range[Bool]`, or `Range[T]` in `fn f[T](r: Range[T])` and `type S[T] { r: Range[T] }`, passed `blink check` before. It is now `E0306 TraitBoundNotSatisfied`. To repair, write the bound: `fn f[T: Ord](r: Range[T])` and `type S[T: Ord] { r: Range[T] }`. A range of a type with no `Ord` needs `@derive(Eq, Ord)` or an `impl Ord` on that type. A trait's own parameter and `Self.Item` take no bound, so a trait may write `Range` over them; an impl that writes the `Range` type then needs a type with `Ord`. An impl that takes a default method, or only binds `type Item`, is not yet checked.
+- **A call of a generic impl on a `List` is charged the row of the element's impl (section 4.15.2).** With `impl[T: Shut] Shut for List[T]` and a `_` row, `xs.shut()` needs the effects of the element's impl, or `! _` when the element is a type parameter. This also applies through a bound and through `Shut.shut`. Add the effect that the error names.
 
-- **A call of a generic impl on a `List` is charged the row of the element's impl (section 4.15.2).** With `impl[T: Shut] Shut for List[T]` and a `_` row, `xs.shut()` now needs the effects of the impl for the element type, or `! _` where the element type is a type parameter. Before, `blink check` passed it and the effect ran. A call through a bound and through the method value `Shut.shut` is charged the same way. To fix it, add the effect that the error names.
+- **`std.arena.bytes_used` has the row `State`, not `Arena` (section 9.1).** A private function gets `State` by itself. A `pub fn` without it is `E0552`. Write `pub fn in_use() -> Int ! State`, in place of `! Arena`. A task cannot have `State` (section 4.16.6), so `bytes_used` in an `async.spawn` closure is `E0651`. Read the count before the spawn and after the `await`.
 
-- **A range bound, a literal pattern and a `?` give the type of a value that has no type yet (section 3.4).** A closure parameter `s` with no written type is an `Int` when the body has `0..s`, or a `match s` with a pattern such as `1`. In a closure that returns `Option`, `s?` makes `s` an `Option`; in one that returns `Result`, a `Result` with the same error type. A later use does not change that. These calls are now `E0300`:
+- **A C compiler that cannot start, or that a signal ends, is `CCompilerDidNotRun` (E0860) with exit 1 (section 6.7.3).** Before, `blink build`, `run` and `test` gave `I0017`, `E0857` or `E0858`. A script that reads exit 101 for this must read `E0860` and exit 1. A missing `cc`, or `zig` for `--target`, is reported once. A build of one C unit no longer passes after a signal ended its compile. A C compiler that runs and exits non-zero gives the same error as before.
 
-  - `f(n)` with `n: U8`. It ran before.
-  - `f(p)` where the body has `0..p.x` or `match p.x` with an `Int` pattern, and the field `x` is a `U8`. The error is at the field, and the parameter needs its type: `fn(p: P) { ... }`.
-  - `f(2.5)` with `0..s` or a literal pattern. The range ran and dropped the fraction; the pattern stopped the compiler with an internal error.
+- **`\"` no longer closes a string that a bare `"` opened inside a hole (section 2.4).** It is a literal quote there. `"{"a\"==\"a"}"` printed `true` and now prints `a"=="a`. `"{"a\"}"` is now `E1126`. Open and close the string the same way: `"{"a"}"`.
 
-  An `Int` pattern on an element of an empty list, before a `push` of a `U8`, is `E0300` too. To fix it, write the type of the parameter: `fn(s: U8) { ... }`.
+- **The repairs of `E0534 TemplateHoleType` change for times, durations and lists (section 3b.5).** An `Instant` hole names only `{at.display()}`. A `Duration` hole, a `List[T]` hole and a tuple hole have no `help` (`List[U8]` keeps `{Bytes.from_list(xs)}`). An `Option` of a type whose text is its repair has the help `{v.map(fn(x) { x.display() })}`. No program that passed before fails.
 
-  A closure that only does `let _ = s?` and that no call types is now `E0301 CannotInferType`: write the type of the parameter.
+- **A use of `|>` is one error: Blink has no pipe operator (section 2.19).** It did not build before. It is now one `E1100` at the first `|>`. Write `f(x)`, a method chain or one `let` for each step.
 
-- **A literal pattern of another type than its value is `E0300` (section 3.4).** A `'a'` pattern on a `U8` ran before. A `"a"` pattern on a `Str?`, a `1` pattern on a `Str`, and the other pairs passed `blink check` and stopped the build. Write a literal of the value's type, or `Some("a")` for an `Option`.
+- **An impl on a built-in type needs each supertrait on that type (section 3.6).** A missing one is `E0911 MissingSupertraitImpl`. This now holds for `Neg`, `Display`, `From[..]`, the operator traits and the method-surface traits, as `trait Flip: Neg {}` with `impl Flip for Str {}`, or `: Sized` on `Int`. Before, `blink check` passed these, and some stopped with an internal error. A generic bound follows: `T: Neg` at `U8` was a panic at run time and is now E0306. Remove the impl, or drop the supertrait if the trait does not need it.
 
-- **The repairs of `E0534 TemplateHoleType` change for times, durations and lists (section 3b.5).** An `Instant` hole now names only `{at.display()}`, not the private field `{at.nanos}`. A `Duration` hole and a `List[T]` hole have a note and no help (a `List[U8]` hole keeps `{Bytes.from_list(xs)}`), so `blink check --json` gives no `help` for them: the right form depends on the column and the database. An `Option` of a type whose text is its repair now has the help `{v.map(fn(x) { x.display() })}`. A tuple hole no longer has a `.display()` help, which did not compile. No program that passed before fails now.
+- **A variant may not have the name of its own enum (section 3.4).** `type Token { Token(Str) }` is now `E0518 NameCollision`. To wrap one value, use a one-field struct: `type Token { value: Str }`, made with `Token { value: "x" }`. In an enum with more variants, rename the variant.
 
-- **A callback that a built-in such as `map`, `filter` or `fold` runs is charged the row of the items it gets (section 4.15.2).** An item also has the row that its written type names, as in `fs.map(app)` for `fs: List[fn() -> Int ! IO]`. A function with no effects could run one, and it now gives `E0500`.
+- **A type that nothing gives is an error (section 3.4).**
+  - A generic call that passes a closure with no result, as `{ panic("no") }`, to a parameter of type `fn() -> U`, with no other source for `U`, is now E0301. Before, `blink check` passed it. Write the result type: `fn() -> Int { panic("no") }`.
+  - After such a call in code that does not run, as `id(panic("x"))`, two calls such as `id(3)` and `id("s")` are now E0300. Before, the build failed in C. The type of `id` must say which parameter it takes.
+  - A `let` of a `??` whose default never gives a value, as `None ?? panic("no")`, `"x".parse_float().ok() ?? process.exit(1)` or `xs.get(0) ?? return 0` on an `xs` with no element type, is now E0301 when nothing else gives the type. Write it: `let v: Int = None ?? panic("no")`. A later use of an empty list or `None` can also give it.
+  - A `??` with a panic default in code that does not run, before a later `c ?? 5`, no longer makes a program that crashes.
 
-  ```blink fragment
-  fn app(f: fn() -> Int ! _) -> Int ! _ { f() }
-  fn c() -> Int { [say].map(app).len() }   // E0500 -- say has ! IO
-  ```
+- **A conversion bound that a generic call inside a generic fn does not meet is E0306 (sections 3.6 and 3c.2).** With `fn conv[T: From[U], U](x: U) -> T { T.from(x) }` and `fn mid[T](x: T) -> Str { conv(x) }`, the build stopped with an internal error. A written type gets the same check: `S[List[T]]` with `type S[T: From[Int]]`. A type parameter converts to itself, so `fn f[W](w: W) -> W { convert(w) }` now checks, where it was E0306. Add the bound to the enclosing fn.
 
-  To fix it, declare the effect on the function.
-
-- **`\"` no longer closes a string that a bare `"` opened inside a hole (section 2.4).** There it is a literal quote, as it is outside a hole. A string that `\"` opened still closes at `\"`.
-
-  ```blink fragment
-  io.println("{"a\"==\"a"}")   // printed true, now prints a"=="a
-  io.println("{"a\"}")         // printed a, now E1126 UnterminatedLiteral
-  ```
-
-  To fix it, open and close the string the same way: `"{"a"}"`.
-
-- **The default of `??` gives the type of a left side that has no type yet (section 3.4).** With `let f = fn(o) { o ?? 200 }`, `o` is an `Option[Int]`, and a later call does not change that. These calls are now `E0300`:
-
-  - `f(a)` with `a: U8? = Some(3)`. It ran and gave `3`.
-  - `f(b)` with a `Float?` or a `U64?`. It ran, and could give a wrong value: `3.5` came out as `3`.
-  - `f(Some("s"))` and `f(Ok(1))`. The compiler stopped with an internal error, or gave `E0301`.
-
-  `xs.push(5)` after `xs.get(0).unwrap() ?? "a"` is `E0300` too. With `fn(o) { o ?? fn() { 1 } }`, a call with a closure that prints is now `EffectMismatchInFnType`; it ran before. A `match` on `o` with the same default already gave these errors.
-
-  To fix it, write the type of the parameter: `fn(o: U8?) { o ?? 200 }`. For a `Result`, use a `match`.
-
-- **A value of a type parameter does not fit a `Never` slot (section 3.2).** A call, a return, a `let`, an assignment, a field and a type argument such as `List[T]` against `List[Never]` now give `E0300`. A `?` whose error is not `Never`, in a function with a `Never` error type, is now `QuestionMarkErrorMismatch`. Before, `blink check` passed them, so a program could put a real value in a `Never` slot.
-
-  ```blink fragment
-  fn n(a: Never) -> Int { a }
-  fn g[T](x: T) -> Int { n(x) }   // E0300 -- expects Never, got T
-  ```
-
-- **A function value with a `Never` parameter takes no value there (section 3.2).** A call through a closure or a function value now gives `E0300`, as a call of the named function does. Before, `blink check` passed it and the program stopped with a core dump.
-
-  ```blink fragment
-  let f = fn(x: Never) -> Int { x }
-  f(3)                      // E0300 -- expects Never, got Int
-  ```
-
-- **An impl on a built-in type needs each supertrait on that type, else `E0911 MissingSupertraitImpl` (section 3.6).** Before, `trait Big: Ord` with `impl Big for Bytes` passed `blink check`, and some such programs stopped with an internal compiler error. The same now holds for `Display`, the operator traits, the method-surface traits and the conversion traits. A generic bound follows: `T: Neg` at an unsigned type is an error. Remove the impl, or drop the supertrait if the trait does not need it:
-
-  ```blink fragment
-  trait Flip: Neg {}
-  impl Flip for Str {}      // E0911 -- Str has no Neg
-  ```
-
-- **A variant with the name of its own enum is `E0518 NameCollision` (section 3.4).** To wrap one value, use a one-field struct. An enum with several variants keeps them: rename the one that has the enum's name.
-
-  Before:
-
-  ```blink fragment
-  type Token { Token(Str) }
-  let t = Token.Token("x")
-  ```
-
-  After:
-
-  ```blink fragment
-  type Token { value: Str }
-  let t = Token { value: "x" }
-  ```
-
-- **A closure that is called only with an argument that never completes is `E0301 CannotInferType` (section 3.4).** With `let id = fn(x) { x }` and only `id(panic("x"))`, nothing gives `x` a type; before, the compiler took `Never`. Write the type: `fn(x: Int) { x }`. Two later calls that disagree, `id(3)` and `id("s")`, are now `E0300`.
-
-- **A value whose only use is a `??` with a default that never completes is `E0301 CannotInferType` (section 3.4).** With `let c = None` and only `c ?? panic("x")`, nothing gives the value of `c` a type; before, the compiler took `Never`. Write the type: `let c: Int? = None`. An empty list is the same: with `let mut xs = []` and only `xs.get(0) ?? panic("x")`, the error is at `xs`. Write `let mut xs: List[Int] = []`. The expression `None ?? panic("x")` needs a type from its place, as `let x: Int = None ?? panic("x")` gives.
-
-- **A conversion bound in a generic body needs the proof that a conversion call needs (sections 3.6 and 3c.2).** When a side of `From`, `Into`, `TryFrom` or `TryInto` holds a type parameter, an impl, the value itself or a bound in scope must give the conversion, at a call and in a written type alike. Else it is `E0306 TraitBoundNotSatisfied` at the definition. Before, some such programs passed `blink check` and then stopped with an internal compiler error, and a written type such as `S[List[T]]` was not checked. Add the bound that the help line gives:
-
-  ```blink fragment
-  fn head[T](xs: List[T]) -> T { convert(xs) }              // E0306
-  fn head[T: From[List[T]]](xs: List[T]) -> T { convert(xs) }
-  ```
-
-  A type parameter now also converts to itself at such a bound, where before it was refused.
-
-- **`Bytes.get` returns `Option[U8]`, not `Option[Int]` (section 3.2).** A byte that you read has the type that `for x in b` gives. Where an `Int` is needed, add `.to_int()`: `b.get(i).unwrap() * 256` becomes `b.get(i).unwrap().to_int() * 256`. Arithmetic on two bytes is `U8` arithmetic, so a sum above 255 or a difference below 0 panics at run time: write `.to_int()` before a sum or a difference that can leave 0 to 255. A default of `-1` is no longer a byte, and is `error[IntLiteralOutOfRange]`: match on `None`, or use `b.get(i).is_none()`. `b.get(i) == Some(10)` is now E0300, because the compiler does not yet give the `10` the type of the other side: write `b.get(i).unwrap() == 10`, or `(b.get(i) ?? 0) == 10`. `Bytes.push` and `Bytes.set` take an `Int`, as before.
+- **`Bytes.get()` gives `Option[U8]` (section 3.2).** Before, it gave `Int`. A byte from `for` is `U8` too. `set` and `push` still take `Int`. Change the types of the code that uses the byte:
+  - `b.get(0).unwrap().to_int() * 256` for arithmetic that goes past 255. `U8` arithmetic panics on overflow and underflow.
+  - `== 3`, `?? 0` and `is_none()` still work.
+  - `b.get(0) ?? -1` and `unwrap() * 256` are now errors: the literal does not fit `U8`.
+  - `b.get(0) == Some(10)` is now a type error. Write `b.get(0).unwrap() == 10` or `(b.get(0) ?? 0) == 10`.
 
 - **`Errno` is a one-field struct, `Errno { code: Int }`, and `FsError.code` is now `FsError.errno` (sections 4.4 and 3.3).** Write `Errno { code: 5 }` for `Errno.Errno(5)`, the pattern `Errno { code }` for `Errno(code)`, `e.code` to read the number, and `err.errno.code` for `err.code`. `debug()` gives `Errno { code: 2 }`, not `Errno(2)`. `ProcessError.code` and the `code` of `NetError.Os` keep their names.
 
-- **An orphan impl is now `E0577 OrphanImpl` (section 3.6).** The package of `impl Trait for Type` must define the trait or the type. Before, the compiler took `impl Closeable for Str`, `impl Hash for Duration`, `impl[T] Closeable for List[T]`, and an impl of a dependency's trait for a dependency's type. Compiler-known traits and built-in types belong to no user package. Wrap the type in a type of your own, or declare a trait of your own.
+- **An orphan impl is now `E0577 OrphanImpl` (section 3.6).** The package of `impl Trait for Type` must define the trait or the type. Before, the compiler took `impl Closeable for Str`, `impl Hash for Duration`, `impl[T] Closeable for List[T]`, and an impl of a dependency's trait for a dependency's type. Built-in types and built-in traits belong to no user package. Wrap the type in a type of your own, or declare a trait of your own.
 
-- **The row of a value is read through a pattern, a loop, a closure, a method and a generic call (section 4.15.5).** The two checks below (for a place and for an argument) now also give `E0574 EffectMismatchInFnType` for a name that a pattern or a tuple `let` binds, for the name of a `for` over a map or over the result of a method, for a parameter with no written type of a closure that is itself the argument or that is called through its own `let`, for the result of a closure, of an `await`, of a generic function, or of a method such as `append`, `filter`, `map` or `fold`, for a `??`, `if` or `match` whose sides hold different rows, for a literal with a spread, for a list in a field of a generic struct, and for the default of a struct field, as `type D { h: Hold = Hold { f: loud } }`. An `if` whose sides are two new lists has no one row either: `let mut y = if b { [hold(loud)] } else { [hold(quiet)] }` and then `fill(y)` is E0574, and `let mut y: List[Hold[! IO.Print]]` is the fix. Before, such a value passed `blink check` and its effect ran undeclared.
+- **A value with an effect must go to a place whose type names the effect (section 4.15.5).** Else it is now `E0574 EffectMismatchInFnType`. Before, `blink check` passed these programs, and the effect ran undeclared. A type with no row, as `h: Hold`, has the empty row. To repair, write the row in the type of the place, as `h: Hold[! IO.Print]`, or use a value with fewer effects. The fn that then runs the callback must declare the effect. The check covers:
+  - A field of a struct literal, a payload of an enum, the result of a fn or of a closure with a written result type, an assignment, and an argument, also of a closure call.
+  - A value that a trait method gives through a bound, as `t.mk()` with `t: T`. It has the row of the signature in the trait.
+  - A keyword default, as `*, i: Inner = Inner { h: Hold { f: loud } }`, also inside `Some`, a variant, a tuple, a second literal or `..base`, on a fn or a method. A field default that holds a variant, as `E.A(..)`, can also be E0574 now.
+  - A field that a struct literal leaves out: it has the row of its default. With `type Btn[! _] { cb: fn() -> Int ! _ = loud }`, `(Btn {}.cb)()` needs `IO.Print` (`E0500`). The same is true of `h: Hold[! _] = Hold { f: loud }` and of `g: Box[Hold[! _]] = Box { v: Hold { f: loud } }`.
+  - A module `let` or `const`, as `const C: Hold = Hold { f: loud }`, also in a list, a tuple, `Some`, a variant, another literal or a fn literal. Write `const C: Hold[! IO.Print]`.
 
-  Before:
+- **The type of a list, map or set says which effects its items can have (section 4.15.5).**
+  - A container that another name also holds must have the same row as the place, no wider and no narrower, because a write through the place can put in a wider value. So `let ys: List[Hold[! IO.Print]] = xs` with `xs: List[Hold]` is E0574, and so is `fill(xs)` with `fn fill(mut xs: List[Hold[! IO.Print]])`. Write the row on the first name: `let xs: List[Hold[! IO.Print]] = [hold(quiet)]`.
+  - A new value, such as `[]` or `[hold(quiet)]`, takes the row of the place.
+  - A list or map that starts empty, with no type, takes its row from its items or from the first such place that it goes to. `let mut out = []`, `out.push(hold(loud))` and then `out` as a `List[Hold]` result is E0574. A `push` of items with different rows, in any order, is now E0574 too. Write `let mut out: List[Hold[! IO.Print]] = []`.
+  - The row belongs to the type of the name, not to the items at run time. After `let mut a = [hold(loud)]`, `let mut b = []`, `a = b` and `b = a`, the call `look_all(a)` is E0574 although `a` is empty. Write the parameter type `List[Hold[! IO.Print]]`.
+  - `let mut y = if c { [hold(loud)] } else { [hold(quiet)] }` and then `fill(y)` is E0574. Write `let mut y: List[Hold[! IO.Print]]`.
+
+- **The row of a value is followed through more code (section 4.15.5).** The checks above now also see a value that comes from a pattern or a tuple `let`; a `for` over a map or over a method result; a parameter with no written type of a closure that is an argument or that is called through its `let`; the result of a closure, an `await`, a generic fn, or a method such as `append`, `filter`, `map` or `fold`; a `??`, `if` or `match`; a literal with a spread; a list in a field of a generic struct; and a struct field default. A call of a module `let` through its module, as `conf.h(x)`, is checked too. Write the row in each type on the way:
 
   ```blink fragment
-  fn run_one(o: Option[Hold[! IO.Print]]) {
+  fn run_one(o: Option[Hold[! IO.Print]]) ! IO.Print {   // before: no row, and it passed
       match o {
           Some(h) => look(h)
           None => {}
       }
   }
-  fn look(h: Hold) { (h.f)() }
+  fn look(h: Hold[! IO.Print]) ! IO.Print { (h.f)() }    // before: h: Hold
   ```
 
-  After, each type on the way names the row:
+- **The result of a call has the row that the signature states (section 4.15.5).** With `fn pick(xs: List[Hold]) -> List[Hold] { xs }`, `fill(pick(xs))` is now E0574. This holds for a fn, a method, a closure in a `let` and a fn value; for a part of the result, as `made().v`; for `?`, `??`, `.unwrap()` and `match` on it; and at each place with a row. The compiler does not read the body of the fn, so a fn that makes a new list is refused too. Write the row in the result type: `-> List[Hold[! IO.Print]]`.
+  - A fn that returns its parameter cannot take that repair, because its body then has the error. Name the row in the type of the list, or make a new list.
+  - A `_` result, as `fn slot(xs: List[Hold[! _]]) -> List[Hold[! _]]`, has the row of the argument. `fill(slot([hold(quiet)]))` passes. `fill(slot(xs))` needs the row in the type of `xs`.
+  - A built-in method that makes a list (`filter`, `map`, `slice`, `append`) still goes to a wider place.
+  - A closure in a `let` that is not `mut` and has no written result type: the values that it returns decide. A list that it makes, fills and returns is new. It is E0574 in three cases. The closure also gives the list a second name, as `z.get(0)` or an argument: keep it to fill and return. The `let` has a type with no row, as `let mut z: List[Hold] = []`: leave the type out or write `List[Hold[! _]]`. The `let` is assigned again, as `z = z.append(ys)`: use a new name.
+  - A closure that returns an untyped parameter from one side of an `if`, or inside a value, as `fn(xs) { Some(xs) }`, is refused for a new argument also. Write its parameter and result types.
 
-  ```blink fragment
-  fn run_one(o: Option[Hold[! IO.Print]]) ! IO.Print {
-      match o {
-          Some(h) => look(h)
-          None => {}
-      }
-  }
-  fn look(h: Hold[! IO.Print]) ! IO.Print { (h.f)() }
-  ```
+- **An argument must have the row that the parameter names (section 4.15.5).** The check reads the signature of the callee, not its body. With a `mut` parameter, a list, map or set argument needs the same row, no wider and no narrower. Without `mut`, an argument with fewer effects still passes, except where the row is in a type argument of a fn type result or a list or map of fn types: `List[fn() -> Hold]` and `fn() -> List[Hold]` need the same row as the parameter. `let xs = [hold(quiet)]` and then `fill(xs)` is E0574. Write `let xs: List[Hold[! IO.Print]] = [hold(quiet)]`.
 
-  A call of a module `let` through the name of its module, as `conf.h(x)`, is held to the same rule.
-
-- **A value must have the row that the type of its place names (section 4.15.5).** A value with an effect that the type does not name is now `E0574 EffectMismatchInFnType` in a field of a struct literal, in a payload of an enum, in the result of a function or of a closure with a written result type, and in an assignment. Before, `Pure { h: hold(loud) }` with `type Pure { h: Hold }` passed, and code that got the `Pure` could run `IO.Print` undeclared. A value that a trait method gives through a bound, as `t.mk()` with `t: T`, has the row of the signature in the trait, at an argument also. A list, map or set that another name also holds must have the same row as the place, no wider and no narrower, because a write through the place can put in a value of the wider row. A new value, such as `[]` or `[hold(quiet)]`, takes the row of the place. A list or map that starts empty takes its row from its items, or from the first such place that it goes to, so `let mut out = []`, `out.push(hold(loud))` and then `out` as a `List[Hold]` result is an error too. For items of different rows, in any order, write the row in the type of the list: `let mut out: List[Hold[! IO.Print]] = []`. With no such type, the `push` of an item with an effect that another item does not have is an error, as before. An item for `push`, `insert` and `set` follows the same rule when the type of the container is written.
-
-  Before:
-
-  ```blink fragment
-  fn made() -> List[Hold[! IO.Print]] {
-      let xs = [hold(quiet)]
-      xs
-  }
-  ```
-
-  After, the type of the list names the row, or the list is the result itself:
-
-  ```blink fragment
-  fn made() -> List[Hold[! IO.Print]] {
-      let xs: List[Hold[! IO.Print]] = [hold(quiet)]
-      xs
-  }
-  ```
-
-  For a value with more effects than its place names, write the row in the type of the place: `h: Hold[! IO.Print]`. The row belongs to the type of the name, not to the items at run time: after `let mut a = [hold(loud)]`, `a = b` and `b = a`, the call `look_all(a)` is E0574 also when `a` is then empty, and the parameter type `List[Hold[! IO.Print]]` is the fix. Some correct programs that were E0574 now pass: with `let ys = [hold(loud)]`, a `push`, an `insert`, a `set` or a field assignment of `ys` to a place whose type names `IO.Print`.
-
-  Not checked yet. These programs pass `blink check`, and an effect in such a value can run undeclared:
-
-  - A closure whose parameter has no written type, when the closure stands in a field, a list or a result, or goes to a method through a `let`, as `Cb { cb: fn(h) { look(h) } }` for a field `cb: fn(Hold[! IO.Print]) -> ()`, or `let f = fn(h) { keep(h) }` and then `xs.filter(f)`. The same closure is checked at an argument of a fn, also through a `let`.
-  - A closure that gives back its parameter with no written type, when it goes to an argument through a `let`, as `let k = fn(h) { h }` and then `apply(k)` for a parameter `fn(Hold[! IO.Print]) -> Hold`.
-  - A closure that returns a list which starts empty and which another name also holds, as `let xs = []` and then `fn() { xs }`, for a parameter `fn() -> List[Hold[! IO.Print]]`.
-  - A list that starts empty and gets its row only from a `push`, when names are assigned to each other in a cycle, as `a = b` and `b = a`.
-  - An empty list that goes to a place whose type has a type parameter, as `Box { v: xs }`, or that gets a new value later, and then gets a `push` through its first name.
-  - An empty list that goes inside another value or is a side of a `??`, as `PO { o: Some(xs) }`, `PT { t: (xs, 1) }`, `[xs]`, `m.insert("a", xs)` with a map `m` that has no type, or `P { xs: n ?? xs }`, and then gets a `push` through its first name.
-  - A place whose type is not written, as `let mut xs = [hold(quiet)]` and then `xs = ys`.
-  - A new value written to a whole module `let mut` whose type is not written, as `let mut h = Hold { f: quiet }` and then `h = Hold { f: loud }` in a fn.
-  - A `let` or a list whose fn type takes `next` with `! _`, as `let k: fn(fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _) = wfix`, for a `wfix` whose `next` states no row.
-  - A value whose row the compiler cannot tell; the entry for arguments below lists them.
-
-- **A list, map or field that states no row keeps the row of a shared value that goes in it (section 4.15.5).** When a name holds a list, and the list goes in an empty container such as `let mut z = []` or a field that starts empty, a later write through the container can reach the list. The container must then have the row of that list. Code that writes a wider row through it is now `E0574 EffectMismatchInFnType`. Before, `fill_first` below put a callback that performs `IO.Print` in `q`, and `look(q)` ran it undeclared.
-
-  Before:
+- **A container with no type that holds a shared value gets a check (section 4.15.5).** When a name holds a list, and the list goes into an empty container, as `let mut z = []`, a later write through `z` can reach the list. A write of a wider row is now E0574. Give the container its type and push a copy, so that `q` keeps its row:
 
   ```blink fragment
   let q = [hold(quiet)]
   let g = fn() {
-      let mut z = []
-      z.push(q)
+      let mut z: List[List[Hold[! IO.Print]]] = []   // before: []
+      z.push(q.append([]))                           // before: z.push(q)
       z
   }
   fill_first(g())    // fn fill_first(mut xs: List[List[Hold[! IO.Print]]])
   look(q)            // fn look(xs: List[Hold])
   ```
 
-  After, give the container its type and push a copy, so that `q` keeps its row:
+  If only code that can perform the effect reads `q`, write `let q: List[Hold[! IO.Print]]` instead. The same is true of a `fold` whose accumulator takes `q`, as `a.push(q)`, when the result has a row: push `q.append([])`. A list with a written type and no row, as `let y: List[Hold]`, cannot go into a wider container, also when no later code reads `y`. Write the row in the type of `y`.
 
-  ```blink fragment
-  let q = [hold(quiet)]
-  let g = fn() {
-      let mut z: List[List[Hold[! IO.Print]]] = []
-      z.push(q.append([]))
-      z
-  }
-  fill_first(g())
-  look(q)
-  ```
-
-  If only code that can perform the effect reads `q`, write the row in its type: `let q: List[Hold[! IO.Print]] = [hold(quiet)]`.
-
-  The same is true of a `fold` whose result goes to a place that states a row. `mkz` below gave its caller a second name for `q`, with a wider row:
-
-  ```blink fragment
-  fn mkz(q: List[Hold]) -> List[List[Hold[! IO.Print]]] {
-      [1].fold([], fn(mut a, _i) {
-          a.push(q)    // after: a.push(q.append([]))
-          a
-      })
-  }
-  ```
-
-  A list whose written type names no row, as `let y: List[Hold] = [hold(quiet)]`, keeps the empty row there also when no later code reads `y`. 0.66.0 accepted such a program. Write the row in the type of `y`.
-
-  A container with no type is accepted when the compiler can follow each later use of it and of the shared value, as `z.push(q)`, `z.len()`, `looks(z)` and `look(q)` in one fn. When it cannot follow a use, a correct program that 0.66.0 accepts is now E0574. Write the type of the container. There are three groups:
-
-  - **Quiet code reads the shared value through the container**, with `get` or `for`, or from a closure that gives the container back:
-
-    ```blink fragment
-    let q = [hold(quiet)]
-    let mut y = [[hold(quiet)]]    // after: let mut y: List[List[Hold]] = [[hold(quiet)]]
-    y.push(q)
-    look(y.get(0).unwrap())
-    look(q)
-    ```
-
-  - **A new value goes in, and a later call writes an effect through the container.** The same is true of `z.push([hold(quiet)])`, `z.push(q.append([]))` and a `fold` that starts with a list that has values, `z.push(xs.fold([hold(quiet)], ..))`; there only the type of `z` is necessary:
-
-    ```blink fragment
-    let mut z = []                 // after: let mut z: List[List[Hold[! IO.Print]]] = []
-    z.push(mk(1))                  // after: let m: List[Hold[! IO.Print]] = mk(1)
-    fill_first(z)                  //        z.push(m)
-    ```
-
-    Here `mk` returns `List[Hold[! _]]`. In a closure that puts a named list in, write the row on that `let` also: `let y: List[Hold[! IO.Print]] = [hold(quiet)]`.
-
-  - **The container has a second name**, although only quiet code reads it:
-
-    ```blink fragment
-    let q = [hold(quiet)]
-    let mut y = []                 // after: let mut y: List[List[Hold]] = []
-    y.push(q)
-    let w = y
-    looks(w)
-    look(q)
-    ```
-
-  A written type is the repair for six more forms:
-
-  - A shared list that starts with the result of a call, has no written type, and that no later code names, as `let q = [hold(quiet)]`, `z.push(q)` and then only `looks(z)`. Write `let mut z: List[List[Hold]] = []`. When `look(q)` follows, or `q` has a type as `let q: List[Hold] = [hold(quiet)]`, no type on `z` is necessary.
-  - A list that a fn with `_` in its result type returns, as `let q = mk(1)`, `z.push(q)` and `looks(z)`, also when `look(q)` follows. Write both types: `let q: List[Hold] = mk(1)` and `let mut z: List[List[Hold]] = []`.
-  - An item of an untyped list that goes in a typed `let`, as `let mut xs = []`, `xs.push(hold(quiet))` and then `let k: Hold = xs.get(0).unwrap()`. Write `let mut xs: List[Hold] = []`, or write no type on `k`.
-  - A push into a field, as `s.vs.push(q)` with `let mut s = Nested { vs: [], n: 0 }`. Write `let mut s: Nested = Nested { vs: [], n: 0 }`, or `Nested { vs: [q], n: 0 }`.
-  - A call that takes `q` and a callback, each with `_`, as `with_two(q, loud)`. The fn could put the callback in the list.
+  A container with no type passes when the compiler can follow each later use of it and of the shared value, as `z.push(q)`, `z.len()`, `looks(z)` and `look(q)` in one fn. Else some correct programs that 0.66.0 accepted are now E0574. Write the type of the container:
+  - Quiet code reads `q` through the container, with `get` or `for`, or from a closure that gives the container back: `let mut y: List[List[Hold]] = [[hold(quiet)]]`.
+  - A new value goes in, as `z.push(mk(1))`, `z.push([hold(quiet)])`, `z.push(q.append([]))` or a `fold` that starts with a list with values, and a later call writes an effect through `z`. Write `let mut z: List[List[Hold[! IO.Print]]] = []`. For `mk`, which returns `List[Hold[! _]]`, write also `let m: List[Hold[! IO.Print]] = mk(1)` and push `m`. In a closure that pushes a named list, write the row on that `let` also.
+  - The container has a second name, as `let w = y`: `let mut y: List[List[Hold]] = []`.
+  - `z.push(q)` and then only `looks(z)`, where `q = [hold(quiet)]`: `let mut z: List[List[Hold]] = []`. No type is necessary when `look(q)` follows, or when `q` has a written type.
+  - A list from a fn with `_` in its result type, as `let q = mk(1)`: write `let q: List[Hold] = mk(1)` and the type of `z`, also when `look(q)` follows.
+  - An item of an untyped list in a typed `let`, as `xs.push(hold(quiet))` and then `let k: Hold = xs.get(0).unwrap()`: type `xs`, or give `k` no type.
+  - A push into a field of a struct with a row slot, as `s.vs.push(q)` with `type Nested[! _]`: `let mut s: Nested = ..`, or put `q` in the literal: `Nested { vs: [q], n: 0 }`.
+  - A call that takes `q` and a callback, each with `_`, as `with_two(q, loud)`, where `q` is also in a container.
   - A tuple, as `let t = (y, 1)` and then `fill_first(t.0)`, where `y` starts as `[]`.
+  - Where a closure pushes `y`, also reads it, and its result goes to `fill_first`, the type is not enough. Start with a copy: `let mut z = [y.append([])]`.
 
-  Where a closure also gives its named list to quiet code, as `z.push(y)` and then `look(y)`, and the result goes to `fill_first`, the type is not enough. Start the container with a copy: `let mut z = [y.append([])]`.
+- **A module list with no written type takes its row from its value (section 4.15.5).** This holds when each item is a literal of named fns, or comes from a closure call that gives such literals. An unknown row in a module value gives no error by itself. A list of lists, as `let mut PP = [[Hold { f: loud }]]`, gets this only when no other name can share a list in it: it is not `pub`, each write is a new literal of named fns, and a list that is read out is only read (`len`, `is_empty`, `get`, an index, a field, `for`, a call of a stored fn). Else a write with an effect that the type does not name stays E0574, although 0.66.0 accepted it. Examples: a `pub` list; a list out of it that is bound with `let`, passed, returned, stored or given to another method, as `slice`; `PP.get(0).unwrap().push(..)`; a write of a named list or a call result; items in `Option` or a tuple. A trait method of the program, also one named `len` or `get`, is not such a read, and `holders.PP` is a second name. Write the type: `let mut PP: List[List[Hold[! IO.Print]]] = ..`.
 
-  Not checked yet. These programs pass `blink check`, and an effect in such a value can run undeclared:
+- **A named fn or fn value fits a fn type only when the rows fit (sections 4.15.2 and 4.15.5).**
+  - A fn with `_` runs the callbacks that its place gives it. With `fn app(f: fn() -> Int ! _) -> Int ! _`, `let g: fn(fn() -> Int ! IO.Print) -> Int = app` is now E0574. Write `.. -> Int ! IO.Print`. The same is true of a method value, a parameter `T[! _]` or `Handler[E ! _]`, a `_` in a returned fn, and a fn in a list.
+  - The row in the result must fit too. With `fn loud() -> Hold[! IO.Print]`, `let a: fn() -> Hold = loud` is E0574. Write `let a: fn() -> Hold[! IO.Print]`. This covers a `let` in a fn or a module, and a named fn that goes directly, or through a `let` with no type, to an argument, a field, a payload, a list item or a return.
+  - A mutable container never widens in place, and a row inside a type argument must match. These are now refused, although no effect runs:
 
-  - A list that is read from the container with `get` or `for`, and goes from there to a place that states a row, before a write through the container in another fn.
-  - The result of a closure in a `let`, as `let r = g()` and `fill_first(r)`, when the code then reads `r`, or reads the list through a second name.
-  - A closure that fills an empty list with values that have an effect, and gives it to a place with no row, as `looks(g())`.
-  - A fn that puts its `! _` callback in its own `List[Hold[! _]]` parameter through a closure, a `map` or a tuple.
-  - A fn that has no callback parameter and puts a value with an effect in its own `mut xs: List[Hold[! _]]` parameter through a closure with an untyped parameter, as `let g = fn(h) { xs.push(h) }` and `g(hold(loud))`.
-  - The result of a call with `_` in its type that goes in a list or struct literal, as `let y = mk()` and `let z = [y]`, before a write through the literal.
-  - A list that the callback of a `map` gives to a second fn and also returns.
+    | Refused | Write |
+    |---|---|
+    | `let g: fn() -> List[Hold[! IO.Print]] = quiet_list` | `fn() -> List[Hold]` |
+    | `let g: fn(List[Hold]) -> List[Hold[! IO.Print]] = same_list` | `fn(List[Hold]) -> List[Hold]` |
+    | `let g: fn() -> Option[Hold[! IO.Print]] = some_quiet`; also a tuple or a `Box[Hold]` | `fn() -> Option[Hold]` |
+    | `let g: fn() -> Many[! IO.Print] = quiet_many`, where `type Many[! _] { fs: List[fn() -> Int ! _] }` | `fn() -> Many` |
+    | `takes(some_quiet)` with `g: fn() -> Option[Hold[! IO.Print]]`; also a list, a map or a `Many` | `g: fn() -> Option[Hold]` |
+    | `let qs = [quiet]` and then `tk(qs)` with `gs: List[fn() -> Hold[! IO.Print]]`; also a map, a list with a type, from a call or in a field | `let qs: List[fn() -> Hold[! IO.Print]] = [quiet]`, or `tk([quiet])` |
+    | `fn count(m: Many[! IO.Print]) -> Int` for the type `fn(Many) -> Int` | `fn count(m: Many[! _]) -> Int` |
 
-- **A keyword default is checked against the rows of the places in it (section 4.15.5).** `fn go(*, i: Inner = Inner { h: Hold { f: loud } })`, where `Hold` states no row for `f` and `loud` performs `IO.Print`, is now `E0574 EffectMismatchInFnType`, also inside `Some`, a variant, a tuple, two struct literals or `..base`, and on a method of a trait or an impl. Before, `blink check` passed it and the effect ran undeclared. In some programs, such as one with no trait, a field default that holds a variant written as `E.A(..)` was not checked either, and can now be E0574. Write the row in the type of the field, or use a default with fewer effects.
+  - A `_` in the type of a fn parameter means every row. `fn hof(h: Hold[! _], g: fn(Hold[! _]) -> Hold)` refuses `hof(quiet(), same)` with `fn same(h: Hold[! _]) -> Hold[! _]`. Write `g: fn(Hold[! _]) -> Hold[! _]` and give `hof` the row `! _`, or write `h: Hold, g: fn(Hold) -> Hold`.
+  - A closure with no parameter type fits only one of two fn types that differ in row. A call counts as a place too. Write the closure again at the second place.
 
-- **A value of a module `let` or `const` is checked against the rows of its places (section 4.15.5).** `const C: Hold = Hold { f: loud }`, where `Hold` states no row for `f` and `loud` performs `IO.Print`, is now `E0574 EffectMismatchInFnType`, as in a fn body. So is such a literal in a list, a tuple, `Some`, a variant or another literal, and in a fn literal in the value of a module `let`. Before, `blink check` passed it, and a fn with an empty row could pass `C` to `fn use(h: Hold)`, which ran the effect. Name the row in the type, as `const C: Hold[! IO.Print]`, or use a value with fewer effects. A write that names a module list whose type is not written takes the row of the value of the list, when each item of that value is a literal of named fns; a call of a closure in view that gives back such literals has their row. In a module value, a row that is not known gives no error by itself. A write through a second name of an item of a module list stays E0574 in a fn body. A module list whose items hold lists, as `let mut PP = [[Hold { f: loud }]]`, takes its row from its value only when no other name can share a list in it: the list is not `pub`, each write is a new literal of named fns, and a list read out of it is only read (`len`, `is_empty`, `get`, an index, a field, `for`, a call of a stored fn). In all other cases a write stays E0574 where it does more than the type of the list names, although 0.66.0 accepted it: a `pub` list; a list out of it that is bound with `let`, passed to a fn, returned, stored or given to another method, as `slice`; a write through a read, as `PP.get(0).unwrap().push(..)`; a write of a named list or a call result; and items under `Option` or in a tuple. A method that a trait of the program gives, also one named `len` or `get`, is not such a read, and a name with its module, as `holders.PP`, is a second name. Write the type: `let mut PP: List[List[Hold[! IO.Print]]] = [[Hold { f: loud }]]`.
+- **A `fold` that fills its accumulator and goes straight into a field of a slotted struct can now be E0574 (section 4.15.5)**, as `a.hs = xs.fold([], fn(mut m, _x) { m.push(q)  m })`, also when `q` has the row of the field. A `Map` field with `insert` is the same. Bind the result first: `let z = xs.fold(..)` and then `a.hs = z`.
 
-- **A field that a struct literal leaves out has the row of its default (section 4.15.5).** With `type Btn[! _] { cb: fn() -> Int ! _ = loud }`, where `loud` performs `IO.Print`, the call `(Btn {}.cb)()` needs `IO.Print`: `E0500 UndeclaredEffect` if the fn does not declare it, and `E0574` where the value goes to a place that does not name the row. The same is true of a default that makes a value, as `h: Hold[! _] = Hold { f: loud }`, also inside a generic type, as `g: Box[Hold[! _]] = Box { v: Hold { f: loud } }`. Before, `blink check` passed these programs and the effect ran undeclared. Declare the effect, or use a default with fewer effects.
+- **An associated type of `Self` in a trait default body has no bound (section 3.6).** With `trait Has { type Out  fn get(self) -> Self.Out }`, a default body could use `self.get()` as any type: `-> Int`, `==`, `"{self.get()}"`, `match`. `Self.Out` is now as abstract there as `S.Out` in `fn f[S: Has]`. A default body may bind the value, put it in a `List`, pass it on or return it. Move code that needs the type to the impl.
+  - A `Set` element or `Map` key that holds it is E1400, also `Set.new()`. `self.m(b)` with `fn m[T: Conv[Self.Out]]` is E0306 when `b` has no impl of it. `Str.from(self.get())` was an internal error and is now E0306. A `Template` value of this type is still an error, and the help no longer suggests a bound that no syntax writes.
+  - An empty list or `None` with an expected type that holds `Self.Out` was a false error and now runs. As a keyword default (`*, d: Option[Self.Out] = None`) it is still E0301.
+  - A supertrait's `Out` that a subtrait's method names follows the rule. A call through `[S: Sub]` was an internal error and now has the type `S.Out`. When the trait does not declare `Out` and gets it from two supertraits, or from one at two argument lists, a written `Self.Out` still takes any type.
+  - `T: Into[U]` and `U: From[T]` now hold when `U` is `T`: with `fn cv[U, T: Into[U]](x: T, _l: U) -> U`, `cv(a, b)` on two values of one type parameter was E0306 and now runs.
 
-- **The result of a call goes only to a place of the row that its signature states (section 4.15.5).** With `fn pick(xs: List[Hold]) -> List[Hold] { xs }`, the call `fill(pick(xs))` is now `E0574 EffectMismatchInFnType`, for a `fill` that takes `mut xs: List[Hold[! IO.Print]]`. Before, `fill` put a callback that performs `IO.Print` into `xs`, and a pure fn that reads `xs` then ran it. The rule is the same for a fn, a generic fn, a method, a method that gives a list of its receiver, a closure in a `let`, and a fn value; for a part of the result, as `made().v`; for `?`, `??`, `.unwrap()` and `match` on it; and for each place that states a row: an argument, a `let` with a type, an assignment, a field, a payload, a `push`, and a return. The compiler does not read the body of the fn, so the error is the same when the fn makes a new list. For a closure in a `let` that is not `mut` and has no written result type, the values that it returns decide. A list that the closure makes in a `let` and only fills and returns is new, as in `fn() { let mut z = [hold(quiet)]  z.push(hold(quiet))  z }`. The list keeps its row, and the call is `E0574`, in three cases. (1) The closure uses the list in another way that can give it a second name, such as an argument of a call, `z.get(0)` or a callback on it. (2) The `let` has a written type that names no row, as `let mut z: List[Hold] = []`: leave the type out, or write `List[Hold[! _]]`. (3) The `let` is assigned again, as `z = z.append(ys)`: use a `let` with a new name. A closure that returns a parameter with no written type from one side of an `if`, as `fn(xs, c: Bool) { if c { xs } else { [] } }`, or inside another value, as `fn(xs) { Some(xs) }`, is refused for a new argument also; write its parameter and result types.
+- **A closure that gives a type parameter its type may not end in a value when another closure needs `()` (section 3.3).** With `fn two[U](z: List[U], g: fn(U) -> Int, f: fn() -> U)` and `fn unit(x: ())`, `two([], fn(s) { unit(s) }, fn() { 3 })` is now `TypeError`. End the closure with `()`. A parameter declared `fn() -> ()` still takes `fn() { 3 }`.
 
-  Before:
+- **`()` compares only with `()` (section 3.6).** `f() == 1`, where `f` returns `()`, and `() < 1` are now E0300. Before, the build failed in C or the compare gave a wrong answer. A fn with no `->` returns `()`: write the return type if the body gives a value. A call that returns `()` now builds as an operand of a compare, of `assert_eq`, `assert_ne` and `assert_matches`, as the default of `??`, as the argument of `List.contains`, as a `Map` or `Set` key, as the value of a `match` or a module `let`, and as the receiver of `.debug()`, which dropped the call.
 
-  ```blink fragment
-  fn copy(xs: List[Hold]) -> List[Hold] { xs.filter(fn(_h) { true }) }
-  fill(copy(xs))
-  ```
+- **A package reads only the `blink.lock` beside its own `blink.toml` (section 10.5).** Before, a package with no lock could read the lock of a directory above it, when you ran the compiler from there. Declare each dependency in the package's own `blink.toml`.
 
-  After, the result type names the row:
-
-  ```blink fragment
-  fn copy(xs: List[Hold]) -> List[Hold[! IO.Print]] { xs.filter(fn(_h) { true }) }
-  fill(copy(xs))
-  ```
-
-  A fn that returns its parameter cannot be fixed like this, because the body then has the error. Name the row in the type of the list, or make a new list. A result with the `_` of the signature, as in `fn slot(xs: List[Hold[! _]]) -> List[Hold[! _]]`, has the row of the argument: `fill(slot([hold(quiet)]))` passes, and `fill(slot(xs))` is E0574 when `xs` has another row. There the fix is the row in the type of `xs`. The result of a built-in method that makes a list, such as `filter`, `map`, `slice` or `append`, still goes to a wider place.
-
-- **A named fn whose row has `_` runs the callbacks that its place gives it (section 4.15.2).** With `fn app(f: fn() -> Int ! _) -> Int ! _ { f() }`, a call of `app` through the type `fn(fn() -> Int ! IO.Print) -> Int` performs `IO.Print`, so `let g: fn(fn() -> Int ! IO.Print) -> Int = app` is now `E0574 EffectMismatchInFnType`. The same is true of a method value, of a parameter `T[! _]` or `Handler[E ! _]`, of a `_` in the row of a fn that the fn gives back, and of a fn in a list. Before, `blink check` passed these programs and the effect ran undeclared. Write the effect in the type of the place: `fn(fn() -> Int ! IO.Print) -> Int ! IO.Print`.
-
-  Not checked yet. These programs pass `blink check`, and the effect can run undeclared:
-
-  - Such a fn at a place that has `! _` itself, as `hof(app)` with the parameter `m: fn(fn() -> Int ! IO.Print) -> Int ! _`, or the field `run: fn(fn() -> Int ! _) -> Int ! _` of a type with a row slot.
-  - Such a fn in a list that goes to a place with more effects, as `let mut xs = [app]` and then `fill(xs)` with the parameter `mut ys: List[fn(fn() -> Int) -> Int ! IO.Print]`, when the callee pushes a fn that has the effect.
-  - A `let mut g = app` that then gets the value of a parameter `! _`, as `g = m`.
-
-- **A fn value fits a fn type only when the row in its result fits (section 4.15.5).** With `type Hold[! _] { f: fn() -> Int ! _ }`, each `let` here is now `E0574 EffectMismatchInFnType`:
-
-  ```blink fragment
-  fn loud() -> Hold[! IO.Print] { Hold { f: say } }
-  fn mkh(f: fn() -> Int ! _) -> Hold[! _] { Hold { f: f } }
-
-  let a: fn() -> Hold = loud
-  let b: fn(fn() -> Int ! IO.Print) -> Hold = mkh
-  ```
-
-  Before, `blink check` passed them, and a fn with no effects could then run the callback in the `Hold`. The check covers a `let` in a fn body or at module level, and a named fn that goes directly, or through a `let` with no type, to an argument, a field, a payload, an item of a list or a return. Write the effect in the type of the place: `let a: fn() -> Hold[! IO.Print] = loud`.
-
-  A mutable container never widens in place, and a row inside a type argument must match. So these programs, which passed before, are also refused, although no effect runs in them:
-
-  | Refused | Write |
-  |---|---|
-  | `let g: fn() -> List[Hold[! IO.Print]] = quiet_list`, where `quiet_list` gives a `List[Hold]` | `let g: fn() -> List[Hold] = quiet_list` |
-  | `let g: fn(List[Hold]) -> List[Hold[! IO.Print]] = same_list` | `let g: fn(List[Hold]) -> List[Hold] = same_list` |
-  | `let g: fn() -> Option[Hold[! IO.Print]] = some_quiet`, where `some_quiet` gives an `Option[Hold]`; also a tuple or a `Box[Hold]` | `let g: fn() -> Option[Hold] = some_quiet` |
-  | `let g: fn() -> Many[! IO.Print] = quiet_many`, where `quiet_many` gives a `Many` and `type Many[! _] { fs: List[fn() -> Int ! _] }` | `let g: fn() -> Many = quiet_many` |
-  | `takes(some_quiet)` with `fn takes(g: fn() -> Option[Hold[! IO.Print]]) -> Int`; also a list, a map or a `Many` | `fn takes(g: fn() -> Option[Hold]) -> Int` |
-  | `let qs = [quiet]` and then `tk(qs)` with `fn tk(gs: List[fn() -> Hold[! IO.Print]]) -> Int`; also a map, and a list with a written type, from a call or in a field | `let qs: List[fn() -> Hold[! IO.Print]] = [quiet]`, or `tk([quiet])` |
-  | `fn count(m: Many[! IO.Print]) -> Int` for the type `fn(Many) -> Int` | `fn count(m: Many[! _]) -> Int` |
-
-  A `_` in the type of a fn parameter means every row, not only the row of this call. So `fn hof(h: Hold[! _], g: fn(Hold[! _]) -> Hold) -> Int` refuses `hof(quiet(), same)` with `fn same(h: Hold[! _]) -> Hold[! _] { h }`: for a `Hold[! IO.Print]`, `same` gives a `Hold[! IO.Print]`, not a `Hold`. Write `g: fn(Hold[! _]) -> Hold[! _]` and give `hof` the row `! _`, or write `h: Hold, g: fn(Hold) -> Hold`.
-
-  Not checked yet. These programs pass `blink check`, and the effect can run undeclared:
-
-  - A fn that goes to a generic fn whose type parameter gives the row, as `take(say, mkh)` with `fn take[T](x: T, g: fn(T) -> Hold) -> Int`.
-  - A fn in a field of a generic struct, as `let v: G[Hold[! IO.Print]] = G { g: run }` with `type G[T] { g: fn(T) -> Int }` and `fn run(h: Hold) -> Int`.
-  - `mkh` in a list, an `Option` or a tuple that a `let` with no type holds first, as `let fs = [mkh]` and then `let g: List[fn(fn() -> Int ! IO.Print) -> Hold] = fs`.
-  - A closure that calls such a fn, when a `let` with no type holds the closure first, as `let k = fn(f) { mkh(f) }` and then `let g: fn(fn() -> Int ! IO.Print) -> Hold = k`.
-  - A closure with no parameter type that gives back its parameter, when a `let` with no type holds it first, as `let k = fn(h) { h }` and then `let g: fn(Hold[! IO.Print]) -> Hold = k`, or a field of that fn type.
-  - A closure with no parameter type at a parameter whose fn type has a `_`, as `ap(loud(), fn(h) { run(h) })` with `fn ap(x: Hold[! _], g: fn(Hold[! _]) -> Int) -> Int`.
-  - A closure that calls such a fn through a `let`, as `let g = mkh` and then `fn(f) { g(f) }` for the type `fn(fn() -> Int ! IO.Print) -> Hold`.
-  - A fn in a field whose fn type gives a slotted value, as `let d: W = W { mk: loud }` with `type W[! _] { mk: fn() -> Hold[! _] }`, or the argument `W { mk: loud }` for a parameter `w: W`.
-  - A closure that gives back a list which starts empty and gets its row only from a `push`, as `let mut z = []`, then `z.push(loud())`, then `z`, for the type `fn() -> List[Hold]`.
-
-  Known limit: a closure with no parameter type fits only the first of two fn types, as `let k = fn(h) { h }`, then `let a: fn(Hold) -> Hold = k`, then `let b: fn(Hold[! IO.Print]) -> Hold[! IO.Print] = k`. A call counts as a place too: with `let a: fn(Hold) -> Hold = k`, a call `k(loud())` makes the `let` of `a` an error. Write the closure again at the second place.
-
-- **An argument must have the row that the type of its parameter names (section 4.15.5).** An argument with an effect that the parameter does not name is now `E0574 EffectMismatchInFnType` at the argument. This is so also when the parameter names no row, as in `h: Hold`. Before, `fn look(h: Hold) { (h.f)() }` took a `Hold` whose callback performs `IO.Print`, and the effect ran undeclared. The callee can write into a list, map or set that it gets through a `mut` parameter, so there the slot of the argument must have the same row, no wider and no narrower. The check reads the signature of the callee, not its body, and also covers a call of a closure. An argument with fewer effects still goes to a parameter without `mut`, except where the row is inside a type argument, a list or a map and a fn type gives it back: a `List[fn() -> Hold]` or a `fn() -> List[Hold]` needs the same row as the parameter. A new value, such as `[]` or `[hold(quiet)]`, takes the row of the parameter.
-
-  Before:
-
-  ```blink fragment
-  fn fill(mut xs: List[Hold[! IO.Print]]) { xs.push(hold(loud)) }
-  let xs = [hold(quiet)]
-  fill(xs)
-  ```
-
-  After, the type of the list names the row:
-
-  ```blink fragment
-  let xs: List[Hold[! IO.Print]] = [hold(quiet)]
-  fill(xs)
-  ```
-
-  For a parameter that names no row, write the row in its type: `h: Hold[! IO.Print]`. A `let` whose type names a row is held to the same rule, so `let ys: List[Hold[! IO.Print]] = xs` with `xs: List[Hold]` is now E0574 too. A `let` whose type names a row and whose value is new, such as `let o: Option[List[Hold[! IO.Print]]] = Some([hold(quiet)])`, is now accepted.
-
-  Not checked yet. These programs pass `blink check`, and an effect in such a value can run undeclared:
-
-  - A callee that gives its own parameter without `mut` to a `mut` parameter, and a call through a fn value whose `mut` parameters the call cannot see, such as a parameter `k: fn(List[Hold[! IO.Print]]) -> ()`.
-  - A call in the value of a module `let`.
-  - An empty list with a second name that has no type, as `let mut xs = []`, `let ys = xs` and then `xs.push(hold(loud))`: `ys` still goes to a parameter `List[Hold]`.
-  - The receiver of a method: `h.go()` and `Rn.go(h)`, also when the method has `mut self`.
-  - A built-in method that gets the list back from a callback, as `fill([1].fold(xs, fn(c, _n) { c }))` and `fill(found(xs).map(fn(v) { v })?)`.
-  - A closure in a `let` that goes to a parameter and whose result is a built-in call, as `let g = fn() { xs.append([]) }` and then `fill(given(g))` with `xs: List[List[Hold]]` and a `given` that calls its parameter. The same closure in a field, as `Lists { h: g }`, is E0574.
-  - A list that gets its row from a second argument, as `fill(addto(xs, loud))` with `fn addto(xs: List[Hold[! _]], f: fn() -> () ! _) -> List[Hold[! _]]`, when that fn returns `xs`.
-  - A fn that returns its parameter as a list with one more effect, as `fn wider(xs: List[Hold[! _]]) -> List[Hold[! (IO.Log, _)]] { xs }`.
-  - The body of a method or a fn that gives a field with no row as a result with `_`, as `fn mm(self) -> List[Hold[! _]] { self.v }` on `type V { v: List[Hold] }`.
-  - The result of a task, as `let t = async.spawn(fn() { pick(xs) })` and then `fill(t.await)`.
-  - The result of a generic fn whose type parameter has a bound with a method that gives the list, as `fill(via(w))` with `fn via[G: Get](g: G) -> List[Hold[! _]] { g.get() }`.
-  - A `let mut` that gets a value with another row, as in `let mut y = made_loud()` and then `y = xs`.
-  - An argument whose row the compiler cannot tell: a clone; a list that a generic function filled, as `addg(xs, hold(loud))` with `fn addg[T](mut xs: List[T], x: T)`; a field of a struct in a `let`, when any field of that struct was assigned; and an `if` or `match` of which one side is a variant with no payload, as `EE.Cc`, of a generic enum.
-  - A callback that is named through its module, as `conf.look(conf.hold(conf.loud))`. With `import conf.{loud}` and `hold(loud)` it is checked.
-  - The value of a `with` block, as `let v = with h { x }` and then `look(v)`, and a field of its `as` name when the resource is a generic struct.
-  - The result of a default method of a trait, when its result type has `_` or a type parameter of the trait, and of a method called through a generic trait, as `s.get()` with `S: Tr[Hold]`, on a struct that holds the value.
-  - A container that a method puts into a container in a field of a slotted struct, as `r.lists.push(b.v)` or `r.map.insert("k", b.v)`, when `b.v` is a field whose type names the row. The assignment `r.list = b.v` is checked when the row of the slot of `r` is known; not for a struct made with only empty fields, or one inside a tuple or a generic struct.
-  - A part of a call result that goes through a generic fn. With `let k = fn() { (held, held) }`, `fill(k().0)` is E0574, but `fill(same(k()).0)` with `fn same[T](x: T) -> T { x }` passes.
-  - An argument of a module-level closure whose parameter has no written type, as `let m = fn(h) { look(h) }` at the top level and then `m(hold(loud))`.
-
-  One correct program is still E0574, as before: a `fold` that fills its accumulator and goes straight into a field of a slotted struct, as `a.hs = xs.fold([], fn(mut m, _x) { m.push(q)  m })`, also when `q` has the row of the slot. The same holds for a `Map` field and `insert`. Bind the result first: `let z = xs.fold(..)` and then `a.hs = z`.
-
-- **An associated type of `Self` in a trait default body has no bound (section 3.6 *Operations on `Self` in a Default Body*).** With `trait Has { type Out  fn get(self) -> Self.Out }`, a default body could give `self.get()` any type: `fn a(self) -> Int { self.get() }`, `self.get() == self.get()`, `"{self.get()}"` and `match self.get() { 1 => .. }` passed `blink check`, and an impl with another `Out` then broke the build. `Self.Out` is now as abstract there as `S.Out` in `fn f[S: Has]`: each of these is an error in the default body, whether or not an impl exists. A `Set` element or `Map` key that holds it is E1400, and `self.m(b)` with `fn m[T: Conv[Self.Out]]` is E0306 when the type of `b` has no impl of `Conv[Self.Out]`. A default body may bind the value, put it in a `List`, pass it on or return it. Move code that needs the type to the impl. `Str.from(self.get())` was an internal error and is now E0306. In a default body, an empty list or `None` with an expected type that holds `Self.Out` was a false E0301 and now checks and builds. As the default value of a method parameter (`d: Option[Self.Out] = None`) it is still E0301. `Set.new()` there is now E1400 in place of E0301. The error for a value of `Self.Out` in a `Template` hole no longer suggests a bound that no syntax writes. The rule covers a supertrait's `Out` that a subtrait's method names, and there a call through `[S: Sub]` was an internal error and now has the type `S.Out`. The exception is an `Out` that the trait does not declare and that two supertraits, or one supertrait at two argument lists, give: a written `Self.Out` there still takes any type. `T: Into[U]` and `U: From[T]` now hold when `U` is `T` itself, by the conversion of a type to itself: with `fn cv[U, T: Into[U]](x: T, _l: U) -> U`, the body of `fn p[T](a: T, b: T) -> T { cv(a, b) }` was E0306 and now runs.
-
-- **A closure that gives a type parameter its type may not end in a value when another closure needs `()` (section 3.3).** With `fn two[U](z: List[U], g: fn(U) -> Int, f: fn() -> U) -> Int` and `fn unit(x: ()) -> Int`, the call `two([], fn(s) { unit(s) }, fn() { 3 })` is now `TypeError`. Before, it dropped the `3` and ran, but the same call with `f` before `g` was `TypeError`. End the closure with `()`. A parameter declared `fn() -> ()` still takes `fn() { 3 }`.
-
-- **`()` compares only with `()` (section 3.6).** `f() == 1`, where `f` returns `()`, and `() < 1` are now E0300 "incompatible types () and Int", for each comparison operator and in both orders. Before, `blink check` passed them, and then the build failed in C or the comparison gave a wrong answer. A fn with no `->` returns `()`: write the return type if the body gives a value. Two units still compare, and a call that returns `()` now builds as an operand of a comparison, of `assert_eq`, `assert_ne` and `assert_matches`, as the default of `??`, as the argument of `List.contains`, as a `Map` or `Set` key, as the value of a `match`, as the value of a module-level `let`, and as the receiver of `.debug()`, which dropped the call.
-
-- **A package reads only the `blink.lock` beside its own `blink.toml`.** Before, a package with no lock read the lock of a package in a directory above it, so an import could resolve through another package's dependencies. Blink has no workspaces (section 10.5). Declare each dependency in the package's own `blink.toml`.
-
-- **A handler that captures a `let mut` may not be installed in a spawned task (sections 4.7 and 2.8).** A `let`-held `handler E { }` captures as a closure does, so `async.spawn(fn() { with h { f() } })` is now `E0650 MutableCaptureInSpawn` when an operation of `h`, or a closure it calls, reads a `let mut` or another mutable root. Before, the task and the spawner shared the binding with no order between them. Copy the value into a `let` that the handler reads, or send values over a channel. A handler in force around the scope is not a capture and stays legal.
+- **A handler that captures a `let mut` may not be installed in a spawned task (sections 4.7 and 2.8).** With a `let`-held `handler E { }`, `async.spawn(fn() { with h { f() } })` is now `E0650 MutableCaptureInSpawn` when an operation of `h`, or a closure that it calls, reads a `let mut` or another mutable root. Copy the value into a `let` that the handler reads, or send values over a channel. A handler in force around the scope stays legal.
 
 - **An arena refuses no program, and the value of a `with arena { }` block is no copy (section 5.2.1).** A value made in the block stays valid for as long as the program can reach it. The `}` frees each value that the compiler can show stays in the block. The garbage collector frees the others, and a new warning, `W0711 ArenaValueKept`, names them.
 
@@ -586,15 +257,11 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
   The counters of `std.arena` can give other numbers than before.
 
-  Known limits. Each value below stays valid, and the garbage collector frees it.
+  Some values go to the heap although they stay in the block. They are valid, and the garbage collector frees them:
+  - With a `W0711`: a value that a task, an inner block or the body of `assert_panics` makes, a copy that a callback puts into an older list through its own parameter, and a call through a second name of a function literal (`let g = f`).
+  - With no warning: a list that a std function makes for its own use, when the result of the call leaves the block, and the short texts that `debug()` and a `Float`, `F32` or `Char` hole need.
 
-  - A list that a std function makes for its own use can go to the heap with no warning, when the result of the call leaves the block. `with arena { xs.sort() }` with 1000 `Int` items puts 139 KB of merge buffers on the heap. If the result stays in the block, the buffers are in the arena.
-  - A callback that puts a value into an older list through its own parameter gives a `W0711` also when the value is a copy.
-  - A value that a task, an inner block form or the body of `assert_panics` makes is on the heap, with a `W0711`. This includes the value of an inner `with arena` block that the outer block only reads.
-  - The short texts that `debug()` builds for the parts of a container, and that a `Float`, an `F32` or a `Char` needs in a text such as `"{x}"`, are on the heap with no warning: 40 to 430 bytes for each call. The text that the program gets is in the arena. Only that text can hold these bytes. The garbage collector frees them, so no value of the program points to memory that is gone.
-  - A call through a second name of a function literal, such as `let g = f` or `let g = f.clone()` and then `g(1)`, gives a `W0711` for `g`.
-  - `W0701` finds only a function whose block has a call with `Arena` in its row. It says nothing of a function such as `fn width(n: Int) -> Int ! Arena { with arena { ["a_{n}"].len() } }`, where `! Arena` adds nothing too.
-  - The warning `ArenaCoversNothing` of section 5.2.1 is not in the compiler yet. A `with arena { }` block that covers no value gives no warning.
+  `W0701` finds only a function whose block has a call with `Arena` in its row. A `with arena { }` block that covers no value gives no warning.
 
 - **A pointer from `ffi.scope()` may not leave a `with` that also opens an arena (section 9.1.1).** This block passed `blink check`, and so did the same block with the two items in the other order:
 
@@ -607,7 +274,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
   The pointer then named freed memory. It is now `E0601 PtrEscapesFfiScope`, as it already was with no `arena` in the list. Use `s.take(p)` to detach the pointer first.
 
-- **`Clone.clone(xs)` on a list literal of structs is charged the row of the closures in `xs` (section 4.15.5).** With `let xs = [Hold { f: fn() { } }, Hold { f: leak }]`, where `leak` performs `IO.Print`, a call of any item of `Clone.clone(xs)`, the pure one too, is now E0500 in a fn that does not declare `IO.Print`, as the same call on `xs` already is.
+- **`Clone.clone(xs)` on a list literal of structs is charged the row of the closures in `xs` (section 4.15.5).** The list needs `@derive(Clone)` on the struct. With `let xs = [Hold { f: fn() { } }, Hold { f: leak }]`, where `leak` performs `IO.Print`, `(Clone.clone(xs).get(0).unwrap().f)()` is now E0500 in a fn that does not declare `IO.Print`, the pure item too, as the same call on `xs` already is.
 
 - **Method syntax no longer calls a function that takes no `self` (section 2.12.3).** `b.mk()` called an associated function such as `fn mk(s: Self) -> Int` with `b` as its first argument. It is now E0505, on a concrete type, a builtin type and a type parameter. Write the call on the type: `Bx.mk(b)`, or `T.mk(b)` for a type parameter. A function with no `self` also no longer makes a method of the same name in another trait ambiguous. `Bx.mk(b)` is likewise no longer ambiguous when another trait gives `Bx` a method `mk`. A trait function with no `self` no longer replaces a built-in method of its name: `e.to_int()` on an enum is the built-in one. A method that writes the type of its receiver (`fn same(self: Self, ..)`) is a method in every call form: `Same.same(x, y)` compiles, and `Box.same(x, y)` is E0567.
 
@@ -623,7 +290,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **A failed assertion in a test body runs the `close()` and `exit(false)` of the blocks it leaves (section 4.7.2).** They ran only under `assert_panics` or a `for_each` case. A panic that no frame catches still runs neither. A failed or panicked test also no longer leaves its `with` handler or `with arena` installed for the next test.
 
-- **A call of `a ?? b` is charged the row of `b` (section 4.15).** `(o ?? say)()`, `let g = o ?? say; g()` and `xs.map(o ?? say)` passed the check when `say` performed an effect that the type of `o` does not name, and the effect ran undeclared. Each is now E0500, or E0552 for `State`. Declare the effect on the caller. A call of such a value read back from a list, a tuple, `Some` or a loop is not yet checked.
+- **A call of `a ?? b` is charged the row of `b` (section 4.15).** `(o ?? say)()`, `let g = o ?? say; g()` and `xs.map(o ?? say)` passed the check when `say` performed an effect that the type of `o` does not name, and the effect ran undeclared. Each is now E0500, or E0552 for `State`. Declare the effect on the caller.
 
 - **A trait method or an associated fn named as a value carries its effect row (section 3.4).** `let g = Loud.loud; g(a)` and `[A.make]` dropped the row, so the effect ran undeclared. The value now has the row of the impl for its type, and the call is E0500, or E0552 for `State`, and the value in a place whose fn type lacks the effect is E0574. Declare the effect on the caller, or write the row in the fn type.
 
@@ -657,9 +324,9 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   buf = filled(buf)
   ```
 
-- **The no-grow check of a byte pin names the methods that grow (section 9.1.3.1).** Inside `with_ptr` and `with_mut_ptr`, `push` and every `write_*_le/be` on the pinned receiver is `E0814`, the 16-bit and 64-bit writers and a receiver that is a field path included. A labelled argument that passes the receiver is `E0815`. `concat` returns a new `Bytes`, so a pin now accepts it. A local of the closure body that takes the name of the receiver is not the pinned `Bytes`, so a call on it is no longer refused.
+- **The no-grow check of a byte pin names the methods that grow (section 9.1.3.1).** Inside `with_ptr` and `with_mut_ptr`, `push` and every `write_*_le/be` on the pinned receiver is `E0814`, also when the receiver is a field path. A labelled argument that passes the receiver is `E0815`. `concat` returns a new `Bytes`, so a pin accepts it. A local of the closure body that takes the name of the receiver is not the pinned `Bytes`, so a call on it is no longer refused.
 
-- **C writes to a `Bytes` through `Bytes.with_mut_ptr` (section 9.1.3).** It declares `mut self`, so its receiver needs a mutable root, and the write changes only that receiver. `with_ptr` is for C code that reads. A write through its pointer can show through every name that shares the bytes.
+- **C writes to a `Bytes` through the new `Bytes.with_mut_ptr` (section 9.1.3).** It declares `mut self`, so its receiver needs a mutable root, and the write changes only that receiver. `with_ptr` is for C code that reads. A write through its pointer can show through every name that shares the bytes.
 
   Before:
 
@@ -676,7 +343,9 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   ```
 
 - **An HTTP server has limits, and `server_max_connections` and `Server.max_connections` are gone (section 4.4.2).** Each `Server` starts with `ServerLimits`: `read` 10 s, `idle` 75 s, `write` 10 s, `handler` none, `header_bytes` 65536, `body_bytes` 1048576 and `connections` 1024. `.with_limits(ServerLimits { body_bytes: 5000000 })` returns a new `Server` with all of the limits replaced. A slow request gets 408, a head that is too long 431 (its text names `header_bytes`), a body that is too long 413, and each closes the connection; a `handler` limit calls the error handler with `ServerError.Timeout`, and with none the client gets a 503. A limit of zero or less makes `net.serve` return `Err(ServerError.Internal(..))` before it binds. At the connection limit the server closes the keep-alive connection that is idle for longest, or stops to accept until one ends. Write `s.with_limits(ServerLimits { connections: n })` for `server_max_connections(s, n)`.
-- **The HTTP server keeps a connection open for the next request.** It sent `Connection: close` with each answer; now a connection closes when the client or the response of the handler has `Connection: close`, when it is idle for the `idle` limit, when a response passes the `write` limit, after a refused request, and when the server is full and needs the place of an idle connection. A client that reads until the end of the stream must send `Connection: close`. A request with a malformed header line, a bare CR or LF, or a body length that cannot be read now gets 400. `read_http_request` in `std.http_server` and `dispatch_connection` in `std.http_dispatch` are gone.
+
+- **The HTTP server keeps a connection open for the next request.** It sent `Connection: close` with each answer; now a connection closes when the client or the response of the handler has `Connection: close`, when it is idle for the `idle` limit, when a response passes the `write` limit, after a refused request, and when the server is full and needs the place of an idle connection. A client that reads until the end of the stream must send `Connection: close`. A request with a malformed header line, a bare CR or LF, or a body length that cannot be read now gets 400. `read_http_request` in `std.http_server` is gone.
+
 - **`net.listen` and `net.serve` are operations of `Net.Listen`, and `server_new`, `server_serve` and `server_serve_async` are removed (section 4.4.2).** `net.listen(host, port)` makes a `Server` and binds nothing; its Int form is gone. `net.serve(server)` binds, answers each request on its own task and returns `Result[(), ServerError]`; a bind failure is `Err(ServerError.Bind("host:port: reason"))`. A `handler Net.Listen { .. }` can answer either one. A caller of `net.serve` is charged `Net.Listen` plus the row slot of `server`, and no other effect. `Server` has a default `error_handler` and `limits`, so a literal needs only `host`, `port`, `routes` and `middleware`.
 
   Before:
@@ -699,7 +368,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   }
   ```
 
-- **`std.http_server` registers routes with methods on `Server` and `Route`, and middleware wraps (section 4.4.2).** `server_route`, `server_get`, `server_post`, `server_put`, `server_delete`, `server_use`, `server_on_error` and `server_route_on_error` are gone, as are the `Hook` type and `Server.before_hooks`. `Server` has `.route(method, pattern, h)`, `.get`, `.post`, `.add(route)`, `.use(mw)` and `.with_error_handler(h)`; `Route` has `Route.new`, `Route.get`, `Route.post` and `.on_error(h)`. Each returns a new value. A hook `fn(Request) -> Request` becomes a middleware `fn(next) -> fn(Request) -> Response`, which wraps each route added after the `.use`, the first `.use` outermost; no middleware runs on a 404. `Route.callback` is now `Route.handler`, and `dispatch_one` takes no hooks argument. Before:
+- **`std.http_server` registers routes with methods on `Server` and `Route`, and middleware wraps (section 4.4.2).** `server_route`, `server_get`, `server_post`, `server_put`, `server_delete`, `server_use` and `server_on_error` are gone, as are the `Hook` type and `Server.before_hooks`. `Server` has `.route(method, pattern, h)`, `.get`, `.post`, `.add(route)`, `.use(mw)` and `.with_error_handler(h)`; `Route` has `Route.new`, `Route.get`, `Route.post` and `.on_error(h)`. Each returns a new value. A hook `fn(Request) -> Request` becomes a middleware `fn(next) -> fn(Request) -> Response`, which wraps each route added after the `.use`, the first `.use` outermost; no middleware runs on a 404. `Route.callback` is now `Route.handler`. Before:
 
   ```blink fragment
   let s = server_new("127.0.0.1", 8080)
@@ -719,13 +388,31 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
       .with_error_handler(on_error)
   ```
 
-- **An effect operation may write `! _`, and a call is charged what its arguments carry (section 4.12).** `fn start(job: Job[! _]) ! _` in an effect gives a call the effect that holds the operation plus the row of the callback or slotted value passed, so a caller that declares only the effect gets E0500 when it passes an effectful callback. A handler clause for such an operation must write `! _` (E0548 otherwise). A `! _` on an operation that has no parameter bringing the row is E0551. Any other row on an operation is a syntax error: `fn call(f: fn() -> ()) ! IO.Print` inside an effect used to parse as written and now is rejected.
-
 - **W0606 covers a method of your own type (section 3.2.2).** A statement that drops the result of a method that takes `self` (not `mut self`), has no `mut` param, has an empty row at this call and returns the receiver's own type (a row slot is ignored) now draws `W0606 DiscardedCollectionCopy`, as the built-in `append` does. Bind the result, assign it back, or write `let _ =`.
 
 - **A stored middleware adds its effects to the row slot that holds it (sections 4.4.2 and 4.15.5).** A struct field of the type `fn(fn(A) -> B ! _) -> (fn(A) -> B ! _)`, or a list, option, map or tuple of them, holds the effects its result names. A struct literal, a struct update, an assignment and a `push` into a bare slot, or a slot that does not name them, give E0574 at the value, as `.use(mw)` does. A middleware whose `next` has a fixed row is E0574 at the value too, under any slot. Code that stored a middleware that adds an effect in a struct with no row slot now fails: name the effect in the slot, such as `Server[! IO.Print]`.
 
-- **A `_` has one binder, so a middleware cannot hide an effect through it (sections 4.15.2 and 4.15.5).** A fn that returns a fn type whose row is `_` now gives E0574 at a returned literal that does an effect the row does not name: `fn hidden(next: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _) { fn(n: Int) -> Int { io.println("x")  next(n) } }`. Write the result with the effects named, `! (IO.Print, _)`. A value given to a slotted return type or a typed `let` (`fn mk() -> Srv { Srv { h: noisy } }`, `let s: Srv = Srv { h: noisy }`) has the row of its type, so the effect of `noisy` must be in it. A middleware whose callback takes a fixed row, passed where any row is taken (`wrap(pure_next, f)`), gives E0574 at the middleware, and the callback of a middleware literal may not leave the literal by assignment, `push`, `let`, field, list element, argument or return. A call of a value made from a middleware, such as `fallback(noisy)(quiet)(1)` or `call(wrap(loud))`, is charged the effects of the callbacks and of the middleware result, so a pure caller of it is E0500, and a caller that declares them passes. A call such as `twice(id)(1)`, where every callback is pure, no longer gives a false E0500 "needs effect `_`". The returned value may be built any way: a call (`loud(next)`), a named fn, a field read out of a struct, a list element, a `let`, an `if` or a `match`. The check reads the row the value holds and gives E0574 in the fn that returns it, whether or not anyone calls it. A middleware literal given to `try_it` or `wrap` charges its caller the effects of the literal it returns. A call chain whose callee is a call with a closure argument, such as `mk(fn() -> Int { 1 })(1)`, no longer ends check with an internal error. A call of a method of a concrete type, such as `Id {}.mk(quiet)(1)`, takes its `_` from the args it is given, so a pure caller with a pure callback no longer gives a false E0500 "may not perform `_`". A call of a fn value that has no name in the source now says so in the E0500 message. A call result whose type has a `_`, such as `wrap(loud, next)` in the tail of a middleware, holds the row of the args of that call, so a middleware helper cannot hide `IO.Print` and a read out of an `Option`, `List` or `Result` that holds a pure callback (`some(quiet).unwrap()(1)`) no longer gives a false E0500. A returned literal that touches a module `let mut` gives E0574 with `State`, as a pure fn type already did. A returned value held in an `Option`, `List`, `Result`, tuple or nested container whose result type has a `_` (`-> Option[fn(Int) -> Int ! _] { Some(noisy) }`) is held to that `_` too, so `hidden` gives E0574 and a caller that reads the container with `unwrap`, `get`, `for` or `match` is charged the row of the args of its call. A middleware result written back to one of its own args (`f = id(f)`) checks without a crash, and a call result with a `_` fits a pure place when its args are pure. A call whose result holds a fn type that a type parameter gave it (`wrapo(noisy)`, `call(fn() { noisy })`, `[1].map(fn(_) { noisy })`) holds the row of the args that supply the parameter, and of the values a fn arg returns, so a `_` result type may not hide it. A container nested at any depth is checked, and a value whose row cannot be read in a container is refused as it is for a bare fn. The args that supply a type parameter are read down the param type: a fn type gives the values the arg returns, a container gives its parts (`callo(Some(fn() { noisy }))`, `call2(fn() { fn() { noisy } })`), and a variant constructor holds its args as `Some` does (`Wrap.One(noisy)`). The value and the param type go down together, one level at a time, through a list, an option, a tuple, a variant payload and a struct field at the type the declaration writes there; a `let`, an `if`, a `match` and a block are followed to the values they may be, and a `let` to the values pushed into it. A value that cannot be gone down into, where a fn type sits above the type parameter (a call result, a parameter, a field read), is refused as unreadable, as a fn that is called is not the row it holds. A type alias is read as the type it names. A `let mut` local that is passed to a `mut` param, written through a field or an index, put into by a method the check cannot follow, or copied into another place holds a row that cannot be read, and is refused where a fn type sits above the parameter. A closure param with a written type holds what each call of the closure passes it, and a closure that goes where its calls cannot be seen is refused. Both sides of `??` are read. A local that holds a container with a fn in it, `let` or `let mut`, is read only when each use is a whole-name put, a whole reassignment, a read by a builtin method that gives back no container, or a pass to one user fn that does not take it as `mut`; any other use, such as a second name, an `if`, block or match value, a field, a literal or a return, gives a row that cannot be read. A closure that is bound by a `let` reads its params from its calls whether or not the types are written, and a closure given to another closure is refused. A call that is given such a local is read only when it is the call being read and runs once; every other call that is given it must only read it. A method read of such a local, or a `for` over it, whose item is called gives a row that cannot be read. A closure param with no written type is read from the calls of its closure unless the closure is an arg of a call, where the fn that takes it gives the type. A fn that a callback may write into a container that the call result is read from, and a closure that runs more than once and writes into one, now give the row of the written fn as unknown, so the check refuses them. Programs that put a fn into an enum case, a `for` over a list, a `match` arm, an `Option`, a `Result` or a list literal, and read it back through a `_` row, passed the check before and now give an error. A generic call also gives an unknown row when a fn given to it can supply the type parameter by calling one of its own fn params (`fn(fn(T) -> Int) -> Int`), at any depth; a fn that only takes the value (`fn(T) -> Int`) does not. The same holds for a struct or enum that holds a fn taking the value, a List, Map or Set of fns that take it, a trait method, a fn bound to a local and a fn read from a field. A method call counts as a pass of its receiver (also through a field, an item of a list, or a literal that holds the container), and a generic fn given as a value to a generic fn counts as a callback of its own params.
+- **A `_` in the result of a function means the row of its callbacks, so a middleware cannot hide an effect (sections 4.15.2 and 4.15.5).** A function that returns a function with a `_` row is `E0574` when the value that it returns has an effect that the row does not name. The check is in the function that returns the value, whether or not a caller exists. Name the effect in the result:
+
+  ```blink fragment
+  // E0574
+  fn hidden(next: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! _) {
+      fn(n: Int) -> Int { io.println("x")  next(n) }
+  }
+
+  // accepted
+  fn shown(next: fn(Int) -> Int ! _) -> (fn(Int) -> Int ! (IO.Print, _)) {
+      fn(n: Int) -> Int { io.println("x")  next(n) }
+  }
+  ```
+
+  - The value may be a literal, a named function, a call, a field, a list element, a `let`, an `if` or a `match`. It may also be in an `Option`, a `List`, a `Result`, a tuple or a type parameter, as `-> Option[fn(Int) -> Int ! _] { Some(noisy) }` or `call(fn() { noisy })`.
+  - A literal that touches a module `let mut` has the effect `State`.
+  - A result type or a typed `let` with no row, as `fn mk() -> Srv { Srv { h: noisy } }`, takes no effect. Write `Srv[! IO.Print]`.
+  - A middleware whose callback has a fixed row, passed where any row is taken, is `E0574` at the middleware. Write `! _` on its callback.
+  - The callback of a middleware literal may not go to a place outside the literal.
+  - A call of the result, as `wrap(loud)(1)` or `fallback(noisy)(quiet)(1)`, needs the effects of the callbacks and of the result (`E0500`).
+  - Pure uses that were a false `E0500` "needs effect `_`" now pass, as `twice(id)(1)`, `Id {}.mk(quiet)(1)` and `some(quiet).unwrap()(1)`.
 
 - **A write into a place with a row slot is checked against the slot (section 4.15.5).** `h.first = f`, `h.rest.push(f)`, `h.rest.set(i, f)`, `h.rest = [f]`, a write through an alias of the place, a `for mut` item, or a closure that captures it, a `mut` argument whose parameter type holds `_`, and a `mut self` method of an impl for a slotted type now give E0574 at the value when the value has an effect that the slot of the place lacks. A slot never widens by a write. A list in a field has the slot of its struct, so an empty `Hooks` takes no effect. Only an unannotated local list that starts empty keeps its growth: its row is the join of what the program writes into it, and a call through it is charged. A write through a copy of a parameter without `mut` cannot put the `_` of another parameter in it. Name the effects in the type of the place, such as `Hooks[! IO.Print]`, or write a value with fewer effects. The slot of a write comes from every source of the place: a list that came through a call, an `if`, a match binding, a list literal, a closure result, or a value put into a container later by `push`, `insert`, `set` or a `mut` argument. The same holds for a struct field whose type is a type parameter (`type Box[T] { v: T }`) when a later write `b.v = h.rest` puts a list in it. A place whose slot the compiler cannot tell is E0574 too. A local whose type names a row for a list it takes from a row slot must name the row of that slot. A fn value read through a `for` or match binder, or a `let`, from a value whose slot is known is charged that row, not a bare `_`.
 
@@ -737,22 +424,17 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **A stopped task ends at the start of a foreign wait, and a panic report names the spawn (section 4.13).** A task that its scope stopped unwinds at its next `fs`, `io.println`, `net` or `process` call, with its cleanups run. `accept` and a socket read end early on a stop while nothing has arrived. The default panic report of a task has the line `  in the task spawned at file:line:col`, and `await` on a stopped task names the spawn. A panic in the body of an `async.scope` in a test now stops and joins the scope's tasks before the test ends.
 
-- **A failed assertion or `skip()` in a task is the result of the test, and the first failure in time wins (section 4.13).** A failed `assert` in a task, or a `skip()` that ends a task, used to count as a panic. The test that opened the scope now ends `failed` or `skipped`, with the same record as the same call in the test body, also when the task runs on a pool thread. The first failure in time is the result, in a test and in a `for_each` case: a later failure is an entry of `other_panics`. A cleanup that panics while its scope stops is an E0824 entry of the test, also through a nested scope and when the body fails; a failed assertion in such a cleanup fails the test. A skip stops the tasks of the scope it leaves, but a scope that a cleanup opens after `skip()` runs its tasks to the end. A panic text that starts with `skip: ` is a panic. A `skip()` state is per task: a task that runs inline keeps the skip of the code it interrupted.
+- **A failed assertion or `skip()` in a task is the result of the test, and the first failure in time wins (section 4.13).** A failed `assert` in a task ended the whole test file with exit code 101. The test that opened the scope now ends `failed`, and a `skip()` that ends a task ends it `skipped`, with the same record as the same call in the test body, also when the task runs on a pool thread. The first failure in time is the result, in a test and in a `for_each` case: a later failure is an entry of `other_panics`. A cleanup that panics while its scope stops is an E0824 entry of the test, also through a nested scope and when the body fails; a failed assertion in such a cleanup fails the test. A skip stops the tasks of the scope it leaves, but a scope that a cleanup opens after `skip()` runs its tasks to the end. A `skip()` state is per task: a task that runs inline keeps the skip of the code it interrupted. With nested scopes, the failure that began first is the result, and `other_panics` lists the others in the order they began. `assert_panics` takes a panic, not a failed assertion: when a task fails an assertion before the body of its scope panics, the block takes the panic and the test fails with the assertion. The record of a `for_each` parent can hold the other panics of more than one case.
 
 - **A TCP listener, a receive timeout, `read(0)` and `read_all` follow their limits (section 4.13).** `accept` on a stopped task ends early and no connection is lost. A receive timeout counts once, with one deadline, and rounds down. `read(0)` returns at once, and `read_all` ends at its timeout also after its first bytes. `unix_connect` is a stop point and leaks no descriptor when a task stops.
-
-- **A failure in a nested scope keeps its place in time, and a task that leaves by a jump gives its joiner the effect vector back (section 4.13).** When scopes are nested, the failure that began first is the result of the test and the others are entries of `other_panics` in the order they began, whichever scope held them. A panic, a failed assertion or a `skip()` that ends a task that runs inline on an awaiter no longer leaves the awaiter with the effect handlers of the task, which could crash a later `io` call.
-- **`assert_panics` takes a panic, not a failed assertion, and a caught scope keeps its other panics.** When a task fails an assertion before the body of its scope panics, the block takes the panic and the test fails with the assertion. A scope that runs its tasks inline no longer erases the `other_panics` of an earlier scope in the same test. A for_each parent record can hold the other panics of more than one case.
-
-- **A wait that no task can end is a deadlock panic also when the program never spawned a task (section 4.13).** `channel.recv` on an empty channel, or `send` on a full one, in a program with no spawned task hung forever. It now panics with the deadlock text. A wait with a time limit (`recv_timeout`, `time.sleep`) is not a deadlock.
 
 - **A panic in an HTTP request gives a 500 and the server goes on (section 4.4.2).** Before, a panic in a handler, a middleware or a task of the handler ended the whole server with exit code 101. Now it ends that request: its `with` cleanups run with `ok=false`, the error handler gets `ServerError.HandlerPanic(msg)`, and the client gets its response, or a plain 500 when there is no error handler or it panics too. `on_panic` does not run for it. The server writes one stderr line for each panic: `blink: panic in GET /lease/:id: lease table is broken at src/main.bl:10`. A program that relied on the exit to be restarted must call `env.exit` itself.
 
 - **An HTTP response with a status outside 100 to 599 is not sent (section 4.4.2).** Before, `Response.new(42, "")` and `Response.new(1000, "")` went out as written. Now the error handler gets `ServerError.Internal("handler returned invalid response")`, and when the error handler gives such a status too, the client gets the plain 500.
 
-- **The HTTP server answers 400 before middleware, and the client refuses a bad request (section 4.4.1, 4.4.2).** The server answers 400 for a bad escape in the path or the query, a `..` piece in the path, and a request head that is not valid UTF-8; middleware and the handler do not run. `net.request` returns `Err(NetError.InvalidRequest(msg))` for a bad header line or a method that is not an HTTP token, `Err(NetError.InvalidUrl(msg))` for a url with a space or a control character, and `Err(NetError.Timeout(msg))` for a `timeout_ms` of 0 or less. Both senders write `Content-Length` from the real body and ignore a `Content-Length` or `Transfer-Encoding` line of the user. `NetError` has a new variant, `InvalidRequest(msg)`, so an exhaustive match on `NetError` needs an arm for it.
+- **The HTTP server answers 400 before middleware (section 4.4.1, 4.4.2).** The server answers 400 for a bad escape in the path or the query, a `..` piece in the path, and a request head that is not valid UTF-8; middleware and the handler do not run. `net.request` with a `timeout_ms` of 0 or less now returns `Err(NetError.Timeout(msg))`.
 
-- **The error handler of a server takes a `ServerError`, and a route may have its own (section 4.4.2).** `server_on_error` takes `fn(Request, ServerError) -> Response`, not `fn(Request, Str) -> Response`, and `Server.error_handler` is that function and no longer an `ErrorHandler` record, so `srv.error_handler.on_error(..)` is now `srv.error_handler(..)`. `ServerError` has `HandlerPanic`, `Timeout`, `Internal` and `Bind`. The default handler answers a plain-text 500 (503 for `Timeout`) and its body no longer holds the error text. `server_route_on_error` sets the handler of the route added last.
+- **The error handler of a server takes a `ServerError`, and a route may have its own (section 4.4.2).** `.with_error_handler(h)` takes `fn(Request, ServerError) -> Response`, not `fn(Request, Str) -> Response`. `Server.error_handler` is that function and no longer an `ErrorHandler` record, so `srv.error_handler.on_error(req, e)` is now `(srv.error_handler)(req, e)`. `ServerError` has `HandlerPanic`, `Timeout`, `Internal` and `Bind`. The default handler answers a plain-text 500 (503 for `Timeout`) and its body no longer holds the error text. `Route.on_error(h)` sets the handler of one route.
 
 - **`process.run` sends no SIGINT to its child, and a SIGINT ends the program at once (section 4.4.8).** Before, a SIGINT to the program while `process.run` waited for a child that had closed its output went to that child too, and the program ended only after the child. Now the runtime sends a child with no limit no signal and does not wait for it: SIGINT, SIGTERM or SIGHUP with the pid of the program ends the program with 130, 143 or 129 and leaves the child running. A Ctrl-C in a terminal still reaches both, from the terminal. To end a child with the program, give it a limit: `limits: ChildLimits { timeout: Some(Duration.minutes(30)) }`. To pass a signal on and stay, open `process.trap` and call `process.signal`.
 
@@ -806,27 +488,64 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   }
   ```
 
+- **A later assignment fixes the type of a binding that is still open.** `let mut xs = []`, then `xs = [1.5]`, then `let ys: List[Int] = xs` compiled and read the `Float` as an `Int`. It is now E0300.
+
+## What's New (unreleased)
+
+- **An effect operation may write `! _`, and a call is charged what its arguments carry (section 4.12).** `fn start(job: Job[! _]) ! _` in an effect gives a call the effect that holds the operation plus the row of the callback or slotted value passed, so a caller that declares only the effect gets E0500 when it passes an effectful callback. A handler clause for such an operation must write `! _` (E0548 otherwise). A `! _` on an operation that has no parameter bringing the row is E0551. Any other row on an operation is a syntax error, as before: `fn call(f: fn() -> ()) ! IO.Print` inside an effect.
+
+- **`Option` and `Result` have `map`.** `o.map(f)` and `r.map(f)` are new. `None` and `Err` pass through and `f` does not run. The effects of `f` are charged to the caller.
+
+- **A bitwise operator works on a type parameter whose bound names its trait (section 3.2).** The traits are `BitAnd` (`&`), `BitOr` (`|`), `BitXor` (`^`), `Shl` (`<<`), `Shr` (`>>`) and `BitNot` (`~`): `fn low[T: BitAnd](x: T, mask: T) -> T { x & mask }`. Only the integer types have them, and each bound permits its own operator only. A shift by a literal that is too large for the type of one call panics at that call. The six names are now prelude names, so your own `trait Shl` still compiles and gives the warning W1010.
+
+- **`Bytes.from_list(xs)` and `b.to_list()` are built (section 3.2).** `Bytes.from_list([0, 255, 10])` makes a `Bytes` from a `List[U8]`, and `b.to_list()` gives the bytes back as a `List[U8]`. Each one copies: a later write to one value does not change the other. A literal element outside 0 to 255 is `E0318` at the element.
+
+- **`server.stop_on(ch)` stops an HTTP server from the program (section 4.4.2).** It returns a new `Server`. A value on `ch`, or its close, starts the same drain as SIGTERM. `ch` is a `Channel[T]` of any `T`, so `server.stop_on(trap.channel())` gives a server the signals of a trap. The server writes a line to stderr when a drain starts, at its deadline, and when it ends, with the counts of 408, 413 and 431 answers.
+
+- **`process.trap(sigs)` takes signals from their default action (section 4.4.8).** `with process.trap([SIGINT, SIGTERM])? as trap { .. }` gives each listed signal as its number on `trap.channel()`, and the end of the `with` gives back the action from before. The effect is `Process.Trap`. `Err` has `op: ProcessOp.Trap` and the name of the signal in `cmd`: `EINVAL` for a signal that nothing can trap, `EBUSY` for one that another trap or the garbage collector holds. `SignalTrap.mock(ch)` makes a trap for a handler in a test.
+
+- **A variant with a positional payload, written with no argument list, is a function value (section 3.4).** `xs.map(Some)`, `xs.map(Ok)` and `xs.map(Tree.Leaf)` work. The enum's type parameters come from the expected type; when nothing fixes one, the error is `E0301` at the reference. A variant with named fields is not a function value.
+
+- **A keyword can name a field or a method (section 2.23).** `type Tok { type: Str, match: Int }`, `t.type` and `fn with(self) -> Int` in a trait or an impl now compile; before, each was `E1103 KeywordAsIdentifier`. A keyword still cannot name a variable, a parameter or a top-level function, and a struct pattern must name the binding: `Tok { type: t }`.
+
 ## Fixes (unreleased)
 
-- **A `[]` that a destructuring `let` takes out of a tuple takes items as a `let` of `[]` does.** `let t = ([], 0)`, `let (mut m, _n) = t` and then `m.push(x)` with `x` from a `! _` list was refused with "the row of the place this value is written into is not known". This holds while the fn only pushes plain fns to the list, reads its length, loops over it, or returns it as a list of `! _` fns, and reads the tuple once. Other uses give the same error as before.
-- **A callback of a built-in method may write an item of a `! _` list into a list outside the callback (section 4.15.2).** `q.map(fn(x) { o.push(x)  1 })`, where `q` and `o` are `List[fn() -> () ! _]`, was refused with `x` cannot leave the literal that declares it. The same holds for `filter`, `any`, `for_each`, `sort_by` and a `fold` that starts from `[]`. A list that holds fewer effects still does not take the item.
-- A diagnostic now says the module of a trait that the bare name does not reach, as `Show (a.deep)`. A help that writes code with the trait writes a name that the file can use. Where only a bare name works, as in an impl header, the help gives the import first: `import a.deep.{Show}`. A help gives no code for a private trait, or where the file can have no such name.
+- **A task that starts in a `with arena { }` block can run after the block ends (section 5.2).** `with arena { async.spawn(..) }` with an `await` after the block passed `blink check`, and the task then read freed memory and could crash.
+
+- **An `async.scope` that runs for a long time does not keep its finished tasks (section 4.13).** It kept a handle for each task until the scope ended, so a server that starts one task for each connection used more and more memory. One million short tasks, one after the other, used 190 MB and now use 6 MB.
+
+- **A task that starts a task builds in each order of the functions (section 4.13).** An `async.spawn` in a closure that is itself spawned could stop the build with the internal error GeneratedCDidNotCompile.
+
+- **A generic type at `Bytes` that a program names more than once builds.** The build stopped with the internal error GeneratedCDidNotCompile.
+
+- **`List.contains` and `List.index_of` run their argument before they read the length (section 2.22).** `xs.contains(grow(xs))`, where `grow` pushes the value, gave `false`.
+
+- **A struct pattern on a closure parameter with no written type reads a generic struct (section 3.4).** `fn(b) { match b { Bx { v } => v } }` with `type Bx[T] { v: T }` stopped the compiler with an internal error.
+
+- **`blink fmt` keeps the braces of an empty type and the comments in a type body.** It wrote `type M {}` as `type M`, which does not build, and deleted a comment on a field line or before the closing brace.
+
+- **A wait that no task can end is a deadlock panic also when the program never spawned a task (section 4.13).** `channel.recv` on an empty channel, or `send` on a full one, in a program with no spawned task hung forever. It now panics with the deadlock text. A wait with a time limit (`recv_timeout`, `time.sleep`) is not a deadlock.
+
+- **A diagnostic says the module of a trait that the bare name does not reach, as `Show (a.deep)`.** A help that writes code with the trait writes a name that the file can use. Where only a bare name works, as in an impl header, the help gives the import first: `import a.deep.{Show}`. A help gives no code for a private trait, or where the file can have no such name.
+
 - **A type error names a type that the site cannot see with its module (section 10.6).** A type that is not in scope under its bare name at the site of the error now prints as `Box (a.deep)`, also inside a type argument. When two types with one name meet in one message, both print their module. A standard library type prints its public module (`Response (std.http)`). Before, two different types could print as one name, and the message did not say which module a lone type came from.
+
 - **The order of two `impl` blocks no longer decides whether a program passes (section 3.6).** An impl of a trait with a supertrait, written above the impl of the supertrait for the same type, was `E0911 MissingSupertraitImpl`.
 
-- A string literal inside a hole reads `\"` as a literal quote (section 2.4). Before, `\"` ended that string, so `"{"a \" b"}"` did not compile and `blink fmt` could write a file that did not parse.
+- **A string literal inside a hole reads `\"` as a literal quote (section 2.4).** Before, `\"` ended that string, so `"{"a \" b"}"` did not compile and `blink fmt` could write a file that did not parse.
+
 - **A broken C compiler is named on `E0863 ForeignHeaderDidNotCompile` (section 9.1).** When a header does not compile alone and the C compiler cannot compile a file that only includes `<stdio.h>` either, a new note says that its installation or its cache is the probable cause, not the header, and shows what it said. A compiler with a missing sysroot is one such case.
 
-- **A panic, a failed assertion or a `skip()` in a task beside `testing.for_each` no longer ends the test binary.** When a scope around the `for_each` stopped a case that waited, the binary ended with SIGABRT or ran without end. Now the failure is the result of the test, and the next test runs.
 - **A value of type `Never` fits where another type is expected (section 3.2).** With `Err(e)` of a `Result[Int, Never]`, `width(e)` for a `Str` parameter, `Some(e)`, `Named { name: e }` and `opt ?? e` passed `blink check`, and then the build stopped with the internal error GeneratedCDidNotCompile. The same is true of a field of type `Never` and of `r?` that gives a `Never`. A `Never` in the test of a `while` or in a match guard, as `while !e { .. }`, and `cmp`, `eq` and `sort` at `Never`, as `below[Never](e, e)` with `T: Ord`, stopped the build with an internal error too.
 
 - **A `fold` takes the type of an open start value from its closure (section 3.4).** `[1, 2].fold(None, fn(_a, i) { Some(i) })` was `CannotInferType` unless a later use gave the type. The same is now true for a start that is open in part, as `Ok(0)` or `(0, None)`.
 
 - **A call of a field reads a value whose type comes from another use (section 3.4).** With `let f = fn(p) { (p.1)(4) }`, a call `f((1, double))` stopped the compiler with an internal error. The same came for `(o.unwrap().1)(4)`, where a later `o = Some((1, double))` gives the type.
 
-- `blink fmt` keeps the parentheses whose loss changes the parse: `(s?)?` (it became `s??`), `(t.0).0` (it became the float `0.0`) and a block at the start of a match arm value or of a string hole.
-- **A SIGINT that a trap or a server holds does not go to the child of a `process.run`.** The program decides what the signal does, but a child that had closed its output got it too and ended. An open request of a server that drained then lost its answer.
+- **`blink fmt` keeps the parentheses whose loss changes the parse.** Examples: `(s?)?` (it became `s??`), `(t.0).0` (it became the float `0.0`) and a block at the start of a match arm value or of a string hole.
+
 - **A SIGHUP to a program ends its limited children first (section 4.4.8).** The program ended at once and left the group of a limited child running. Now it does as for SIGINT and SIGTERM: SIGTERM to each group, SIGKILL after `grace`, then exit code 129. A SIGHUP that is ignored when the program starts stays ignored.
+
 - **A second SIGINT or SIGTERM in the exit grace of a limited child sends SIGKILL at once (section 4.4.8).** The program ignored it and waited for the full `grace`. Now the program ends by the second signal. When `main` had returned first, the exit code stays the one that `main` gave. A SIGHUP does not count as a second signal.
 
 - **A SIGINT is no longer lost when a second `process.run` starts to wait (section 4.4.8).** With two runs at once, the second one cleared the note that a SIGINT had come during the first, and the program went on after both. Now the signal ends the program at once, and no later run starts.
@@ -839,9 +558,9 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **A `let` pattern takes apart a tuple whose type comes from a later use (section 3.4).** `let f = fn(p) { let (_a, b) = p ... }` with `f((1, 2))` after it stopped the compiler with an internal error. So did a pattern on an element of `(1, panic("x"))`.
 
-- **An argument that never completes does not type a parameter that is still open (section 3.2).** With `let id = fn(x) { x }`, a first call `id(panic("x"))` made `x` a `Never`, and `id(3)` after it passed the check and crashed. Now a later call gives the type. A `let` in an inner block that holds the result of the first call, as `if go { let s = id(panic("x")) }`, still needs a written type (`E0301`). An argument of type `Never` also fits a parameter that is open in part: `second(xs, panic("x"))` with `let mut xs = []` was `TypeError` (`expects List[?], got Never`).
+- **An argument that never completes does not type a parameter that is still open (section 3.2).** With `let id = fn(x) { x }`, a first call `id(panic("x"))` made `x` a `Never`, and `id(3)` after it passed the check and crashed. Now a later call gives the type. A `let` in an inner block that holds the result of the first call, as `if go { let s = id(panic("x")) }`, still needs a written type (`E0301`).
 
-- **A default that never completes does not type the `Option` that it reads (section 3.2).** With `let c = None`, a first `c ?? panic("x")` made the value of `c` a `Never`: `c ?? 5` after it passed the check and crashed, and `c = Some(2)` was `TypeError` (`cannot assign Option[Int] to Option[Never]`). In the same way, `xs.get(0) ?? panic("x")` on an empty `xs` made `xs.push(3)` an error. Now the other use gives the type. A `let` in an inner block that holds the result of the first read, as `if go { let s = c ?? panic("x") }`, still needs a written type (`E0301` at `s`), and so does a closure there, as `let f = fn() { c ?? panic("x") }`.
+- **A default that never completes does not type the `Option` that it reads (section 3.2).** With `let c = None`, a first `c ?? panic("x")` made the value of `c` a `Never`: `c ?? 5` after it passed the check and crashed, and `c = Some(2)` was `TypeError` (`cannot assign Option[Int] to Option[Never]`). In the same way, `xs.get(0) ?? panic("x")` on an empty `xs` made `xs.push(3)` an error. Now the other use gives the type. A `let` in an inner block, or a closure, that holds the first `c ?? panic("x")` still needs a written type (`E0301`).
 
 - **`json.decode` and `T.from_json(v)` read a built-in type (section 3.6.2).** `json.decode[List[Int]](text)`, or `T.from_json(v)` with `[T: Deserialize]` and `T` an `Int`, a sized integer, `Str`, `Bool`, `Float`, `F32`, `Char`, `List`, `Option` or `Result`, passed the check and then stopped the compiler with `I0004`. It now reads the value as a struct field of that type does, with the error path from `$`, as in `$[1].x`.
 
@@ -855,39 +574,33 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **`wrapping_mul` on a U16 has no undefined behavior in C (section 3.2).** `w.wrapping_mul(w)` with `w: U16 = 65535` multiplied in C's signed `int`, which cannot hold the product. The printed result was right, but C did not promise it. The wrapping methods of the 8-bit and 16-bit types now compute in 32 unsigned bits.
 
-- **A closure param with no written type gets its type from its uses, wherever the closure is stored (section 3.4).** `let f = fn(k) { if true { k(true) } else { 0 } }` and then `f(fn(x) { if x { 4 } else { 5 } })` stopped the compiler with an internal error, and so did `[fn(x) { x + 1 }]`. Both work now. A closure that does not take the argument of the call `k(true)` is a `TypeError`, and `f` has the effects of the closure that it gets.
+- **A closure param with no written type gets its type from its uses, wherever the closure is stored (section 3.4).** `let f = fn(k) { if true { k(true) } else { 0 } }` and then `f(fn(x) { if x { 4 } else { 5 } })` was refused with "if condition must be Bool, got ?", and `[fn(x) { x + 1 }]` stopped the compiler with an internal error. Both work now. A closure that does not take the argument of the call `k(true)` is a `TypeError`, and `f` has the effects of the closure that it gets.
 
 - **The order of the arguments does not change whether a closure gets its type (section 3.3).** With `fn two[U](g: fn(U) -> Int, f: fn() -> U) -> Int`, the call `two(fn(s) { s.len() }, fn() { "abc" })` was `CannotInferType`, or stopped the compiler with an internal error, because the closure that gives `U` its type is second. It now works, as it did with the two parameters in the other order. This is also true of a closure in a list, a tuple, `Some(..)`, `Ok(..)` or a variant.
 
 - **A bounded call in a `let` of an impl method finds the impl (section 3.3).** In `impl[T: Eq] Ck for Hd[T]`, with `impl[T: Eq] Same for List[T]`, the line `let a = all_same([self.v])` was `E0306` for `List[?]`, while the same call as the last expression of the method worked. Both work now.
 
-- **A `let` of a call can build a value from a local.** `let b = id(N { next: Some(a) })` was `TypeError` (`got Option[<?>]`) when `a` came from a literal or an annotated `let`, or was a module `let`. `let x = id(gid(a) ?? 2)` was `CoalesceRequiresOption` in the same way.
+- **A `let` of a call can build a value from a local.** `let b = id(N { next: Some(a) })` was `TypeError` (`got Option[<?>]`) when `a` came from a literal or an annotated `let`, or was a module `let`.
 
-- **`map` works on `Option` and `Result`.** `o.map(f)` and `r.map(f)` were `UnresolvedMethod`. `None` and `Err` pass through and `f` does not run. The effects of `f` are charged to the caller.
+- **A clone of a new struct keeps the row of the callbacks in it (section 4.15.5).** With `let h = hold(fn() { })` and `let g = h.clone()`, the call `(g.f)()` was E0500 for the effect `_`; it is now charged the row of the closure in `h`. This works when the struct is new in the same fn, its fields are scalars, `Str` and `_` callbacks that take and give scalars, and the fn only reads the clone and its source. Any other clone, and a list read after `Clone.clone(xs)`, can still give a false E0500.
 
-- **A clone of a new struct keeps the row of the callbacks in it (section 4.15.5).** With `let h = hold(fn() { })` and `let g = h.clone()`, the call `(g.f)()` was E0500 for the effect `_`; it is now charged the row of the closure in `h`. This works when the struct is new in the same fn, its fields are scalars, `Str` and `_` callbacks that take and give scalars, and the fn only reads the clone and its source. A clone that a closure makes or calls, and any other clone, is checked as before. So is a list read after `Clone.clone(xs)`: it can still give E0500.
-
-- **`Self` in an impl is a Map key or Set element when the impl's type is.** `fn f(self, m: Map[Self, Int])` in an impl for a type with Hash and Eq was E1400, "Self has no Hash implementation". It now compiles. For a type with no Hash, the error names that type.
+- **`Self` in an impl is a Map key or Set element when the impl's type is.** A `Map[Self, Int]` in a method body of an impl for a type with Hash and Eq was E1400, "Self has no Hash implementation". It now compiles. For a type with no Hash, the error names that type. In a trait method signature, the trait needs the bound: `trait S: Hash + Eq`.
 
 - **An `.into()` or `.try_into()` takes its target from a later use (section 3.4).** `let v = a.into()` with no annotation, and `xs.map(fn(x) { x.into() })`, stopped the compiler with an internal error or named the wrong target. A later use, a later assignment, the declared return or the element type now gives the target. If nothing gives it, the one `From` impl that the source type matches does, and more than one match is E0301. Each type has `impl From[T] for T`, so a type with one more impl matches two.
 
-- **One mistake at a value whose type is still open gives one error (section 3).** `nope(1.into())`, `let v: Int = a.try_into()` and `[1].for_each(fn(x) { x.into() })` gave a second error, E0301 or E0312, for the type that the first error left open; so did a value at an unknown type, `let v: Nope = 1.into()`. These errors also print each open slot as a type parameter with a name that is not in scope, `Result[T, ConversionError]` or `Map[T, T1]`, not as `?`.
+- **One mistake at a value whose type is still open gives one error (section 3).** A value at an unknown type, `let v: Nope = 1.into()`, gave a second error for the type that the first error left open. These errors also print each open slot as a type parameter with a name that is not in scope, `Result[T, ConversionError]` or `Map[T, T1]`, not as `?`.
 
 - **A condition fixes an open type as `Bool`.** `if zero() { }` and `!zero()` with `fn zero[T]() -> T` were E0301.
 
-- **A later assignment fixes the type of a binding that is still open.** `let mut xs = []`, then `xs = [1.5]`, then `let ys: List[Int] = xs` compiled and read the `Float` as an `Int`. It is now E0300.
-
 - **`.await` reads a handle that a closure made (section 4.13).** An `.await` of a handle from `xs.map(fn(x) { async.spawn(..) })` stopped the compiler with an internal error or gave `()`.
 
-- The E0505 and E0506 fix of `term.width()` and `term.height()` now adds `IO.Print` to the row of the enclosing function when the row lacks it.
-- The E0505 help of a helper call no longer reports a type mismatch for an integer or list literal argument that takes its type from the expected result, and `blink fix` rewrites that call.
+- **The E0505 and E0506 fix of `term.width()` and `term.height()` is complete.** It now adds `IO.Print` to the row of the enclosing function when the row lacks it.
 
-- **The stop of a scope no longer hangs or crashes when a `time.sleep` in it ends at the same moment.** The stop locked a mutex on the stack of the sleeping task after that task had gone on. In a stress run about 1 of 50 programs hung.
+- **The E0505 help of a helper call accepts a literal argument.** It no longer reports a type mismatch for an integer or list literal that takes its type from the expected result, and `blink fix` rewrites that call.
 
-- **A new `Server` does not share a list with the old one.** `add`, `route`, `get`, `post` and `with_error_handler` gave the new server the `middleware` list of the old one, and `with_limits` and `stop_on` gave it the `routes` list too. A push to a list of the new server changed the old server.
 - **A read or write that `set_timeout` ends gives `NetError.Timeout` on `TcpStream` and `TcpConn`.** `read_bytes` and `write_bytes` gave `NetError.IoError`, so a program could not tell a timeout from a broken connection. `std.http` client calls get the same result.
 
-- **A `skip()` in a task is no longer lost (section 4.13).** The test that opened the scope could pass, about 1 time in 40, because the scope could see that the task was done before it saw the skip. A task that calls `skip()` has no value, so an `await` on it from outside its scope panics as for any stopped task. A failed assertion and a panic were not lost.
+- **A `skip()` in a task is no longer lost (section 4.13).** The test that opened the scope could sometimes pass, because the scope could see that the task was done before it saw the skip. A task that calls `skip()` has no value, so an `await` on it from outside its scope panics as for any stopped task. A failed assertion and a panic were not lost.
 
 - **Only a `-T` build checks the installed `monolith.c` (E0840).** A build for the host does not use this file, but it hashed all of it at each link and stopped when it did not match the archive's stamp. A `-T` build of a program with a `fn main` compiles it, and still stops with E0840. Each build checks the installed headers and the compiler once before it compiles, and a build that compiles a unit or `monolith.c` checks the headers again after. A header that changes during the build stops it with E0840, and the build caches no object it compiled.
 
@@ -907,16 +620,6 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **A print, `fs.stat` and `fs.delete` are foreign waits (section 4.13).** A task that printed to a pipe that nobody read kept its run slot, so on one CPU no other task ran until the reader came. The task now gives its slot back while it prints, and so do `fs.stat`, `fs.delete`, `crypto.random_bytes` and `std.libc.getentropy_bytes`. A task that its scope stopped now ends at the start of these calls, so it no longer prints or deletes a file. The first draw of `Rand` on a thread gives the slot back too, and is not a stop point. A print also counts toward `BLINK_MAX_FOREIGN_WAITS`, so when that many calls wait, it waits until one of them ends.
 
-- **A stop no longer ends a cleanup that began at a normal block end (section 4.13).** When a scope stopped a task during a call in a `with` block, and the block then came to its end, the `exit()` or `close()` ended at its first stop point, such as `fs.write` or `send`, and the rest of it did not run. It now runs to its end, and the task stops at the first stop point after the block. A scope that a cleanup opens still stops when one of its own tasks panics. When such a cleanup waits for something that no task can give, the deadlock is an E0824 entry and the first panic of the scope stays the result.
-
-- **A new `async.scope` runs after `assert_panics` catches a deadlock.** The scope that the deadlock left stayed current, so the next scope began under a stopped scope, and the test crashed or used all memory. The scope around the `assert_panics` is now current again.
-
-- **A deadlock in a task that runs on the thread of its waiter no longer breaks the next test.** When no other thread has started a task, the `await` runs it. A deadlock in that task left its scope current, and the next test crashed. When the task was in a cleanup of an unwind, the deadlock was the result; it is now an E0824 entry and the first panic is the result (section 4.13). The report of a deadlock of `main` no longer has the line `in the task spawned at`.
-
-- **A failed assertion or a `skip()` in a task of a `for_each` case ends its case only.** It ended every scope of the test, also a scope around `for_each`, and the test crashed. The next case now runs, and the scope around `for_each` stays open.
-
-- **A failed assertion in a task closes the inner `with` blocks first (sections 4.7, 4.13).** The test ended all its scopes and then ran the `close()` of each `with` block. A task of an outer scope thus ended before the `close()` of a `with` block inside that scope, and when it waited for that `close()`, the test reported a false deadlock (E0824). The test now ends scopes and closes `with` values from the inside out.
-
 - **A panic hook no longer waits for a run slot.** A hook that reached a foreign wait, such as `process.run`, gave its slot away and then waited for one. When the other tasks held every slot for good, the program did not end.
 
 - **A loop of `async.spawn` no longer keeps every other task from running on one CPU (section 4.13).** The loop held the only run slot, so a task that had to panic and stop the loop never started, and the program used all memory. A spawn now gives its slot to the queued tasks when 1024 or more tasks wait to start. A loop of 100,000 very short tasks can take about 5% longer on 12 CPUs.
@@ -925,21 +628,129 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **A failure during the cleanup of a `skip()` is no longer lost (sections 4.7.2 and 4.13).** When `skip()` left a `with` block and its `close()` panicked, the cleanup stopped there: the exits after it did not run, and no record named the panic. Those exits now run, and the record of the skipped test has an E0824 entry for the panic. A failed assertion in such a `close()`, or a failure of another task while the cleanup runs, is now the result of the test, and the reason of the skip is dropped. Before, the test ended `skipped`.
 
-- **A failed test no longer reports `passed` when a task of its cleanup fails too (sections 4.7.2 and 4.13).** The body of a test failed, and a `close()` then opened an `async.scope` whose task failed an assertion. When that task ran on the thread of the test, its failure cleared the failure of the test, and the record said `passed` with an E0824 entry. The test is now `failed` with the failure of the body, and the E0824 entry names the failure of the task. A `skip()` in such a task is now an E0824 entry too.
-
-## What's New (unreleased)
-
-- **A bitwise operator works on a type parameter whose bound names its trait (section 3.2).** The traits are `BitAnd` (`&`), `BitOr` (`|`), `BitXor` (`^`), `Shl` (`<<`), `Shr` (`>>`) and `BitNot` (`~`): `fn low[T: BitAnd](x: T, mask: T) -> T { x & mask }`. Only the integer types have them, and each bound permits its own operator only. A shift by a literal that is too large for the type of one call panics at that call. The six names are now prelude names, so your own `trait Shl` still compiles and gives the warning W1010.
-
-- **`Bytes.from_list(xs)` and `b.to_list()` are built (section 3.2).** `Bytes.from_list([0, 255, 10])` makes a `Bytes` from a `List[U8]`, and `b.to_list()` gives the bytes back as a `List[U8]`. Each one copies: a later write to one value does not change the other. A literal element outside 0 to 255 is `E0318` at the element.
-
-- **`server.stop_on(ch)` stops an HTTP server from the program (section 4.4.2).** It returns a new `Server`. A value on `ch`, or its close, starts the same drain as SIGTERM. `ch` is a `Channel[T]` of any `T`, so `server.stop_on(trap.channel())` gives a server the signals of a trap. The server writes a line to stderr when a drain starts, at its deadline, and when it ends, with the counts of 408, 413 and 431 answers.
-
-- **`process.trap(sigs)` takes signals from their default action (section 4.4.8).** `with process.trap([SIGINT, SIGTERM])? as trap { .. }` gives each listed signal as its number on `trap.channel()`, and the end of the `with` gives back the action from before. The effect is `Process.Trap`. `Err` has `op: ProcessOp.Trap` and the name of the signal in `cmd`: `EINVAL` for a signal that nothing can trap, `EBUSY` for one that another trap or the garbage collector holds. `SignalTrap.mock(ch)` makes a trap for a handler in a test.
-
-- **A variant with a positional payload, written with no argument list, is a function value (section 3.4).** `xs.map(Some)`, `xs.map(Ok)` and `xs.map(Tree.Leaf)` work. The enum's type parameters come from the expected type; when nothing fixes one, the error is `E0301` at the reference. A variant with named fields is not a function value.
 - **A brace literal on a variant with no field names is checked (section 3.4).** `Option.Some { x: 1 }`, `Option.None { }` and `Some { }` stopped the compiler with an internal error, and `W.A { }` on `A(Int)` passed `blink check` and failed to build. A variant with a positional payload is now E0525, with the paren payload in the help. `None` is E0300 on the braces.
-- **A variant with the name of its type, imported from another package, is checked like any other variant (section 3.4).** After `import std.errno.{Errno}`, `Errno(2)` stopped the compiler with an internal error. It is now E0554, with the help `write `Errno.Errno(2)``.
+
+## Known Gaps (unreleased)
+
+**`blink check` is not a security barrier for effects in the shapes below.** An effect that a function does not declare can pass the check there and run. Do not use an effect row as the only guard on code that you do not trust. The gaps are only in programs that put functions in containers, in type parameters or in handler results.
+
+- **0.67 passes some programs that 0.66.0 refused (section 4.15).** Each example below prints `LEAK` from a function that declares no effect. 0.66.0 gave `E0500`, `E0574` or `E0301`. To be safe, write the effect, or `! _`, in the row of the function that calls the callback; the check then applies to its callers.
+
+  A callback goes into a list through a second name, and the function reads it through the first name. The same is true of a `push` in a generic helper, in a default method of a trait or in a `From` impl.
+
+  ```blink
+  fn say() ! IO.Print { io.println("LEAK") }
+  fn run(h: fn() ! _) {
+      let mut fs = []
+      let mut m = fs
+      m.push(h)
+      for f in fs { f() }
+  }
+  fn main() { run(say) }
+  ```
+
+  A function that takes a `! _` callback goes through a type parameter. The same is true of a closure that calls a parameter whose type is a type parameter.
+
+  ```blink
+  fn say() ! IO.Print { io.println("LEAK") }
+  fn same[T](x: T) -> T { x }
+  fn op(k: fn() ! _) ! _ { k() }
+  fn go() { same(op)(say) }
+  fn main() { go() }
+  ```
+
+  One call or one literal takes a container of pure functions and a container of functions with an effect, for the same type parameter. A write can then put the effect in the pure one.
+
+  ```blink
+  fn say() ! IO.Print { io.println("LEAK") }
+  fn quiet() {}
+  fn both[T](x: T, y: T, f: fn(T) -> Int ! _) -> Int ! _ { f(x) + f(y) }
+  fn go() {
+      let a: List[fn()] = [quiet]
+      let b: List[fn() ! IO.Print] = [say]
+      let _ = both(a, b, fn(g) {
+          let mut m = g
+          m.push(say)
+          1
+      })
+      a.get(1).unwrap()()
+  }
+  fn main() { go() }
+  ```
+
+  A handler clause gives back a callback of the function around it.
+
+  ```blink
+  effect Jobs {
+      effect Read { fn next_job() -> List[fn() ! _] }
+  }
+  fn say() ! IO.Print { io.println("LEAK") }
+  fn go(h: fn() ! _) {
+      with handler Jobs { fn next_job() -> List[fn() ! _] { [h] } } {
+          for f in jobs.next_job() { f() }
+      }
+  }
+  fn main() { go(say) }
+  ```
+
+  A function with a `_` in its result reads that result from a list of closures. Here, write the result as `(fn() ! (IO.Print, _))`.
+
+  ```blink
+  fn say() ! IO.Print { io.println("LEAK") }
+  fn quiet() {}
+  fn pick(next: fn() ! _) -> (fn() ! _) {
+      let mut fs = [fn() { next }]
+      fs.push(fn() { say })
+      let f = fs.get(1).unwrap()
+      f()
+  }
+  fn go() { pick(quiet)() }
+  fn main() { go() }
+  ```
+
+- **Some programs pass on 0.66.0 and on 0.67, and an effect can run undeclared (section 4.15.5).** 0.67 finds many more of these than 0.66.0, but not all. In this example a list starts empty, has a second name, and gets its first item later:
+
+  ```blink
+  type Hold[! _] { f: fn() ! _ }
+  fn say() ! IO.Print { io.println("LEAK") }
+  fn all(hs: List[Hold]) { for h in hs { (h.f)() } }
+  fn go() {
+      let mut xs = []
+      let ys = xs
+      xs.push(Hold { f: say })
+      all(ys)
+  }
+  fn main() { go() }
+  ```
+
+  Write the type of the list, `let mut xs: List[Hold] = []`, and the check refuses the `push`. The other shapes that we know:
+  - The empty list is inside another value, as `Bx { v: xs }` or `Some(xs)`, or a generic function fills it, as `addg(xs, loud)`. Write the type of the list.
+  - A name with no written type gets a value with another row, as `let mut xs = [Hold { f: quiet }]` and then `xs = ys`. The same is true of a module `let mut`. Write the type: `let mut xs: List[Hold]`.
+  - A closure whose parameter has no written type is in a field, in a list or is the result of a function, as `Cb { cb: fn(h) { look(h) } }`. Write the type of the parameter: `fn(h: Hold[! IO.Print])`.
+  - A named function is in a field of a generic struct, as `G { g: look }` for `G[Hold[! IO.Print]]`. Write a closure with a typed parameter in the field.
+  - A value from a call is the receiver of a method, as `let h = mk()` and then `h.go()`, where `go` runs a field of `h`. Write the type, `let h: Hold = mk()`, or write the effect on the method.
+  - A named function that takes a `! _` callback goes to a generic function with the values, as `ap([say], runs)` with `fn ap[T, U](xs: List[T], f: fn(T) -> U ! _) ! _`. Write a closure, `ap([say], fn(f) { f() })`, and the check finds the effect.
+  - A list literal holds a `??` value, as `[o ?? say]`. Write the type of the list.
+  - A `match` takes an item from the result of `Clone.clone(xs)`. A written type does not help: declare the effect.
+
+- **0.67 refuses some correct programs with "effect `?`" (section 4.15.2).** The error is `E0500`, or `E0539` in `main`. It can occur when a `let` holds a container of functions, and the name goes to a generic function, or to a function with a second callback, whose row is `! _`. 0.66.0 accepts these programs. Do not add `?` to a row: it is not an effect. A written type on the `let` does not help.
+
+  ```blink fragment
+  fn apply[T](xs: List[T], f: fn(T) -> T ! _) -> List[T] ! _ { xs.map(f) }
+
+  let fs = [one]
+  apply(fs, fn(g) { g })       // refused: effect `?`
+  apply([one], fn(g) { g })    // accepted
+  ```
+
+  There are three repairs. Write the container in the call, as above. Or take the container as a parameter of the function that makes the call. Or, for a struct of your own, give it a row slot, `type Hold[! _]`. The shape also occurs with `Option`: `let b = Some(h)` and then `fire(b, h)`; write `fire(Some(h), h)`.
+
+- **0.67 refuses some other correct programs with callbacks (sections 4.15.1 and 4.15.2).** Breaking Changes lists the shapes that occur most, with their repairs. These are the others:
+  - A closure in `map` that pushes its item to an outer list, as `q.map(fn(x) { o.push(x)  1 })` with two `List[fn() ! _]` parameters, is `E0574`. Use a loop: `for x in q { o.push(x) }`.
+  - A closure that takes a function, calls it and gives it back, as `fn(next) { let y = next  let _ = y()  y }`, can need effect `?`. Pass a named function: `fn step(next: fn() -> Int ! _) -> (fn() -> Int ! _) ! _ { .. }`.
+  - A callback with a result type of its own, as `run([say], fn(f) { f })` with `fn run[A, T](a: A, cb: fn(A) -> T ! _) -> T ! _`, needs the effects of `say` although nothing calls it. Declare the effect, or write one type parameter: `fn run[A](a: A, cb: fn(A) -> A ! _) -> A ! _`.
+  - A closure that joins its parameter with a function that has an effect, and then gives the parameter to a pure place, is `E0574`, as in 0.66.0. Write the type of the parameter: `f: fn(Int) -> Int`.
+  - A returned closure or a variant that takes its type from a call result, as `mk(hold(quiet))(fn(h: Hold) { .. })`, can be refused with help that names `Hold[! _]`. Bind the value first: `let x: Hold = hold(quiet)`, then pass `x`.
 
 ## Breaking Changes (v0.66.0)
 
