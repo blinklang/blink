@@ -1,0 +1,110 @@
+// A `let mut` can take a value that a generic fn makes from the `let mut` itself. Such a read adds
+// no effects of its own: the value has the effects of the other fns that go in
+// (sections/04_effects.md §4.15.1).
+import std.process { ProcessResult, ChildEnd }
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/let_mut_assigned_from_a_generic_call_on_itself"
+let RUN_X = "    for f in x \{ let _ = f() \}\n\}\n"
+
+// The corpus variables would point the child at the corpus's own archive and module set. A check
+// of these programs takes well under a second, and a walk that visits each path takes hours.
+fn blink_check(name: Str, src: Str) -> ProcessResult ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let cmd = "B=$(pwd)/build/blink; cd {DIR} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE timeout 60 $B check {name}.bl"
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+// `body` holds a fn `go` that uses the fn FN stands for. `main` may perform any effect, so a fn that
+// declares none calls `go`.
+fn program(body: Str, given: Str) -> Str {
+    let fns = "fn quiet() -> Int \{ 0 \}\nfn loud() -> Int ! IO.Print \{\n    io.println(\"LEAK\")\n    1\n\}\nfn add[T](a: List[T], b: T) -> List[T] \{ [..a, b] \}\nfn cat[T](a: List[T], b: List[T]) -> List[T] \{ [..a, ..b] \}\nfn swap[A, B](t: (A, B)) -> (B, A) \{\n    let (a, b) = t\n    (b, a)\n\}\nfn pick[T](a: T, b: T) -> T \{ if 1 == 1 \{ a \} else \{ b \} \}\nfn run[T](f: fn() -> T) -> T \{ f() \}\ntype Box[T] \{ v: T \}\ntrait Again \{ fn again(self, o: Self) -> Self \}\nimpl[T] Again for Box[T] \{ fn again(self, o: Self) -> Self \{ Box \{ v: o.v \} \} \}\n"
+    "{fns}{body.replace("FN", given)}fn caller() \{ go() \}\nfn main() \{ caller() \}\n"
+}
+
+// The quiet program is correct, and the same program with a loud fn in it is not.
+fn follows_the_fn(name: Str, body: Str) -> Str ! FS.Write, Process.Spawn {
+    let q = blink_check("{name}_quiet", program(body, "quiet"))
+    if q.end != ChildEnd.Exited(0) {
+        return "{name}: want no error, got {q.end}\n{q.out}{q.err_out}"
+    }
+    let l = blink_check("{name}_loud", program(body, "loud"))
+    let out = "{l.out}{l.err_out}"
+    if
+        l.end != ChildEnd.Exited(1) ||
+            !out.contains("error[UndeclaredEffect]") && !out.contains("error[EffectMismatchInFnType]")
+    {
+        return "{name}: want an effect error, got {l.end}\n{out}"
+    }
+    ""
+}
+
+fn report(problems: List[Str]) ! IO.Eprint {
+    let mut bad = false
+    for p in problems {
+        if p != "" {
+            io.eprintln(p)
+            bad = true
+        }
+    }
+    assert(!bad)
+}
+
+test "a list assigned from a generic call on itself has the effects of the fns in it" {
+    let _ = process.run("mkdir", ["-p", DIR]).unwrap()
+    report(
+        [follows_the_fn("added_in_a_loop", "fn go() \{\n    let mut x = [quiet]\n    for _i in 0..3 \{ x = add(x, FN) \}\n{RUN_X}"), follows_the_fn("first_value", "fn go() \{\n    let mut x = [FN]\n    for _i in 0..3 \{ x = add(x, quiet) \}\n{RUN_X}"), follows_the_fn("both_arguments", "fn go() \{\n    let mut x = [FN]\n    x = cat(x, x)\n    for f in cat(x, x) \{ let _ = f() \}\n\}\n"), follows_the_fn("written_type", "fn go() \{\n    let mut x: List[fn() -> Int] = [quiet]\n    x = add(x, FN)\n{RUN_X}"), follows_the_fn("one_arm_of_an_if", "fn go() \{\n    let mut x = [FN]\n    x = if 1 == 1 \{ cat(x, x) \} else \{ x \}\n{RUN_X}"), follows_the_fn("closure_that_reads_it", "fn go() \{\n    let mut x = [FN]\n    x = run(fn() \{ cat(x, x) \})\n{RUN_X}")]
+    )
+}
+
+test "other values made from themselves have the effects of the fns in them" {
+    let _ = process.run("mkdir", ["-p", DIR]).unwrap()
+    report(
+        [follows_the_fn("option", "fn go() \{\n    let mut x = Some(FN)\n    x = pick(x, x)\n    let _ = x.unwrap()()\n\}\n"), follows_the_fn("tuple", "fn go() \{\n    let mut x = (FN, FN)\n    x = swap(x)\n    let (a, b) = x\n    let _ = a() + b()\n\}\n"), follows_the_fn("struct", "fn go() \{\n    let mut x = Box \{ v: FN \}\n    x = pick(x, x)\n    let _ = (x.v)()\n\}\n"), follows_the_fn("method", "fn go() \{\n    let mut x = Box \{ v: FN \}\n    x = x.again(x)\n    let _ = (x.v)()\n\}\n"), follows_the_fn("fn_value", "fn go() \{\n    let mut x = FN\n    x = pick(x, x)\n    let _ = x()\n\}\n"), follows_the_fn("module_let", "let mut x = [FN]\nfn go() \{\n    x = cat(x, x)\n{RUN_X}")]
+    )
+}
+
+test "the effects of values that feed each other do not depend on the order of the assignments" {
+    let _ = process.run("mkdir", ["-p", DIR]).unwrap()
+    let lets = "    let mut x = [quiet]\n    let mut y = [FN]\n"
+    let tuples = "    let mut t = (quiet, quiet)\n    let mut u = (FN, FN)\n"
+    let run_t = "    let (a, b) = t\n    let _ = a() + b()\n\}\n"
+    report(
+        [follows_the_fn("lists_x_first", "fn go() \{\n{lets}    x = cat(x, y)\n    y = cat(y, x)\n{RUN_X}"), follows_the_fn("lists_y_first", "fn go() \{\n{lets}    y = cat(y, x)\n    x = cat(x, y)\n{RUN_X}"), follows_the_fn("lists_read_the_other_first", "fn go() \{\n{lets}    y = cat(x, y)\n    x = cat(y, x)\n{RUN_X}"), follows_the_fn("tuples_t_first", "fn go() \{\n{tuples}    t = u\n    u = swap(t)\n{run_t}"), follows_the_fn("tuples_u_first", "fn go() \{\n{tuples}    u = swap(t)\n    t = u\n{run_t}"), follows_the_fn("three_in_a_ring", "fn go() \{\n{lets}    let mut z = [quiet]\n    for _i in 0..3 \{\n        x = cat(z, z)\n        z = cat(y, x)\n        y = cat(x, y)\n    \}\n{RUN_X}")]
+    )
+}
+
+// `three` runs its last arg only. The row of its other arg is not in the answer, so the walk of `y`
+// must find `loud` itself, although it met `y` first while it read `x`.
+test "a value first met inside a cycle keeps the effects it is given there" {
+    let _ = process.run("mkdir", ["-p", DIR]).unwrap()
+    let three = "fn three(_p: (List[fn() -> Int ! IO.Print], fn() -> Int ! _), b: List[fn() -> Int ! _]) -> Int ! _ \{\n    let mut n = 0\n    for f in b \{ n = n + f() \}\n    n\n\}\nfn last[T](_a: List[T], b: List[T]) -> List[T] \{ b \}\n"
+    let go = "fn go() \{\n    let mut x = [quiet]\n    let mut y = [quiet]\n    x = last(y, [FN])\n    y = [x.get(0).unwrap()]\n    let _ = three((x, quiet), y)\n\}\n"
+    let l = blink_check("met_inside_a_cycle", program("{three}{go}", "loud"))
+    let out = "{l.out}{l.err_out}"
+    assert_eq(l.end, ChildEnd.Exited(1))
+    assert(out.contains("call to `three` needs effect `IO.Print`"))
+}
+
+test "a long chain of values made from each other is checked quickly" {
+    let _ = process.run("mkdir", ["-p", DIR]).unwrap()
+    let mut again = ""
+    let mut chain = "    let x0 = [FN]\n"
+    let mut lets = ""
+    let mut ring = ""
+    for i in 1..41 {
+        again = "{again}    x = cat(x, x)\n"
+        chain = "{chain}    let x{i} = cat(x{i - 1}, x{i - 1})\n"
+    }
+    for i in 0..12 {
+        lets = "{lets}    let mut y{i} = [FN]\n"
+        for j in 0..12 {
+            if i != j {
+                ring = "{ring}    y{i} = cat(y{j}, y{i})\n"
+            }
+        }
+    }
+    report(
+        [follows_the_fn("forty_on_itself", "fn go() \{\n    let mut x = [FN]\n{again}{RUN_X}"), follows_the_fn("forty_lets", "fn go() \{\n{chain}    for f in x40 \{ let _ = f() \}\n\}\n"), follows_the_fn("twelve_that_feed_each_other", "fn go() \{\n{lets}{ring}    for f in y0 \{ let _ = f() \}\n\}\n")]
+    )
+}

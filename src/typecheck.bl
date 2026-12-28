@@ -77127,6 +77127,57 @@ fn tc_er_value_slot_row(program: Int, expr: Int, owner: ErOwner) -> List[Str] ! 
     tc_er_slot_field_row(program, expr, "", owner, Map())
 }
 
+// Rows that may lead back to themselves are found in rounds. A caller loops on tc_er_walk_opens,
+// ends each pass with tc_er_walk_closes, and then reads tc_er_walk_row. A row met again while it
+// is open gives what is known of it so far, so a row found on the way there may lack effects.
+// The outermost walk goes again until a round adds nothing. Only then do its rows count as
+// whole: a later part of the same question would else read a row that hides an effect.
+fn tc_er_walk_opens(key: Str, mut memo: Map[Str, List[Str]]) -> Bool {
+    let met = (memo.get("round of {key}") ?? []).join("")
+    if met != "" && memo.contains("whole {met}") { return false }
+    if !memo.contains("walk") {
+        memo.insert("walk", [key])
+        tc_er_walk_next_round(memo)
+    }
+    let round = tc_er_walk_round(memo)
+    if met == round {
+        if memo.contains("open {key}") { memo.insert("cut", []) }
+        return false
+    }
+    memo.insert("round of {key}", [round])
+    memo.insert("open {key}", [])
+    true
+}
+
+fn tc_er_walk_closes(key: Str, found: List[Str], mut memo: Map[Str, List[Str]]) {
+    let mut row = tc_er_walk_row(key, memo)
+    let known = row.len()
+    tc_er_push_all(row, found)
+    if row.len() > known { memo.insert("grew", []) }
+    memo.insert(key, row)
+    memo.remove("open {key}")
+    if (memo.get("walk") ?? []).join("") != key { return }
+    if memo.contains("cut") && memo.contains("grew") {
+        tc_er_walk_next_round(memo)
+    } else {
+        memo.insert("whole {tc_er_walk_round(memo)}", [])
+        memo.remove("walk")
+    }
+}
+
+fn tc_er_walk_next_round(mut memo: Map[Str, List[Str]]) {
+    let mut rounds = tc_er_walk_row("rounds", memo)
+    rounds.push("round")
+    memo.insert("rounds", rounds)
+    memo.remove("cut")
+    memo.remove("grew")
+}
+
+fn tc_er_walk_round(memo: Map[Str, List[Str]]) -> Str { "{tc_er_walk_row("rounds", memo).len()}" }
+
+// A copy, since a caller may add to the row it gets.
+fn tc_er_walk_row(key: Str, memo: Map[Str, List[Str]]) -> List[Str] { [..(memo.get(key) ?? [])] }
+
 // The row that the `_` fields of value `expr` hold: all of them, or only field `field` when it
 // is not "". A `_` in the type of a value that is not a parameter is the declared row of a field
 // or a return, not the row the value holds, so the walk goes to the sources of the value. The
@@ -77138,20 +77189,16 @@ fn tc_er_slot_field_row(program: Int, expr0: Int, field: Str, owner: ErOwner, mu
     let named = tc_slot_row_of_tid(tc_lookup_node_tid(expr))
     if named.len() > 0 && !named.contains("_") { return named }
     let key = "{expr}.{field}"
-    match memo.get(key) {
-        Some(r) => return r
-        None => {}
+    while tc_er_walk_opens(key, memo) {
+        let mut out: List[Str] = []
+        let mut leaves: List[Int] = []
+        for src in tc_tm_value_walk([expr], owner.assigns, leaves) {
+            if node_kind(src) == NodeKind.StructLit { tc_er_push_all(out, tc_er_lit_slot_row(program, src, field, owner, memo)) }
+        }
+        for leaf in leaves { tc_er_push_all(out, tc_er_leaf_slot_row(program, leaf, owner, memo)) }
+        tc_er_walk_closes(key, out, memo)
     }
-    // A value met again while its own walk is open adds no row that the open walk does not add.
-    memo.insert(key, [])
-    let mut out: List[Str] = []
-    let mut leaves: List[Int] = []
-    for src in tc_tm_value_walk([expr], owner.assigns, leaves) {
-        if node_kind(src) == NodeKind.StructLit { tc_er_push_all(out, tc_er_lit_slot_row(program, src, field, owner, memo)) }
-    }
-    for leaf in leaves { tc_er_push_all(out, tc_er_leaf_slot_row(program, leaf, owner, memo)) }
-    memo.insert(key, out)
-    out
+    tc_er_walk_row(key, memo)
 }
 
 // The row that the field default `v` puts in the `_` places of the field type `t`. The row check
@@ -77404,28 +77451,25 @@ fn tc_er_derived_row(program: Int, v: Int, owner: ErOwner, mut memo: Map[Str, Li
     } else if k == NodeKind.FieldAccess && tc_slot_decl(tc_lookup_node_tid(node_obj(v))) < 0 && tc_module_global_decl(v) == None {
         // A part that leads back to itself, as in `t = (t.1, t.0)`, adds no row of its own.
         let key = "part.{v}"
-        match memo.get(key) {
-            Some(r) => return Some(r)
-            None => {}
-        }
-        memo.insert(key, [])
-        let mut row: List[Str] = []
-        let vt = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(v)))
-        let root = tc_er_part_root(v)
-        let rheld = if root >= 0 { tc_tm_let_of(root) } else { -1 }
-        if rheld >= 0 && owner.decl >= 0 && vt >= 0 && tc_tid_kind(vt) != TyKind.Fn && tc_er_type_holds_callback(vt, 0) {
-            let mut rputs: List[Int] = []
-            if tc_er_local_uses_unknown(rheld, -1, true, owner, rputs) { tc_er_push_all(row, [FR_ROW_UNKNOWN]) }
-        }
-        for x in tc_er_part_sources(node_obj(v), node_name(v), owner, Set()) {
-            if x >= 0 {
-                tc_er_push_all(row, tc_er_held_row(program, x, owner, memo))
-            } else if vt >= 0 && tc_tid_kind(vt) == TyKind.Fn {
-                tc_er_push_all(row, tc_er_key_parts(program, ty_pool.get(vt).unwrap().row, owner))
+        while tc_er_walk_opens(key, memo) {
+            let mut row: List[Str] = []
+            let vt = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(v)))
+            let root = tc_er_part_root(v)
+            let rheld = if root >= 0 { tc_tm_let_of(root) } else { -1 }
+            if rheld >= 0 && owner.decl >= 0 && vt >= 0 && tc_tid_kind(vt) != TyKind.Fn && tc_er_type_holds_callback(vt, 0) {
+                let mut rputs: List[Int] = []
+                if tc_er_local_uses_unknown(rheld, -1, true, owner, rputs) { tc_er_push_all(row, [FR_ROW_UNKNOWN]) }
             }
+            for x in tc_er_part_sources(node_obj(v), node_name(v), owner, Set()) {
+                if x >= 0 {
+                    tc_er_push_all(row, tc_er_held_row(program, x, owner, memo))
+                } else if vt >= 0 && tc_tid_kind(vt) == TyKind.Fn {
+                    tc_er_push_all(row, tc_er_key_parts(program, ty_pool.get(vt).unwrap().row, owner))
+                }
+            }
+            tc_er_walk_closes(key, row, memo)
         }
-        memo.insert(key, row)
-        return Some(row)
+        return Some(tc_er_walk_row(key, memo))
     } else if k == NodeKind.StructLit {
         let flds = node_fields(v)
         let mut i = 0
@@ -78058,13 +78102,14 @@ fn tc_er_held_row(program: Int, v: Int, owner: ErOwner, mut memo: Map[Str, List[
     // A fold gives its accumulator the results of the callback, which may read the accumulator.
     let binder = if v >= 0 && node_kind(v) == NodeKind.Ident { tc_ident_binder_node(v) } else { -1 }
     let c = if binder >= 0 && node_kind(binder) == NodeKind.Param { tc_param_owner(binder) } else { -1 }
-    let guard = if c >= 0 && node_kind(c) == NodeKind.Closure { "reading.{v}" } else { "" }
-    if guard != "" {
-        if memo.contains(guard) { return [] }
-        memo.insert(guard, [])
+    let mut out: List[Str] = []
+    if c >= 0 && node_kind(c) == NodeKind.Closure {
+        let key = "reading.{v}"
+        while tc_er_walk_opens(key, memo) { tc_er_walk_closes(key, tc_er_held_row_of_parts(program, v, owner, memo), memo) }
+        out = tc_er_walk_row(key, memo)
+    } else {
+        out = tc_er_held_row_of_parts(program, v, owner, memo)
     }
-    let mut out = tc_er_held_row_of_parts(program, v, owner, memo)
-    if guard != "" { memo.remove(guard) }
     // A stored middleware adds the effects its result names to the slot that holds it (§4.4.2).
     if v >= 0 && tc_er_is_middleware_type(tc_lookup_node_tid(v)) { tc_er_push_all(out, tc_er_middleware_row(program, v, owner, memo)) }
     out
@@ -78259,43 +78304,40 @@ fn tc_er_held_row_of_parts(program: Int, v: Int, owner: ErOwner, mut memo: Map[S
     if taken >= 0 && node_kind(taken) != NodeKind.LetBinding && node_kind(taken) != NodeKind.Param && tc_er_is_empty_element(taken, owner) {
         // A list may take its own items, so a read of it under way adds nothing.
         let key = "taken.{taken}"
-        if memo.contains(key) { return [] }
-        memo.insert(key, [])
-        let mut out: List[Str] = []
-        let mut puts: List[Int] = []
-        let _ = tc_er_local_uses_unknown(taken, -1, true, owner, puts)
-        for m in puts {
-            let margs = node_args(m)
-            if margs != -1 && sublist_length(margs) > 0 { tc_er_push_all(out, tc_er_held_row(program, sublist_get(margs, sublist_length(margs) - 1), owner, memo)) }
+        while tc_er_walk_opens(key, memo) {
+            let mut out: List[Str] = []
+            let mut puts: List[Int] = []
+            let _ = tc_er_local_uses_unknown(taken, -1, true, owner, puts)
+            for m in puts {
+                let margs = node_args(m)
+                if margs != -1 && sublist_length(margs) > 0 { tc_er_push_all(out, tc_er_held_row(program, sublist_get(margs, sublist_length(margs) - 1), owner, memo)) }
+            }
+            tc_er_walk_closes(key, out, memo)
         }
-        memo.remove(key)
-        return out
+        return tc_er_walk_row(key, memo)
     }
     // A local `let` that holds a field read holds the row of that field.
     let held = if k == NodeKind.Ident { tc_tm_let_of(v) } else { -1 }
     if held >= 0 {
         let key = "held.{v}"
-        match memo.get(key) {
-            Some(r) => return r
-            None => {}
-        }
-        memo.insert(key, [])
-        let mut out: List[Str] = []
-        for x in tc_tm_let_values(held, owner.assigns) { tc_er_push_all(out, tc_er_held_row(program, x, owner, memo)) }
-        let lt = resolve_alias_tid(tc_resolve(vt))
-        if lt >= 0 && tc_tid_kind(lt) != TyKind.Fn && tc_er_type_holds_callback(lt, 0) && owner.decl >= 0 {
-            let mut puts: List[Int] = []
-            if tc_er_local_uses_unknown(held, -1, true, owner, puts) { out.push(FR_ROW_UNKNOWN) }
-            for m in puts {
-                let margs = node_args(m)
-                if margs != -1 && sublist_length(margs) > 0 { tc_er_push_all(out, tc_er_held_row(program, sublist_get(margs, sublist_length(margs) - 1), owner, memo)) }
+        while tc_er_walk_opens(key, memo) {
+            let mut out: List[Str] = []
+            for x in tc_tm_let_values(held, owner.assigns) { tc_er_push_all(out, tc_er_held_row(program, x, owner, memo)) }
+            let lt = resolve_alias_tid(tc_resolve(vt))
+            if lt >= 0 && tc_tid_kind(lt) != TyKind.Fn && tc_er_type_holds_callback(lt, 0) && owner.decl >= 0 {
+                let mut puts: List[Int] = []
+                if tc_er_local_uses_unknown(held, -1, true, owner, puts) { out.push(FR_ROW_UNKNOWN) }
+                for m in puts {
+                    let margs = node_args(m)
+                    if margs != -1 && sublist_length(margs) > 0 { tc_er_push_all(out, tc_er_held_row(program, sublist_get(margs, sublist_length(margs) - 1), owner, memo)) }
+                }
             }
+            // A method or a fn the value goes to may add items to a list, map, set or channel
+            // after its literal, so the type of those items gives their row.
+            if tc_er_let_may_grow(held, owner, memo) { tc_er_nested_slot_row(tc_lookup_node_tid(v), out, true) }
+            tc_er_walk_closes(key, out, memo)
         }
-        // A method or a fn the value goes to may add items to a list, map, set or channel
-        // after its literal, so the type of those items gives their row.
-        if tc_er_let_may_grow(held, owner, memo) { tc_er_nested_slot_row(tc_lookup_node_tid(v), out, true) }
-        memo.insert(key, out)
-        return out
+        return tc_er_walk_row(key, memo)
     }
     if k == NodeKind.Ident && !owner.sources && tc_er_type_holds_callback(vt, 0) {
         let stated = tc_er_slot_stated_row(program, tc_ident_binder_node(v), owner, memo)
@@ -78334,48 +78376,45 @@ fn tc_er_held_row_of_parts(program: Int, v: Int, owner: ErOwner, mut memo: Map[S
         let c = tc_param_owner(pb)
         if c >= 0 && node_kind(c) == NodeKind.Closure && (node_type_ann(pb) != -1 || !tc_er_closure_is_call_arg(c, owner) || tc_er_only_builtins_run(c, owner)) {
             let key = "clparam.{pb}"
-            match memo.get(key) {
-                Some(r) => return r
-                None => {}
-            }
-            memo.insert(key, [])
-            let mut row: List[Str] = []
-            match tc_er_closure_call_args(c, tc_param_index(c, pb), owner) {
-                Some(vals) => {
-                    for x in vals {
-                        if x < 0 { tc_er_push_all(row, [FR_ROW_UNKNOWN]) } else { tc_er_push_all(row, tc_er_held_row(program, x, owner, memo)) }
+            while tc_er_walk_opens(key, memo) {
+                let mut row: List[Str] = []
+                match tc_er_closure_call_args(c, tc_param_index(c, pb), owner) {
+                    Some(vals) => {
+                        for x in vals {
+                            if x < 0 { tc_er_push_all(row, [FR_ROW_UNKNOWN]) } else { tc_er_push_all(row, tc_er_held_row(program, x, owner, memo)) }
+                        }
+                    }
+                    None => row = [FR_ROW_UNKNOWN]
+                }
+                // A container that a built-in hands the closure, as the `fold` accumulator, also
+                // holds what the closure puts into it.
+                let filled = tc_er_only_builtins_run(c, owner)
+                // The type of the item names the effects that the values of the receiver may not show.
+                if filled {
+                    let given = tc_er_closure_call_args(c, tc_param_index(c, pb), owner) ?? []
+                    // The accumulator is given back to the closure: that is no value of the caller.
+                    let mut own = false
+                    for x in given {
+                        let back = node_kind(x) == NodeKind.Ident && tc_er_param_closure(tc_ident_binder_node(x)) == c
+                        if !back && tc_er_row_is_callers_own(x) { own = true }
+                    }
+                    tc_er_item_type_row(vt, own, row, 0)
+                }
+                if filled && tc_tid_kind(vt) != TyKind.Fn {
+                    let mut puts: List[Int] = []
+                    if tc_er_local_uses_unknown(pb, -1, true, owner, puts) { row.push(FR_ROW_UNKNOWN) }
+                    for m in puts {
+                        let margs = node_args(m)
+                        if margs == -1 || sublist_length(margs) == 0 { continue }
+                        let item = sublist_get(margs, sublist_length(margs) - 1)
+                        tc_er_push_all(row, tc_er_held_row(program, item, owner, memo))
+                        // The row of a slotted type is in its type argument, not in a value of it.
+                        tc_er_item_type_row(tc_lookup_node_tid(item), tc_er_row_is_callers_own(item), row, 0)
                     }
                 }
-                None => row = [FR_ROW_UNKNOWN]
+                tc_er_walk_closes(key, row, memo)
             }
-            // A container that a built-in hands the closure, as the `fold` accumulator, also
-            // holds what the closure puts into it.
-            let filled = tc_er_only_builtins_run(c, owner)
-            // The type of the item names the effects that the values of the receiver may not show.
-            if filled {
-                let given = tc_er_closure_call_args(c, tc_param_index(c, pb), owner) ?? []
-                // The accumulator is given back to the closure: that is no value of the caller.
-                let mut own = false
-                for x in given {
-                    let back = node_kind(x) == NodeKind.Ident && tc_er_param_closure(tc_ident_binder_node(x)) == c
-                    if !back && tc_er_row_is_callers_own(x) { own = true }
-                }
-                tc_er_item_type_row(vt, own, row, 0)
-            }
-            if filled && tc_tid_kind(vt) != TyKind.Fn {
-                let mut puts: List[Int] = []
-                if tc_er_local_uses_unknown(pb, -1, true, owner, puts) { row.push(FR_ROW_UNKNOWN) }
-                for m in puts {
-                    let margs = node_args(m)
-                    if margs == -1 || sublist_length(margs) == 0 { continue }
-                    let item = sublist_get(margs, sublist_length(margs) - 1)
-                    tc_er_push_all(row, tc_er_held_row(program, item, owner, memo))
-                    // The row of a slotted type is in its type argument, not in a value of it.
-                    tc_er_item_type_row(tc_lookup_node_tid(item), tc_er_row_is_callers_own(item), row, 0)
-                }
-            }
-            memo.insert(key, row)
-            return row
+            return tc_er_walk_row(key, memo)
         }
     }
     // A read whose type states its row holds that row alone: the other parts of the value it is
@@ -78425,20 +78464,17 @@ fn tc_er_held_row_of_parts(program: Int, v: Int, owner: ErOwner, mut memo: Map[S
         // The walk follows a name to each value assigned to it, so `v = a ?? if c { v } else { b }`
         // leads back here. The first read of this node has the rows of all its parts.
         let key = "branch.{v}"
-        match memo.get(key) {
-            Some(r) => return r
-            None => {}
+        while tc_er_walk_opens(key, memo) {
+            let mut leaves: List[Int] = []
+            for x in tc_tm_value_walk([v], owner.assigns, leaves) {
+                if node_kind(x) == NodeKind.StructLit { tc_er_push_all(out, tc_er_held_row(program, x, owner, memo)) }
+            }
+            for x in leaves {
+                if x != v { tc_er_push_all(out, tc_er_held_row(program, x, owner, memo)) }
+            }
+            tc_er_walk_closes(key, out, memo)
         }
-        memo.insert(key, [])
-        let mut leaves: List[Int] = []
-        for x in tc_tm_value_walk([v], owner.assigns, leaves) {
-            if node_kind(x) == NodeKind.StructLit { tc_er_push_all(out, tc_er_held_row(program, x, owner, memo)) }
-        }
-        for x in leaves {
-            if x != v { tc_er_push_all(out, tc_er_held_row(program, x, owner, memo)) }
-        }
-        memo.insert(key, out)
-        return out
+        return tc_er_walk_row(key, memo)
     }
     let b = if k == NodeKind.Ident { tc_ident_binder_node(v) } else { -1 }
     // A `for` binder holds an item of what the loop walks, and a match binder a part of what
@@ -79364,6 +79400,67 @@ fn tc_er_supply_unread(program: Int, v: Int, ann: Int, names: List[Str], env: Li
     tc_er_held_row(program, v, owner, memo)
 }
 
+// What annotation `ann0` reads, with the type parameters of `env0` put in, as a key: two reads with
+// one key go down the same parts.
+fn tc_er_ann_key(ann0: Int, env0: List[Map[Str, Int]], depth: Int) -> Str ! State {
+    let at = tc_er_ann_at(ann0, env0)
+    if at.ann == -1 || node_kind(at.ann) != NodeKind.TypeAnn || depth > 24 { return "{at.ann}" }
+    let mut parts: List[Str] = []
+    let els = node_elements(at.ann)
+    let mut i = 0
+    while els != -1 && i < sublist_length(els) {
+        parts.push(tc_er_ann_key(sublist_get(els, i), at.env, depth + 1))
+        i = i + 1
+    }
+    if node_type_ann(at.ann) != -1 { parts.push(tc_er_ann_key(node_type_ann(at.ann), at.env, depth + 1)) }
+    if parts.is_empty() { "{at.ann}" } else { "{at.ann}({parts.join(",")})" }
+}
+
+// tc_er_supply_at for a read `v` of the `let` or module global `decl`: the rows of each value
+// assigned to it and put into it. A `let mut` can take a value made from itself, so a read met
+// again while it is open adds nothing new. A `let` does not count to `depth`, since the key ends
+// the walk.
+fn tc_er_supply_of_let(program: Int, v: Int, decl: Int, ann: Int, names: List[Str], env: List[Map[Str, Int]], owner: ErOwner, mut memo: Map[Str, List[Str]], depth: Int) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
+    let key = "supply.{v}.{tc_er_ann_key(ann, env, 0)}"
+    while tc_er_walk_opens(key, memo) {
+        let out = tc_er_supply_of_let_values(program, v, decl, ann, names, env, owner, memo, depth)
+        tc_er_walk_closes(key, out, memo)
+    }
+    tc_er_walk_row(key, memo)
+}
+
+fn tc_er_supply_of_let_values(program: Int, v: Int, decl: Int, ann: Int, names: List[Str], env: List[Map[Str, Int]], owner: ErOwner, mut memo: Map[Str, List[Str]], depth: Int) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
+    let mut out: List[Str] = []
+    let name = node_name(ann)
+    let nels = tc_er_ann_arity(ann)
+    let els = node_elements(ann)
+    for x in tc_tm_let_values(decl, owner.assigns) { tc_er_push_all(out, tc_er_supply_at(program, x, ann, names, env, owner, memo, depth)) }
+    let lt = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(v)))
+    let shared = lt >= 0 && tc_tid_kind(lt) != TyKind.Fn && tc_er_type_holds_callback(lt, 0)
+    if node_is_mut(decl) != 1 && !shared { return out }
+    // Another fn may put into a module `let mut`, or hold the container of a module `let`.
+    if tc_ident_binder_node(v) < 0 || (shared && owner.decl < 0) { return [FR_ROW_UNKNOWN] }
+    let mut puts: List[Int] = []
+    if shared && tc_er_local_uses_unknown(decl, v, false, owner, puts) { out.push(FR_ROW_UNKNOWN) }
+    for m in puts {
+        if m < 0 {
+            if !out.contains(FR_ROW_UNKNOWN) { out.push(FR_ROW_UNKNOWN) }
+            continue
+        }
+        let margs = node_args(m)
+        if margs == -1 || sublist_length(margs) == 0 { continue }
+        let method = node_method(m)
+        let last = sublist_get(margs, sublist_length(margs) - 1)
+        if method == "extend" || method == "append" || method == "union" {
+            tc_er_push_all(out, tc_er_supply_at(program, last, ann, names, env, owner, memo, depth))
+        } else {
+            let ei = if name == "Map" && nels == 2 { 1 } else { 0 }
+            if nels > ei { tc_er_push_all(out, tc_er_supply_at(program, last, sublist_get(els, ei), names, env, owner, memo, depth)) } else { out.push(FR_ROW_UNKNOWN) }
+        }
+    }
+    out
+}
+
 // The row of what value `v` supplies to the type parameters `names`, which annotation `ann0`
 // writes. Value and annotation go down together: at the parameter, the row `v` holds; at a fn
 // type, the rows of the values `v` returns, read against the result annotation; at a container,
@@ -79419,30 +79516,7 @@ fn tc_er_supply_at(program: Int, v: Int, ann0: Int, names: List[Str], env0: List
     if (k == NodeKind.Ident || k == NodeKind.FieldAccess) && named < 0 {
         let decl = if k == NodeKind.Ident { tc_tm_let_of(v) } else { tc_module_global_decl(v) ?? -1 }
         if decl >= 0 {
-            for x in tc_tm_let_values(decl, owner.assigns) { tc_er_push_all(out, tc_er_supply_at(program, x, ann, names, env, owner, memo, d)) }
-            let lt = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(v)))
-            let shared = lt >= 0 && tc_tid_kind(lt) != TyKind.Fn && tc_er_type_holds_callback(lt, 0)
-            if node_is_mut(decl) != 1 && !shared { return out }
-            // Another fn may put into a module `let mut`, or hold the container of a module `let`.
-            if tc_ident_binder_node(v) < 0 || (shared && owner.decl < 0) { return [FR_ROW_UNKNOWN] }
-            let mut puts: List[Int] = []
-            if shared && tc_er_local_uses_unknown(decl, v, false, owner, puts) { out.push(FR_ROW_UNKNOWN) }
-            for m in puts {
-                if m < 0 {
-                    if !out.contains(FR_ROW_UNKNOWN) { out.push(FR_ROW_UNKNOWN) }
-                    continue
-                }
-                let margs = node_args(m)
-                if margs == -1 || sublist_length(margs) == 0 { continue }
-                let method = node_method(m)
-                let last = sublist_get(margs, sublist_length(margs) - 1)
-                if method == "extend" || method == "append" || method == "union" {
-                    tc_er_push_all(out, tc_er_supply_at(program, last, ann, names, env, owner, memo, d))
-                } else {
-                    let ei = if name == "Map" && nels == 2 { 1 } else { 0 }
-                    if nels > ei { tc_er_push_all(out, tc_er_supply_at(program, last, sublist_get(els, ei), names, env, owner, memo, d)) } else { out.push(FR_ROW_UNKNOWN) }
-                }
-            }
+            tc_er_push_all(out, tc_er_supply_of_let(program, v, decl, ann, names, env, owner, memo, depth))
             return out
         }
     }
@@ -79766,7 +79840,17 @@ fn tc_er_value_call_supplies(call: Int) -> Bool ! TypeCheck.Resolve {
     false
 }
 
+// A call met again while it is open adds nothing, as in tc_er_supply_of_let.
 fn tc_er_generic_result_rows_of(program: Int, call: Int, decl: Int, owner: ErOwner, mut memo: Map[Str, List[Str]]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
+    let key = "result.{call}.{decl}"
+    while tc_er_walk_opens(key, memo) {
+        let out = tc_er_call_supply_rows(program, call, decl, owner, memo)
+        tc_er_walk_closes(key, out, memo)
+    }
+    tc_er_walk_row(key, memo)
+}
+
+fn tc_er_call_supply_rows(program: Int, call: Int, decl: Int, owner: ErOwner, mut memo: Map[Str, List[Str]]) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
     let mut out: List[Str] = []
     let ps = node_params(decl)
     let args = node_args(call)
