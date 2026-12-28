@@ -807,6 +807,35 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   fn main() { go() }
   ```
 
+  A function takes a struct with a row slot and a callback, both with `! _`, and puts the list of the old struct in the new one. Write the type of the result, `let mut k: Job = with_check(j, loud_check)`, and the check refuses it. Or copy the list: `done: j.done.map(fn(d) { d })`.
+
+  ```blink
+  type Job[! _] { check: fn() -> Bool ! _, done: List[fn() -> () ! _] }
+
+  fn yes() -> Bool { true }
+
+  fn with_check(j: Job[! _], c: fn() -> Bool ! _) -> Job[! _] { Job { check: c, done: j.done } }
+
+  fn loud_check() -> Bool ! IO.Print {
+      io.println("check")
+      true
+  }
+
+  fn make() -> Job { Job { check: yes, done: [] } }
+
+  fn fill(mut j: Job[! IO.Print]) { j.done.push(fn() { io.println("LEAK") }) }
+
+  fn hidden() -> Int {
+      let j = make()
+      let mut k = with_check(j, loud_check)
+      fill(k)
+      for d in j.done { d() }
+      1
+  }
+
+  fn main() { let _ = hidden() }
+  ```
+
   In one more shape, 0.66.0 stopped with an internal compiler error: a generic function takes a function from a mapped list. Bind it with a type first: `let k: fn() = [1].map(fn(_i) { say }).get(0).unwrap()`, then `last(p, k)()`.
 
   ```blink
@@ -849,6 +878,10 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   - The `eq` or `cmp` of a generic struct pushes a function from one operand into a list of the other, as `a == b` for `impl[T] Eq for Bag[T]`, where `a` holds a list of pure functions and `b` holds a function with an effect. The same is true of `!=`, `<`, `assert_eq` and `==` on a list, an `Option` or a tuple of such values. A written type on the list does not help. Write `a.eq(b)`, and the check refuses the call.
   - An `Err` value holds a function with an effect, and `?` passes it to a result type with a pure one, as `let n = get(ok)?` in `fn pass_on(ok: Bool) -> Result[Int, fn()]`. Write the type first, `let r: Result[Int, fn()] = get(ok)`, and the check refuses the program.
   - A function with an effect goes to a type parameter that a trait bound uses, as `give(runner, say)` with `fn give[U, G: Take[U]](g: G, u: U)` and `impl Take[fn()] for Runner`. Write the type arguments, `give[fn(), Runner](runner, say)`, and the check refuses the call.
+  - A function type in the signature of an impl method or of a handler clause has an effect that the trait or the operation does not write, as `fn give(self) -> (fn() -> Int ! IO.Print)` for `fn give(self) -> fn() -> Int` in the trait. The same is true of a parameter, and inside a list, an `Option` or a tuple. Write the effect in the trait or in the operation, and the check applies to each caller.
+  - A struct update gives a function with an effect to a pure field of another type argument, as `Q { n: 2, ..a }` with `type Q = S[fn() -> Int]` and `let a = S { f: say, n: 1 }`. Write the type: `let a: Q = S { f: say, n: 1 }`.
+  - A field of type `fn(T)` holds a function that takes a pure callback, and another value gives `T` an effect, as `let c = C { eat: run_pure, v: say }` and then `(c.eat)(c.v)`. Write the type: `let c: C[fn() -> Int] = ..`.
+  - A static method of a generic impl runs, and the call has no argument that names the type parameter: `HoldLoud.go()` with `type HoldLoud = Hold[Loud]`, or `Self.go()` in a method that declares no effect. The same is true of a method used as a value, `let f = Hold.go`. Declare the effect in the function that makes the call; for the value, call `Hold.go(..)` directly and the check finds the effect.
   - A `match` takes an item from the result of `Clone.clone(xs)`. A written type does not help: declare the effect.
 
 - **0.67 refuses some correct programs that keep functions in a `let` (section 4.15.2).** The error says that the effects of a call cannot be worked out, and 0.66.0 accepts the programs. The first entry of Breaking Changes shows the shape and two repairs. For a struct of your own there is a third repair: give it a row slot, `type Hold[! _] { f: fn() -> Int ! _ }`, in place of a type parameter. A later release will accept the two shapes that the entry names.
@@ -858,6 +891,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   - A closure that takes a function, gives it a second name, calls it and gives it back, as `try_it(fn(next) { let y = next  let _ = y()  y })`, can be refused because the effects of the call to `try_it` cannot be worked out. Use `next` with no second name, `fn(next) { let _ = next()  next }`, or pass a named function: `fn step(next: fn() -> Int ! _) -> (fn() -> Int ! _) ! _ { .. }`.
   - A callback with a result type of its own, as `run([say], fn(f) { f })` with `fn run[A, T](a: A, cb: fn(A) -> T ! _) -> T ! _`, needs the effects of `say` although nothing calls it. Declare the effect, or write one type parameter: `fn run[A](a: A, cb: fn(A) -> A ! _) -> A ! _`.
   - A closure that joins its parameter with a function that has an effect, and then gives the parameter to a pure place, is `E0574`, as in 0.66.0. Write the type of the parameter: `f: fn(Int) -> Int`.
+  - A `mut` parameter with a row slot stands beside a callback that has an effect, as `guard(w, fn() { io.println("x")  1 })` with `fn guard(mut l: Limiter[! _], f: fn() -> Int ! _) -> Int ! _`. Write the type of the value: `let mut w: Limiter[! IO.Print] = ..`. If the function does not write to the parameter, remove `mut`.
   - A returned closure or a variant that takes its type from a call result, as `mk(hold(quiet))(fn(h: Hold) { .. })`, can be refused with help that names `Hold[! _]`. Bind the value first: `let x: Hold = hold(quiet)`, then pass `x`.
 
 - **A `skip()` in a task that has a result does not build (section 4.13).** `async.spawn(fn() -> Int { skip("why")  1 })` passes `blink check`, and `blink test` then stops with `GeneratedCDidNotCompile`. 0.66.0 has the same error. Call `skip()` before the spawn, or in a task closure with no result.
