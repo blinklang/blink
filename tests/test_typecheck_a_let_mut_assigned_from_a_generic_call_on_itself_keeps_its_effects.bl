@@ -11,7 +11,7 @@ let RUN_X = "    for f in x \{ let _ = f() \}\n\}\n"
 // of these programs takes well under a second, and a walk that visits each path takes hours.
 fn blink_check(name: Str, src: Str) -> ProcessResult ! FS.Write, Process.Spawn {
     fs.write("{DIR}/{name}.bl", src).unwrap()
-    let cmd = "B=$(pwd)/build/blink; cd {DIR} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE timeout 60 $B check {name}.bl"
+    let cmd = "B=$(pwd)/build/blink; cd {DIR} && ulimit -v 8000000 && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE timeout 20 $B check {name}.bl"
     process.run("sh", ["-c", cmd]).unwrap()
 }
 
@@ -74,16 +74,90 @@ test "the effects of values that feed each other do not depend on the order of t
     )
 }
 
-// `three` runs its last arg only. The row of its other arg is not in the answer, so the walk of `y`
-// must find `loud` itself, although it met `y` first while it read `x`.
+// `after` and `before` run their list of open fns only. The row of the pair is not in the answer, so
+// the walk of `y` must find `loud` itself, although it met `y` first while it read `x`.
 test "a value first met inside a cycle keeps the effects it is given there" {
     let _ = process.run("mkdir", ["-p", DIR]).unwrap()
-    let three = "fn three(_p: (List[fn() -> Int ! IO.Print], fn() -> Int ! _), b: List[fn() -> Int ! _]) -> Int ! _ \{\n    let mut n = 0\n    for f in b \{ n = n + f() \}\n    n\n\}\nfn last[T](_a: List[T], b: List[T]) -> List[T] \{ b \}\n"
-    let go = "fn go() \{\n    let mut x = [quiet]\n    let mut y = [quiet]\n    x = last(y, [FN])\n    y = [x.get(0).unwrap()]\n    let _ = three((x, quiet), y)\n\}\n"
-    let l = blink_check("met_inside_a_cycle", program("{three}{go}", "loud"))
-    let out = "{l.out}{l.err_out}"
-    assert_eq(l.end, ChildEnd.Exited(1))
-    assert(out.contains("call to `three` needs effect `IO.Print`"))
+    let pair = "_p: (List[fn() -> Int ! IO.Print], fn() -> Int ! _)"
+    let run = "Int ! _ \{\n    let mut n = c()\n    for f in b \{ n = n + f() \}\n    n\n\}\n"
+    let after = "fn after(c: fn() -> Int ! _, {pair}, b: List[fn() -> Int ! _]) -> {run}"
+    let before = "fn before(c: fn() -> Int ! _, b: List[fn() -> Int ! _], {pair}) -> {run}"
+    let last = "fn last[T](_a: List[T], b: List[T]) -> List[T] \{ b \}\n"
+    let closure = "[fn() \{\n        io.println(\"LEAK\")\n        1\n    \}]"
+    let lets = "    let mut x = [quiet]\n    let mut y = [quiet]\n"
+    let empties = "    let mut x = []\n    let mut y = []\n"
+    let cycles = [
+        ("last", "{lets}    x = last(y, {closure})\n    y = [x.get(0).unwrap()]\n"),
+        ("named", "{lets}    x = last(y, [loud])\n    y = [x.get(0).unwrap()]\n"),
+        ("last_y_first", "{lets}    y = [x.get(0).unwrap()]\n    x = last(y, [loud])\n"),
+        ("cat", "{empties}    x = cat(y, {closure})\n    y = cat(y, x)\n"),
+        ("cat_y_first", "{empties}    y = cat(y, x)\n    x = cat(y, {closure})\n"),
+        ("ring", "{lets}    let mut z = [quiet]\n    x = cat(z, [loud])\n    z = cat(y, x)\n    y = cat(x, z)\n"),
+        ("ring_y_first", "{lets}    let mut z = [quiet]\n    y = cat(x, z)\n    z = cat(y, x)\n    x = cat(z, [loud])\n")
+    ]
+    let calls = [
+        ("after", "after(quiet, (x, quiet), y)"),
+        ("before", "before(quiet, y, (x, quiet))"),
+        ("held", "after(quiet, p, y)")
+    ]
+    let mut problems: List[Str] = []
+    for (cycle, body) in cycles {
+        for (order, call) in calls {
+            let p = if order == "held" { "    let p = (x, quiet)\n" } else { "" }
+            let go = "fn go() \{\n{body}{p}    let _ = {call}\n\}\n"
+            let l = blink_check(
+                "met_inside_{cycle}_{order}",
+                program("{after}{before}{last}{go}", "loud")
+            )
+            let out = "{l.out}{l.err_out}"
+            let ran = call.split("(").get(0).unwrap()
+            if
+                l.end != ChildEnd.Exited(1) ||
+                    !out.contains("call to `{ran}` needs effect `IO.Print`")
+            {
+                problems.push("{cycle} {order}: want IO.Print at the call, got {l.end}\n{out}")
+            }
+        }
+    }
+    report(problems)
+}
+
+// Two values for one `let` give the walk two ways on. With no memory of what it has read, each `let`
+// or self assignment doubles the work.
+test "each more assignment of a value to itself or to the next let adds little work" {
+    let _ = process.run("mkdir", ["-p", DIR]).unwrap()
+    let types = "type Pt[T] \{ a: T, l: List[T] \}\n"
+    let mut problems: List[Str] = []
+    for n in [1, 2, 4, 8, 16, 32] {
+        let mut selves = ""
+        let mut mutuals = ""
+        let mut chain = "    let v0 = (quiet, FN)\n"
+        for i in 0..n {
+            selves = "{selves}    u = u\n"
+            mutuals = "{mutuals}    t = swap(u)\n    u = swap(t)\n"
+            chain = "{chain}    let mut v{i + 1} = v{i}\n    v{i + 1} = v{i}\n"
+        }
+        let two = "    let mut t = (quiet, quiet)\n    let mut u = (quiet, FN)\n"
+        let point = "    let mut p = Pt \{ a: quiet, l: [quiet] \}\n"
+        let bodies = [
+            ("self", "{two}    let mut f = quiet\n{point}    p = Pt \{ a: t.0, l: [quiet] \}\n    t = swap(u)\n{selves}    p.l = [f]\n    f = p.a\n"),
+            ("mutual", "{two}{mutuals}{point}    p.l = [t.0]\n"),
+            ("chain", "{chain}    let t = swap(v{n})\n{point}    p.l = [t.0]\n")
+        ]
+        for (kind, body) in bodies {
+            let src = "{types}fn go() \{\n{body}    let _ = p\n\}\n"
+            // Only that the check ends: some of these correct programs are refused today.
+            let q = blink_check("{kind}_{n}_quiet", program(src, "quiet"))
+            if q.end != ChildEnd.Exited(0) && q.end != ChildEnd.Exited(1) {
+                problems.push("{kind} {n}: want the check to end, got {q.end}")
+            }
+            let l = blink_check("{kind}_{n}_loud", program(src, "loud"))
+            if l.end != ChildEnd.Exited(1) {
+                problems.push("{kind} {n}: want a refusal, got {l.end}\n{l.out}{l.err_out}")
+            }
+        }
+    }
+    report(problems)
 }
 
 test "a long chain of values made from each other is checked quickly" {
