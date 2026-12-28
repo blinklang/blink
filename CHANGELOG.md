@@ -40,7 +40,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   }
   ```
 
-  0.67 says "the effects of this call to `apply` cannot be worked out". The code is `E0500`, or `E0539` in `main`. A written type on the `let` does not help. There are two repairs, and the error names one of them when it can. Write the value in the call:
+  0.67 says "the effects of this call to `apply` cannot be worked out". The code is `E0500`, or `E0539` in `main`. A written type on the `let` does not help. There are two repairs, and the error names one of them when it can. Write the value in the call, or a copy of the list, `apply([..fs], fn(g) { g })`:
 
   ```blink
   fn one() -> Int { 1 }
@@ -302,7 +302,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **An arena refuses no program, and the value of a `with arena { }` block is no copy (section 5.2.1).** A value made in the block stays valid for as long as the program can reach it. The `}` frees each value that the compiler can show stays in the block. The garbage collector frees the others, and a new warning, `W0711 ArenaValueKept`, names them.
 
-  The errors `E0700`, `E0701`, `E0702`, `E0702a` and `E0702d` are gone. Each program that they refused is now legal, and prints what it prints with no arena. Remove these names from `[lints]` and `@allow`: an entry with one of them does nothing now.
+  The errors `E0700`, `E0701`, `E0702`, `E0702a` and `E0702d` are gone. Each program that they refused is now legal, and prints what it prints with no arena. Remove these names from `[lints]` and `@allow`: an entry with one of them does nothing now. A missing `Arena` in a row is no error now: a function can call a `! Arena` function and not declare it, an impl method can add `! Arena`, and a `! Arena` function can go where a pure `fn` is wanted.
 
   Before, the `}` made a copy of the value of the block. A list that the value held twice became two lists, and an older list that the block gave became a new list. Now the value is the value of the last expression, as in each block, so a write to it can change the older list:
 
@@ -579,6 +579,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 ## Fixes (unreleased)
 
+- **`?` on a generic call takes its type from the `let` (section 3.4).** `let x: Int = zero()?` with `fn zero[T]() -> T` now compiles in a function that returns a `Result` or an `Option`. Before, it was `E0301`.
 - A method with the receiver `_self` no longer hides the effects of its arguments. Its `mut` parameters, its `mut _self` receiver and its pointer stores, also in an impl for `List[T]`, are now checked as with `self`. The expected result type now reaches its arguments, so `let r: U8 = h.pick(1, 200)` builds, and the errors point at the same place as with `self`.
 - A later parameter named `_self` is no longer taken for the receiver: a method with a callback or slot there is checked as with any other name.
 - **An error says when the check cannot tell which effects a call or a value has (section 4.15).** The text is "the effects of this call to `fire` cannot be worked out", with code `E0500`, or `E0539` in `main`. For a value it is `E0574`, with "the effects of this value cannot be worked out". The error names no effect, because there is none to add to the `!` list, and `blink fix` leaves the program as it is. Where the check can, it points at the argument and gives a repair, as "write `Some(h)` in the call instead of the name `b`". When the same call also lacks an effect that has a name, the error reports only that effect.
@@ -854,6 +855,41 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   fn main() { let _ = hidden() }
   ```
 
+  A parameter holds a struct with a row slot inside a list, an `Option` or a tuple, and the result is a function with a `_`. 0.66.0 refuses this program, but it also refuses the same program with a pure function. Pass the functions and not the structs: with `fn first(hs: List[fn() -> Int ! _])`, the check refuses `first([Hook { run: say }].map(fn(h) { h.run }))()`.
+
+  ```blink
+  type Hook[! _] { run: fn() -> Int ! _ }
+  fn say() -> Int ! IO.Print {
+      io.println("LEAK")
+      1
+  }
+  fn first(hs: List[Hook[! _]]) -> (fn() -> Int ! _) { hs.get(0).unwrap().run }
+  fn go() -> Int { first([Hook { run: say }])() }
+  fn main() { let _ = go() }
+  ```
+
+  A closure in a list calls a function whose effects the check cannot find, and the list goes to a `mut` parameter that names an effect. Write the type of the list, `let mut t: List[fn() -> Int ! IO.Print] = ..`, and the check finds the effect.
+
+  ```blink
+  fn quiet() -> Int { 0 }
+  fn say() -> Int ! IO.Print {
+      io.println("LEAK")
+      1
+  }
+  fn run[T](f: fn() -> T ! _) -> T ! _ { f() }
+  fn add(mut l: List[fn() -> Int ! IO.Print]) { l.push(say) }
+  fn go() {
+      let hooks = [quiet].map(fn(q) { q })
+      let mut t = [fn() {
+          let u = run(fn() { hooks.get(0).unwrap() })
+          u()
+      }]
+      add(t)
+      for f in t { let _ = f() }
+  }
+  fn main() { go() }
+  ```
+
   In one more shape, 0.66.0 stopped with an internal compiler error: a generic function takes a function from a mapped list. Bind it with a type first: `let k: fn() = [1].map(fn(_i) { say }).get(0).unwrap()`, then `last(p, k)()`.
 
   ```blink
@@ -902,6 +938,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   - A field of type `fn(T)` holds a function that takes a pure callback, and another value gives `T` an effect, as `let c = C { eat: run_pure, v: say }` and then `(c.eat)(c.v)`. Write the type: `let c: C[fn() -> Int] = ..`.
   - A static method of a generic impl runs, and the call has no argument that names the type parameter: `HoldLoud.go()` with `type HoldLoud = Hold[Loud]`, or `Self.go()` in a method that declares no effect. The same is true of a method used as a value, `let f = Hold.go`. Declare the effect in the function that makes the call; for the value, call `Hold.go(..)` directly and the check finds the effect.
   - A `match` takes an item from the result of `Clone.clone(xs)`. A written type does not help: declare the effect.
+  - The result of `map` goes straight to a parameter with a pure function type, as `call([say].map(fn(q) { q }))` with `fn call(fs: List[fn() -> Int]) -> Int`. Bind it first, `let fs = [say].map(fn(q) { q })` and then `call(fs)`, and the check refuses the program.
+  - A struct with a row slot goes to a parameter that names no effect, `l: Hold`, and holds a closure that calls a function that comes out of `map` and then out of a generic function, as `Hold { f: fn() { let u = run(fn() { hooks.get(0).unwrap() })  u() } }` with `let hooks = [say].map(fn(q) { q })`. Write the type of `u`, `let u: fn() -> Int = run(..)`, and the check refuses the program.
 
 - **A list of a callback, written to an older list, hides the effects of the callback (section 4.15.5).** The callback is a parameter of the function, the list that holds it has a name of its own, and the older list held pure functions first. 0.66.0 has the same gap. A pure type on the `let` of the older list does not help.
 
@@ -919,9 +957,21 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
   The same is true of `a = [..b, ..b]` and of `a = cat(b, b)` with a generic `cat`. To be safe, use a new name, `let a = b`, or write the row in the type, `let mut a: List[fn() ! _] = [quiet]`. The check then refuses `go` until it declares `! _`.
 
-- **0.67 refuses some correct programs that keep functions in a `let` (section 4.15.2).** The error says that the effects of a call cannot be worked out, and 0.66.0 accepts the programs. The first entry of Breaking Changes shows the shape and two repairs. For a struct of your own there is a third repair: give it a row slot, `type Hold[! _] { f: fn() -> Int ! _ }`, in place of a type parameter. A later release will accept the two shapes that the entry names.
+- **0.67 refuses some correct programs that keep functions in a `let` (section 4.15.2).** The error says that the effects of a call cannot be worked out, and 0.66.0 accepts the programs. The most common one is a list in a `let` that goes to a generic function of your own, when its callback has `! _` and gives the function back:
 
-- **0.67 refuses some correct programs that give a list of functions to a generic function of your own and keep the result (sections 4.15.2 and 4.15.5).** The error is `E0574`, `E0539` or `E0500` with the text "the effects .. cannot be worked out", although no function in the program has an effect. 0.66.0 accepts these programs. This can occur when a list or a tuple of functions has a second name, goes to a generic function two times, or gets a new value that a generic function made from it.
+  ```blink
+  fn quiet() -> Int { 0 }
+  fn apply[T](xs: List[T], f: fn(T) -> T ! _) -> List[T] ! _ { xs.map(f) }
+  fn main() {
+      let fs = [quiet]
+      let gs = apply(fs, fn(g) { g })
+      io.println("{gs.len()}")
+  }
+  ```
+
+  Write a copy of the list in the call, `apply([..fs], fn(g) { g })`. Or remove each `! _` from `apply`, if its callbacks have no effects. A type on `fs`, on `gs` or on `g` does not help. The built-in `map`, `filter`, `fold` and `sort_by` do not have this gap. The entry in Breaking Changes about a `let` that holds functions shows another repair. For a struct of your own you can also give it a row slot, `type Hold[! _] { f: fn() -> Int ! _ }`, in place of a type parameter. A later release will accept the two shapes that the entry names.
+
+- **0.67 refuses some correct programs that give a list of functions to a generic function of your own and keep the result (sections 4.15.2 and 4.15.5).** The error is `E0574`, `E0539` or `E0500` with the text "the effects .. cannot be worked out", although no function in the program has an effect. 0.66.0 accepts these programs. This can occur when a list or a tuple of functions has a second name, goes to a generic function two times, or gets a new value that a generic function made from it. It can also occur when a generic function wraps a function and the result goes into a list, a map or a field, as `xs.push(app(inc, id))`. Write `xs.push(typed(app(inc, id)))`, with `typed` as below for one function.
 
   ```blink
   type App { hooks: List[fn(Int) -> Int] }
@@ -957,6 +1007,24 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   - An item of such a list goes into a struct that has a row slot: `let zs = add(hs, inc)`, then `Job { run: first(hs) }` and `(j.run)(1)`. Write `Job { run: typed(first(hs)) }`, with `fn typed(v: fn(Int) -> Int) -> (fn(Int) -> Int) { v }`.
   - A tuple with a second name goes through a generic function, and a part of it goes into a field: `let _w = u`, `let t = swap(u)`, then `a.hooks = [t.0]`. Write `a.hooks.push(t.0)`, or `typed([t.0])`.
   - In a generic function, when the type of the list names a type parameter: `m.insert("k", add(cur, f))` with `cur: List[fn(E) -> Int]`. The function `typed` does not help here. Write `m.insert("k", [..cur, f])`, or do `cur.push(f)` first and then insert `cur`.
+
+- **0.67 refuses a closure that you return or store, when it calls a generic function of your own and the callback there gets a function from `map` (section 4.15.5).** The error is `E0574`, "the effects of `run` .. are not known". 0.66.0 accepts the program.
+
+  ```blink
+  fn quiet() -> Int { 0 }
+  fn run[T](f: fn() -> T ! _) -> T ! _ { f() }
+  fn make() -> fn() -> Int {
+      fn() -> Int {
+          let z = run(fn() { [quiet].map(fn(q) { q }).get(0).unwrap() })
+          z()
+      }
+  }
+  fn main() { io.println("{make()()}") }
+  ```
+
+  A type on `z` or on the closure does not help, and a typed function round the call of `run` does not. Remove a `map` that only gives its item back, or give `map` a named function with written types: `[quiet].map(same)` with `fn same(f: fn() -> Int) -> fn() -> Int { f }`. The same is true when the closure goes into a list, an `Option`, a tuple or a `let mut`.
+
+- **A long chain of wrappers in one `let mut` is slow to check (section 4.15).** This occurs when a function with a `! _` callback writes `let p = m` and then `m = fn(next: fn(Int) -> Int ! _) { fn(x: Int) { p(next)(x) } }` for each step. Six steps take about 1 second, and ten take about 25. Use a new `let` for each step, `let m2 = fn(next: ..) { .. m1(next)(x) .. }`, and the check is fast.
 
 - **0.67 refuses some other correct programs with callbacks (sections 4.15.1 and 4.15.2).** Breaking Changes lists the shapes that occur most, with their repairs. These are the others:
   - A closure in `map` that pushes its item to an outer list, as `q.map(fn(x) { o.push(x)  1 })` with two `List[fn() ! _]` parameters, is `E0574`. Use a loop: `for x in q { o.push(x) }`.
