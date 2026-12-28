@@ -351,6 +351,11 @@ check_named_row typecheck_str_keyed_tables typecheck.bl \
 check_named_row typecheck_spelling_use_marks typecheck.bl \
   '    tc_mark_symbol_used(name)'
 
+check_named_row typecheck_unguarded_body_reads typecheck.bl \
+  '    tc_er_walk(program, node_body(cls), [], owner, kids)'
+check_named_row typecheck_unguarded_body_reads typecheck.bl \
+  '    if tc_state_value_notes(v, owner.assigns).len() > 0 { return true }'
+
 # A module global need not be pub to be shared state.
 check_named_row module_let_mut codegen.bl 'let mut em_scratch: Int = 0'
 check_named_row typecheck_module_let_mut typecheck.bl 'let mut tc_walk_depth: Int = 0'

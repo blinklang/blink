@@ -1,0 +1,320 @@
+// A closure can call the `let mut` that holds it, or read that `let mut` through a generic call.
+// The effects of its body are then the effects of the other fns that go in
+// (sections/04_effects.md §4.15.1), and the check must end.
+import std.process { ProcessResult, ChildEnd }
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/closure_that_leads_back_to_itself"
+let FNS = #"fn quiet() -> Int { 1 }
+fn loud() -> Int ! IO.Print {
+    io.println("LEAK")
+    1
+}
+fn id[T](a: T) -> T { a }
+fn pick[T](a: T, b: T) -> T { if 1 == 1 { a } else { b } }
+fn run[T](f: fn() -> T ! _) -> T ! _ { f() }
+type Box[T] { v: T }
+type Slot[! _] { v: fn() -> Int ! _ }
+"#
+
+// The corpus variables would point the child at the corpus's own archive and module set. A check of
+// these programs takes well under a second. A walk with no end uses up the stack or the memory.
+fn blink_check(name: Str, src: Str) -> ProcessResult ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let cmd = "B=$(pwd)/build/blink; cd {DIR} && ulimit -v 8000000 && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE timeout 20 $B check {name}.bl"
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+// `body` reads and writes `f`, which starts as the callback that `go` gives. `main` may perform any
+// effect, so `go`, which declares none, makes the call.
+fn takes_callback(body: Str, given: Str) -> Str {
+    let wrap = #"fn wrap(cb: fn() -> Int ! _) -> Int ! _ {
+    let mut f = cb
+BODY}
+fn go() -> Int { wrap(GIVEN) }
+fn main() { let _ = go() }
+"#
+    FNS.concat(wrap.replace("GIVEN", given).replace("BODY", body))
+}
+
+// As takes_callback, but `f` starts as the fn itself.
+fn holds_fn(body: Str, given: Str) -> Str {
+    let go = #"fn go() -> Int {
+    let mut f = GIVEN
+BODY}
+fn main() { let _ = go() }
+"#
+    FNS.concat(go.replace("GIVEN", given).replace("BODY", body))
+}
+
+// The quiet program is correct. In the loud one the call in `go` performs IO.Print.
+fn follows_the_fn(name: Str, quiet: Str, loud: Str) -> Str ! FS.Write, Process.Spawn {
+    let q = blink_check("{name}_quiet", quiet)
+    if q.end != ChildEnd.Exited(0) {
+        return "{name}: want no error, got {q.end}\n{q.out}{q.err_out}"
+    }
+    let l = blink_check("{name}_loud", loud)
+    let out = "{l.out}{l.err_out}"
+    if
+        l.end != ChildEnd.Exited(1) ||
+            !out.contains("needs effect `IO.Print`, which `go` does not declare") &&
+                !out.contains("error[UndeclaredEffect]: `go` may not perform `IO.Print`")
+    {
+        return "{name}: want `go` to need IO.Print, got {l.end}\n{out}"
+    }
+    ""
+}
+
+fn report(problems: List[Str]) ! IO.Eprint {
+    let mut bad = false
+    for p in problems {
+        if p != "" {
+            io.eprintln(p)
+            bad = true
+        }
+    }
+    assert(!bad)
+}
+
+// Each program runs with a callback that `go` gives, and with the fn in the `let mut` itself.
+fn both_ways(programs: List[(Str, Str)]) ! FS.Write, Process.Spawn, IO.Eprint {
+    let _ = process.run("mkdir", ["-p", DIR]).unwrap()
+    let mut problems: List[Str] = []
+    for (name, body) in programs {
+        problems.push(
+            follows_the_fn("{name}_callback", takes_callback(body, "quiet"), takes_callback(body, "loud"))
+        )
+        problems.push(follows_the_fn("{name}_fn", holds_fn(body, "quiet"), holds_fn(body, "loud")))
+    }
+    report(problems)
+}
+
+// A retry or middleware wrapper: `prev` reads `f` in some way, and the new `f` calls `prev`.
+fn wraps_what_it_held(read: Str) -> Str {
+    #"    let none: Option[fn() -> Int] = None
+    for _i in 0..2 {
+        let prev = READ
+        f = fn() { prev() + 1 }
+    }
+    f()
+"#.replace("READ", read)
+}
+
+test "a wrapper of the fn that its `let mut` held has the effects of that fn" {
+    let reads = [
+        ("generic_call", "id(f)"),
+        ("coalesce", "none ?? f"),
+        ("if", #"if 1 == 1 { id(f) } else { f }"#),
+        ("match", #"match none { Some(g) => { g } None => { id(f) } }"#),
+        ("struct_field", #"Box { v: id(f) }.v"#),
+        ("generic_call_on_a_struct", #"id(Box { v: f }).v"#),
+        ("slot_field", #"Slot { v: f }.v"#),
+        ("list_item", "id([f]).get(0).unwrap()"),
+        ("fold_closure", #"[f].fold(f, fn(a, b) { pick(a, b) })"#),
+        ("map_closure", #"[f].map(fn(g) { g }).get(0).unwrap()"#),
+        ("closure_result", #"run(fn() { f })"#)
+    ]
+    let mut programs: List[(Str, Str)] = []
+    for (name, read) in reads {
+        programs.push((name, wraps_what_it_held(read)))
+    }
+    both_ways(programs)
+}
+
+test "the order of the statements does not change the effects of a closure that calls itself" {
+    both_ways([
+        ("read_then_write", #"    let prev = id(f)
+    f = fn() { prev() + 1 }
+    f()
+"#),
+        ("write_then_generic_write", #"    f = fn() { f() }
+    f = id(f)
+    f()
+"#),
+        ("generic_write_then_write", #"    f = id(f)
+    f = fn() { f() }
+    f()
+"#),
+        ("generic_call_in_the_closure", #"    let prev = f
+    f = fn() { id(prev)() + 1 }
+    f()
+"#),
+        ("coalesce_in_the_closure", #"    let none: Option[fn() -> Int] = None
+    let prev = f
+    f = fn() { (none ?? prev)() + 1 }
+    f()
+"#),
+        ("list_item_in_the_closure", #"    let prev = f
+    f = fn() { id([prev]).get(0).unwrap()() }
+    f()
+"#)
+    ])
+}
+
+test "two closures that feed each other have the effects of the fns in both" {
+    both_ways([
+        ("first_calls_second", #"    let mut g = f
+    f = fn() { id(g)() }
+    g = fn() { id(f)() }
+    f()
+"#),
+        ("second_calls_first", #"    let mut g = f
+    g = fn() { id(f)() }
+    f = fn() { id(g)() }
+    f()
+"#),
+        ("run_the_second", #"    let mut g = f
+    f = fn() { id(g)() }
+    g = fn() { id(f)() }
+    g()
+"#),
+        ("run_the_second_written_first", #"    let mut g = f
+    g = fn() { id(f)() }
+    f = fn() { id(g)() }
+    g()
+"#),
+        ("closure_that_gives_itself", #"    let mut give = fn() { f }
+    give = fn() { pick(quiet, give()) }
+    give()()
+"#)
+    ])
+}
+
+test "a middleware that calls itself has the effects of the fn it wraps" {
+    let _ = process.run("mkdir", ["-p", DIR]).unwrap()
+    let body = #"    let mut around = fn(next: fn() -> Int ! _) { fn() { next() } }
+    around = fn(next: fn() -> Int ! _) { fn() { around(next)() } }
+    around(f)()
+"#
+    report(
+        [follows_the_fn("middleware", takes_callback(body, "quiet"), takes_callback(body, "loud"))]
+    )
+}
+
+// The other tests start with the loud fn in the `let mut`, so a lost closure would not show there.
+test "a fn that only a closure in the cycle calls gives its effects to the call" {
+    let _ = process.run("mkdir", ["-p", DIR]).unwrap()
+    let bodies = [
+        ("read_before", #"    let prev = id(f)
+    f = fn() { prev() + FN() }
+    f()
+"#),
+        ("read_inside", #"    f = fn() { id(f)() + FN() }
+    f()
+"#),
+        ("slot", #"    let prev = Slot { v: f }
+    f = fn() { (prev.v)() + FN() }
+    f()
+"#),
+        ("run_the_read", #"    let prev = id(f)
+    f = fn() { prev() + FN() }
+    prev()
+"#),
+        ("in_the_second", #"    let mut g: fn() -> Int ! _ = quiet
+    f = fn() { id(g)() + 1 }
+    g = fn() { id(f)() + FN() }
+    f()
+"#)
+    ]
+    let start = "let mut f: fn() -> Int ! _ = quiet"
+    let mut problems: List[Str] = []
+    for (name, body) in bodies {
+        let src = holds_fn(body, "quiet").replace("let mut f = quiet", start)
+        let q = blink_check("only_{name}_quiet", src.replace("FN", "quiet"))
+        if q.end != ChildEnd.Exited(0) {
+            problems.push("{name}: want no error, got {q.end}\n{q.out}{q.err_out}")
+        }
+        let l = blink_check("only_{name}_loud", src.replace("FN", "loud"))
+        let out = "{l.out}{l.err_out}"
+        if
+            l.end != ChildEnd.Exited(1) ||
+                !out.contains("error[UndeclaredEffect]: `go` may not perform `IO.Print`")
+        {
+            problems.push("{name}: want `go` to need IO.Print at the call, got {l.end}\n{out}")
+        }
+    }
+    report(problems)
+}
+
+// `b` is read while the body of `a` is open. What is known of `b` then lacks the effect of `a`, so
+// it must not stay as the row of `b`.
+test "a closure first read inside the body of another keeps the effects of that body" {
+    let _ = process.run("mkdir", ["-p", DIR]).unwrap()
+    let src = #"fn pure(f: fn(Int) -> Int) -> Int { f(1) }
+fn go(n: Int) -> Int ! IO.Print {
+    let mut b = fn(k: Int) -> Int { k }
+    let a = fn(k: Int) -> Int {
+        io.println("LEAK")
+        if k > 0 { b(k - 1) } else { 0 }
+    }
+    b = fn(k: Int) -> Int { a(k) }
+    let r = a(n)
+    r + pure(b)
+}
+fn main() { let _ = go(1) }
+"#
+    let r = blink_check("first_read_in_a_body", src)
+    let out = "{r.out}{r.err_out}"
+    assert(r.end == ChildEnd.Exited(1), out)
+    assert(out.contains("first_read_in_a_body.bl:8:9"), "want an error at the write to `b`:\n{out}")
+    assert(out.contains("first_read_in_a_body.bl:10:14"), "want an error at `pure(b)`:\n{out}")
+}
+
+// `go` makes two closures and calls none of them. The row of `x` lacks State while the body of `p` is
+// open, and an answer kept from that time gives `go` the effects of a call it does not make.
+test "a closure that calls the module `let mut` it is written to gives the fn around it no effects" {
+    let _ = process.run("mkdir", ["-p", DIR]).unwrap()
+    let src = #"fn loud() -> Int ! IO.Print {
+    io.println("LEAK")
+    1
+}
+let mut x: fn() -> Int ! (IO.Print, State) = loud
+fn go() {
+    let p = fn() { x() }
+    x = fn() { p() }
+}
+fn runs() { let _ = x() }
+fn main() { MAIN }
+"#
+    let made = blink_check("only_made", src.replace("let _ = x()", "").replace("MAIN", "go()"))
+    assert(made.end == ChildEnd.Exited(0), "{made.out}{made.err_out}")
+    let run = blink_check("made_and_run", src.replace("MAIN", "go()  runs()"))
+    let out = "{run.out}{run.err_out}"
+    assert(run.end == ChildEnd.Exited(1), out)
+    assert(out.contains("error[UndeclaredEffect]: `runs` may not perform `IO.Print`"), out)
+    assert(!out.contains("`go` may not perform"), out)
+}
+
+// Each wrapper gives the walk one more body to read, which leads to each body before it. The work must
+// not double with each of them.
+test "each more wrapper around a fn adds little work" {
+    let _ = process.run("mkdir", ["-p", DIR]).unwrap()
+    let mut problems: List[Str] = []
+    for n in [1, 2, 4, 8, 16] {
+        let mut in_turn = ""
+        let mut nested = "f()"
+        let mut lets = ""
+        let mut ring = ""
+        for i in 0..n {
+            in_turn = in_turn.concat(
+                #"    let pN = id(f)
+    f = fn() { pN() + 1 }
+"#.replace("N", "{i}")
+            )
+            nested = "id(fn() \{ {nested} \})()"
+            lets = "{lets}    let mut g{i} = f\n"
+            ring = "{ring}    g{i} = fn() \{ id(g{(i + 1) % n})() \}\n"
+        }
+        let bodies = [
+            ("in_turn", "{in_turn}    f()\n"),
+            ("nested", "    f = fn() \{ {nested} \}\n    f()\n"),
+            ("ring", "{lets}{ring}    g0()\n")
+        ]
+        for (kind, body) in bodies {
+            problems.push(
+                follows_the_fn("{kind}_{n}", takes_callback(body, "quiet"), takes_callback(body, "loud"))
+            )
+        }
+    }
+    report(problems)
+}

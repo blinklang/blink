@@ -348,6 +348,10 @@ The ratchet keeps these rows over the whole compiler in
 - `fallback_idiom`: `if x >= 0 { x } else` in `src/`.
 - `typecheck_str_keyed_tables`: module-scope `Map[Str, _]` tables in
   `typecheck.bl`.
+- `typecheck_unguarded_body_reads`: a walk of a fn body, or a read of the
+  module state a value touches, in `typecheck.bl`. One that starts inside
+  another walk has no end when the body leads back to itself, so new code
+  goes through `tc_er_body_row` or `tc_er_value_touches`.
 
 The `module_let_mut` row scans all of `src/` on purpose. It used to name the
 old codegen files, so deleting them would have driven it to 0 by

@@ -61,6 +61,13 @@
 #                            an import marked used by the last module to declare
 #                            a spelling, not by the declaration the name resolves
 #                            to. Each slot that records its declaration moves off it
+#   typecheck_unguarded_body_reads
+#                            a walk of a fn body (`tc_er_walk(program, node_body(`)
+#                            or a read of the module state a value touches
+#                            (`tc_state_value_notes(`) in src/typecheck.bl. One
+#                            that starts inside another walk has no end when the
+#                            body leads back to itself. Go through tc_er_body_row
+#                            or tc_er_value_touches, which end
 #   node_pool_writes         writes to the parser's node pool, the non-pub
 #                            `columns` (the head words, the Int and Str payload
 #                            arenas, the shape tables and the child-slot
@@ -395,6 +402,7 @@ cg_name_string_compares $(cnt '\b[a-z_0-9]*(method|name|trait)[a-z_0-9]*(\([^()]
 fallback_idiom $(pcnt 'if ([a-z_][a-z_0-9.]*) >= 0 \{ \1 \} else' "$allbl")
 typecheck_str_keyed_tables $(cnt '^(pub )?let mut [A-Za-z_][A-Za-z_0-9]*: Map\[Str' "$tcbl")
 typecheck_spelling_use_marks $(pcnt '(?<!fn )\btc_mark_symbol_used\(' "$tcbl")
+typecheck_unguarded_body_reads $(pcnt '\btc_er_walk\(program, node_body\(|(?<!fn )\btc_state_value_notes\(' "$tcbl")
 node_pool_writes $(pool_writes "$root")
 str_substring_callers $(( $(cnt '\.(substring|substr)\(' "$allbl") + $(lib_substr "$root") ))
 str_len_in_byte_args $(len_in_byte_args "$root")
