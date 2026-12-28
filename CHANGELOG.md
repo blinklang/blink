@@ -514,7 +514,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **A task that starts in a `with arena { }` block can run after the block ends (section 5.2).** `with arena { async.spawn(..) }` with an `await` after the block passed `blink check`, and the task then read freed memory and could crash.
 
-- **An `async.scope` that runs for a long time does not keep its finished tasks (section 4.13).** It kept a handle for each task until the scope ended, so a server that starts one task for each connection used more and more memory. One million short tasks, one after the other, used 190 MB and now use 6 MB.
+- **An `async.scope` that runs for a long time does not keep its finished tasks (section 4.13).** It kept a handle for each task until the scope ended, so a server that starts one task for each connection used more and more memory. One million short tasks, one after the other, used 190 MB and now use 6 MB. Such a spawn and its `await` can use up to about 25% more CPU time.
 
 - **A task that starts a task builds in each order of the functions (section 4.13).** An `async.spawn` in a closure that is itself spawned could stop the build with the internal error GeneratedCDidNotCompile.
 
