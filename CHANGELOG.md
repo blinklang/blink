@@ -687,7 +687,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **0.67 passes some programs that 0.66.0 refused (section 4.15).** Each example below prints `LEAK` from a function that declares no effect. 0.66.0 gave `E0500`, `E0574` or `E0301`. To be safe, write the effect, or `! _`, in the row of the function that calls the callback; the check then applies to its callers.
 
-  A callback goes into a list through a second name, and the function reads it through the first name. The same is true of a `push` in a generic helper, in a default method of a trait or in a `From` impl.
+  A callback goes into a list through a second name, and the function reads it through the first name. The same is true of a `push` in a generic helper, in a default method of a trait or in a `From` impl, and in a method of an impl for a generic struct that holds the list and the callback, such as `eq`, `cmp` or `fmt`. An operator or a built-in can run that method with no call in the source: `a == b`, `a < b`, `assert_eq(a, b)`, `sort`, `contains` or `"{a}"`.
 
   ```blink
   fn say() ! IO.Print { io.println("LEAK") }
@@ -826,6 +826,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   - A method of a type with a row slot puts its own callback in a `mut` list parameter, as `fn put(self, mut into: List[fn() ! _]) { into.push(self.action) }` for `Cl[! _]`. A written type on the receiver does not help. Write the effect in the type of the list, `let mut fs: List[fn() ! IO.Print] = []`, or make `put` a function that takes the value as a usual parameter.
   - A method of a generic impl for `List[T]` takes a `! _` callback, as `[1].ea(say)` with `impl[T] Ea for List[T] { fn ea(self, f: fn() ! _) ! _ { f() } }`. Call it through the trait, `Ea.ea([1], say)`, and the check finds the effect.
   - A function with a `_` in its result gives back the value of a closure whose result type is not written, as `let g = fn(p: fn() ! IO.Print) { Cl { action: p } }` and then `g(say)` in `fn mk() -> Cl[! _]`. Write the result type of the closure: `-> Cl[! IO.Print]`.
+  - The `eq` or `cmp` of a generic struct pushes a function from one operand into a list of the other, as `a == b` for `impl[T] Eq for Bag[T]`, where `a` holds a list of pure functions and `b` holds a function with an effect. The same is true of `!=`, `<`, `assert_eq` and `==` on a list, an `Option` or a tuple of such values. A written type on the list does not help. Write `a.eq(b)`, and the check refuses the call.
   - A `match` takes an item from the result of `Clone.clone(xs)`. A written type does not help: declare the effect.
 
 - **0.67 refuses some correct programs that keep functions in a `let` (section 4.15.2).** The error says that the effects of a call cannot be worked out, and 0.66.0 accepts the programs. The first entry of Breaking Changes shows the shape and two repairs. For a struct of your own there is a third repair: give it a row slot, `type Hold[! _] { f: fn() -> Int ! _ }`, in place of a type parameter. A later release will accept the two shapes that the entry names.
