@@ -1,0 +1,149 @@
+// A closure or a handler clause can hold a call whose effects one reader of the row cannot tell.
+// The effects that are known are charged, and a call in a clause that no reader can tell is
+// refused at its own place (sections/04_effects.md §4.15).
+
+import std.process.{ProcessResult, ChildEnd}
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/a_row_that_is_not_known_is_reported_at_its_own_place"
+
+let HEAD = #"effect Log {
+    effect Put { fn put(m: Int) -> Int }
+}
+fn quiet() -> Int { 0 }
+fn still() -> Int { 0 }
+fn loud() -> Int ! IO.Print {
+    io.println("loud")
+    1
+}
+fn run[T](f: fn() -> T ! _) -> T ! _ { f() }
+fn apply[T](xs: List[T], f: fn(T) -> T ! _) -> List[T] ! _ { xs.map(f) }
+fn add[T](xs: List[T], x: T) -> List[T] { [..xs, x] }
+fn dolog() -> Int ! Log.Put { log.put(1) }
+fn install(h: Handler[Log ! _]) -> Int ! _ { with h { dolog() } }
+fn main() { go() }
+"#
+
+// The value of `z` is known only to the walk of the fn that holds it.
+let REBOUND = #"
+    let mut z = quiet
+    z = [z].map(fn(q) { q }).get(0).unwrap()
+    z = run(fn() { z })
+"#
+
+// No reader can tell the effects of this call.
+let UNTOLD = #"
+    let fs = [quiet]
+    let _ = apply(fs, fn(g) { g })
+"#
+
+// The corpus variables would point the child at the corpus's own archive and module set.
+fn blink(args: Str) -> ProcessResult ! Process.Spawn {
+    let cmd = "B=$(pwd)/build/blink; cd {DIR} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE timeout 120 $B {args}"
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn check(name: Str, src: Str) -> (ProcessResult, Str) ! FS.Write, Process.Spawn {
+    let _ = process.run("mkdir", ["-p", DIR]).unwrap()
+    fs.write("{DIR}/{name}.bl", HEAD.concat(src)).unwrap()
+    let r = blink("check {name}.bl")
+    (r, "{r.out}{r.err_out}")
+}
+
+// `src` passes, and is refused with error `code` that names `IO.Print` once `quiet` is `loud`.
+fn twin(name: Str, code: Str, src: Str) -> Str ! FS.Write, Process.Spawn {
+    let q = check("{name}_quiet", src)
+    if q.0.end != ChildEnd.Exited(0) { return "{name}: want a pass, got {q.0.end}\n{q.1}" }
+    let l = check("{name}_loud", src.replace("quiet", "loud"))
+    if l.0.end != ChildEnd.Exited(1) || !l.1.contains("error[{code}]") || !l.1.contains("IO.Print") {
+        return "{name}: want {code} for IO.Print, got {l.0.end}\n{l.1}"
+    }
+    ""
+}
+
+// `src` is refused because the effects of its call to `apply` cannot be worked out.
+fn untold(name: Str, src: Str) -> Str ! FS.Write, Process.Spawn {
+    let r = check(name, src)
+    if r.0.end != ChildEnd.Exited(1) || !r.1.contains("the effects of this call to `apply` cannot be worked out") {
+        return "{name}: want a call that cannot be worked out, got {r.0.end}\n{r.1}"
+    }
+    ""
+}
+
+fn report(problems: List[Str]) ! IO.Eprint {
+    let mut bad = false
+    for p in problems {
+        if p != "" {
+            io.eprintln(p)
+            bad = true
+        }
+    }
+    assert(!bad)
+}
+
+fn clause(body: Str) -> Str { "handler Log \{ fn put(m: Int) -> Int \{{body}    m + z() \} \}" }
+
+fn closure(body: Str) -> Str { "fn() \{{body}    z() \}" }
+
+test "a handler charges the effects of a clause that holds a rebound fn value" {
+    let h = clause(REBOUND)
+    report([
+        twin("with_literal", "UndeclaredEffect", "fn go() \{ let _ = with {h} \{ dolog() \} \}\n"),
+        twin("with_name", "UndeclaredEffect", "fn go() \{\n    let h = {h}\n    let _ = with h \{ dolog() \}\n\}\n"),
+        twin("in_closure", "UndeclaredEffect", "fn go() \{\n    let k = fn() \{ with {h} \{ dolog() \} \}\n    let _ = k()\n\}\n"),
+        twin("as_argument", "UndeclaredEffect", "fn go() \{ let _ = install({h}) \}\n"),
+        twin("as_result", "TypeError", "fn mk() -> Handler[Log] \{ {h} \}\nfn go() \{ let _ = with mk() \{ dolog() \} \}\n"),
+        twin("in_list", "UndeclaredEffect", "fn go() \{\n    let c = [{h}]\n    let _ = with c.get(0).unwrap() \{ dolog() \}\n\}\n"),
+    ])
+}
+
+test "a clause calls a hook that a generic fn takes from a mapped list" {
+    let hook = "        let hooks = [quiet].map(fn(q) \{ q \})\n        let hook = run(fn() \{ hooks.get(0).unwrap() \})\n"
+    report([
+        twin("hook_in_clause", "UndeclaredEffect", "fn go() \{\n    let _ = with handler Log \{ fn put(m: Int) -> Int \{\n{hook}        m + hook()\n    \} \} \{ dolog() \}\n\}\n"),
+        twin("hook_in_closure", "UndeclaredEffect", "fn go() \{\n    let k = fn() \{\n{hook}        with handler Log \{ fn put(m: Int) -> Int \{ m \} \} \{ log.put(hook()) \}\n    \}\n    let _ = k()\n\}\n"),
+    ])
+}
+
+test "a handler in a closure that holds a rebound fn value is checked" {
+    report([
+        twin("pure_clause", "UndeclaredEffect", "fn go() \{\n    let k = fn() \{{REBOUND}    with handler Log \{ fn put(m: Int) -> Int \{ m \} \} \{ dolog() + z() \} \}\n    let _ = k()\n\}\n"),
+        twin("clause_calls_it", "UndeclaredEffect", "fn go() \{\n    let k = fn() \{{REBOUND}    with handler Log \{ fn put(m: Int) -> Int \{ m + z() \} \} \{ dolog() \} \}\n    let _ = k()\n\}\n"),
+    ])
+}
+
+test "a rebound fn value in a closure in a tuple or an Option keeps its known effects" {
+    let c = closure(REBOUND)
+    report([
+        twin("tuple", "EffectMismatchInFnType", "fn mk() -> (fn() -> Int, Int) \{\n    let c = ({c}, 1)\n    c\n\}\nfn go() \{ let _ = (mk().0)() \}\n"),
+        twin("option", "EffectMismatchInFnType", "fn mk() -> Option[fn() -> Int] \{\n    let c = Some({c})\n    c\n\}\nfn go() \{ let _ = mk().unwrap()() \}\n"),
+    ])
+}
+
+test "a handler in an Option keeps the known effects of its clause" {
+    let src = "fn mk() -> Option[Handler[Log]] \{\n    let c = Some({clause(REBOUND)})\n    c\n\}\nfn go() \{ let _ = with mk().unwrap() \{ dolog() \} \}\n"
+    let q = check("handler_option_quiet", src)
+    let l = check("handler_option_loud", src.replace("quiet", "loud"))
+    assert_eq(q.0.end, ChildEnd.Exited(0))
+    assert_eq(l.0.end, ChildEnd.Exited(1))
+    assert(l.1.contains("error[EffectMismatchInFnType]"))
+}
+
+// The loud twin reaches `run` only through the list that `add` gives.
+test "a list of callbacks that a generic fn rebuilds runs in a closure" {
+    let hs = "fn go() \{\n    let mut hs = [still]\n    hs = add(hs, quiet)\n"
+    report([
+        twin("fold", "UndeclaredEffect", "{hs}    let _ = hs.fold(0, fn(n, h) \{ n + run(h) \})\n\}\n"),
+        twin("map", "UndeclaredEffect", "{hs}    let _ = hs.map(fn(h) \{ run(h) \})\n\}\n"),
+        twin("loop", "UndeclaredEffect", "{hs}    let k = fn() \{\n        let mut n = 0\n        for h in hs \{ n = n + run(h) \}\n        n\n    \}\n    let _ = k()\n\}\n"),
+    ])
+}
+
+test "a call that cannot be worked out is refused inside a handler clause" {
+    let both = REBOUND.concat(UNTOLD)
+    report([
+        untold("untold_clause", "fn go() \{ let _ = with {clause(both)} \{ dolog() \} \}\n"),
+        untold("untold_clause_in_closure", "fn go() \{\n    let k = fn() \{{UNTOLD}    with {clause(both)} \{ dolog() \} \}\n    let _ = k()\n\}\n"),
+        untold("untold_unused_clause", "fn go() \{\n    let h = {clause(both)}\n    let _ = h\n\}\n"),
+    ])
+}

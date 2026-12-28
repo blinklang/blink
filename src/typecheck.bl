@@ -73977,10 +73977,7 @@ fn tc_er_check_with_handler_row(program: Int, item: Int, vt: Int, held: List[Str
         tc_er_report_run(program, item, held, owner, shown, head, misses)
         return
     }
-    let row = match tc_fr_key_row(program, key) {
-        Some(r) => r
-        None => return
-    }
+    let row = tc_er_handler_clause_row(program, key)
     let mut missing: List[Str] = []
     for req in row {
         if !tc_er_satisfied(program, held, req) { missing.push(req) }
@@ -74243,10 +74240,10 @@ fn tc_er_walk(program: Int, node: Int, held: List[Str], mut owner: ErOwner, mut 
     if k == NodeKind.HandlerExpr {
         // The clause row is the row of the operation bodies, so they hold it; what they
         // perform is charged where the handler is installed (§4.7.1).
-        let mut row: List[Str] = []
-        for h in held { row.push(h) }
-        for e in tc_fr_atom_row(program, node) { row.push(e) }
-        if row.contains(FR_ROW_UNKNOWN) { diag_ice_at("HandlerClauseRowUnread", UNSOLVED_TYPEVAR_AT_CODEGEN, "the clause row of this handler expression was not read", node, "") }
+        // An effect that is not known is not held, so the call in the clause that has it is reported.
+        let mut row = tc_er_named_effects(held)
+        for e in tc_er_named_effects(tc_fr_atom_row(program, node)) { row.push(e) }
+        if !tc_calls.fn_row_atom_misses.contains(node) { diag_ice_at("HandlerClauseRowUnread", UNSOLVED_TYPEVAR_AT_CODEGEN, "the clause row of this handler expression was not read", node, "") }
         let ms = node_methods(node)
         if ms != -1 {
             let mut i = 0
@@ -75747,14 +75744,15 @@ fn tc_fr_key_row(program: Int, key: Str) -> Option[List[Str]] ! TypeCheck.Resolv
 }
 
 // `_` stays in the list as an effect of its own, so a call charges it like a closure's `_`;
-// a row that cannot be read gives the empty list.
+// a row with a part that is not known gives the rest of it.
 fn tc_er_handler_clause_row(program: Int, key: Str) -> List[Str] ! TypeCheck.Resolve, Diag.Report {
-    if !tc_row_key_has_wild(key) { return tc_fr_key_row(program, key) ?? [] }
+    if key == "" { return [] }
+    if !tc_row_key_has_wild(key) { return tc_fr_key_row(program, key) ?? tc_fr_known_effects(program, key) }
     let mut rest: List[Str] = []
     for part in key.split(", ") {
         if part != "_" { rest.push(part) }
     }
-    let mut out = if rest.is_empty() { [] } else { tc_fr_key_row(program, rest.join(", ")) ?? [] }
+    let mut out = if rest.is_empty() { [] } else { tc_fr_known_effects(program, rest.join(", ")) }
     out.push("_")
     out
 }
@@ -75921,6 +75919,17 @@ fn tc_fr_shown_row(t: Int) -> Option[List[Str]] {
         }
     }
     Some(out.sort())
+}
+
+// The effects of the row of fn type `t` that are known, for a row that has a part that is not.
+fn tc_fr_shown_known(t: Int) -> List[Str] {
+    let mut out = tc_row_key_effects(t)
+    for part in ty_pool.get(t).unwrap().row.split(", ") {
+        if tc_fr_is_atom(part) {
+            tc_er_push_all(out, tc_er_named_effects(tc_calls.fn_row_atoms.get(tc_fr_atom_node(part)) ?? []))
+        }
+    }
+    out.sort()
 }
 
 // The row key a value of any row in `keys` takes, at a place of mode `mode`: at FR_COV each
@@ -76204,10 +76213,9 @@ fn tc_fr_check_flow(program: Int, v: Int, msg_ran: Set[Int], assigns: Map[Int, L
         let wrow = tc_fr_key_row(program, ty_pool.get(want).unwrap().row)
         let gkey = ty_pool.get(got).unwrap().row
         // A `_` clause row fits only a `_` one, as a `! _` fn value fits only a `! _` fn type.
-        let grow = if tc_row_key_has_wild(gkey) { Some(tc_er_handler_clause_row(program, gkey)) } else { tc_fr_key_row(program, gkey) }
-        if wrow.is_none() || grow.is_none() { return false }
+        if wrow.is_none() { return false }
         let admits = wrow.unwrap()
-        let r = grow.unwrap()
+        let r = tc_er_handler_clause_row(program, gkey)
         let mut missing: List[Str] = []
         for e in r {
             if !tc_er_satisfied(program, admits, e) { missing.push(e) }
@@ -76389,6 +76397,9 @@ fn tc_fr_fit(program: Int, g0: Int, w0: Int, mode: Int, path: Str, steps: List[I
         read = tc_fr_open_key_row(program, gkey, inner.unwrap())
         grow = read
     }
+    // A part that is not known does not hide the effects that the rest of the row has.
+    let partial = mode != FR_CONTRA && grow.is_none() && gkey != "" && !tc_row_key_has_wild(gkey)
+    if partial { grow = Some(tc_fr_known_effects(program, gkey)) }
     let wrow = if grow.is_some() { tc_fr_key_row(program, ty_pool.get(w).unwrap().row) } else { Option.None }
     if grow.is_some() && wrow.is_some() {
         let ge = grow.unwrap()
@@ -76400,7 +76411,7 @@ fn tc_fr_fit(program: Int, g0: Int, w0: Int, mode: Int, path: Str, steps: List[I
                     if !we.contains(e) && !tc_er_only_places(e) { missing.push(e) }
                 }
                 // A `_` can also hold effects that its callbacks do not show.
-                if read.is_none() {
+                if read.is_none() && !partial {
                     for e in we {
                         if !ge.contains(e) && !tc_er_only_places(e) { missing.push(e) }
                     }
@@ -76576,7 +76587,7 @@ fn tc_fr_text_at(t0: Int, steps: List[Int], sub: Str, depth: Int) -> Str ! State
             j = j + 1
         }
         let key = ty_pool.get(t).unwrap().row
-        let row = if key == "_" { " ! _" } else { tc_fr_row_text(tc_fr_shown_row(t) ?? tc_row_key_effects(t)) }
+        let row = if key == "_" { " ! _" } else { tc_fr_row_text(tc_fr_shown_row(t) ?? tc_fr_shown_known(t)) }
         return tc_fr_fn_text(params, parts.get(0) ?? "", row)
     }
     let slot = tc_slot_row_of_tid(t)
