@@ -4,7 +4,49 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 ## Breaking Changes (unreleased)
 
-- **A closure from a `let`, a block or an `if` can be refused as a generic callback (section 4.15.1).** With `fn made[T, U](x: T, f: fn(T) -> U ! _) -> U ! _`, a closure that takes a function and gives it back is refused with effect `?`, although no value has an effect: `let h = fn(y) { y }` and `made(quiet, h)`, or `made(say, { let z = 1  fn(y) { y } })`. The code is `E0500`, or `E0539` in `main`. A written type on `y` does not help. Write the closure in the call, and put the statements in its body: `made(say, fn(y) { let z = 1  y })`.
+- **A `let` that holds functions can be refused when it goes to a function with `! _` (sections 4.15.1 and 4.15.2).** This occurs when the `let` holds functions in a list, an `Option` or a generic struct, and the called function also takes a callback or a second such value. 0.66.0 accepts this program:
+
+  ```blink
+  fn one() -> Int { 1 }
+  fn apply[T](xs: List[T], f: fn(T) -> T ! _) -> List[T] ! _ { xs.map(f) }
+
+  fn main() ! IO.Print {
+      let fs = [one]
+      let gs = apply(fs, fn(g) { g })
+      io.println("{gs.len()}")
+  }
+  ```
+
+  0.67 says "the effects of this call to `apply` cannot be worked out". The code is `E0500`, or `E0539` in `main`. A written type on the `let` does not help. There are two repairs, and the error names one of them when it can. Write the value in the call:
+
+  ```blink
+  fn one() -> Int { 1 }
+  fn apply[T](xs: List[T], f: fn(T) -> T ! _) -> List[T] ! _ { xs.map(f) }
+
+  fn main() ! IO.Print {
+      let gs = apply([one], fn(g) { g })
+      io.println("{gs.len()}")
+  }
+  ```
+
+  Or make the call in a function that takes the container as a parameter. Name the effects in the type of the parameter, as `List[fn() -> Int ! IO.Print]`. If they have none, write no row. A `! _` there only moves the error to the call of the new function:
+
+  ```blink
+  fn one() -> Int { 1 }
+  fn apply[T](xs: List[T], f: fn(T) -> T ! _) -> List[T] ! _ { xs.map(f) }
+  fn count(fs: List[fn() -> Int]) -> Int { apply(fs, fn(g) { g }).len() }
+
+  fn main() ! IO.Print {
+      let fs = [one]
+      io.println("{count(fs)}")
+  }
+  ```
+
+  An `Option` and a second callback have the same repairs, as `let b = Some(h)` and then `fire(b, h)`. Write `fire(Some(h), h)`. A later release will accept these two shapes, `apply(fs, fn(g) { g })` and `fire(b, h)`.
+
+- **A list of functions with no effect cannot go to a generic function together with a closure that has one (section 4.15.1).** With `let q: List[fn()] = [quiet]`, `pass(q, fn(v) { v }, [fn() { say() }])` is refused, and it stays refused. The two lists have one type, and a list that exists cannot take a wider row. 0.66.0 accepts it. The error is "the effects of this call to `pass` cannot be worked out". Write the effect in the type, `let q: List[fn() ! IO.Print] = [quiet]`, and make the call in a function that takes a parameter of that type. Or write the list in the call: `pass([quiet], fn(v) { v }, [fn() { say() }])`.
+
+- **A closure from a `let`, a block or an `if` can be refused as a generic callback (section 4.15.1).** With `fn made[T, U](x: T, f: fn(T) -> U ! _) -> U ! _`, a closure that takes a function and gives it back can be refused: `let h = fn(y) { y }` and `made(quiet, h)`, or `made(say, { let z = 1  fn(y) { y } })`. The error is "the effects of this call to `made` cannot be worked out", with code `E0500`, or `E0539` in `main`. A written type on `y` does not help. Write the closure in the call, and put the statements in its body: `made(say, fn(y) { let z = 1  y })`.
 
 - **A value with effects that comes after a pure one, for the same type parameter, can be `E0574` (sections 4.15.1 and 4.15.2).** A closure or a generic function takes the type of the first value, before the compiler reads the later one. To repair, give each pure value the type with the effect, and pass the name: `let q: fn() -> Int ! IO.Print = quiet`. A call of the result then needs the effect. These shapes are refused:
   - A closure with no written parameter type: `m4(quiet, fn(y) { y }, quiet, fn() { say() })` with `fn m4[T, U](x: T, f: fn(T) -> U ! _, y: U, w: T)` (both `quiet` need `q`), and `three(quiet, [fn(y) { y }], say)`.
@@ -23,14 +65,14 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **Some closure parameters need a written type (section 4.15.1).** The compiler cannot read the row of the parameter before it reads the body. There are three shapes:
   - The closure gives a slot type back, as `app(Hold { f: say }, fn(x) { if true { x } else { x } })` with `type Hold[! _] { f: fn() -> Int ! _ }`. Write `fn(x: Hold[! IO.Print])`. If the body calls the field, `app` also needs `! _` on itself and on `k`.
-  - The parameter is a producer, as `hof(fn() { [quiet] }, fn(f) { let b = f()  let y = b  run_all(y)  y })`. The error says `needs effect ?`. Write `fn(f: fn() -> List[fn() -> Int])`.
+  - The parameter is a producer, as `hof(fn() { [quiet] }, fn(f) { let b = f()  let y = b  run_all(y)  y })`. The error says that the effects of the call to `hof` cannot be worked out. Write `fn(f: fn() -> List[fn() -> Int])`.
   - The parameter holds fn values in a container or a mixed `if`, and the result goes directly to a `! _` function, as `take(r1(Some(p), fn(a) { a }).unwrap())`. Write the type of the result: `let h: Option[fn() -> Int] = r1(Some(p), fn(a) { a })`.
 
 - **A closure in `map` may not push its item to another list (section 4.15.5).** With `fn run(q: List[fn() ! _], mut o: List[fn() ! _])`, `q.map(fn(x) { o.push(x)  1 })` is now `E0574`, although the program is correct. A list `o` that the function makes itself still passes. Use a loop: `for x in q { o.push(x) }`.
 
 - **A type parameter that several values give takes the rows of all of them (section 4.15.1).** This applies to call arguments and struct literal fields. A call of the result needs each effect that one value can have. A parameter of the result takes only the effects that each value takes. Before, a program could run an effect from a function with a pure type. Declare the effect, or pass only pure values. A generic callback such as `itself` in `made(say, itself)` keeps the row of what it takes. With `fn pick0[T](a: T, _b: T) -> T`, `pick0(t1, t0)(say)` is `E0574` when `t1` takes `fn() -> Int ! IO.Print` and `t0` takes `fn() -> Int`. Give each one the parameter type with the effect.
 
-- **A closure literal that gives a type parameter adds its row to it (section 4.15.1).** With `let q: fn() = quiet`, `pass(q, fn(v) { v }, fn() { say() })` can run `say`, so a call of the result needs the effect. Before, a function with no effects could make the call. The same applies to a closure inside `Some(..)`, a list or a call. Declare the effect. If the error then says `needs effect ?`, the first value has a written type in a container, as `let q: Option[fn()] = Some(quiet)`. Remove that type, or write the value in the call.
+- **A closure literal that gives a type parameter adds its row to it (section 4.15.1).** With `let q: fn() = quiet`, `pass(q, fn(v) { v }, fn() { say() })` can run `say`, so a call of the result needs the effect. Before, a function with no effects could make the call. The same applies to a closure inside `Some(..)`, a list or a call. Declare the effect. If the error then says that the effects of the call cannot be worked out, the first value is a container in a `let`, as `let q: List[fn()] = [quiet]`. The entry "A list of functions with no effect" has the repairs.
 
 - **A `with arena { }` block does not give a program effect named `Arena` (section 5.2).** With `effect Arena { effect Grow { fn grow() -> Int } }`, a call in the block that needs `Arena.Grow` is now `E0500`. Write the effect in the row, or install a handler.
 
@@ -512,6 +554,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 ## Fixes (unreleased)
 
+- **An error says when the check cannot tell which effects a call or a value has (section 4.15).** The text is "the effects of this call to `fire` cannot be worked out", with code `E0500`, or `E0539` in `main`. For a value it is `E0574`, with "the effects of this value cannot be worked out". The error names no effect, because there is none to add to the `!` list, and `blink fix` leaves the program as it is. Where the check can, it points at the argument and gives a repair, as "write `Some(h)` in the call instead of the name `b`". When the same call also lacks an effect that has a name, the error reports only that effect.
+
 - **A task that starts in a `with arena { }` block can run after the block ends (section 5.2).** `with arena { async.spawn(..) }` with an `await` after the block passed `blink check`, and the task then read freed memory and could crash.
 
 - **An `async.scope` that runs for a long time does not keep its finished tasks (section 4.13).** It kept a handle for each task until the scope ended, so a server that starts one task for each connection used more and more memory. One million short tasks, one after the other, used 190 MB and now use 6 MB. Such a spawn and its `await` can use up to about 25% more CPU time.
@@ -776,21 +820,11 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   - A list literal holds a `??` value, as `[o ?? say]`. Write the type of the list.
   - A `match` takes an item from the result of `Clone.clone(xs)`. A written type does not help: declare the effect.
 
-- **0.67 refuses some correct programs with "effect `?`" (section 4.15.2).** The error is `E0500`, or `E0539` in `main`. It can occur when a `let` holds a container of functions, and the name goes to a generic function, or to a function with a second callback, whose row is `! _`. 0.66.0 accepts these programs. Do not add `?` to a row: it is not an effect. A written type on the `let` does not help.
-
-  ```blink fragment
-  fn apply[T](xs: List[T], f: fn(T) -> T ! _) -> List[T] ! _ { xs.map(f) }
-
-  let fs = [one]
-  apply(fs, fn(g) { g })       // refused: effect `?`
-  apply([one], fn(g) { g })    // accepted
-  ```
-
-  There are three repairs. Write the container in the call, as above. Or take the container as a parameter of the function that makes the call. Or, for a struct of your own, give it a row slot, `type Hold[! _]`. The shape also occurs with `Option`: `let b = Some(h)` and then `fire(b, h)`; write `fire(Some(h), h)`.
+- **0.67 refuses some correct programs that keep functions in a `let` (section 4.15.2).** The error says that the effects of a call cannot be worked out, and 0.66.0 accepts the programs. The first entry of Breaking Changes shows the shape and two repairs. For a struct of your own there is a third repair: give it a row slot, `type Hold[! _] { f: fn() -> Int ! _ }`, in place of a type parameter. A later release will accept the two shapes that the entry names.
 
 - **0.67 refuses some other correct programs with callbacks (sections 4.15.1 and 4.15.2).** Breaking Changes lists the shapes that occur most, with their repairs. These are the others:
   - A closure in `map` that pushes its item to an outer list, as `q.map(fn(x) { o.push(x)  1 })` with two `List[fn() ! _]` parameters, is `E0574`. Use a loop: `for x in q { o.push(x) }`.
-  - A closure that takes a function, calls it and gives it back, as `fn(next) { let y = next  let _ = y()  y }`, can need effect `?`. Pass a named function: `fn step(next: fn() -> Int ! _) -> (fn() -> Int ! _) ! _ { .. }`.
+  - A closure that takes a function, gives it a second name, calls it and gives it back, as `try_it(fn(next) { let y = next  let _ = y()  y })`, can be refused because the effects of the call to `try_it` cannot be worked out. Use `next` with no second name, `fn(next) { let _ = next()  next }`, or pass a named function: `fn step(next: fn() -> Int ! _) -> (fn() -> Int ! _) ! _ { .. }`.
   - A callback with a result type of its own, as `run([say], fn(f) { f })` with `fn run[A, T](a: A, cb: fn(A) -> T ! _) -> T ! _`, needs the effects of `say` although nothing calls it. Declare the effect, or write one type parameter: `fn run[A](a: A, cb: fn(A) -> A ! _) -> A ! _`.
   - A closure that joins its parameter with a function that has an effect, and then gives the parameter to a pure place, is `E0574`, as in 0.66.0. Write the type of the parameter: `f: fn(Int) -> Int`.
   - A returned closure or a variant that takes its type from a call result, as `mk(hold(quiet))(fn(h: Hold) { .. })`, can be refused with help that names `Hold[! _]`. Bind the value first: `let x: Hold = hold(quiet)`, then pass `x`.
