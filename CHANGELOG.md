@@ -196,7 +196,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   - `b.get(0).unwrap().to_int() * 256` for arithmetic that goes past 255. `U8` arithmetic panics on overflow and underflow.
   - `== 3`, `?? 0` and `is_none()` still work.
   - `b.get(0) ?? -1` and `unwrap() * 256` are now errors: the literal does not fit `U8`.
-  - `b.get(0) == Some(10)` is now a type error. Write `b.get(0).unwrap() == 10` or `(b.get(0) ?? 0) == 10`.
+  - `out.push(b.get(i).unwrap())` and `out.set(0, b.get(i).unwrap())` are now errors, because `push` and `set` take an `Int`. Write `out.push(b.get(i).unwrap().to_int())`. A byte from `for` needs `.to_int()` too, as it did in 0.66.0. For a library that must build on 0.66.0 and on 0.67, write `out.push(Int.from(b.get(i).unwrap()))`: on 0.66.0 the byte from `get` is an `Int`, which has no `to_int`.
 
 - **`Errno` is a one-field struct, `Errno { code: Int }`, and `FsError.code` is now `FsError.errno` (sections 4.4 and 3.3).** Write `Errno { code: 5 }` for `Errno.Errno(5)`, the pattern `Errno { code }` for `Errno(code)`, `e.code` to read the number, and `err.errno.code` for `err.code`. `debug()` gives `Errno { code: 2 }`, not `Errno(2)`. `ProcessError.code` and the `code` of `NetError.Os` keep their names and hold an `Errno`, so `e.code.code` is the number.
 
@@ -372,6 +372,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 - **A variant pattern must have the payload form that its variant declares (section 3.5).** A payload on a unit variant (`Dot()`, `Dot { }`, `None()`, `Dot(x)`), a paren pattern with the wrong number of sub-patterns (`Ok()`, `Some(a, b)`), and a paren pattern on a variant declared with braces are now errors (E0300). Before, `blink check` accepted most of them, and some stopped the build with an internal error. Fix: remove an empty payload from a unit variant, write one sub-pattern for each field, or write `V { .. }` to match every `V`.
 
 - **A write to a `Bytes` changes only the name it goes through (section 3.2.3).** `let mut b = a` followed by `b.set(0, 9)` no longer changes `a`. The same holds for an argument, a returned value, a struct field, a `List` element, a template hole and a closure capture. A copy still costs one pointer; the first write to a buffer that has a second live name copies its bytes. A function that filled the buffer of its caller through a parameter now fills its own copy: return the buffer instead.
+
+- **`write_i16_le`, `write_i16_be`, `write_u64_le` and `write_u64_be` on `Bytes` need a `let mut` receiver (sections 3.2.2 and 3.2.3).** On a `let w`, `w.write_i16_be(1)` is now E0610. 0.66.0 accepted these four and already refused the other writers. Write `let mut w = Bytes.new()`.
 
   Before:
 
@@ -581,6 +583,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 - A later parameter named `_self` is no longer taken for the receiver: a method with a callback or slot there is checked as with any other name.
 - **An error says when the check cannot tell which effects a call or a value has (section 4.15).** The text is "the effects of this call to `fire` cannot be worked out", with code `E0500`, or `E0539` in `main`. For a value it is `E0574`, with "the effects of this value cannot be worked out". The error names no effect, because there is none to add to the `!` list, and `blink fix` leaves the program as it is. Where the check can, it points at the argument and gives a repair, as "write `Some(h)` in the call instead of the name `b`". When the same call also lacks an effect that has a name, the error reports only that effect.
 
+- **`blink check` no longer crashes on a closure that calls the row slot it is stored in (section 4.15).** With `type Slot[! _] { f: fn(Int) -> Int ! _ }` and a `let mut s`, `s = Slot { f: fn(n: Int) -> Int { if n == 0 { 0 } else { (s.f)(n - 1) + 1 } } }` stopped the check with a segmentation fault. A module `let` whose closure calls its own field did the same. The check now ends, and it finds the effects of such a closure.
+
 - **A task that starts in a `with arena { }` block can run after the block ends (section 5.2).** `with arena { async.spawn(..) }` with an `await` after the block passed `blink check`, and the task then read freed memory and could crash.
 
 - **An `async.scope` that runs for a long time does not keep its finished tasks (section 4.13).** It kept a handle for each task until the scope ended, so a server that starts one task for each connection used more and more memory. One million short tasks, one after the other, used 190 MB and now use 6 MB. Such a spawn and its `await` can use up to about 25% more CPU time.
@@ -729,6 +733,20 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   fn go() { same(op)(say) }
   fn main() { go() }
   ```
+
+  A closure takes a function and gives it back, and the program calls the closure where it is written. The result then goes to a function with a `! _` callback, and that call is the value of a `let`.
+
+  ```blink
+  fn say() ! IO.Print { io.println("LEAK") }
+  fn run(f: fn() ! _) ! _ { f() }
+  fn go() {
+      let v = (fn(p) { p })(say)
+      let _ = run(v)
+  }
+  fn main() { go() }
+  ```
+
+  0.66.0 refuses this program, but it also refuses the same program with a pure function. The same is true of `run((fn(p) { p })(say))` with no `let`, of a closure with a block or an `if`, and when a function comes out of `flat_map` and then out of a generic function that returns a closure. To be safe, write the type, `let v: fn() = ..`, or give the closure a name first, `let same = fn(p) { p }`. The check then refuses the program.
 
   One call or one literal takes a container of pure functions and a container of functions with an effect, for the same type parameter. A write can then put the effect in the pure one.
 
@@ -885,7 +903,60 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   - A static method of a generic impl runs, and the call has no argument that names the type parameter: `HoldLoud.go()` with `type HoldLoud = Hold[Loud]`, or `Self.go()` in a method that declares no effect. The same is true of a method used as a value, `let f = Hold.go`. Declare the effect in the function that makes the call; for the value, call `Hold.go(..)` directly and the check finds the effect.
   - A `match` takes an item from the result of `Clone.clone(xs)`. A written type does not help: declare the effect.
 
+- **A list of a callback, written to an older list, hides the effects of the callback (section 4.15.5).** The callback is a parameter of the function, the list that holds it has a name of its own, and the older list held pure functions first. 0.66.0 has the same gap. A pure type on the `let` of the older list does not help.
+
+  ```blink
+  fn say() ! IO.Print { io.println("LEAK") }
+  fn quiet() {}
+  fn go(cb: fn() ! _) {
+      let mut a = [quiet]
+      let b = [cb]
+      a = b
+      for f in a { f() }
+  }
+  fn main() { go(say) }
+  ```
+
+  The same is true of `a = [..b, ..b]` and of `a = cat(b, b)` with a generic `cat`. To be safe, use a new name, `let a = b`, or write the row in the type, `let mut a: List[fn() ! _] = [quiet]`. The check then refuses `go` until it declares `! _`.
+
 - **0.67 refuses some correct programs that keep functions in a `let` (section 4.15.2).** The error says that the effects of a call cannot be worked out, and 0.66.0 accepts the programs. The first entry of Breaking Changes shows the shape and two repairs. For a struct of your own there is a third repair: give it a row slot, `type Hold[! _] { f: fn() -> Int ! _ }`, in place of a type parameter. A later release will accept the two shapes that the entry names.
+
+- **0.67 refuses some correct programs that give a list of functions to a generic function of your own and keep the result (sections 4.15.2 and 4.15.5).** The error is `E0574`, `E0539` or `E0500` with the text "the effects .. cannot be worked out", although no function in the program has an effect. 0.66.0 accepts these programs. This can occur when a list or a tuple of functions has a second name, goes to a generic function two times, or gets a new value that a generic function made from it.
+
+  ```blink
+  type App { hooks: List[fn(Int) -> Int] }
+  fn inc(x: Int) -> Int { x + 1 }
+  fn add[T](xs: List[T], x: T) -> List[T] { [..xs, x] }
+  fn main() {
+      let mut a = App { hooks: [inc] }
+      a.hooks = add(a.hooks, inc)
+      io.println("{a.hooks.len()}")
+  }
+  ```
+
+  The first repair is to use no generic function: `a.hooks.push(inc)`, or `a.hooks = [..a.hooks, inc]`. The second repair is a function that takes the value and returns it, with the type written out. Use it at the place that the error names:
+
+  ```blink
+  type App { hooks: List[fn(Int) -> Int] }
+  fn inc(x: Int) -> Int { x + 1 }
+  fn add[T](xs: List[T], x: T) -> List[T] { [..xs, x] }
+  fn typed(v: List[fn(Int) -> Int]) -> List[fn(Int) -> Int] { v }
+  fn main() {
+      let mut a = App { hooks: [inc] }
+      a.hooks = typed(add(a.hooks, inc))
+      io.println("{a.hooks.len()}")
+  }
+  ```
+
+  A type on the `let` of `a` does not help. These are the other shapes, each with the repair for it:
+  - A write into a field, a list or a map of a value that a generic function made from one list, given two times: `a.hooks = cat(x, x)`, `n.push(cat(x, x))` or `m.insert("a", cat(x, x))`. Write `[..x, ..x]`, or `typed(cat(x, x))`.
+  - A list goes into a field, and a generic function of your own reads the list later: `a.hooks = hs`, then `each(hs, fn(h) { h(1) })`. A spread does not help. Write `a.hooks = typed(hs)`, or make the struct again with `a = App { hooks: hs }`.
+  - An item of a list goes back into the list, and a generic function writes to the list: `put(hs, hs.get(0).unwrap())`. Use `push`, or write the type of `hs` in its `let`.
+  - A generic function writes to a list or makes its new value, and a loop then gives each item to a function with a `! _` callback: `hs = add(hs, inc)`, then `for h in hs { run(h) }`. Use `hs.push(inc)`, or `for h in typed(hs) { run(h) }`. The type on the `let` of `hs` does not help.
+  - The same with a list of structs that have a row slot: `js = add(js, Job { run: inc })`, then `(j.run)(1)` for each item. Use `push`, or loop on `typed(js)`, with `fn typed(v: List[Job]) -> List[Job] { v }`.
+  - An item of such a list goes into a struct that has a row slot: `let zs = add(hs, inc)`, then `Job { run: first(hs) }` and `(j.run)(1)`. Write `Job { run: typed(first(hs)) }`, with `fn typed(v: fn(Int) -> Int) -> (fn(Int) -> Int) { v }`.
+  - A tuple with a second name goes through a generic function, and a part of it goes into a field: `let _w = u`, `let t = swap(u)`, then `a.hooks = [t.0]`. Write `a.hooks.push(t.0)`, or `typed([t.0])`.
+  - In a generic function, when the type of the list names a type parameter: `m.insert("k", add(cur, f))` with `cur: List[fn(E) -> Int]`. The function `typed` does not help here. Write `m.insert("k", [..cur, f])`, or do `cur.push(f)` first and then insert `cur`.
 
 - **0.67 refuses some other correct programs with callbacks (sections 4.15.1 and 4.15.2).** Breaking Changes lists the shapes that occur most, with their repairs. These are the others:
   - A closure in `map` that pushes its item to an outer list, as `q.map(fn(x) { o.push(x)  1 })` with two `List[fn() ! _]` parameters, is `E0574`. Use a loop: `for x in q { o.push(x) }`.
@@ -894,6 +965,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   - A closure that joins its parameter with a function that has an effect, and then gives the parameter to a pure place, is `E0574`, as in 0.66.0. Write the type of the parameter: `f: fn(Int) -> Int`.
   - A `mut` parameter with a row slot stands beside a callback that has an effect, as `guard(w, fn() { io.println("x")  1 })` with `fn guard(mut l: Limiter[! _], f: fn() -> Int ! _) -> Int ! _`. Write the type of the value: `let mut w: Limiter[! IO.Print] = ..`. If the function does not write to the parameter, remove `mut`.
   - A returned closure or a variant that takes its type from a call result, as `mk(hold(quiet))(fn(h: Hold) { .. })`, can be refused with help that names `Hold[! _]`. Bind the value first: `let x: Hold = hold(quiet)`, then pass `x`.
+
+- **A comparison of a byte from `Bytes.get()` with `Some(10)` is refused (section 3.4).** `b.get(0) == Some(10)` is correct, because the literal takes the type `U8` from the other operand, but the compiler reads it as an `Int` and gives E0300. The same is true of `!=`, of `Some(10) == b.get(0)`, and of any other `Option[U8]`. 0.66.0 accepted the comparison with `b.get(0)`, because `get` gave an `Option[Int]` there; it refused the one with an `Option[U8]`. Write `b.get(0).unwrap() == 10`, which panics when there is no byte, or `(b.get(0) ?? 0) == 10`. Do not use the second form to compare with 0: it is also true when there is no byte.
 
 - **A `skip()` in a task that has a result does not build (section 4.13).** `async.spawn(fn() -> Int { skip("why")  1 })` passes `blink check`, and `blink test` then stops with `GeneratedCDidNotCompile`. 0.66.0 has the same error. Call `skip()` before the spawn, or in a task closure with no result.
 
