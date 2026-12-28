@@ -4,6 +4,9 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 ## Breaking Changes (unreleased)
 
+- **A method with the receiver `_self` is now checked like one with `self`.** A program that the compiler accepted can now fail: an effect of a callback or bounded argument reaches the caller (E0500), a `mut _self` method needs a `mut` binding (E0610), and a method cannot store a pointer of an inner `ffi.scope` in an outer list. Declare the effect, write `let mut`, or allocate the pointer in the outer scope.
+- **A call through a module name now counts the effects of an argument for a first parameter named `self`.** In `lib.run(f)`, where `run` is a free function `fn run(self: T, f: fn() -> () ! _) ! _`, the effects of `f` did not reach the caller. Now the caller must declare them (E0500).
+
 - **A `let` that holds functions can be refused when it goes to a function with `! _` (sections 4.15.1 and 4.15.2).** This occurs when the `let` holds functions in a list, an `Option` or a generic struct, and the called function also takes a callback or a second such value. 0.66.0 accepts this program:
 
   ```blink
@@ -554,6 +557,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 ## Fixes (unreleased)
 
+- A method with the receiver `_self` no longer hides the effects of its arguments. Its `mut` parameters, its `mut _self` receiver and its pointer stores, also in an impl for `List[T]`, are now checked as with `self`. The expected result type now reaches its arguments, so `let r: U8 = h.pick(1, 200)` builds, and the errors point at the same place as with `self`.
+- A later parameter named `_self` is no longer taken for the receiver: a method with a callback or slot there is checked as with any other name.
 - **An error says when the check cannot tell which effects a call or a value has (section 4.15).** The text is "the effects of this call to `fire` cannot be worked out", with code `E0500`, or `E0539` in `main`. For a value it is `E0574`, with "the effects of this value cannot be worked out". The error names no effect, because there is none to add to the `!` list, and `blink fix` leaves the program as it is. Where the check can, it points at the argument and gives a repair, as "write `Some(h)` in the call instead of the name `b`". When the same call also lacks an effect that has a name, the error reports only that effect.
 
 - **A task that starts in a `with arena { }` block can run after the block ends (section 5.2).** `with arena { async.spawn(..) }` with an `await` after the block passed `blink check`, and the task then read freed memory and could crash.

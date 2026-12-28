@@ -5304,7 +5304,7 @@ fn tc_ud_already_blamed(tid: Int) -> Int {
 // binder the user cannot annotate.
 fn tc_ud_judge_binder(vname: Str, tid: Int, decl_node: Int) ! Diag.Report {
     if decl_node == -1 { return }
-    if vname == "self" || tc_calls.rejected_values.contains(decl_node) { return }
+    if tc_binder_is_receiver(decl_node) || tc_calls.rejected_values.contains(decl_node) { return }
     for root in tc_ud_metavar_roots(tid) { if tc_calls.lost_to_error.contains(root) { return } }
     if node_kind(decl_node) == NodeKind.LetBinding && !tc_ud_never_ret_may_settle(tid) && !tc_ud_conversion_may_settle(tid) && !tc_ud_param_may_settle(tid) && !tc_ud_late_call_may_settle(tid) && !tc_ud_await_of_open_binding(tid, decl_node) {
         tc_report_under_determined(vname, tid, decl_node)
@@ -9648,7 +9648,7 @@ fn tc_bound_arg_at(sig: Int, tp: Str, node: Int) -> Int {
     // A `Type.method(recv, ..)` call has an owner on record, and its arguments hold the
     // receiver, so argument i is parameter i; an instance call's argument i is parameter i + 1.
     let mut off = 0
-    if k == NodeKind.MethodCall && !tc_calls.static_owners.contains(node) && fs.params_count > 0 && fnsig_param_names.get(fs.params_start).unwrap() == "self" { off = 1 }
+    if k == NodeKind.MethodCall && !tc_calls.static_owners.contains(node) && tc_sig_has_receiver(fs) { off = 1 }
     let mut i = 0
     while i < sublist_length(args) && i + off < fs.params_count {
         let a = sublist_get(args, i)
@@ -12893,7 +12893,7 @@ fn tc_call_arg_parts(call: Int, expected: Int) -> List[ExpectedPart] {
 // argument. A local is known by its recorded binder, so the answer is the same once the walk
 // has closed its scope.
 fn tc_call_self_offset(call: Int, fs: FnSigEntry) -> Int {
-    if node_kind(call) != NodeKind.MethodCall || fs.params_count == 0 || (fnsig_param_names.get(fs.params_start) ?? "") != "self" { return 0 }
+    if node_kind(call) != NodeKind.MethodCall || !tc_sig_has_receiver(fs) { return 0 }
     let obj = node_obj(call)
     if obj != -1 && node_kind(obj) == NodeKind.Ident && nr_has_binding(node_name(obj)) == 0 && tc_ident_binder_node(obj) == -1 { return 0 }
     1
@@ -30672,17 +30672,17 @@ fn tc_written_clone_type_head(td: Int, name: Str) -> Str {
     "{name}{tc_type_param_names(node_type_params(td))}"
 }
 
-// Whether `e` reads field `f` of `self`, as `self.f` or `self.f.clone()`.
-fn tc_reads_self_field(e: Int, f: Str) -> Bool {
+// Whether `e` reads field `f` of the receiver `recv`, as `self.f` or `self.f.clone()`.
+fn tc_reads_self_field(e: Int, f: Str, recv: Str) -> Bool {
     let k = node_kind(e)
     if k == NodeKind.MethodCall {
         let args = node_args(e)
         if node_method(e) != "clone" || (args != -1 && sublist_length(args) != 0) { return false }
-        return tc_reads_self_field(node_obj(e), f)
+        return tc_reads_self_field(node_obj(e), f, recv)
     }
     if k != NodeKind.FieldAccess || node_name(e) != f { return false }
     let o = node_obj(e)
-    node_kind(o) == NodeKind.Ident && node_name(o) == "self"
+    node_kind(o) == NodeKind.Ident && node_name(o) == recv
 }
 
 // Whether the impl `im` of Clone for the declaration `td` only copies the value: its one
@@ -30692,7 +30692,8 @@ fn tc_written_clone_copies(im: Int, td: Int) -> Bool {
     let methods = node_methods(im)
     if methods == -1 || sublist_length(methods) != 1 { return false }
     let m = sublist_get(methods, 0)
-    if node_name(m) != "clone" { return false }
+    if node_name(m) != "clone" || !tc_param_is_receiver(m, 0) { return false }
+    let recv = node_name(sublist_get(node_params(m), 0))
     let body = node_body(m)
     if body == -1 || node_kind(body) != NodeKind.Block { return false }
     let stmts = node_stmts(body)
@@ -30701,7 +30702,7 @@ fn tc_written_clone_copies(im: Int, td: Int) -> Bool {
     if tail == -1 { return false }
     let v = tc_block_tail_value(tail)
     if v == -1 { return false }
-    if node_kind(v) == NodeKind.Ident { return node_name(v) == "self" }
+    if node_kind(v) == NodeKind.Ident { return node_name(v) == recv }
     if node_kind(v) != NodeKind.StructLit { return false }
     let lit_name = node_type_name(v)
     let lit_base = match lit_name.byte_index_of("[", 0) {
@@ -30723,7 +30724,7 @@ fn tc_written_clone_copies(im: Int, td: Int) -> Bool {
         while j < sublist_length(lit_fields) {
             let lf = sublist_get(lit_fields, j)
             if node_kind(lf) == NodeKind.StructLitField && node_name(lf) == node_name(df) {
-                found = tc_reads_self_field(node_value(lf), node_name(df))
+                found = tc_reads_self_field(node_value(lf), node_name(df), recv)
             }
             j = j + 1
         }
@@ -35785,13 +35786,38 @@ fn nr_refuse_uppercase_trait_assoc_fns(program: Int) ! Diag.Report {
     }
 }
 
-// Whether the first parameter of `f` is a receiver: `self`, or `_self` for one the body does
-// not read.
+// A receiver is written `self`, or `_self` for one the body does not read. The name alone does
+// not make a receiver: ask tc_param_is_receiver or tc_binder_is_receiver.
+fn tc_is_receiver_name(name: Str) -> Bool {
+    name == "self" || name == "_self"
+}
+
+// Whether parameter `i` of `decl` is its receiver: the first parameter of a method. A later
+// parameter, or one of a free function, can be named `_self`.
+pub fn tc_param_is_receiver(decl: Int, i: Int) -> Bool ! State {
+    i == 0 && decl >= 0 && (tc_method_block.get(decl) ?? -1) != -1 && tc_fn_first_param_is_self(decl)
+}
+
+// Whether the binder `binder` is the receiver of the method that declares it.
+pub fn tc_binder_is_receiver(binder: Int) -> Bool ! State {
+    if binder < 0 || node_kind(binder) != NodeKind.Param || !tc_is_receiver_name(node_name(binder)) { return false }
+    let owner = tc_param_owner(binder)
+    owner >= 0 && tc_param_index(owner, binder) == 0 && tc_param_is_receiver(owner, 0)
+}
+
+// Whether a signature's first parameter is a receiver. A signature with no declaration has the
+// names the compiler wrote.
+fn tc_sig_has_receiver(fs: FnSigEntry) -> Bool ! State {
+    if fs.params_count == 0 { return false }
+    if fs.decl >= 0 { return tc_param_is_receiver(fs.decl, 0) }
+    (fnsig_param_names.get(fs.params_start) ?? "") == "self"
+}
+
+// Whether the first parameter of `f` is a receiver.
 fn tc_fn_first_param_is_self(f: Int) -> Bool {
     let params = node_params(f)
     if params == -1 || sublist_length(params) == 0 { return false }
-    let name = node_name(sublist_get(params, 0))
-    name == "self" || name == "_self"
+    tc_is_receiver_name(node_name(sublist_get(params, 0)))
 }
 
 // Where `fn T.name` writes `T`: the first `T.name` on the declaration's first line, else its `fn`.
@@ -43273,7 +43299,7 @@ fn tc_taking_method(rk: Int, taker: Str) -> Str {
             while ps != -1 && k < sublist_length(ps) {
                 let p = sublist_get(ps, k)
                 k = k + 1
-                if node_name(p) == "self" { continue }
+                if tc_param_is_receiver(m, k - 1) { continue }
                 let head = match node_type_name(p).byte_index_of("[", 0) {
                     Some(br) => node_type_name(p).byte_slice(0, br)
                     None => node_type_name(p)
@@ -43294,8 +43320,9 @@ fn tc_self_only_method(tname: Str, name: Str) -> Bool ! State {
         if row.trait_key != "" {
             for tm in tc_tmsig_pool {
                 if tm.trait_name != row.trait_key || tm.method != name { continue }
-                let ps = node_params(fnsig_pool.get(tm.sig).unwrap().decl)
-                if ps != -1 && sublist_length(ps) == 1 && node_name(sublist_get(ps, 0)) == "self" { return true }
+                let decl = fnsig_pool.get(tm.sig).unwrap().decl
+                let ps = node_params(decl)
+                if ps != -1 && sublist_length(ps) == 1 && tc_param_is_receiver(decl, 0) { return true }
             }
         }
         let ms = node_methods(row.im)
@@ -43305,7 +43332,7 @@ fn tc_self_only_method(tname: Str, name: Str) -> Bool ! State {
             j = j + 1
             if node_name(m) != name { continue }
             let ps = node_params(m)
-            if ps != -1 && sublist_length(ps) == 1 && node_name(sublist_get(ps, 0)) == "self" { return true }
+            if ps != -1 && sublist_length(ps) == 1 && tc_param_is_receiver(m, 0) { return true }
         }
     }
     false
@@ -44798,7 +44825,7 @@ fn tc_impl_qualified_calls(keys: List[Str], insts: List[Str], owner: Str, method
         if psl != -1 {
             for p in 0..sublist_length(psl) {
                 let pn = node_name(sublist_get(psl, p))
-                params.push(if pn == "self" { "receiver" } else { pn })
+                params.push(if tc_param_is_receiver(decl, p) { "receiver" } else { pn })
             }
         }
         let ps = params.join(", ")
@@ -46257,7 +46284,7 @@ fn nr_refuse_untyped_params(fn_node: Int, is_method: Bool) ! Diag.Report {
     while i < sublist_length(params_sl) {
         let p = sublist_get(params_sl, i)
         let name = node_name(p)
-        let receiver = is_method && i == 0 && (name == "self" || name == "_self")
+        let receiver = is_method && i == 0 && tc_is_receiver_name(name)
         if !receiver && nr_param_is_untyped(p) { nr_report_untyped_param(p, "") }
         i = i + 1
     }
@@ -63387,7 +63414,7 @@ fn tc_tm_wild_fn_args(node: Int, decl: Int) -> List[Int] {
     let ps = node_params(decl)
     let args = node_args(node)
     if ps == -1 || args == -1 { return out }
-    let lead = tc_er_self_lead(node, ps)
+    let lead = tc_er_self_lead(node, decl)
     let mut i = 0
     while i < sublist_length(args) {
         let arg = sublist_get(args, i)
@@ -63764,7 +63791,7 @@ pub fn tc_decl_has_mut_self(decl: Int) -> Bool ! State {
     let params = node_params(decl)
     if params == -1 || sublist_length(params) == 0 { return false }
     let first = sublist_get(params, 0)
-    node_kind(first) == NodeKind.Param && node_name(first) == "self" && node_is_mut(first) != 0
+    node_kind(first) == NodeKind.Param && tc_param_is_receiver(decl, 0) && node_is_mut(first) != 0
 }
 
 // The ident that names the `let mut` binding a receiver path or a place starts at, or -1 when
@@ -64346,7 +64373,7 @@ fn tc_check_alias_args(call: Int) ! TypeCheck.Resolve, Diag.Report {
     let params = node_params(decl)
     if args == -1 || params == -1 { return }
     let method = node_kind(call) == NodeKind.MethodCall
-    let has_self = method && sublist_length(params) > 0 && node_name(sublist_get(params, 0)) == "self"
+    let has_self = method && tc_param_is_receiver(decl, 0)
     let self_given = has_self && tc_tid_is_no_info(tc_lookup_node_tid(node_obj(call))) != 0
     let offset = if has_self && !self_given { 1 } else { 0 }
     let mut i = 0
@@ -64561,7 +64588,8 @@ fn tc_report_param_assign(name: Str, target: Int, root: Int, param: Int) ! Diag.
     let copy_note = "a write to a parameter changes only this function's copy"
     let mut note = if field_write { "{copy_note}; to give the caller the new value, return it" } else { copy_note }
     let mut help = "shadow it at the top of the body: `let mut {name} = {name}`"
-    if name == "self" {
+    // `_self` can be copied by a `let`, but in `enter` the copy never reaches `exit()`.
+    if name == "self" || (tc_binder_is_receiver(param) && tc_in_block_handler_enter()) {
         help = "build a new value and return it"
         let field = tc_first_field_of(target, root)
         if field != "" && tc_in_block_handler_enter() {
@@ -73476,7 +73504,7 @@ fn tc_er_call_binds(node: Int, decl: Int) -> Map[Str, Int] ! TypeCheck.Resolve, 
     let fs = fnsig_pool.get(idx).unwrap()
     let params_sl = node_params(decl)
     let mut lead: List[Int] = []
-    if tc_er_self_lead(node, params_sl) == 1 {
+    if tc_er_self_lead(node, decl) == 1 {
         let t = tc_lookup_node_tid(node_obj(node))
         if t >= 0 && tc_tid_is_no_info(resolve_alias_tid(tc_resolve(t))) == 0 { lead.push(t) }
     }
@@ -75433,7 +75461,7 @@ fn tc_note_call_writes(call: Int, mut written: MutWrites) ! TypeCheck.Resolve {
     if args == -1 { return }
     let through_value = unread || tc_call_is_through_value(call) || (decl >= 0 && node_kind(decl) == NodeKind.LetBinding) || (decl < 0 && !method && tc_tid_kind(resolve_alias_tid(tc_resolve(tc_lookup_node_tid(node_left(call))))) == TyKind.Fn)
     let params = if decl >= 0 { node_params(decl) } else { -1 }
-    let has_self = method && params != -1 && sublist_length(params) > 0 && node_name(sublist_get(params, 0)) == "self"
+    let has_self = method && tc_param_is_receiver(decl, 0)
     // `Trait.m(x, a)` gives `self` as its first argument, and its receiver has no value type. A
     // receiver of unknown type has none either, so then an argument may fill either parameter.
     let self_given = has_self && tc_tid_is_no_info(tc_lookup_node_tid(node_obj(call))) != 0
@@ -76396,7 +76424,7 @@ fn tc_fr_bound_row(program: Int, steps: List[Int]) -> Option[Option[List[Str]]] 
     let mut read = SlotRead.Unknown
     if decl >= 0 && node_kind(decl) == NodeKind.FnDef {
         let ps = node_params(decl)
-        let lead = tc_er_self_lead(call, ps)
+        let lead = tc_er_self_lead(call, decl)
         let mut pi = 0
         let mut formal = -1
         for p in tc_sp_list(ps) {
@@ -77248,8 +77276,8 @@ fn tc_er_leaf_slot_row(program: Int, leaf: Int, owner: ErOwner, mut memo: Map[St
     let named = tc_slot_row_of_tid(tc_lookup_node_tid(leaf))
     if named.len() > 0 && !named.contains("_") { return named }
     if k == NodeKind.Ident {
-        if node_name(leaf) == "self" && tc_er_in_wild_slot_impl(owner.decl) { return ["_"] }
         let b = tc_ident_binder_node(leaf)
+        if tc_binder_is_receiver(b) && tc_er_in_wild_slot_impl(owner.decl) { return ["_"] }
         if b >= 0 && node_kind(b) == NodeKind.Param { return named }
         // A `for` binder holds an item of what the loop walks, and a match binder a part of
         // what the match reads.
@@ -77317,7 +77345,7 @@ fn tc_er_fn_result_row(program: Int, node: Int, decl: Int, named: List[Str], own
         if node_name(ret) == tp {
             let mut out: List[Str] = []
             let args = node_args(node)
-            let lead = tc_er_self_lead(node, ps)
+            let lead = tc_er_self_lead(node, decl)
             let mut j = 0
             while ps != -1 && args != -1 && j < sublist_length(args) {
                 let arg = sublist_get(args, j)
@@ -78097,7 +78125,7 @@ fn tc_er_slot_stated_row(program: Int, pb: Int, owner: ErOwner, mut memo: Map[St
     if ps == -1 || idx < 0 { return None }
     let fs = fnsig_pool.get(idx).unwrap()
     let args = node_args(call)
-    let lead = tc_er_self_lead(call, ps)
+    let lead = tc_er_self_lead(call, d)
     let arg = sublist_get(args, at)
     let pidx = if node_kind(arg) == NodeKind.NamedArg { tc_er_param_index(ps, node_name(arg)) } else { at + lead }
     if pidx < 0 || pidx >= fs.params_count { return None }
@@ -78667,7 +78695,7 @@ fn tc_er_wild_container_args(node: Int, decl: Int) -> List[(Int, Int)] ! TypeChe
     let idx = tc_decl_sig(decl)
     if ps == -1 || idx < 0 { return out }
     let fs = fnsig_pool.get(idx).unwrap()
-    let lead = tc_er_self_lead(node, ps)
+    let lead = tc_er_self_lead(node, decl)
     let args = node_args(node)
     let mut i = 0
     while args != -1 && i < sublist_length(args) {
@@ -78700,7 +78728,7 @@ fn tc_er_slot_arg_rows(program: Int, node: Int, decl: Int, owner: ErOwner, mut m
     let wild_self = tc_er_in_wild_slot_impl(decl)
     let tparams = tc_er_wild_params(decl)
     let binds = if tparams.len() > 0 { tc_er_call_binds(node, decl) } else { Map() }
-    let lead = tc_er_self_lead(node, ps)
+    let lead = tc_er_self_lead(node, decl)
     if lead == 1 && wild_self { tc_er_push_all(out, tc_er_slot_field_row(program, node_obj(node), "", owner, memo)) }
     let args = node_args(node)
     let mut i = 0
@@ -78710,7 +78738,7 @@ fn tc_er_slot_arg_rows(program: Int, node: Int, decl: Int, owner: ErOwner, mut m
         if pidx >= 0 && pidx < sublist_length(ps) {
             let p = sublist_get(ps, pidx)
             let v = if node_kind(arg) == NodeKind.NamedArg { node_value(arg) } else { arg }
-            if tc_er_param_is_wild_slot(p) || (node_name(p) == "self" && wild_self) {
+            if tc_er_param_is_wild_slot(p) || (tc_param_is_receiver(decl, pidx) && wild_self) {
                 tc_er_push_all(out, tc_er_slot_field_row(program, v, "", owner, memo))
             } else if tc_er_bound_runs_slot(p, tparams, binds) {
                 tc_er_push_all(out, tc_er_held_row(program, v, owner, memo))
@@ -79161,7 +79189,7 @@ fn tc_er_arg_param(call: Int, arg: Int) -> Int ! TypeCheck.Resolve {
     let ps = node_params(d)
     let args = node_args(call)
     if ps == -1 { return -1 }
-    let lead = tc_er_self_lead(call, ps)
+    let lead = tc_er_self_lead(call, d)
     if lead == 1 && node_obj(call) == arg { return sublist_get(ps, 0) }
     if args == -1 { return -1 }
     let mut i = 0
@@ -79758,7 +79786,7 @@ fn tc_er_generic_result_rows_of(program: Int, call: Int, decl: Int, owner: ErOwn
         if tc_er_ann_mentions(ret, nm) && !names.contains(nm) { names.push(nm) }
         ti = ti + 1
     }
-    let lead = tc_er_self_lead(call, ps)
+    let lead = tc_er_self_lead(call, decl)
     // The receiver of a method gives the type parameters of its impl.
     if lead == 1 && node_obj(call) >= 0 { tc_er_push_all(out, tc_er_held_row(program, node_obj(call), owner, memo)) }
     if names.len() == 0 { return out }
@@ -79846,9 +79874,9 @@ fn tc_er_ann_names(ann: Int, name: Str) -> Bool {
 // 1 when the first parameter of `ps` is `self` and call `node` gives it as its receiver, as
 // `c.then2(f)` does. A call through the trait name, `Chain.then2(c, f)`, gives it as its first
 // argument, so there it is 0.
-fn tc_er_self_lead(node: Int, ps: Int) -> Int {
+fn tc_er_self_lead(node: Int, decl: Int) -> Int ! State {
     if node_kind(node) != NodeKind.MethodCall || tc_late_call_is_qualified(node) { return 0 }
-    if ps == -1 || sublist_length(ps) == 0 || node_name(sublist_get(ps, 0)) != "self" { return 0 }
+    if !tc_param_is_receiver(decl, 0) { return 0 }
     1
 }
 
@@ -80048,7 +80076,7 @@ fn tc_er_write_index(program: Int, owner: ErOwner) ! TypeCheck.Resolve, Diag.Rep
                 }
             } else if f.decl >= 0 && node_kind(f.decl) == NodeKind.FnDef && node_params(f.decl) != -1 {
                 let ps = node_params(f.decl)
-                let lead = tc_er_self_lead(i, ps)
+                let lead = tc_er_self_lead(i, f.decl)
                 let mut pi = 0
                 while pi < sublist_length(ps) {
                     let a0 = tc_er_param_arg(i, ps, lead, pi)
@@ -80993,7 +81021,7 @@ fn tc_slot_miss_place(place: Int) -> SlotMissPlace ! Diag.Report {
             let m = sublist_get(ms, j)
             j = j + 1
             let ps = node_params(m)
-            if ps == -1 || sublist_length(ps) != 2 || node_name(sublist_get(ps, 0)) != "self" { continue }
+            if ps == -1 || sublist_length(ps) != 2 || !tc_param_is_receiver(m, 0) { continue }
             let ret = node_return_type(m)
             let head = match ret.byte_index_of("[", 0) {
                 Some(br) => ret.byte_slice(0, br)
@@ -82025,7 +82053,7 @@ fn tc_sp_call_row(program: Int, v: Int, path: List[Int], owner: ErOwner) -> Slot
 // type of its parameter has the variable.
 fn tc_sp_var_row(program: Int, v: Int, decl: Int, x: SlotVar, owner: ErOwner) -> SlotRead ! TypeCheck.Resolve, Diag.Report {
     let ps = if decl < 0 || node_kind(decl) != NodeKind.FnDef { -1 } else { node_params(decl) }
-    let lead = tc_er_self_lead(v, ps)
+    let lead = tc_er_self_lead(v, decl)
     let mut reads: List[SlotRead] = []
     let mut pi = 0
     for p in tc_sp_list(ps) {
@@ -82039,7 +82067,7 @@ fn tc_sp_var_row(program: Int, v: Int, decl: Int, x: SlotVar, owner: ErOwner) ->
 
 // Whether param `pi` of `decl` is a `self` that has the `_` of its impl, as it has no written type.
 fn tc_sp_is_wild_self(decl: Int, p: Int, pi: Int) -> Bool {
-    pi == 0 && node_name(p) == "self" && node_type_ann(p) == -1 && tc_er_in_wild_slot_impl(decl)
+    tc_param_is_receiver(decl, pi) && node_type_ann(p) == -1 && tc_er_in_wild_slot_impl(decl)
 }
 
 // Puts in `out` the `_` places of the results of the callbacks in type `t0`. False when a callback
@@ -82084,7 +82112,7 @@ fn tc_sp_in_impl(decl: Int) -> Bool {
 // type with `_` holds.
 fn tc_sp_call_wild(program: Int, v: Int, decl: Int, owner: ErOwner) -> SlotRead ! TypeCheck.Resolve, Diag.Report {
     let ps = node_params(decl)
-    let lead = tc_er_self_lead(v, ps)
+    let lead = tc_er_self_lead(v, decl)
     if ps == -1 { return tc_sp_held(tc_er_call_wild_row(program, v, decl, owner, Map())) }
     let mut reads: List[SlotRead] = []
     let mut pi = 0
@@ -82253,7 +82281,7 @@ fn tc_sp_index() ! TypeCheck.Resolve {
             let decl = tc_call_facts(i).decl
             if decl >= 0 && node_kind(decl) == NodeKind.FnDef && node_params(decl) != -1 {
                 let ps = node_params(decl)
-                let lead = tc_er_self_lead(i, ps)
+                let lead = tc_er_self_lead(i, decl)
                 let mut pi = lead
                 while pi < sublist_length(ps) {
                     let a0 = tc_er_param_arg(i, ps, lead, pi)
@@ -83559,7 +83587,7 @@ fn tc_sp_wild_args(program: Int, v: Int, p: SlotPlace) -> Option[List[SlotGiven]
     }
     if !row.contains("_") { return None }
     let ps = node_params(decl)
-    let lead = tc_er_self_lead(v, ps)
+    let lead = tc_er_self_lead(v, decl)
     let mut out: List[SlotGiven] = []
     let mut pi = 0
     for q in tc_sp_list(ps) {
@@ -83609,7 +83637,7 @@ fn tc_sp_call_flows(v: Int, p: SlotPlace) -> Option[List[SlotFlow]] ! TypeCheck.
     }
     let at = p.path.slice(0, p.path.len() - x.rest.len())
     let ps = node_params(decl)
-    let lead = tc_er_self_lead(v, ps)
+    let lead = tc_er_self_lead(v, decl)
     let mut out: List[SlotFlow] = []
     let mut pi = 0
     for q in tc_sp_list(ps) {
@@ -84120,7 +84148,7 @@ fn tc_er_check_slot_writes(program: Int, node: Int, k: NodeKind, owner: ErOwner)
     if decl < 0 || node_kind(decl) != NodeKind.FnDef { return }
     let ps = node_params(decl)
     if ps == -1 { return }
-    let lead = tc_er_self_lead(node, ps)
+    let lead = tc_er_self_lead(node, decl)
     tc_er_check_middleware_args(node, ps, lead)
     let mut pi = 0
     while pi < sublist_length(ps) {
@@ -84131,7 +84159,7 @@ fn tc_er_check_slot_writes(program: Int, node: Int, k: NodeKind, owner: ErOwner)
             let _ = tc_sp_check(program, tc_er_param_arg(node, ps, lead, pi - 1), tc_sp_param_tid(decl, p, pi - 1), places, node_is_mut(p) != 0, tc_sp_param_shown(p), owner)
         }
         if node_is_mut(p) == 0 { continue }
-        let is_self = node_name(p) == "self"
+        let is_self = tc_param_is_receiver(decl, pi - 1)
         let place = tc_er_param_arg(node, ps, lead, pi - 1)
         let place2 = if place >= 0 && node_kind(place) == NodeKind.NamedArg { node_value(place) } else { place }
         if place2 < 0 { continue }
@@ -84356,8 +84384,8 @@ fn tc_er_check_stored_middleware_lit(lit: Int, owner: ErOwner) ! TypeCheck.Resol
 
 // The argument that parameter `pidx` of the callee gets at `node`, or -1.
 fn tc_er_param_arg(node: Int, ps: Int, lead: Int, pidx: Int) -> Int {
+    if lead == 1 && pidx == 0 { return node_obj(node) }
     let p = sublist_get(ps, pidx)
-    if node_name(p) == "self" && lead == 1 { return node_obj(node) }
     let args = node_args(node)
     if args == -1 { return -1 }
     let mut i = 0

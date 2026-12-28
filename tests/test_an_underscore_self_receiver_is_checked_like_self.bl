@@ -1,0 +1,605 @@
+import compile_test_helpers.{compile_and_capture, count_of, expect_compiles_clean, expect_contains, expect_error, scratch_root}
+
+// A method whose body does not read its receiver can write `_self`. Each row builds one program
+// with each spelling, and the two must get the same verdict.
+
+fn capture(src: Str, tag: Str) -> Str ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
+    compile_and_capture(src, "underscore_recv_{tag}")
+}
+
+fn callback(r: Str) -> Str {
+    #"import std.io
+trait Run { fn run(self, f: fn() -> () ! _) ! _ }
+type H { k: Int }
+impl Run for H { fn run(#{r}, f: fn() -> () ! _) ! _ { f() } }
+fn pure_one() { H { k: 1 }.run(fn() { io.println("LEAK") }) }
+fn main() { pure_one() }
+"#
+}
+
+fn bounded_argument(r: Str) -> Str {
+    #"import std.io
+trait Get { fn get(self) -> Int ! _ }
+type L { n: Int }
+impl Get for L { fn get(self) -> Int ! IO.Print {
+    io.println("LEAK")
+    self.n
+} }
+trait Mk { fn mk[A: Get](self, a: A) -> Int ! _ }
+type H { k: Int }
+impl Mk for H { fn mk[A: Get](#{r}, a: A) -> Int ! _ { a.get() } }
+fn pure_one() { let _ = H { k: 1 }.mk(L { n: 2 }) }
+fn main() { pure_one() }
+"#
+}
+
+fn returned_callback(r: Str) -> Str {
+    #"import std.io
+trait Wrap { fn wrap(self, n: Int, f: fn() -> () ! _) -> (fn() -> () ! _) }
+type H { k: Int }
+impl Wrap for H { fn wrap(#{r}, _n: Int, f: fn() -> () ! _) -> (fn() -> () ! _) { f } }
+fn pure_one() {
+    let g = H { k: 1 }.wrap(1, fn() { io.println("LEAK") })
+    g()
+}
+fn main() { pure_one() }
+"#
+}
+
+fn two_callbacks(r: Str) -> Str {
+    #"import std.io
+trait Both { fn both(self, f: fn() -> () ! _, g: fn() -> () ! _) ! _ }
+type H { k: Int }
+impl Both for H { fn both(#{r}, f: fn() -> () ! _, g: fn() -> () ! _) ! _ {
+    f()
+    g()
+} }
+fn first_is_loud() { H { k: 1 }.both(fn() { io.println("a") }, fn() { }) }
+fn last_is_loud() { H { k: 1 }.both(fn() { }, fn() { io.eprintln("b") }) }
+fn main() { }
+"#
+}
+
+fn generic_trait(r: Str) -> Str {
+    #"import std.io
+trait Feed[T] { fn feed(self, x: T, f: fn(T) -> () ! _) ! _ }
+type H { k: Int }
+impl Feed[Int] for H { fn feed(#{r}, x: Int, f: fn(Int) -> () ! _) ! _ { f(x) } }
+fn pure_one() { H { k: 1 }.feed(2, fn(n: Int) { io.println("{n}") }) }
+fn main() { pure_one() }
+"#
+}
+
+fn through_trait_name(r: Str) -> Str {
+    #"import std.io
+trait Run { fn run(self, f: fn() -> () ! _) ! _ }
+type H { k: Int }
+impl Run for H { fn run(#{r}, f: fn() -> () ! _) ! _ { f() } }
+fn pure_one() {
+    let h = H { k: 1 }
+    Run.run(h, fn() { io.println("LEAK") })
+}
+fn main() { pure_one() }
+"#
+}
+
+fn pure_callback(r: Str) -> Str {
+    #"trait Run { fn run(self, f: fn() -> () ! _) ! _ }
+type H { k: Int }
+impl Run for H { fn run(#{r}, f: fn() -> () ! _) ! _ { f() } }
+fn pure_one() {
+    let h = H { k: 1 }
+    h.run(fn() { })
+    Run.run(h, fn() { })
+}
+fn main() { pure_one() }
+"#
+}
+
+fn unchecked_middleware(r: Str) -> Str {
+    #"import std.io
+trait Use { fn run(self, mw: fn(fn() -> ()) -> fn() -> () ! _) ! _ }
+type H { k: Int }
+impl Use for H { fn run(#{r}, mw: fn(fn() -> () ! _) -> fn() -> () ! _) ! _ { } }
+fn loud(next: fn() -> () ! _) -> fn() -> () ! (IO.Print, _) { fn() {
+    io.println("m")
+    next()
+} }
+fn pure_one() { H { k: 1 }.run(loud) }
+fn main() { }
+"#
+}
+
+fn receiver_row_given_back(r: Str) -> Str {
+    #"import std.io
+type Cl[! _] { action: fn() -> () ! _ }
+fn say() ! IO.Print { io.println("x") }
+trait Again { fn again(self) -> Self }
+impl Again for Cl[! _] { fn again(#{r}) -> Cl[! _] { #{r} } }
+fn q1() {
+    let c = Cl { action: say }.again()
+    (c.action)()
+}
+fn main() { }
+"#
+}
+
+fn receiver_row_run(r: Str) -> Str {
+    #"import std.io
+type Cl[! _] { action: fn() -> () ! _ }
+fn say() ! IO.Print { io.println("x") }
+fn nop() { }
+trait Go { fn go(self) ! _ }
+impl Go for Cl[! _] { fn go(#{r}) ! _ { (#{r}.action)() } }
+fn q1() { Cl { action: say }.go() }
+fn q2() {
+    let c = Cl { action: say }
+    Go.go(c)
+}
+fn ok() { Cl { action: nop }.go() }
+fn main() { }
+"#
+}
+
+test "an effect of a callback or bounded argument reaches the caller" {
+    for r in ["self", "_self"] {
+        expect_error(capture(callback(r), "callback"), "E0500", "callback, {r}")
+        expect_error(capture(bounded_argument(r), "bounded"), "E0500", "bounded argument, {r}")
+        expect_error(capture(generic_trait(r), "generic_trait"), "E0500", "generic trait, {r}")
+        expect_error(capture(through_trait_name(r), "trait_name"), "E0500", "call through the trait name, {r}")
+        expect_error(capture(unchecked_middleware(r), "middleware"), "E0500", "callback that takes a callback, {r}")
+    }
+}
+
+test "a method that gives a callback back does not hide its effect" {
+    for r in ["self", "_self"] {
+        expect_error(capture(returned_callback(r), "returned"), "E0500", "returned callback, {r}")
+    }
+}
+
+test "each of two callbacks keeps its own effects" {
+    for r in ["self", "_self"] {
+        let out = capture(two_callbacks(r), "two_callbacks")
+        expect_contains(out, "needs effect `IO.Print`, which `first_is_loud`", "first callback, {r}")
+        expect_contains(out, "needs effect `IO.Eprint`, which `last_is_loud`", "last callback, {r}")
+    }
+}
+
+test "a pure callback stays accepted" {
+    for r in ["self", "_self"] {
+        expect_compiles_clean(capture(pure_callback(r), "pure"), "pure callback, {r}")
+    }
+}
+
+test "an effect held by the receiver's own slot reaches the caller" {
+    for r in ["self", "_self"] {
+        expect_error(capture(receiver_row_given_back(r), "row_back"), "E0500", "receiver given back, {r}")
+        let out = capture(receiver_row_run(r), "row_run")
+        expect_contains(out, "which `q1`", "method call, {r}")
+        expect_contains(out, "which `q2`", "call through the trait name, {r}")
+        assert_eq(count_of(out, "\"E0500\""), 2)
+    }
+}
+
+fn mut_argument(r: Str, binding: Str) -> Str {
+    #"trait Tk {
+    fn take(self, mut xs: List[Int])
+    fn two(self, a: List[Int], mut xs: List[Int])
+}
+type H { k: Int }
+impl Tk for H {
+    fn take(#{r}, mut xs: List[Int]) { xs.push(1) }
+    fn two(#{r}, _a: List[Int], mut xs: List[Int]) { xs.push(1) }
+}
+fn main() {
+    let h = H { k: 1 }
+    #{binding} ys: List[Int] = []
+    h.take(ys)
+    let zs: List[Int] = []
+    #{binding} ws: List[Int] = []
+    h.two(zs, ws)
+    let _ = ys.len() + ws.len()
+}
+"#
+}
+
+test "a `mut` parameter after the receiver sees which argument is immutable" {
+    for r in ["self", "_self"] {
+        let bad = capture(mut_argument(r, "let"), "mut_arg")
+        assert_eq(count_of(bad, "\"W0608\""), 2)
+        let good = capture(mut_argument(r, "let mut"), "mut_arg_ok")
+        assert_eq(count_of(good, "\"W0608\""), 0)
+        assert_eq(count_of(good, "\"UnusedMut\""), 0)
+    }
+}
+
+fn mut_receiver(r: Str, binding: Str) -> Str {
+    #"trait Bump { fn bump(mut self) }
+type C { items: List[Int] }
+impl Bump for C { fn bump(mut #{r}) { #{r}.items.push(2) } }
+fn main() {
+    #{binding} c = C { items: [1] }
+    c.bump()
+    let _ = c.items.len()
+}
+"#
+}
+
+fn mut_receiver_stores_in_slot(r: Str) -> Str {
+    #"import std.io
+type Srv[! _] { routes: List[fn() -> () ! _] }
+fn say() ! IO.Print { io.println("x") }
+fn nop() { }
+trait Routes { fn add(mut self, h: fn() -> () ! _) }
+impl Routes for Srv[! _] { fn add(mut #{r}, h: fn() -> () ! _) { #{r}.routes.push(h) } }
+fn pure2() {
+    let mut s = Srv { routes: [nop] }
+    s.add(say)
+    for r in s.routes { r() }
+}
+fn main() { }
+"#
+}
+
+test "a `mut` receiver that stores a callback keeps its effects" {
+    for r in ["self", "_self"] {
+        let out = capture(mut_receiver_stores_in_slot(r), "slot_store")
+        expect_contains(out, "this value has `IO.Print`", "the error is at the call, {r}")
+        assert_eq(count_of(out, "\"E0574\""), 1)
+    }
+}
+
+test "a `mut` receiver needs a `mut` binding" {
+    for r in ["self", "_self"] {
+        expect_error(capture(mut_receiver(r, "let"), "mut_recv"), "MutationRequiresMut", "immutable binding, {r}")
+        let good = capture(mut_receiver(r, "let mut"), "mut_recv_ok")
+        expect_compiles_clean(good, "mutable binding, {r}")
+        assert_eq(count_of(good, "\"UnusedMut\""), 0)
+    }
+}
+
+fn pointer_stored_by_method(r: Str) -> Str {
+    #"type Bag { n: Int }
+trait Sink { fn sink(self, mut ps: List[Ptr[U8]], p: Ptr[U8]) }
+impl Sink for Bag {
+    @trusted(audit: "X-6")
+    fn sink(#{r}, mut ps: List[Ptr[U8]], p: Ptr[U8]) { ps.push(p) }
+}
+fn main() {
+    with ffi.scope() as outer {
+        let mut ps: List[Ptr[U8]] = []
+        let _kept: Ptr[U8] = outer.alloc[U8]()
+        let bag = Bag { n: 1 }
+        with ffi.scope() as inner {
+            bag.sink(ps, inner.alloc[U8]())
+        }
+        let _ = ps.len()
+    }
+}
+"#
+}
+
+test "a method cannot store a pointer of an inner scope in an outer list" {
+    for r in ["self", "_self"] {
+        expect_error(capture(pointer_stored_by_method(r), "ptr"), "PtrTagMismatch", "pointer stored, {r}")
+    }
+}
+
+test "the help for a method that only copies the receiver is to remove the impl" {
+    for r in ["self", "_self"] {
+        let src = #"type P { a: Int }
+impl Clone for P { fn clone(#{r}) -> P { P { a: #{r}.a } } }
+fn main() { }
+"#
+        expect_contains(capture(src, "clone"), "remove this impl", "clone, {r}")
+    }
+}
+
+test "the help for a method that gives the receiver back is to remove the impl" {
+    for r in ["self", "_self"] {
+        let src = #"type P { a: Int }
+impl Clone for P { fn clone(#{r}) -> P { #{r} } }
+fn main() { }
+"#
+        expect_contains(capture(src, "clone_back"), "remove this impl", "clone, {r}")
+    }
+}
+
+test "the help for an ambiguous method does not write the receiver as an argument" {
+    for r in ["self", "_self"] {
+        let src = #"trait Conv[T] { fn go(#{r}, n: Int) -> Int }
+fn f[H: Conv[Int] + Conv[Str]](h: H) -> Int { h.go(1) }
+fn main() { }
+"#
+        expect_contains(capture(src, "ambiguous"), ".go(receiver, n)", "ambiguous call, {r}")
+    }
+}
+
+test "the help for a method read as a field is to call it" {
+    for r in ["self", "_self"] {
+        let src = #"trait Nm { fn name(#{r}) -> Int }
+type H { k: Int }
+impl Nm for H { fn name(#{r}) -> Int { 1 } }
+fn main() {
+    let h = H { k: 1 }
+    let _n: Int = h.name
+}
+"#
+        expect_contains(capture(src, "field_read"), "h.name()", "field read, {r}")
+    }
+}
+
+test "the help for a slot that cannot be assigned names the setter method" {
+    for r in ["self", "_self"] {
+        let src = #"import std.io
+type Cl[! _] { action: fn() -> () ! _ }
+fn say() ! IO.Print { io.println("x") }
+fn nop() { }
+trait W { fn with_action(self, action: fn() -> () ! _) -> Cl[! _] }
+impl W for Cl[! _] { fn with_action(#{r}, action: fn() -> () ! _) -> Cl[! _] { Cl { action: action } } }
+fn pure_one() {
+    let mut c = Cl { action: nop }
+    c.action = say
+}
+fn main() { }
+"#
+        expect_contains(capture(src, "setter"), ".with_action(say)", "setter, {r}")
+    }
+}
+
+test "a field write in `enter` is told that `exit` does not see a copy" {
+    for r in ["self", "_self"] {
+        let src = #"type C { n: Int }
+impl BlockHandler for C {
+    type Context = ()
+    fn enter(#{r}) -> () { #{r}.n = 2 }
+    fn exit(self, _ok: Bool) { }
+}
+fn main() { }
+"#
+        expect_contains(capture(src, "enter"), "`exit()` receives the value the `with` item built", "enter, {r}")
+    }
+}
+
+// Only the first parameter is the receiver. A later one can be named `_self` too, and each row
+// below must get the verdict of the same program with the name `plain`.
+
+fn later_mut_slot_list(p: Str) -> Str {
+    #"import std.io
+fn say() ! IO.Print { io.println("x") }
+trait Tk { fn take(self, mut xs: List[fn() -> () ! _], f: fn() -> () ! _) }
+type H { k: Int }
+impl Tk for H { fn take(_self, mut #{p}: List[fn() -> () ! _], f: fn() -> () ! _) { #{p}.push(f) } }
+fn q1() {
+    let mut fs: List[fn() -> ()] = []
+    H { k: 1 }.take(fs, say)
+    for f in fs { f() }
+}
+fn main() { }
+"#
+}
+
+fn callback_before_mut_slot_list(p: Str) -> Str {
+    #"import std.io
+fn say() ! IO.Print { io.println("x") }
+trait Tk { fn take(self, f: fn() -> () ! _, mut xs: List[fn() -> () ! _]) }
+type H { k: Int }
+impl Tk for H { fn take(_self, #{p}: fn() -> () ! _, mut xs: List[fn() -> () ! _]) { xs.push(#{p}) } }
+fn q1() {
+    let mut fs: List[fn() -> ()] = []
+    H { k: 1 }.take(say, fs)
+    for f in fs { f() }
+}
+fn main() { }
+"#
+}
+
+fn later_mut_slot_struct(p: Str) -> Str {
+    #"import std.io
+type Srv[! _] { routes: List[fn() -> () ! _] }
+fn say() ! IO.Print { io.println("x") }
+fn nop() { }
+trait Reg { fn reg(self, mut s: Srv[! _], f: fn() -> () ! _) }
+type H { k: Int }
+impl Reg for H { fn reg(_self, mut #{p}: Srv[! _], f: fn() -> () ! _) { #{p}.routes.push(f) } }
+fn q1() {
+    let mut s = Srv { routes: [nop] }
+    H { k: 1 }.reg(s, say)
+    for r in s.routes { r() }
+}
+fn main() { }
+"#
+}
+
+fn later_slot_list_of_a_row_holder(p: Str) -> Str {
+    #"import std.io
+type Srv[! _] { routes: List[fn() -> () ! _] }
+fn say() ! IO.Print { io.println("loud") }
+fn nop() { }
+trait Reg { fn reg(self, mut xs: List[fn() -> () ! _], f: fn() -> () ! _) }
+impl Reg for Srv[! _] { fn reg(_self, mut #{p}: List[fn() -> () ! _], f: fn() -> () ! _) { #{p}.push(f) } }
+fn q1() ! IO.Print {
+    let s = Srv { routes: [nop] }
+    let mut ys: List[fn() -> () ! IO.Print] = []
+    s.reg(ys, say)
+    for r in ys { r() }
+}
+fn main() { }
+"#
+}
+
+test "a later `_self` parameter that stores a callback is not taken for the receiver" {
+    for p in ["plain", "_self"] {
+        expect_error(capture(later_mut_slot_list(p), "later_list"), "EffectMismatchInFnType", "mut list, {p}")
+        expect_error(capture(callback_before_mut_slot_list(p), "later_cb_first"), "EffectMismatchInFnType", "callback first, {p}")
+        expect_error(capture(later_mut_slot_struct(p), "later_struct"), "EffectMismatchInFnType", "mut struct, {p}")
+        let out = capture(later_slot_list_of_a_row_holder(p), "later_holder")
+        expect_compiles_clean(out, "list beside a row holder, {p}")
+    }
+}
+
+fn later_argument(p: Str, param: Str, body: Str, arg: Str) -> Str {
+    #"import std.io
+type Cl[! _] { action: fn() -> () ! _ }
+fn say() ! IO.Print { io.println("x") }
+trait Run { fn run(self, #{param}) ! _ }
+type H { k: Int }
+impl Run for H { fn run(_self, #{p}#{body} } }
+fn q1() { H { k: 1 }.run(#{arg}) }
+fn main() { }
+"#
+}
+
+fn later_plain_argument(p: Str) -> Str {
+    #"trait Run { fn run(self, n: Int) -> Int }
+type H { k: Int }
+impl Run for H { fn run(_self, #{p}: Int) -> Int { #{p} } }
+fn main() { let _ = H { k: 1 }.run(2) }
+"#
+}
+
+fn later_mut_argument(p: Str) -> Str {
+    #"trait Tk { fn take(self, mut xs: List[Int]) }
+type H { k: Int }
+impl Tk for H { fn take(_self, mut #{p}: List[Int]) { #{p}.push(1) } }
+fn main() {
+    let ys: List[Int] = []
+    H { k: 1 }.take(ys)
+    let _ = ys.len()
+}
+"#
+}
+
+test "a later `_self` parameter keeps the checks of its argument form" {
+    for p in ["plain", "_self"] {
+        expect_compiles_clean(capture(later_plain_argument(p), "later_value"), "plain value, {p}")
+        let cb = later_argument(p, "f: fn() -> () ! _", ": fn() -> () ! _) ! _ \{ {p}()", "say")
+        expect_error(capture(cb, "later_cb"), "E0500", "callback, {p}")
+        let slot = later_argument(p, "c: Cl[! _]", ": Cl[! _]) ! _ \{ ({p}.action)()", "Cl \{ action: say }")
+        expect_error(capture(slot, "later_slot"), "E0500", "slot, {p}")
+        expect_error(capture(later_mut_argument(p), "later_mut"), "\"W0608\"", "mut, {p}")
+    }
+}
+
+fn pointer_stored_through_a_generic_impl(r: Str, call: Str) -> Str {
+    #"trait Snk[T] { fn snk(mut self, p: T) }
+impl[T] Snk[T] for List[T] { fn snk(mut #{r}, p: T) { #{r}.push(p) } }
+fn main() {
+    with ffi.scope() as outer {
+        let mut ps: List[Ptr[U8]] = [outer.alloc[U8]()]
+        with ffi.scope() as inner {
+            #{call}
+        }
+        let _ = ps.len()
+    }
+}
+"#
+}
+
+test "a generic impl cannot store a pointer of an inner scope in an outer list" {
+    for r in ["self", "_self"] {
+        for call in ["ps.snk(inner.alloc[U8]())", "Snk.snk(ps, inner.alloc[U8]())"] {
+            expect_error(capture(pointer_stored_through_a_generic_impl(r, call), "poly_ptr"), "PtrTagMismatch", "{call}, {r}")
+        }
+    }
+}
+
+fn result_type_seeds_the_arguments(r: Str, body: Str) -> Str {
+    #"trait Wr {
+    fn pick[A](self, a: A, b: A) -> A
+    fn pr[A, B](self, a: A, b: B) -> (A, B)
+}
+type H { k: Int }
+impl Wr for H {
+    fn pick[A](#{r}, _a: A, b: A) -> A { b }
+    fn pr[A, B](#{r}, a: A, b: B) -> (A, B) { (a, b) }
+}
+#{body}
+"#
+}
+
+test "the expected result type reaches the arguments after the receiver" {
+    let sized = "fn main() \{ let _r: U8 = H \{ k: 1 }.pick(1, 200) }"
+    let from = "fn main() \{ let _r: (U8, Option[Str]) = H \{ k: 1 }.pr(7, None) }"
+    let tail = "fn mk(h: H) -> (List[U8], Option[Str]) \{ h.pr([1, 2], None) }\nfn main() \{ }"
+    for r in ["self", "_self"] {
+        for body in [sized, from, tail] {
+            expect_compiles_clean(capture(result_type_seeds_the_arguments(r, body), "seed"), "{body}, {r}")
+        }
+    }
+}
+
+test "a closure parameter named `_self` in `enter` gets the help of a parameter" {
+    for p in ["plain", "_self"] {
+        let src = #"type C { n: Int }
+impl BlockHandler for C {
+    type Context = ()
+    fn enter(self) -> () {
+        let f = fn(#{p}: C) -> Int {
+            #{p}.n = 2
+            #{p}.n
+        }
+        let _ = f(self)
+    }
+    fn exit(self, _ok: Bool) { }
+}
+fn main() { }
+"#
+        expect_contains(capture(src, "closure_in_enter"), "shadow it at the top of the body", "closure parameter {p}")
+    }
+}
+
+test "a bound that fails points at the argument, past the receiver" {
+    for r in ["self", "_self"] {
+        let src = #"type N { a: Int }
+trait Sh { fn sh[T: Display](self, n: Int, t: T) -> Str }
+type H { k: Int }
+impl Sh for H { fn sh[T: Display](#{r}, n: Int, t: T) -> Str { "{n}{t}" } }
+fn main() { let _ = H { k: 1 }.sh(1, N { a: 2 }) }
+"#
+        expect_contains(capture(src, "bound_place"), "\"line\":5,\"col\":38", "place of the report, {r}")
+    }
+}
+
+test "a `mut _self` receiver is named as the mutable root of a spawned capture" {
+    for r in ["self", "_self"] {
+        let src = #"import std.io
+type C { n: Int }
+trait Sp { fn go(mut self) ! Async }
+impl Sp for C { fn go(mut #{r}) ! Async {
+    async.scope {
+        let h = async.spawn(fn() -> Int { #{r}.n })
+        let _ = h.await
+    }
+} }
+fn main() { }
+"#
+        expect_contains(capture(src, "spawn_root"), "`mut {r}` is a mutable root", "spawned capture, {r}")
+    }
+}
+
+test "a free function keeps each parameter, whatever its name" {
+    let src = #"fn b(mut _self: List[Int]) { _self.push(1) }
+fn main() {
+    let xs: List[Int] = []
+    b(xs)
+}
+"#
+    expect_contains(capture(src, "free_mut"), "\"W0608\"", "mut argument of a free function")
+}
+
+test "a call through a module name does not take the first parameter for a receiver" {
+    for r in ["self", "_self"] {
+        let root = "{scratch_root()}/underscore_recv_pkg_{r}"
+        let _made = process.run("mkdir", ["-p", "{root}/src"]).unwrap()
+        fs.write("{root}/blink.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\n").unwrap()
+        fs.write("{root}/src/dep.bl", "pub fn run({r}: Int, f: fn() -> () ! _) ! _ \{ f() }\n").unwrap()
+        let src = #"import std.io
+import dep
+fn quiet() { dep.run(1, fn() { io.println("LEAK") }) }
+fn main() { quiet() }
+"#
+        let out = capture(src, "pkg_{r}/src/main")
+        expect_error(out, "E0500", "module call, {r}")
+    }
+}
