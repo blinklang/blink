@@ -916,6 +916,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   ```
 
   Write the type of the list, `let mut xs: List[Hold] = []`, and the check refuses the `push`. The other shapes that we know:
+  - A callback parameter goes into a list with a name, and the list goes to a function that declares no effect: `let x = [cb]` and then `all(x)` in `fn go(cb: fn() ! _)`, with `fn all(v: List[fn()])`. Write the type, `let x: List[fn()] = [cb]`, or pass the list directly, `all([cb])`, and the check refuses the program. The type `List[fn() ! _]` on the `let` does not help.
+  - A `let mut` list that starts with a callback parameter gets a list with an effect from a call, as `let mut a = [cb]` and then `a = printers()`, or `let mut a = [[cb]]` and then `a.push(printers())`, with `fn printers() -> List[fn() ! IO.Print]`. The type `List[fn() ! _]` on the `let` does not help. Make the list in one step with a new name, `let b = [..a, ..printers()]` or `let b = [[cb], printers()]`, and the check finds the effect.
   - The empty list is inside another value, as `Bx { v: xs }` or `Some(xs)`, or a generic function fills it, as `addg(xs, loud)`. Write the type of the list.
   - A `let mut` name with no written type gets a second value with another row, as `let mut xs = [Hold { f: quiet }]` and then `xs = ys`. The same is true of a module `let mut`. Write the type: `let mut xs: List[Hold]`. If two names get the value of each other, as `a = b` and then `b = a`, write the type of both.
   - The second value of a `let mut` has the fields of the first in another order, as `p = Pair { a: p.b, b: p.a }`. Write the type: `let mut p: Pair[List[Hold], List[Hold]]`.
@@ -1022,9 +1024,9 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   fn main() { io.println("{make()()}") }
   ```
 
-  A type on `z` or on the closure does not help, and a typed function round the call of `run` does not. Remove a `map` that only gives its item back, or give `map` a named function with written types: `[quiet].map(same)` with `fn same(f: fn() -> Int) -> fn() -> Int { f }`. The same is true when the closure goes into a list, an `Option`, a tuple or a `let mut`.
+  A type on `z` or on the closure does not help, and a typed function round the call of `run` does not. Remove a `map` that only gives its item back, or give `map` a named function with written types: `[quiet].map(same)` with `fn same(f: fn() -> Int) -> fn() -> Int { f }`. The same is true when the closure goes into a list, an `Option`, a tuple or a `let mut` with a written type, or into one that already has a type from an earlier value. If the closure is the first value and no type is written, as `let fs = [fn() -> Int { .. }]`, 0.67 accepts it.
 
-- **A long chain of wrappers in one `let mut` is slow to check (section 4.15).** This occurs when a function with a `! _` callback writes `let p = m` and then `m = fn(next: fn(Int) -> Int ! _) { fn(x: Int) { p(next)(x) } }` for each step. Six steps take about 1 second, and ten take about 25. Use a new `let` for each step, `let m2 = fn(next: ..) { .. m1(next)(x) .. }`, and the check is fast.
+- **A long chain of wrappers in one `let mut` is slow to check (section 4.15).** This occurs when a function with a `! _` callback writes `let p = m` and then `m = fn(next: fn(Int) -> Int ! _) { fn(x: Int) { p(next)(x) } }` for each step. Six steps take about 2 seconds, and ten take about 30. Use a new `let` for each step, `let m2 = fn(next: ..) { .. m1(next)(x) .. }`, and the check is fast.
 
 - **0.67 refuses some other correct programs with callbacks (sections 4.15.1 and 4.15.2).** Breaking Changes lists the shapes that occur most, with their repairs. These are the others:
   - A closure in `map` that pushes its item to an outer list, as `q.map(fn(x) { o.push(x)  1 })` with two `List[fn() ! _]` parameters, is `E0574`. Use a loop: `for x in q { o.push(x) }`.
