@@ -823,6 +823,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   - A value from a call is the receiver of a method, as `let h = mk()` and then `h.go()`, where `go` runs a field of `h`. Write the type, `let h: Hold = mk()`, or write the effect on the method.
   - A named function that takes a `! _` callback goes to a generic function with the values, as `ap([say], runs)` with `fn ap[T, U](xs: List[T], f: fn(T) -> U ! _) ! _`. Write a closure, `ap([say], fn(f) { f() })`, and the check finds the effect.
   - A list literal holds a `??` value, as `[o ?? say]`. Write the type of the list.
+  - A method of a type with a row slot puts its own callback in a `mut` list parameter, as `fn put(self, mut into: List[fn() ! _]) { into.push(self.action) }` for `Cl[! _]`. A written type on the receiver does not help. Write the effect in the type of the list, `let mut fs: List[fn() ! IO.Print] = []`, or make `put` a function that takes the value as a usual parameter.
   - A `match` takes an item from the result of `Clone.clone(xs)`. A written type does not help: declare the effect.
 
 - **0.67 refuses some correct programs that keep functions in a `let` (section 4.15.2).** The error says that the effects of a call cannot be worked out, and 0.66.0 accepts the programs. The first entry of Breaking Changes shows the shape and two repairs. For a struct of your own there is a third repair: give it a row slot, `type Hold[! _] { f: fn() -> Int ! _ }`, in place of a type parameter. A later release will accept the two shapes that the entry names.
