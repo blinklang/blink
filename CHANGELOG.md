@@ -26,6 +26,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   - The parameter is a producer, as `hof(fn() { [quiet] }, fn(f) { let b = f()  let y = b  run_all(y)  y })`. The error says `needs effect ?`. Write `fn(f: fn() -> List[fn() -> Int])`.
   - The parameter holds fn values in a container or a mixed `if`, and the result goes directly to a `! _` function, as `take(r1(Some(p), fn(a) { a }).unwrap())`. Write the type of the result: `let h: Option[fn() -> Int] = r1(Some(p), fn(a) { a })`.
 
+- **A closure in `map` may not push its item to another list (section 4.15.5).** With `fn run(q: List[fn() ! _], mut o: List[fn() ! _])`, `q.map(fn(x) { o.push(x)  1 })` is now `E0574`, although the program is correct. A list `o` that the function makes itself still passes. Use a loop: `for x in q { o.push(x) }`.
+
 - **A type parameter that several values give takes the rows of all of them (section 4.15.1).** This applies to call arguments and struct literal fields. A call of the result needs each effect that one value can have. A parameter of the result takes only the effects that each value takes. Before, a program could run an effect from a function with a pure type. Declare the effect, or pass only pure values. A generic callback such as `itself` in `made(say, itself)` keeps the row of what it takes. With `fn pick0[T](a: T, _b: T) -> T`, `pick0(t1, t0)(say)` is `E0574` when `t1` takes `fn() -> Int ! IO.Print` and `t0` takes `fn() -> Int`. Give each one the parameter type with the effect.
 
 - **A closure literal that gives a type parameter adds its row to it (section 4.15.1).** With `let q: fn() = quiet`, `pass(q, fn(v) { v }, fn() { say() })` can run `say`, so a call of the result needs the effect. Before, a function with no effects could make the call. The same applies to a closure inside `Some(..)`, a list or a call. Declare the effect. If the error then says `needs effect ?`, the first value has a written type in a container, as `let q: Option[fn()] = Some(quiet)`. Remove that type, or write the value in the call.
@@ -351,7 +353,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   Before:
 
   ```blink fragment
-  let s = server_new("127.0.0.1", 8080).get("/", home)
+  let s = server_get(server_new("127.0.0.1", 8080), "/", home)
   server_serve(s)
   let fd = net.listen("127.0.0.1", 8080)
   ```
@@ -632,7 +634,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 ## Known Gaps (unreleased)
 
-**`blink check` is not a security barrier for effects in the shapes below.** An effect that a function does not declare can pass the check there and run. Do not use an effect row as the only guard on code that you do not trust. The gaps are only in programs that put functions in containers, in type parameters or in handler results.
+**`blink check` is not a security barrier for effects in the shapes below.** An effect that a function does not declare can pass the check there and run. Do not use an effect row as the only guard on code that you do not trust. The gaps are only in programs that put functions in containers, in structs, in type parameters or in handler results, or that give a second value to a name that holds one.
 
 - **0.67 passes some programs that 0.66.0 refused (section 4.15).** Each example below prints `LEAK` from a function that declares no effect. 0.66.0 gave `E0500`, `E0574` or `E0301`. To be safe, write the effect, or `! _`, in the row of the function that calls the callback; the check then applies to its callers.
 
@@ -678,6 +680,20 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   fn main() { go() }
   ```
 
+  A generic function takes a pure list and a list with an effect, and gives back the pure one. A `push` through the result puts the effect in the pure list. Here, write the type of the result: `let mut r: List[fn()] = ..`.
+
+  ```blink
+  fn say() ! IO.Print { io.println("LEAK") }
+  fn quiet() {}
+  fn first[T](a: T, _b: T) -> T { a }
+  fn go(q: List[fn()]) {
+      let mut r = first(q, [fn() { say() }])
+      r.push(say)
+      for f in q { f() }
+  }
+  fn main() { go([quiet]) }
+  ```
+
   A handler clause gives back a callback of the function around it.
 
   ```blink
@@ -708,6 +724,30 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   fn main() { go() }
   ```
 
+  A struct with a row slot holds a closure that gives back a function, and the name gets a second value. A written type on the `let` does not help. Write the result type of the closure: `fn() -> (fn()) { say }`.
+
+  ```blink
+  type Maker[! _] { g: fn() -> (fn() ! _) }
+  fn say() ! IO.Print { io.println("LEAK") }
+  fn quiet() {}
+  fn go() {
+      let mut m = Maker { g: fn() { quiet } }
+      m = Maker { g: fn() { say } }
+      (m.g)()()
+  }
+  fn main() { go() }
+  ```
+
+  In one more shape, 0.66.0 stopped with an internal compiler error: a generic function takes a function from a mapped list. Bind it with a type first: `let k: fn() = [1].map(fn(_i) { say }).get(0).unwrap()`, then `last(p, k)()`.
+
+  ```blink
+  fn say() ! IO.Print { io.println("LEAK") }
+  fn quiet() {}
+  fn last[T](_a: T, b: T) -> T { b }
+  fn go(p: fn()) { last(p, [1].map(fn(_i) { say }).get(0).unwrap())() }
+  fn main() { go(quiet) }
+  ```
+
 - **Some programs pass on 0.66.0 and on 0.67, and an effect can run undeclared (section 4.15.5).** 0.67 finds many more of these than 0.66.0, but not all. In this example a list starts empty, has a second name, and gets its first item later:
 
   ```blink
@@ -725,7 +765,10 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
   Write the type of the list, `let mut xs: List[Hold] = []`, and the check refuses the `push`. The other shapes that we know:
   - The empty list is inside another value, as `Bx { v: xs }` or `Some(xs)`, or a generic function fills it, as `addg(xs, loud)`. Write the type of the list.
-  - A name with no written type gets a value with another row, as `let mut xs = [Hold { f: quiet }]` and then `xs = ys`. The same is true of a module `let mut`. Write the type: `let mut xs: List[Hold]`.
+  - A `let mut` name with no written type gets a second value with another row, as `let mut xs = [Hold { f: quiet }]` and then `xs = ys`. The same is true of a module `let mut`. Write the type: `let mut xs: List[Hold]`. If two names get the value of each other, as `a = b` and then `b = a`, write the type of both.
+  - The second value of a `let mut` has the fields of the first in another order, as `p = Pair { a: p.b, b: p.a }`. Write the type: `let mut p: Pair[List[Hold], List[Hold]]`.
+  - The second value of a `let mut` is a parameter that takes a `! _` callback, as `let mut g = app` and then `g = m`. Write a type with no `_`: `let mut g: fn(fn() -> Int) -> Int = app`. With `! _` in the type, the effect still runs.
+  - A generic struct holds a closure that gives back a function, and a `let mut` gets a second one, as `Box { g: fn() { quiet } }` and then `Box { g: fn() { say } }` with `type Box[T] { g: fn() -> T }`. A written type on the `let` does not help. Write the result type of the closure: `fn() -> (fn()) { say }`.
   - A closure whose parameter has no written type is in a field, in a list or is the result of a function, as `Cb { cb: fn(h) { look(h) } }`. Write the type of the parameter: `fn(h: Hold[! IO.Print])`.
   - A named function is in a field of a generic struct, as `G { g: look }` for `G[Hold[! IO.Print]]`. Write a closure with a typed parameter in the field.
   - A value from a call is the receiver of a method, as `let h = mk()` and then `h.go()`, where `go` runs a field of `h`. Write the type, `let h: Hold = mk()`, or write the effect on the method.
@@ -751,6 +794,8 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
   - A callback with a result type of its own, as `run([say], fn(f) { f })` with `fn run[A, T](a: A, cb: fn(A) -> T ! _) -> T ! _`, needs the effects of `say` although nothing calls it. Declare the effect, or write one type parameter: `fn run[A](a: A, cb: fn(A) -> A ! _) -> A ! _`.
   - A closure that joins its parameter with a function that has an effect, and then gives the parameter to a pure place, is `E0574`, as in 0.66.0. Write the type of the parameter: `f: fn(Int) -> Int`.
   - A returned closure or a variant that takes its type from a call result, as `mk(hold(quiet))(fn(h: Hold) { .. })`, can be refused with help that names `Hold[! _]`. Bind the value first: `let x: Hold = hold(quiet)`, then pass `x`.
+
+- **A `skip()` in a task that has a result does not build (section 4.13).** `async.spawn(fn() -> Int { skip("why")  1 })` passes `blink check`, and `blink test` then stops with `GeneratedCDidNotCompile`. 0.66.0 has the same error. Call `skip()` before the spawn, or in a task closure with no result.
 
 ## Breaking Changes (v0.66.0)
 
