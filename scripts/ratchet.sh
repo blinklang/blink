@@ -206,6 +206,8 @@ head1_ref="${RATCHET_HEAD1_REF:-$default_head1_ref}"
 cnt() { rg -o "$1" $2 2>/dev/null | wc -l | tr -d ' '; }
 # PCRE, for a pattern that needs a backreference.
 pcnt() { rg -oP "$1" $2 2>/dev/null | wc -l | tr -d ' '; }
+# PCRE over line breaks. A match counts once, however many lines it covers.
+mcnt() { rg -oUP -r x "$1" $2 2>/dev/null | wc -l | tr -d ' '; }
 
 # cnt() relies on unquoted word-splitting to pass multiple files to rg, so a
 # root containing a space would silently undercount instead of erroring. This
@@ -402,7 +404,7 @@ cg_name_string_compares $(cnt '\b[a-z_0-9]*(method|name|trait)[a-z_0-9]*(\([^()]
 fallback_idiom $(pcnt 'if ([a-z_][a-z_0-9.]*) >= 0 \{ \1 \} else' "$allbl")
 typecheck_str_keyed_tables $(cnt '^(pub )?let mut [A-Za-z_][A-Za-z_0-9]*: Map\[Str' "$tcbl")
 typecheck_spelling_use_marks $(pcnt '(?<!fn )\btc_mark_symbol_used\(' "$tcbl")
-typecheck_unguarded_body_reads $(pcnt '\btc_er_walk\(program, node_body\(|(?<!fn )\btc_state_value_notes\(' "$tcbl")
+typecheck_unguarded_body_reads $(mcnt '\btc_er_walk\(\s*[^,()]+,\s*node_body\(|\btc_names_effect\(\s*node_body\(|(?<!fn )\b(tc_er_walk_fn|tc_state_value_notes)\(' "$tcbl")
 node_pool_writes $(pool_writes "$root")
 str_substring_callers $(( $(cnt '\.(substring|substr)\(' "$allbl") + $(lib_substr "$root") ))
 str_len_in_byte_args $(len_in_byte_args "$root")

@@ -351,7 +351,12 @@ The ratchet keeps these rows over the whole compiler in
 - `typecheck_unguarded_body_reads`: a walk of a fn body, or a read of the
   module state a value touches, in `typecheck.bl`. One that starts inside
   another walk has no end when the body leads back to itself, so new code
-  goes through `tc_er_body_row` or `tc_er_value_touches`.
+  goes through `tc_er_body_row` or `tc_er_value_touches`. The row counts
+  `tc_er_walk` and `tc_names_effect` with `node_body(..)` as the argument,
+  and each call of `tc_er_walk_fn` or `tc_state_value_notes`. It does not
+  catch a body that is held in a local first, `let b = node_body(f)` and
+  then `tc_er_walk(program, b, ..)`, a new helper that does the walk, or a
+  new recursive reader with another name. A reviewer must look for those.
 
 The `module_let_mut` row scans all of `src/` on purpose. It used to name the
 old codegen files, so deleting them would have driven it to 0 by

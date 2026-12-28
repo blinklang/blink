@@ -354,6 +354,17 @@ check_named_row typecheck_spelling_use_marks typecheck.bl \
 check_named_row typecheck_unguarded_body_reads typecheck.bl \
   '    tc_er_walk(program, node_body(cls), [], owner, kids)'
 check_named_row typecheck_unguarded_body_reads typecheck.bl \
+  '    tc_er_walk(prog, node_body(cls), [], owner, kids)'
+check_named_row typecheck_unguarded_body_reads typecheck.bl \
+  '    tc_er_walk(
+        program,
+        node_body(cls),
+        [], owner, kids)'
+check_named_row typecheck_unguarded_body_reads typecheck.bl \
+  '    tc_er_walk_fn(program, decl, msg_ran, assigns, hook, kids)'
+check_named_row typecheck_unguarded_body_reads typecheck.bl \
+  '    let got = tc_names_effect(node_body(cls), [], true)'
+check_named_row typecheck_unguarded_body_reads typecheck.bl \
   '    if tc_state_value_notes(v, owner.assigns).len() > 0 { return true }'
 
 # A module global need not be pub to be shared state.
