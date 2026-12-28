@@ -7,6 +7,26 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 - **A method with the receiver `_self` is now checked like one with `self`.** A program that the compiler accepted can now fail: an effect of a callback or bounded argument reaches the caller (E0500), a `mut _self` method needs a `mut` binding (E0610), and a method cannot store a pointer of an inner `ffi.scope` in an outer list. Declare the effect, write `let mut`, or allocate the pointer in the outer scope.
 - **A call through a module name now counts the effects of an argument for a first parameter named `self`.** In `lib.run(f)`, where `run` is a free function `fn run(self: T, f: fn() -> () ! _) ! _`, the effects of `f` did not reach the caller. Now the caller must declare them (E0500).
 
+- **A call of a generic impl's method through the type name is charged for the type that runs (section 4.15.3).** In `Hold.go(..)`, the instance of `Hold[T]` now comes from the arguments and the result, also where the signature says `Self`. Before, the compiler could read it from the first argument, whatever its type was, and a call could hide an effect. The caller must now declare it (E0500):
+
+  ```blink
+  trait Act { fn act(self) -> Int ! _ }
+  type Loud { n: Int }
+  impl Act for Loud { fn act(self) -> Int ! IO.Print {
+      io.println("loud")
+      self.n
+  } }
+  type Hold[T] { v: T }
+  trait Go { fn go(n: Int, a: Self) -> Int ! _ }
+  impl[T: Act] Go for Hold[T] { fn go(n: Int, a: Self) -> Int ! _ { n + a.v.act() } }
+
+  fn run() -> Int ! IO.Print { Hold.go(1, Hold { v: Loud { n: 2 } }) }
+  ```
+
+  0.66.0 accepts `run` without `! IO.Print`. The same holds for `Self` in a list, an `Option`, a tuple, a function type or the result.
+  - A function that makes such a call with its own type parameter must write `! _`: `fn mid[X: Act](x: X) -> Int ! _ { Hold.go(1, Hold { v: x }) }`. So must a method of the impl that calls `Self.go(1, self)`.
+  - Some calls that 0.66.0 refused are now accepted. With `fn go(h: Hold[Loud], a: Self)`, a call whose `a` holds a type with no effect needs no row.
+
 - **A `let` that holds functions can be refused when it goes to a function with `! _` (sections 4.15.1 and 4.15.2).** This occurs when the `let` holds functions in a list, an `Option` or a generic struct, and the called function also takes a callback or a second such value. 0.66.0 accepts this program:
 
   ```blink

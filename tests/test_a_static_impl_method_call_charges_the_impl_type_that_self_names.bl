@@ -1,0 +1,301 @@
+import compile_test_helpers.{compile_and_capture, compile_and_run, compile_xmod_capture, expect_compiles_clean, expect_error, is_clean_compile}
+
+// `Hold.go(..)` has no receiver, so the call says which `Hold[T]` runs only through its
+// parameters and result. Each program calls once with the `Loud` instance, whose effect a pure
+// caller must be refused, and once with the `Quiet` one, which it may call.
+
+fn types() -> Str {
+    #"trait Act { fn act(self) -> Int ! _ }
+trait Make { fn make() -> Self ! _ }
+type Quiet { n: Int }
+type Loud { n: Int }
+impl Act for Quiet { fn act(self) -> Int { self.n } }
+impl Act for Loud { fn act(self) -> Int ! IO.Print {
+    io.println("loud")
+    self.n
+} }
+impl Make for Quiet { fn make() -> Self { Quiet { n: 1 } } }
+impl Make for Loud { fn make() -> Self ! IO.Print {
+    io.println("loud")
+    Loud { n: 2 }
+} }
+type Hold[T] { v: T }
+type Two[T, U] { v: T, w: U }
+type Box[X] { x: X }
+type HoldQuiet = Hold[Quiet]
+type HoldLoud = Hold[Loud]
+type Same[X] = Hold[X]
+fn quiet() -> Quiet { Quiet { n: 1 } }
+fn loud() -> Loud { Loud { n: 2 } }
+fn hq() -> Hold[Quiet] { Hold { v: quiet() } }
+fn hl() -> Hold[Loud] { Hold { v: loud() } }
+"#
+}
+
+fn program(decls: Str, body: Str) -> Str {
+    #"#{types()}#{decls}
+fn pure_one() -> Int {
+    #{body}
+}
+fn main() { let _ = pure_one() }
+"#
+}
+
+type Row { name: Str, decls: Str, loud: Str, quiet: Str }
+
+// One method `sig` of `trait Go`, for `Hold[T]` with `T: Act`.
+fn on_hold(name: Str, sig: Str, body: Str, loud: Str, quiet: Str) -> Row {
+    Row { name: name, decls: #"trait Go { fn #{sig} }
+impl[T: Act] Go for Hold[T] { fn #{sig} { #{body} } }"#, loud: loud, quiet: quiet }
+}
+
+// Reports every wrong row at once, so one bad row does not hide the next.
+fn check(rows: List[Row], tag: Str) ! FS.Delete, FS.Write, Process.Spawn, FS.Read, Env.Read {
+    let mut wrong: List[Str] = []
+    for r in rows {
+        let loud = compile_and_capture(program(r.decls, r.loud), "impl_self_{tag}")
+        if !loud.contains("E0500") { wrong.push("{r.name}: the loud call is not refused") }
+        let quiet = compile_and_capture(program(r.decls, r.quiet), "impl_self_{tag}")
+        if !is_clean_compile(quiet) { wrong.push("{r.name}: the quiet call is refused\n{quiet}") }
+    }
+    assert(wrong.is_empty(), wrong.join("\n"))
+}
+
+test "a first argument that is not of the impl's type does not say which instance runs" {
+    let two = fn(owner: Str) {
+        #"trait Go[A] {
+    fn go(names: List[Quiet], a: A) -> Int ! _
+    fn go2(names: List[Loud], a: A) -> Int ! _
+}
+impl[T: Act] Go[T] for #{owner}[T] {
+    fn go(names: List[Quiet], a: T) -> Int ! _ { names.len() + a.act() }
+    fn go2(names: List[Loud], a: T) -> Int ! _ { names.len() + a.act() }
+}"#
+    }
+    check([
+        Row { name: "a list first", decls: two("Hold"), loud: "Hold.go([quiet()], loud())", quiet: "Hold.go2([loud()], quiet())" }
+        Row { name: "through an alias", decls: two("Hold"), loud: "HoldLoud.go([quiet()], loud())", quiet: "HoldQuiet.go2([loud()], quiet())" }
+        Row { name: "an impl for List", decls: two("List"), loud: "List.go([quiet()], loud())", quiet: "List.go2([loud()], quiet())" }
+        Row { name: "two type parameters", decls: #"trait Go[A, B] { fn go(names: List[Loud], a: A, b: B) -> Int ! _ }
+impl[T: Act, U: Act] Go[T, U] for Two[T, U] {
+    fn go(names: List[Loud], a: T, b: U) -> Int ! _ { names.len() + a.act() + b.act() }
+}"#, loud: "Two.go([loud()], quiet(), loud())", quiet: "Two.go([loud()], quiet(), quiet())" }
+    ], "other_first")
+}
+
+test "a first argument of a fixed instance of the impl's type does not say which instance runs" {
+    let fixed = fn(q: Str, l: Str) {
+        #"trait Go[A] {
+    fn go(h: #{q}, a: A) -> Int ! _
+    fn go2(h: #{l}, a: A) -> Int ! _
+}
+impl[T: Act] Go[T] for Hold[T] {
+    fn go(h: #{q}, a: T) -> Int ! _ { h.v.n + a.act() }
+    fn go2(h: #{l}, a: T) -> Int ! _ { h.v.n + a.act() }
+}"#
+    }
+    check([
+        Row { name: "written out", decls: fixed("Hold[Quiet]", "Hold[Loud]"), loud: "Hold.go(hq(), loud())", quiet: "Hold.go2(hl(), quiet())" }
+        Row { name: "an alias", decls: fixed("HoldQuiet", "HoldLoud"), loud: "Hold.go(hq(), loud())", quiet: "Hold.go2(hl(), quiet())" }
+        Row { name: "a nested instance", decls: #"trait Go[A] { fn go(h: Hold[Hold[A]]) -> Int ! _ }
+impl[T: Act] Go[T] for Hold[T] { fn go(h: Hold[Hold[T]]) -> Int ! _ { h.v.v.act() } }"#, loud: #"Hold.go(Hold { v: hl() })"#, quiet: #"Hold.go(Hold { v: hq() })"# }
+        Row { name: "the parameters swapped", decls: #"trait Go[A, B] { fn go(h: Two[B, A]) -> Int ! _ }
+impl[T: Act, U] Go[T, U] for Two[T, U] { fn go(h: Two[U, T]) -> Int ! _ { h.w.act() } }"#, loud: #"Two.go(Two { v: quiet(), w: loud() })"#, quiet: #"Two.go(Two { v: loud(), w: quiet() })"# }
+        Row { name: "a generic alias", decls: #"trait Go[A] { fn go(h: Same[A]) -> Int ! _ }
+impl[T: Act] Go[T] for Hold[T] { fn go(h: Same[T]) -> Int ! _ { h.v.act() } }"#, loud: "Hold.go(hl())", quiet: "Hold.go(hq())" }
+    ], "fixed_first")
+}
+
+test "`Self` after a fixed instance of the impl's type says which instance runs" {
+    let after = fn(self_type: Str, act: Str) {
+        #"trait Go {
+    fn on_quiet(h: Hold[Quiet], a: #{self_type}) -> Int ! _
+    fn on_loud(h: Hold[Loud], a: #{self_type}) -> Int ! _
+}
+impl[T: Act] Go for Hold[T] {
+    fn on_quiet(h: Hold[Quiet], a: #{self_type}) -> Int ! _ { h.v.n + #{act} }
+    fn on_loud(h: Hold[Loud], a: #{self_type}) -> Int ! _ { h.v.n + #{act} }
+}"#
+    }
+    let direct = after("Self", "a.v.act()")
+    let listed = after("List[Self]", "a.get(0).unwrap().v.act()")
+    let made = #"trait Go {
+    fn on_quiet(h: Hold[Quiet]) -> Self ! _
+    fn on_loud(h: Hold[Loud]) -> Self ! _
+}
+impl[T: Make] Go for Hold[T] {
+    fn on_quiet(_h: Hold[Quiet]) -> Self ! _ { Hold { v: T.make() } }
+    fn on_loud(_h: Hold[Loud]) -> Self ! _ { Hold { v: T.make() } }
+}"#
+    check([
+        Row { name: "Self, same instance", decls: direct, loud: "Hold.on_loud(hl(), hl())", quiet: "Hold.on_quiet(hq(), hq())" }
+        Row { name: "Self, other instance", decls: direct, loud: "Hold.on_quiet(hq(), hl())", quiet: "Hold.on_loud(hl(), hq())" }
+        Row { name: "List[Self], same instance", decls: listed, loud: "Hold.on_loud(hl(), [hl()])", quiet: "Hold.on_quiet(hq(), [hq()])" }
+        Row { name: "List[Self], other instance", decls: listed, loud: "Hold.on_quiet(hq(), [hl()])", quiet: "Hold.on_loud(hl(), [hq()])" }
+        Row { name: "Self result, same instance", decls: made, loud: "let r: Hold[Loud] = Hold.on_loud(hl())\n    r.v.n", quiet: "let r: Hold[Quiet] = Hold.on_quiet(hq())\n    r.v.n" }
+        Row { name: "Self result, other instance", decls: made, loud: "let r: Hold[Loud] = Hold.on_quiet(hq())\n    r.v.n", quiet: "let r: Hold[Quiet] = Hold.on_loud(hl())\n    r.v.n" }
+    ], "after_fixed")
+}
+
+test "`Self` says which instance runs wherever the signature has it" {
+    check([
+        on_hold("first", "go(a: Self, n: Int) -> Int ! _", "a.v.act() + n", "Hold.go(hl(), 1)", "Hold.go(hq(), 1)")
+        on_hold("second", "go(n: Int, a: Self) -> Int ! _", "a.v.act() + n", "Hold.go(1, hl())", "Hold.go(1, hq())")
+        on_hold("a list", "go(a: List[Self]) -> Int ! _", "a.get(0).unwrap().v.act()", "Hold.go([hl()])", "Hold.go([hq()])")
+        on_hold("an Option", "go(a: Option[Self]) -> Int ! _", "a.unwrap().v.act()", "Hold.go(Some(hl()))", "Hold.go(Some(hq()))")
+        on_hold("a tuple", "go(a: (Int, Self)) -> Int ! _", "a.0 + a.1.v.act()", "Hold.go((1, hl()))", "Hold.go((1, hq()))")
+        on_hold("a struct", "go(a: Box[Self]) -> Int ! _", "a.x.v.act()", #"Hold.go(Box { x: hl() })"#, #"Hold.go(Box { x: hq() })"#)
+        on_hold("a fn result", "go(f: fn() -> Self) -> Int ! _", "f().v.act()", #"Hold.go(fn() { hl() })"#, #"Hold.go(fn() { hq() })"#)
+        on_hold("a fn parameter", "go(f: fn(Self) -> Int, a: Self) -> Int ! _", "f(a) + a.v.act()", #"Hold.go(fn(h) { h.v.n }, hl())"#, #"Hold.go(fn(h) { h.v.n }, hq())"#)
+        on_hold("an empty list first", "go(a: List[Self], b: List[Self]) -> Int ! _", "a.len() + b.get(0).unwrap().v.act()", "Hold.go([], [hl()])", "Hold.go([], [hq()])")
+        Row { name: "the result", decls: #"trait Go { fn go(n: Int) -> Self ! _ }
+impl[T: Make] Go for Hold[T] { fn go(_n: Int) -> Self ! _ { Hold { v: T.make() } } }"#, loud: "let r: Hold[Loud] = Hold.go(1)\n    r.v.n", quiet: "let r: Hold[Quiet] = Hold.go(1)\n    r.v.n" }
+        Row { name: "an Option result", decls: #"trait Go { fn go(n: Int) -> Option[Self] ! _ }
+impl[T: Make] Go for Hold[T] { fn go(_n: Int) -> Option[Self] ! _ { Some(Hold { v: T.make() }) } }"#, loud: "let r: Option[Hold[Loud]] = Hold.go(1)\n    r.unwrap().v.n", quiet: "let r: Option[Hold[Quiet]] = Hold.go(1)\n    r.unwrap().v.n" }
+        Row { name: "the element type of List", decls: #"trait Go { fn go(n: Int, a: Self) -> Int ! _ }
+impl[T: Act] Go for List[T] { fn go(n: Int, a: Self) -> Int ! _ { n + a.get(0).unwrap().act() } }"#, loud: "List.go(1, [loud()])", quiet: "List.go(1, [quiet()])" }
+    ], "wherever")
+}
+
+test "`Self` picks the instance beside other impls, traits and receivers" {
+    let two_impls = #"trait Go[A] { fn go(n: A, a: Self) -> Int ! _ }
+impl[T: Act] Go[Int] for Hold[T] { fn go(n: Int, a: Self) -> Int ! _ { n + a.v.act() } }
+impl[T: Act] Go[Str] for Hold[T] { fn go(n: Str, a: Self) -> Int ! _ { n.len() + a.v.act() } }"#
+    let receiver = #"trait Go { fn go(self, n: Int) -> Int ! _ }
+impl[T: Act] Go for Hold[T] { fn go(self, n: Int) -> Int ! _ { n + self.v.act() } }"#
+    check([
+        Row { name: "two impls, Int", decls: two_impls, loud: "Hold.go(1, hl())", quiet: "Hold.go(1, hq())" }
+        Row { name: "two impls, Str", decls: two_impls, loud: "Hold.go(\"a\", hl())", quiet: "Hold.go(\"a\", hq())" }
+        Row { name: "a supertrait", decls: #"trait Base { fn base(self) -> Int ! _ }
+trait Go: Base { fn go(n: Int, a: Self) -> Int ! _ }
+impl[T: Act] Base for Hold[T] { fn base(self) -> Int ! _ { self.v.act() } }
+impl[T: Act] Go for Hold[T] { fn go(n: Int, a: Self) -> Int ! _ { n + a.base() } }"#, loud: "Hold.go(1, hl())", quiet: "Hold.go(1, hq())" }
+        Row { name: "a type parameter of the method", decls: #"trait Go { fn go[U: Act](u: U, a: Self) -> Int ! _ }
+impl[T] Go for Hold[T] { fn go[U: Act](u: U, _a: Self) -> Int ! _ { u.act() } }"#, loud: "Hold.go(loud(), hq())", quiet: "Hold.go(quiet(), hl())" }
+        Row { name: "a receiver", decls: receiver, loud: "hl().go(1)", quiet: "hq().go(1)" }
+        Row { name: "a receiver through the trait name", decls: receiver, loud: "Go.go(hl(), 1)", quiet: "Go.go(hq(), 1)" }
+        Row { name: "a call from the impl", decls: #"trait Go {
+    fn start(self) -> Int ! _
+    fn go(n: Int, a: Self) -> Int ! _
+}
+impl[T: Act] Go for Hold[T] {
+    fn start(self) -> Int ! _ { Self.go(1, self) }
+    fn go(n: Int, a: Self) -> Int ! _ { n + a.v.act() }
+}"#, loud: "hl().start()", quiet: "hq().start()" }
+    ], "beside")
+}
+
+test "a receiver given through the trait name says which instance runs" {
+    let mut rows: List[Row] = []
+    for r in ["self", "_self"] {
+        let made = #"trait Go { fn go(self, n: Int) -> Int ! _ }
+impl[T: Make] Go for Hold[T] { fn go(#{r}, n: Int) -> Int ! _ {
+    let _x: T = T.make()
+    n
+} }"#
+        rows.push(Row { name: "{r}", decls: made, loud: "Go.go(hl(), 1)", quiet: "Go.go(hq(), 1)" })
+        let beside = #"trait Go {
+    fn on_quiet(self, h: Hold[Quiet]) -> Int ! _
+    fn on_loud(self, h: Hold[Loud]) -> Int ! _
+}
+impl[T: Make] Go for Hold[T] {
+    fn on_quiet(#{r}, h: Hold[Quiet]) -> Int ! _ {
+        let _x: T = T.make()
+        h.v.n
+    }
+    fn on_loud(#{r}, h: Hold[Loud]) -> Int ! _ {
+        let _x: T = T.make()
+        h.v.n
+    }
+}"#
+        rows.push(Row { name: "{r}, beside the other instance", decls: beside, loud: "Go.on_quiet(hl(), hq())", quiet: "Go.on_loud(hq(), hl())" })
+        rows.push(Row { name: "{r}, beside the same instance", decls: beside, loud: "Go.on_loud(hl(), hl())", quiet: "Go.on_quiet(hq(), hq())" })
+        rows.push(Row { name: "{r}, as a receiver beside the other instance", decls: beside, loud: "hl().on_quiet(hq())", quiet: "hq().on_loud(hl())" })
+    }
+    let keywords = #"trait Go { fn go(self, *, a: Self, h: Hold[Loud]) -> Int ! _ }
+impl[T: Act] Go for Hold[T] { fn go(self, *, a: Self, h: Hold[Loud]) -> Int ! _ { self.v.act() + a.v.act() + h.v.n } }"#
+    rows.push(Row { name: "keywords in another order", decls: keywords, loud: "Go.go(hl(), h: hl(), a: hl())", quiet: "Go.go(hq(), h: hl(), a: hq())" })
+    let super = #"trait Base { fn base(self, n: Int) -> Int ! _ }
+trait Go: Base { fn go(self) -> Int ! _ }
+impl[T: Act] Base for Hold[T] { fn base(self, n: Int) -> Int ! _ { n + self.v.act() } }
+impl[T: Act] Go for Hold[T] { fn go(self) -> Int ! _ { Base.base(self, 1) } }"#
+    rows.push(Row { name: "a supertrait method", decls: super, loud: "Base.base(hl(), 1)", quiet: "Base.base(hq(), 1)" })
+    rows.push(Row { name: "a method that calls a supertrait method", decls: super, loud: "Go.go(hl())", quiet: "Go.go(hq())" })
+    let two_impls = #"trait Go[A] { fn go(self, n: A) -> Int ! _ }
+impl[T: Act] Go[Int] for Hold[T] { fn go(self, n: Int) -> Int ! _ { n + self.v.act() } }
+impl[T: Act] Go[Str] for Hold[T] { fn go(self, n: Str) -> Int ! _ { n.len() + self.v.act() } }"#
+    rows.push(Row { name: "two impls, Int", decls: two_impls, loud: "Go.go(hl(), 1)", quiet: "Go.go(hq(), 1)" })
+    rows.push(Row { name: "two impls, Str", decls: two_impls, loud: "Go.go(hl(), \"a\")", quiet: "Go.go(hq(), \"a\")" })
+    check(rows, "trait_name")
+}
+
+test "a keyword `Self` says which instance runs in any order" {
+    let decls = #"trait Go { fn go(n: Int, *, h: Hold[Loud], a: Self) -> Int ! _ }
+impl[T: Act] Go for Hold[T] { fn go(n: Int, *, h: Hold[Loud], a: Self) -> Int ! _ { n + h.v.n + a.v.act() } }"#
+    check([
+        Row { name: "declared order", decls: decls, loud: "Hold.go(1, h: hl(), a: hl())", quiet: "Hold.go(1, h: hl(), a: hq())" }
+        Row { name: "other order", decls: decls, loud: "Hold.go(1, a: hl(), h: hl())", quiet: "Hold.go(1, a: hq(), h: hl())" }
+    ], "keyword")
+}
+
+test "a fn that calls with its own type parameter declares `_`" {
+    let mid = fn(row: Str) {
+        #"trait Go { fn go(n: Int, a: Self) -> Int ! _ }
+impl[T: Act] Go for Hold[T] { fn go(n: Int, a: Self) -> Int ! _ { n + a.v.act() } }
+fn mid[X: Act](x: X) -> Int#{row} { Hold.go(1, Hold { v: x }) }"#
+    }
+    let start = fn(row: Str) {
+        #"trait Go {
+    fn start(self) -> Int#{row}
+    fn go(n: Int, a: Self) -> Int ! _
+}
+impl[T: Act] Go for Hold[T] {
+    fn start(self) -> Int#{row} { Self.go(1, self) }
+    fn go(n: Int, a: Self) -> Int ! _ { n + a.v.act() }
+}"#
+    }
+    for (decls, call, name) in [(mid(""), "mid(quiet())", "free fn"), (start(""), "hq().start()", "method")] {
+        expect_error(compile_and_capture(program(decls, call), "impl_self_own"), "E0500", "{name}, no row")
+    }
+    for (decls, call, name) in [(mid(" ! _"), "mid(quiet())", "free fn"), (start(" ! _"), "hq().start()", "method")] {
+        expect_compiles_clean(compile_and_capture(program(decls, call), "impl_self_own"), "{name}, with `_`")
+    }
+}
+
+test "a default method charges a call for nothing" {
+    let decls = #"trait Go { fn go(n: Int, _a: Self) -> Int ! _ { n } }
+impl[T: Act] Go for Hold[T] { }"#
+    expect_compiles_clean(compile_and_capture(program(decls, "Hold.go(1, hl())"), "impl_self_default"), "default method")
+}
+
+test "`Self` picks the instance of an impl in another module" {
+    let lib = #"pub trait Act { fn act(self) -> Int ! _ }
+pub type Hold[T] { v: T }
+pub trait Go { fn go(n: Int, a: Self) -> Int ! _ }
+impl[T: Act] Go for Hold[T] { fn go(n: Int, a: Self) -> Int ! _ { n + a.v.act() } }
+"#
+    let entry = fn(arg: Str) {
+        #"import hold_lib.{Act, Go, Hold}
+type Quiet { n: Int }
+type Loud { n: Int }
+impl Act for Quiet { fn act(self) -> Int { self.n } }
+impl Act for Loud { fn act(self) -> Int ! IO.Print {
+    io.println("loud")
+    self.n
+} }
+fn pure_one() -> Int { Hold.go(1, Hold { v: #{arg} { n: 1 } }) }
+fn main() { let _ = pure_one() }
+"#
+    }
+    expect_error(compile_xmod_capture(entry("Loud"), "hold_lib", lib, "impl_self_xmod"), "E0500", "other module, loud")
+    expect_compiles_clean(compile_xmod_capture(entry("Quiet"), "hold_lib", lib, "impl_self_xmod"), "other module, quiet")
+}
+
+test "the refused call does perform the effect" {
+    let decls = #"trait Go { fn go(h: Hold[Loud], a: Self) -> Int ! _ }
+impl[T: Act] Go for Hold[T] { fn go(h: Hold[Loud], a: Self) -> Int ! _ { h.v.n + a.v.act() } }"#
+    let src = #"#{types()}#{decls}
+fn main() ! IO.Print { let _ = Hold.go(hl(), hl()) }
+"#
+    assert_eq(compile_and_run(src, "impl_self_run").out, "loud\n")
+}
