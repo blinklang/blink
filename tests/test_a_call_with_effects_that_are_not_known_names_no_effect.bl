@@ -1,0 +1,71 @@
+// The check cannot read the effects of each fn value. Such a call is an error, and the error names
+// no effect: a row that is not known has no name to add to a `!` list (sections/04_effects.md §4.15).
+
+import std.process.{ProcessResult, ChildEnd}
+import compile_test_helpers
+
+let DIR = "{compile_test_helpers.scratch_root()}/a_call_with_effects_that_are_not_known_names_no_effect"
+
+// The corpus variables would point the child at the corpus's own archive and module set.
+fn blink(args: Str) -> ProcessResult ! Process.Spawn {
+    let cmd = "B=$(pwd)/build/blink; cd {DIR} && env -u BLINK_ROOT -u BLINK_COMPILER_ARCHIVE -u BLINK_PER_MODULE -u BLINK_SKIP_MODULES -u BLINK_ONLY_MODULE timeout 120 $B {args}"
+    process.run("sh", ["-c", cmd]).unwrap()
+}
+
+fn says(name: Str, code: Str, wants: List[Str], src: Str) -> Str ! FS.Write, Process.Spawn {
+    fs.write("{DIR}/{name}.bl", src).unwrap()
+    let r = blink("check {name}.bl")
+    let out = "{r.out}{r.err_out}"
+    if r.end != ChildEnd.Exited(1) || !out.contains("error[{code}]") { return "{name}: want {code}, got {r.end}\n{out}" }
+    for w in wants {
+        if !out.contains(w) { return "{name}: want the text: {w}\n{out}" }
+    }
+    // No source line here holds a `?`, so each one is the text of the report.
+    let json = blink("check --json {name}.bl").out
+    if out.contains("?") || json.contains("?") { return "{name}: `?` is no effect name\n{out}\n{json}" }
+    ""
+}
+
+fn report(problems: List[Str]) ! IO.Eprint {
+    let mut bad = false
+    for p in problems {
+        if p != "" {
+            io.eprintln(p)
+            bad = true
+        }
+    }
+    assert(!bad)
+}
+
+test "effects that are not known are refused with a text that names no effect" {
+    let _ = process.run("mkdir", ["-p", DIR]).unwrap()
+    report([
+        says("let_with_own_row", "UndeclaredEffect", ["the effects of this call to `fire` cannot be worked out", "`b` holds functions, and the check cannot tell which effects they have", "in the call instead of the name `b`"], "import std.io\nfn say() ! IO.Print \{ io.println(\"ran\") \}\nfn fire(b: Option[fn() ! _], last: fn() ! _) ! _ \{\n    match b \{ Some(f) => f()  None => \{\} \}\n    last()\n\}\nfn go(h: fn() ! _) ! _ \{\n    let b = Some(h)\n    fire(b, h)\n\}\nfn main() \{ go(say) \}\n"),
+        says("let_mut_with_own_row", "UndeclaredEffect", ["the effects of this call to `fire` cannot be worked out", "`b` holds functions, and the check cannot tell which effects they have", "help: make this call in a function that takes `b` as a parameter, and name each effect in the type of the parameter, not `_`"], "import std.io\nfn say() ! IO.Print \{ io.println(\"ran\") \}\nfn fire(b: Option[fn() ! _], last: fn() ! _) ! _ \{\n    match b \{ Some(f) => f()  None => \{\} \}\n    last()\n\}\nfn go(h: fn() ! _) ! _ \{\n    let mut b = Some(h)\n    fire(b, h)\n\}\nfn main() \{ go(say) \}\n"),
+        says("let_in_main", "UnhandledEffect", ["the effects of this call to `apply` cannot be worked out", "in the call instead of the name `fs`"], "import std.io\nfn one() -> Int \{ 1 \}\nfn apply[T](xs: List[T], f: fn(T) -> T ! _) -> List[T] ! _ \{ xs.map(f) \}\nfn main() \{\n    let fs = [one]\n    let out = apply(fs, fn(g) \{ g \})\n    io.println(\"\{out.len()\}\")\n\}\n"),
+        says("written_closure_row", "UndeclaredEffect", ["the effects of this call to `fire` cannot be worked out", "`b` holds functions", "in the call instead of the name `b`"], "import std.io\nfn say() ! IO.Print \{ io.println(\"ran\") \}\nfn fire(b: Option[fn() ! _], last: fn() ! _) ! _ \{\n    match b \{ Some(f) => f()  None => \{\} \}\n    last()\n\}\nfn quiet() \{\}\nfn go() \{\n    let b = Some(quiet)\n    let g = fn() ! () \{ fire(b, quiet) \}\n    g()\n\}\nfn main() \{ go() \}\n"),
+        says("closure_result", "EffectMismatchInFnType", ["expected pure `fn() -> Int`, but the effects of this value cannot be worked out"], "fn quiet() -> Int \{ 2 \}\nfn mk(f: fn() -> Int ! _) -> (fn() -> Int ! _) \{ f \}\nfn un(o: Option[fn() -> Int ! _]) -> (fn() -> Int ! _) \{ o.unwrap() \}\nfn c() -> Int \{\n    let k = [Some(quiet)].fold(quiet, fn(a: fn() -> Int, o: Option[fn() -> Int]) \{ un(o) \})\n    k()\n\}\nfn main() \{\n    let _ = c()\n\}\n"),
+        says("slot_of_no_effects", "EffectMismatchInFnType", ["the effects of this value cannot be worked out, but the slot it is written into holds no effects", "write the type of `s` in its `let`"], "type Hold[! _] \{ f: fn() -> () ! _ \}\ntype Nested[! _] \{ vs: List[List[Hold[! _]]] \}\nfn quiet() \{\}\nfn look(xs: List[Hold]) \{ for h in xs \{ (h.f)() \} \}\nfn main() \{\n let q: List[Hold] = [Hold \{ f: quiet \}]\n let mut s = Nested \{ vs: [] \}\n s.vs.push(q)\n look(q)\n\}\n"),
+        says("slot_of_the_caller", "EffectMismatchInFnType", ["the effects of this value cannot be worked out, but the slot it is written into holds the row `_` of the caller of this fn"], "type Hold[! _] \{\n    f: fn() -> () ! _\n\}\nfn quiet() \{\}\nfn loud() ! IO.Print \{ io.println(\"LEAK\") \}\nfn hold(f: fn() -> () ! _) -> Hold[! _] \{ Hold \{ f: f \} \}\ntype B \{ v: List[Hold] \}\nfn fill(mut m: List[List[Hold]]) \{ \n    let mut c = m.get(1).unwrap()\n    c.push(hold(quiet))\n\}\nfn look(xs: List[Hold]) \{ for g in xs \{ (g.f)() \} \}\nfn go(xs: List[Str]) \{\n    let q = [hold(quiet)]\n    let b = B \{ v: q \}\n    let mut z = [\"a\"].fold([[hold(quiet)]], fn(mut a, _k) \{\n        a.push(b.v)\n        a\n    \})\n    fill(z)\n    look(q)\n\}\nfn main() ! IO \{ go([\"a\"]) \}\n"),
+        says("slot_not_known", "EffectMismatchInFnType", ["this value has `IO.Print`, but the slot it is written into holds effects that are not known here"], "fn quiet() -> Int \{ 1 \}\nfn say() -> Int ! IO.Print \{\n    io.println(\"say\")\n    2\n\}\nfn ft[T](x: T, k: fn(T) -> T) -> T \{ k(x) \}\nfn main() \{\n    let c: List[fn() -> Int] = [quiet]\n    let d: List[fn() -> Int ! IO.Print] = [say]\n    let z = [ft(c, fn(c) \{\n        let q = c\n        q\n    \}), d]\n    let mut m = z.get(0).unwrap()\n    m.push(say)\n\}\n")
+    ])
+}
+
+test "a named effect is reported alone when other effects are not known" {
+    let _ = process.run("mkdir", ["-p", DIR]).unwrap()
+    report([
+        says("option_beside_print", "UndeclaredEffect", ["needs effect `IO.Print`"], "import std.io\nfn say() ! IO.Print \{ io.println(\"ran\") \}\nfn fire(b: Option[fn() ! _], last: fn() ! _) ! _ \{\n    match b \{ Some(f) => f()  None => \{\} \}\n    last()\n\}\nfn quiet() \{\}\nfn go() \{\n    let b = Some(say)\n    fire(b, quiet)\n\}\nfn main() \{ go() \}\n"),
+        says("struct_beside_print", "UndeclaredEffect", ["needs effect `IO.Print`"], "import std.io\ntype Bag[T] \{ l: List[T], n: Int \}\nfn say() ! IO.Print \{ io.println(\"ran\") \}\nfn quiet() \{\}\nfn fire(b: Bag[fn() ! _], last: fn() ! _) ! _ \{\n    for f in b.l \{ f() \}\n    last()\n\}\nfn go() \{\n    let b = Bag \{ l: [say], n: 1 \}\n    fire(b, quiet)\n\}\nfn main() \{ go() \}\n"),
+        says("closure_result_beside_io", "EffectMismatchInFnType", ["but the effects of this value cannot be worked out"], "import std.io\nfn say() -> Int ! IO \{\n    io.println(\"LEAK\")\n    1\n\}\nfn quiet() -> Int \{ 2 \}\nfn app(f: fn() -> Int ! _) -> Int ! _ \{ f() \}\nfn un(o: Option[fn() -> Int ! _]) -> (fn() -> Int ! _) \{ o.unwrap() \}\nfn runl(fs: List[fn() -> Int ! _], g: fn() -> Int ! _) -> Int ! _ \{\n    let mut n = 0\n    for f in fs \{ n = n + f() \}\n    n + g()\n\}\nfn runm(m: Map[Str, fn() -> Int ! _], g: fn() -> Int ! _) -> Int ! _ \{\n    let mut n = 0\n    for k in m.keys() \{ n = n + (m.get(k).unwrap_or(quiet))() \}\n    n + g()\n\}\nfn mk(g: fn() -> Int ! _) -> (fn() -> (fn() -> Int ! _)) \{ fn() \{ g \} \}\nfn hof[F, T](m: F, u: fn(F) -> T ! _) -> T ! _ \{ u(m) \}\nfn hp[F, T](m: F, u: fn(F) -> T) -> T \{ u(m) \}\nfn c() -> Int ! IO \{\n    let f = [Some(say)].fold(quiet, fn(_a: fn() -> Int ! IO, o: Option[fn() -> Int ! IO]) \{ un(o) \})\n    f()\n\}\nfn main() ! IO \{ io.println(\"got \{c()\}\") \}\n"),
+        says("slot_beside_wild", "EffectMismatchInFnType", ["this value has `_`, but", "such as `List[fn() -> () ! _]`"], "type Hold[! _] \{ f: fn() -> () ! _ \}\ntype Box[T] \{ v: T \}\nfn quiet() \{\}\nfn loud() ! IO.Print \{ io.println(\"LEAK\") \}\nfn hold(f: fn() -> () ! _) -> Hold[! _] \{ Hold \{ f: f \} \}\nfn look(xs: List[Hold]) \{ for h in xs \{ (h.f)() \} \}\nfn id[T](x: T) -> T \{ x \}\nfn size(xs: List[Hold[! _]]) -> Int \{ xs.len() \}\nfn size2(xs: List[Hold[! _]]) -> Int \{ size(xs) \}\nfn mv(mut to: List[List[Hold[! _]]], l: List[Hold[! _]]) \{ to.push(l) \}\nfn main() \{\nlet mut a = []\nlet mut r = []\nmv(r, a)\na.push(hold(quiet))\nlook(r.get(0).unwrap())\n\}\n"),
+        says("slot_beside_print", "EffectMismatchInFnType", ["this value has `IO.Print`, but the slot it is written into holds no effects"], "type Hold[! _] \{ f: fn() -> () ! _ \}\nfn quiet() \{\}\nfn loud() ! IO.Print \{ io.println(\"LEAK\") \}\nfn hold(f: fn() -> () ! _) -> Hold[! _] \{ Hold \{ f: f \} \}\nfn look(xs: List[Hold]) \{ for h in xs \{ (h.f)() \} \}\nfn fill(mut xs: List[Hold[! IO.Print]]) \{ xs.push(hold(loud)) \}\ntype Box[T] \{ v: T \}\ntype PureList \{ hs: List[Hold] \}\ntype Pair[A, B] \{ a: A\n b: B \}\ntype E2[T] \{ A(T)\n B(Int) \}\nfn id[T](x: T) -> T \{ x \}\nfn main() \{\n    let mut a = []\n    let mut b = []\n    for _i in 0..2 \{\n        look(a)\n        look(b)\n        b.push(a.get(0).unwrap())\n        b.push(hold(loud))\n        a.push(b.get(0).unwrap())\n        a.push(hold(quiet))\n    \}\n\}\n")
+    ])
+}
+
+test "blink fix leaves a program with effects that are not known as it is" {
+    let _ = process.run("mkdir", ["-p", DIR]).unwrap()
+    let src = "import std.io\nfn say() ! IO.Print \{ io.println(\"ran\") \}\nfn fire(b: Option[fn() ! _], last: fn() ! _) ! _ \{\n    match b \{ Some(f) => f()  None => \{\} \}\n    last()\n\}\nfn go(h: fn() ! _) ! _ \{\n    let b = Some(h)\n    fire(b, h)\n\}\nfn main() \{ go(say) \}\n"
+    fs.write("{DIR}/fixed.bl", src).unwrap()
+    let _ = blink("fix fixed.bl")
+    assert_eq(fs.read("{DIR}/fixed.bl").unwrap(), src)
+}

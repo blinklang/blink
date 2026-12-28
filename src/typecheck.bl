@@ -71728,6 +71728,9 @@ type ErOwner {
     missed: List[Str]
     // Each site that misses an effect, so a report can point at the op.
     misses: List[ErMiss]
+    // What a check walk found missing, so a call reports a row that is not known only when it
+    // has no named effect to report (tc_er_charge_call).
+    unmet: List[ErMiss] = []
 }
 
 // The owner of a read that names the fns a value may run.
@@ -71813,6 +71816,8 @@ fn tc_er_require(program: Int, site: Int, held: List[Str], mut owner: ErOwner, c
         if !pp_reported { tc_er_pure_state(owner, site) }
         return
     }
+    owner.unmet.push(ErMiss { eff: req, site: site, what: callee })
+    if req == FR_ROW_UNKNOWN { return }
     if req == "_" && owner.default_body {
         diag_error_at("UndeclaredEffect", UNDECLARED_EFFECT,
             "{call_what} needs effect `_`, which the default body of `{owner.name}` may not perform", site,
@@ -71957,6 +71962,9 @@ fn tc_er_require_op(program: Int, site: Int, held: List[Str], mut owner: ErOwner
         for req in unmet { tc_fr_note_missed(owner, req, site, "`{op}`") }
         return
     }
+    for req in unmet { owner.unmet.push(ErMiss { eff: req, site: site, what: op }) }
+    unmet = tc_er_named_effects(unmet)
+    if unmet.is_empty() { return }
     let line = node_line(site)
     let col = node_col(site)
     let end_col = if tc_source_spells_at(site, op) { col + op.byte_len() } else { 0 }
@@ -72432,7 +72440,115 @@ fn tc_er_note_registrations(program: Int, node: Int, owner: ErOwner, before: Int
     }
 }
 
+// The effects of `effs` that have a name a user can write.
+fn tc_er_named_effects(effs: List[Str]) -> List[Str] {
+    effs.filter(fn(e: Str) -> Bool { e != FR_ROW_UNKNOWN })
+}
+
+// What a report of a call with a row that is not known says about its arguments.
+type ErUnread {
+    // The arguments whose functions have a row that is not known.
+    args: List[Int]
+    help: Str
+}
+
+// The arguments that keep the row of call `node` from being known, and the repair, if there is
+// one that the check has read and found to give a known row.
+fn tc_er_unread_args(program: Int, node: Int, owner: ErOwner) -> ErUnread ! TypeCheck.Resolve, Diag.Report {
+    let mut out: List[Int] = []
+    let args = if node_kind(node) == NodeKind.Call || node_kind(node) == NodeKind.MethodCall { node_args(node) } else { -1 }
+    let reader = tc_er_collect_owner(owner)
+    let mut i = 0
+    while args != -1 && i < sublist_length(args) {
+        let arg = sublist_get(args, i)
+        let v = if node_kind(arg) == NodeKind.NamedArg { node_value(arg) } else { arg }
+        if tc_er_type_holds_callback(tc_lookup_node_tid(v), 0) && tc_er_held_row(program, v, reader, Map()).contains(FR_ROW_UNKNOWN) { out.push(v) }
+        i = i + 1
+    }
+    if out.len() != 1 { return ErUnread { args: out, help: "" } }
+    let v = out.get(0).unwrap()
+    if node_kind(v) != NodeKind.Ident || tc_er_args_hide_a_call(args, v) { return ErUnread { args: out, help: "" } }
+    let decl = if tc_ident_binder_node(v) >= 0 { tc_tm_let_of(v) } else { -1 }
+    if decl >= 0 && node_is_mut(decl) != 1 {
+        let init = node_value(decl)
+        if unparse_covers(init) && !tc_er_held_row(program, init, reader, Map()).contains(FR_ROW_UNKNOWN) {
+            return ErUnread { args: out, help: "write `{unparse_expr(init)}` in the call instead of the name `{node_name(v)}`" }
+        }
+    }
+    let t = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(v)))
+    if t < 0 || tc_tid_kind(t) == TyKind.Fn { return ErUnread { args: out, help: "" } }
+    ErUnread { args: out, help: "make this call in a function that takes `{node_name(v)}` as a parameter, and name each effect in the type of the parameter, not `_`" }
+}
+
+// True when an argument other than `v` is a local closure, or a closure that calls a fn. The row
+// of such a call can stay unknown with a value in place of the name, so no repair is certain.
+fn tc_er_args_hide_a_call(args: Int, v: Int) -> Bool ! State {
+    let mut kids: List[Int] = []
+    let mut i = 0
+    while i < sublist_length(args) {
+        let arg = sublist_get(args, i)
+        let a = if node_kind(arg) == NodeKind.NamedArg { node_value(arg) } else { arg }
+        i = i + 1
+        if a == v { continue }
+        if node_kind(a) == NodeKind.Closure { kids.push(a) }
+        let decl = if node_kind(a) == NodeKind.Ident { tc_tm_let_of(a) } else { -1 }
+        if decl >= 0 && node_kind(node_value(decl)) == NodeKind.Closure { return true }
+    }
+    let mut at = 0
+    while at < kids.len() {
+        let n = kids.get(at).unwrap()
+        if node_kind(n) == NodeKind.Call { return true }
+        node_push_value_child_ids(n, kids)
+        at = at + 1
+    }
+    false
+}
+
+fn tc_er_unread_arg_label(v: Int) -> Str ! TypeCheck.Resolve {
+    let t = resolve_alias_tid(tc_resolve(tc_lookup_node_tid(v)))
+    let one = t >= 0 && tc_tid_kind(t) == TyKind.Fn
+    let subject = if node_kind(v) == NodeKind.Ident { "`{node_name(v)}`" } else { "this value" }
+    if one { "the check cannot tell which effects this function has" } else { "{subject} holds functions, and the check cannot tell which effects they have" }
+}
+
+const UNREAD_ROW_NOTE = "a call is refused when the check cannot tell which effects it has, because one of them could be missing from the `!` list"
+
+// A call whose only effect to report is a row that is not known. The row has no name to declare,
+// so the report offers no effect to add.
+fn tc_er_report_unread(program: Int, owner: ErOwner, m: ErMiss) ! TypeCheck.Resolve, Diag.Report {
+    let site = m.site
+    let call = if m.what == "" { "this call" } else { "this call to `{m.what}`" }
+    let message = "the effects of {call} cannot be worked out"
+    let why = tc_er_unread_args(program, site, owner)
+    let before = diag_entries.len()
+    if owner.root && owner.decl != -1 {
+        let end_col = if tc_source_spells_at(site, m.what) { node_col(site) + m.what.byte_len() } else { 0 }
+        diag_error_span_at_notes("UnhandledEffect", UNHANDLED_EFFECT, message, site, node_line(site), node_col(site), end_col, why.help, [UNREAD_ROW_NOTE])
+    } else if owner.decl == -1 {
+        diag_error_span_at_notes("DerivedOpForeignEffect", DERIVED_OP_FOREIGN_EFFECT, message, site, node_line(site), node_col(site), 0, why.help, [UNREAD_ROW_NOTE])
+    } else {
+        diag_error_at_notes("UndeclaredEffect", UNDECLARED_EFFECT, message, site, why.help, [UNREAD_ROW_NOTE])
+    }
+    for v in why.args { diag_add_label_since(before, node_line(v), node_col(v), tc_fr_span_end(v), tc_er_unread_arg_label(v)) }
+}
+
+// Charges `node` with the row of what it reaches. A row that is not known is reported only when
+// the call has no named effect to report: the named one is the one a user can act on.
 fn tc_er_charge_call(program: Int, node: Int, held: List[Str], mut owner: ErOwner, f: ReachedCall) ! TypeCheck.Resolve, Diag.Report {
+    let start = owner.unmet.len()
+    tc_er_charge_reached(program, node, held, owner, f)
+    let mut unread: List[ErMiss] = []
+    let mut i = start
+    while i < owner.unmet.len() {
+        let m = owner.unmet.get(i).unwrap()
+        if m.eff != FR_ROW_UNKNOWN { return }
+        unread.push(m)
+        i = i + 1
+    }
+    if unread.len() > 0 { tc_er_report_unread(program, owner, unread.get(0).unwrap()) }
+}
+
+fn tc_er_charge_reached(program: Int, node: Int, held: List[Str], mut owner: ErOwner, f: ReachedCall) ! TypeCheck.Resolve, Diag.Report {
     if !owner.collect && (tc_method_calls.discarded.get(node) ?? 0) == 1 { tc_er_warn_discarded_copy(program, node, f, owner) }
     match f.kind {
         CallReach.DefaultOp => {
@@ -76470,15 +76586,59 @@ fn tc_fr_error(v: Int, label: Str, help: Str, notes: List[Str]) ! State, Diag.Re
     diag_error_span_label_at_notes("EffectMismatchInFnType", EFFECT_MISMATCH_IN_FN_TYPE, "effect mismatch in function type", v, node_line(v), node_col(v), tc_fr_span_end(v), label, help, notes)
 }
 
+// What the place that takes a fn value of type `want` allows, or "" for a place with no name.
+fn tc_fr_place_note(want: Int, slot: FnRowSlot, admits: List[Str]) -> Str ! State {
+    let typed = "{tc_fr_pure_word(want)}`{tc_fr_text(want)}`"
+    if slot.kind == FR_SLOT_ARG {
+        let p = if slot.part != "" { "parameter `{slot.part}`" } else { "parameter {slot.idx + 1}" }
+        return if admits.len() == 0 { "{tc_fr_owner_ref(slot)} requires a pure callback" } else { "{p} of {tc_fr_owner_ref(slot)} allows only {tc_fr_ticks(admits)}" }
+    }
+    if slot.kind == FR_SLOT_BIND { return "`{slot.owner}` is declared as {typed}" }
+    if slot.kind == FR_SLOT_RETURN {
+        let who = if slot.owner == "" || slot.owner == "closure" { "the closure" } else { "`{slot.owner}`" }
+        return "{who} returns {typed}"
+    }
+    if slot.kind == FR_SLOT_FIELD { return "field `{slot.part}` of `{slot.owner}` is {typed}" }
+    if slot.kind == FR_SLOT_ELEM { return "the element type is {typed}" }
+    if slot.kind == FR_SLOT_FIXED_RESULT { return "parameter `{slot.owner}` has no written type, so it is {typed} here, and the closure returns what `{slot.owner}` takes" }
+    ""
+}
+
+// A fn value whose row is not known, in a place that bounds the row. The row has no name to add
+// to the place or to remove from the value.
+fn tc_fr_report_unread(v: Int, want: Int, owner: ErOwner, slot: FnRowSlot, assigns: Map[Int, List[Int]], why: List[Str]) ! TypeCheck.Resolve, Diag.Report {
+    let mut notes: List[Str] = []
+    for c in tc_tm_closures_of([v], assigns) {
+        if node_kind(c) != NodeKind.Closure || node_effects(c) != -1 { continue }
+        for m in owner.misses {
+            if m.eff != FR_ROW_UNKNOWN { continue }
+            let what = if m.what == "" { "the call" } else { m.what }
+            notes.push("the effects of {what} at {node_line(m.site)}:{node_col(m.site)} are not known")
+            break
+        }
+    }
+    for n in why { notes.push(n) }
+    let admits = tc_fr_shown_row(want) ?? tc_row_key_effects(want)
+    let known = tc_er_named_effects(admits)
+    let place = if known.len() < admits.len() { "" } else { tc_fr_place_note(want, slot, known) }
+    if place != "" { notes.push(place) }
+    tc_fr_error(v, "expected {tc_fr_pure_word(want)}`{tc_fr_text(want)}`, but the effects of this value cannot be worked out", "", notes)
+}
+
 // A fn value whose row the slot's fn type does not admit.
 // `bound` holds the effects of `missing0` that the callbacks of the place give the `_` of the value.
 fn tc_fr_report_top(v: Int, want: Int, got: Int, owner: ErOwner, missing0: List[Str], slot: FnRowSlot, assigns: Map[Int, List[Int]], why: List[Str], bound: List[Str]) ! TypeCheck.Resolve, Diag.Report {
+    if missing0.contains(FR_ROW_UNKNOWN) {
+        let named = tc_er_named_effects(missing0)
+        if named.is_empty() { tc_fr_report_unread(v, want, owner, slot, assigns, why) } else { tc_fr_report_top(v, want, got, owner, named, slot, assigns, why, bound) }
+        return
+    }
     let cs = tc_tm_closures_of([v], assigns)
     let spell_at = if cs.len() > 0 { cs.get(0) ?? -1 } else { -1 }
     let mut missing: List[Str] = []
     for e in missing0 { missing.push(tc_effect_spelling_at(e, spell_at)) }
     let mut value_row: List[Str] = []
-    for e in owner.missed.sort() { value_row.push(tc_effect_spelling_at(e, spell_at)) }
+    for e in tc_er_named_effects(owner.missed).sort() { value_row.push(tc_effect_spelling_at(e, spell_at)) }
     let w_text = tc_fr_text(want)
     let pure = tc_fr_pure_word(want)
     let label = "expected {pure}`{w_text}`, found `{tc_fr_text_with_row(got, value_row)}`"
@@ -76500,24 +76660,10 @@ fn tc_fr_report_top(v: Int, want: Int, got: Int, owner: ErOwner, missing0: List[
         }
     }
     for n in why { notes.push(n) }
-    let admits = tc_fr_shown_row(want) ?? tc_row_key_effects(want)
     let mut admits_shown: List[Str] = []
-    for e in admits { admits_shown.push(tc_effect_spelling_at(e, spell_at)) }
-    if slot.kind == FR_SLOT_ARG {
-        let p = if slot.part != "" { "parameter `{slot.part}`" } else { "parameter {slot.idx + 1}" }
-        notes.push(if admits.len() == 0 { "{tc_fr_owner_ref(slot)} requires a pure callback" } else { "{p} of {tc_fr_owner_ref(slot)} allows only {tc_fr_ticks(admits_shown)}" })
-    } else if slot.kind == FR_SLOT_BIND {
-        notes.push("`{slot.owner}` is declared as {pure}`{w_text}`")
-    } else if slot.kind == FR_SLOT_RETURN {
-        let who = if slot.owner == "" || slot.owner == "closure" { "the closure" } else { "`{slot.owner}`" }
-        notes.push("{who} returns {pure}`{w_text}`")
-    } else if slot.kind == FR_SLOT_FIELD {
-        notes.push("field `{slot.part}` of `{slot.owner}` is {pure}`{w_text}`")
-    } else if slot.kind == FR_SLOT_ELEM {
-        notes.push("the element type is {pure}`{w_text}`")
-    } else if slot.kind == FR_SLOT_FIXED_RESULT {
-        notes.push("parameter `{slot.owner}` has no written type, so it is {pure}`{w_text}` here, and the closure returns what `{slot.owner}` takes")
-    }
+    for e in tc_fr_shown_row(want) ?? tc_row_key_effects(want) { admits_shown.push(tc_effect_spelling_at(e, spell_at)) }
+    let place = tc_fr_place_note(want, slot, admits_shown)
+    if place != "" { notes.push(place) }
     for c in cs {
         if node_kind(c) != NodeKind.Closure || node_effects(c) != -1 {
             let at = tc_fr_row_effect_at(c, missing0)
@@ -76700,13 +76846,14 @@ fn tc_fr_fold_start_text(want: Int, got: Int, miss: FrMiss, slot: FnRowSlot) -> 
 // or the result of a fn type.
 fn tc_fr_report_inner(program: Int, v: Int, want: Int, got: Int, miss: FrMiss, slot: FnRowSlot) ! TypeCheck.Resolve, Diag.Report {
     let vname = tc_fr_value_name(v)
-    let x = tc_fr_ticks(miss.missing)
+    let known = tc_er_named_effects(miss.missing)
+    let x = if known.is_empty() { "effects that are not known" } else { tc_fr_ticks(known) }
     if miss.open.is_some() {
         let mut wide: List[Str] = []
         tc_er_push_all(wide, tc_row_key_effects(miss.want))
-        tc_er_push_all(wide, miss.missing)
+        tc_er_push_all(wide, known)
         let fix = tc_fr_text_at(want, miss.steps, tc_fr_text_with_row(miss.want, wide.sort()), 0)
-        let found = tc_fr_text_at(got, miss.steps, tc_fr_text_with_row(miss.got, miss.open.unwrap()), 0)
+        let found = tc_fr_text_at(got, miss.steps, tc_fr_text_with_row(miss.got, tc_er_named_effects(miss.open.unwrap())), 0)
         tc_fr_error(v, "expected `{tc_fr_text(want)}`, found `{found}`", "give {tc_fr_slot_subject(slot)} the type `{fix}`, or use a value with fewer effects", ["a `_` in the type of the value is the row of its callback, which has {x} here (§4.15.2)"])
         return
     }
@@ -76821,11 +76968,22 @@ fn tc_er_check_closure_row(program: Int, cls: Int, owner: ErOwner, mut kids: Lis
             }
         }
         if missing.is_empty() { continue }
+        let unread = tc_er_named_effects(missing).is_empty()
+        missing = tc_er_named_effects(missing)
         let line = node_line(site)
         let col = node_col(site)
         let bare = what.replace("`", "")
         let end_col = if what != "" && !bare.contains(" ") && tc_source_spells_at(site, bare) { col + bare.byte_len() } else { 0 }
         let subject = if what == "" { "this call" } else { what }
+        if unread {
+            let call = if what == "" || what.contains(" ") { "this call" } else { "this call to {what}" }
+            let why = tc_er_unread_args(program, site, owner)
+            let before = diag_entries.len()
+            diag_error_span_label_at_notes("UndeclaredEffect", UNDECLARED_EFFECT, "insufficient effect capability in the closure", site, line, col, end_col,
+                "the effects of {call} cannot be worked out", why.help, [note, UNREAD_ROW_NOTE])
+            for v in why.args { diag_add_label_since(before, node_line(v), node_col(v), tc_fr_span_end(v), tc_er_unread_arg_label(v)) }
+            continue
+        }
         let verb = if what.contains(" and ") { "require" } else { "requires" }
         let label = if missing.len() == 1 { "{subject} {verb} effect `{missing.get(0) ?? ""}`" } else { "{subject} {verb} effects `{missing.join("`, `")}`" }
         diag_error_span_label_at_notes("UndeclaredEffect", UNDECLARED_EFFECT, "insufficient effect capability in the closure", site, line, col, end_col, label,
@@ -80861,13 +81019,15 @@ fn tc_er_report_slot_miss(program: Int, v: Int, admits: List[Str], have: List[St
         }
     }
     if missing.len() == 0 { return false }
-    let shown = if admits.len() == 0 { "no effects" } else if admits.len() == 1 && admits.get(0).unwrap() == "_" { "the row `_` of the caller of this fn" } else { tc_fr_ticks(admits) }
+    let known = tc_er_named_effects(admits)
+    let shown = if admits.len() == 0 { "no effects" } else if known.len() == 0 { "effects that are not known here" } else if admits.len() == 1 && known.get(0).unwrap() == "_" { "the row `_` of the caller of this fn" } else { tc_fr_ticks(known) }
     let mut notes: List[Str] = []
     notes.push("a write does not widen the slot of the place it writes into (§4.15.5)")
-    let named = "! {missing.join(", ")}"
+    let lacks = tc_er_named_effects(missing)
+    let row = "! {lacks.join(", ")}"
     let at = tc_slot_miss_place(place)
     let mut help = "name the effects in the type of the place, or write a value with fewer effects"
-    if at.owner != "" { help = "name the effects in the type of the place, such as `{at.owner}[{named}]`, or write a value with fewer effects" }
+    if at.owner != "" && lacks.len() > 0 { help = "name the effects in the type of the place, such as `{at.owner}[{row}]`, or write a value with fewer effects" }
     if at.via != "" && node_kind(v) != NodeKind.NamedArg && unparse_covers(v) {
         help = "{help}\nor make a new value: `.{at.via}({unparse_expr(v)})`"
     }
@@ -80878,12 +81038,13 @@ fn tc_er_report_slot_miss(program: Int, v: Int, admits: List[Str], have: List[St
     }
     if via_mut_arg {
         notes.push("the parameter is `mut`, and its `_` is the same row as the `_` of the value, so the place must hold that row")
-        help = "declare the place with the row of the value, such as `List[fn() -> () {named}]`"
+        help = if lacks.len() > 0 { "declare the place with the row of the value, such as `List[fn() -> () {row}]`" } else { "declare the place with the row of the value" }
     } else if admits.len() == 1 && admits.get(0).unwrap() == "_" {
         notes.push("this fn has no `_` of its own to write here; a `_` in the type of a local or of a `mut` parameter is not a row you can fill")
-        help = "write the row in the type of the place, such as `List[fn() -> () {named}]`"
+        help = if lacks.len() > 0 { "write the row in the type of the place, such as `List[fn() -> () {row}]`" } else { "write the row in the type of the place" }
     }
-    tc_fr_error(v, "this value has {tc_fr_ticks(missing)}, but the slot it is written into holds {shown}", help, notes)
+    let has = if lacks.len() > 0 { "this value has {tc_fr_ticks(lacks)}" } else { "the effects of this value cannot be worked out" }
+    tc_fr_error(v, "{has}, but the slot it is written into holds {shown}", help, notes)
     true
 }
 
@@ -80913,7 +81074,8 @@ fn tc_er_check_annotated_alias(program: Int, node: Int, owner: ErOwner) ! TypeCh
                 let mut same = slot.len() == want.len()
                 for e in slot { if !want.contains(e) { same = false } }
                 if !same {
-                    let shown = if slot.len() == 0 { "no effects" } else { tc_fr_ticks(slot) }
+                    let known = tc_er_named_effects(slot)
+                    let shown = if slot.len() == 0 { "no effects" } else if known.len() == 0 { "effects that are not known here" } else { tc_fr_ticks(known) }
                     let mut notes: List[Str] = []
                     notes.push("a local that takes a container with a row slot has the row of that slot, not a wider or a narrower one (§4.15.5)")
                     tc_fr_error(init, "the type of this local names a row, but the slot of the value it takes holds {shown}", "name the same effects in the type of the local, or copy the value out of the slot", notes)
