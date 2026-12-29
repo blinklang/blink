@@ -2,7 +2,7 @@
 
 Single source of truth for release history. `blink llms` and `blink llms --full` do not print it. `blink llms --topic breaking` and `blink llms --topic new` print it, `blink llms --list` names each section, and every release version is indexed as a topic (e.g. `blink llms --topic v0.36`). **Edit only here**: `llms.md`, `llms-full.md` and `llms-topics.md` hold no release history.
 
-## Breaking Changes (unreleased)
+## Breaking Changes (v0.67.0)
 
 - **A method with the receiver `_self` is now checked like one with `self`.** A program that the compiler accepted can now fail: an effect of a callback or bounded argument reaches the caller (E0500), a `mut _self` method needs a `mut` binding (E0610), and a method cannot store a pointer of an inner `ffi.scope` in an outer list. Declare the effect, write `let mut`, or allocate the pointer in the outer scope.
 - **A call through a module name now counts the effects of an argument for a first parameter named `self`.** In `lib.run(f)`, where `run` is a free function `fn run(self: T, f: fn() -> () ! _) ! _`, the effects of `f` did not reach the caller. Now the caller must declare them (E0500).
@@ -559,7 +559,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **A later assignment fixes the type of a binding that is still open.** `let mut xs = []`, then `xs = [1.5]`, then `let ys: List[Int] = xs` compiled and read the `Float` as an `Int`. It is now E0300.
 
-## What's New (unreleased)
+## What's New (v0.67.0)
 
 - **An effect operation may write `! _`, and a call is charged what its arguments carry (section 4.12).** `fn start(job: Job[! _]) ! _` in an effect gives a call the effect that holds the operation plus the row of the callback or slotted value passed, so a caller that declares only the effect gets E0500 when it passes an effectful callback. A handler clause for such an operation must write `! _` (E0548 otherwise). A `! _` on an operation that has no parameter bringing the row is E0551. Any other row on an operation is a syntax error, as before: `fn call(f: fn() -> ()) ! IO.Print` inside an effect.
 
@@ -577,7 +577,7 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **A keyword can name a field or a method (section 2.23).** `type Tok { type: Str, match: Int }`, `t.type` and `fn with(self) -> Int` in a trait or an impl now compile; before, each was `E1103 KeywordAsIdentifier`. A keyword still cannot name a variable, a parameter or a top-level function, and a struct pattern must name the binding: `Tok { type: t }`.
 
-## Fixes (unreleased)
+## Fixes (v0.67.0)
 
 - **`?` on a generic call takes its type from the `let` (section 3.4).** `let x: Int = zero()?` with `fn zero[T]() -> T` now compiles in a function that returns a `Result` or an `Option`. Before, it was `E0301`.
 - A method with the receiver `_self` no longer hides the effects of its arguments. Its `mut` parameters, its `mut _self` receiver and its pointer stores, also in an impl for `List[T]`, are now checked as with `self`. The expected result type now reaches its arguments, so `let r: U8 = h.pick(1, 200)` builds, and the errors point at the same place as with `self`.
@@ -706,9 +706,9 @@ Single source of truth for release history. `blink llms` and `blink llms --full`
 
 - **A brace literal on a variant with no field names is checked (section 3.4).** `Option.Some { x: 1 }`, `Option.None { }` and `Some { }` stopped the compiler with an internal error, and `W.A { }` on `A(Int)` passed `blink check` and failed to build. A variant with a positional payload is now E0525, with the paren payload in the help. `None` is E0300 on the braces.
 
-## Known Gaps (unreleased)
+## Known Gaps (v0.67.0)
 
-**`blink check` is not a security barrier for effects in the shapes below.** An effect that a function does not declare can pass the check there and run. Do not use an effect row as the only guard on code that you do not trust. The gaps are only in programs that put functions in containers, in structs, in type parameters or in handler results, or that give a second value to a name that holds one.
+- **`blink check` is not a security barrier for effects in the shapes below.** An effect that a function does not declare can pass the check there and run. Do not use an effect row as the only guard on code that you do not trust. The gaps are only in programs that put functions in containers, in structs, in type parameters or in handler results, or that give a second value to a name that holds one.
 
 - **0.67 passes some programs that 0.66.0 refused (section 4.15).** Each example below prints `LEAK` from a function that declares no effect. 0.66.0 gave `E0500`, `E0574` or `E0301`. To be safe, write the effect, or `! _`, in the row of the function that calls the callback; the check then applies to its callers.
 
